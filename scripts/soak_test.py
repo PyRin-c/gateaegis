@@ -54,6 +54,7 @@ def wait_port_open(host: str, port: int, timeout: float = 15.0) -> None:
 
 class SoakOriginHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
     payload_4k = b"G" * 4096
 
     def log_message(self, format: str, *args: object) -> None:
@@ -139,7 +140,7 @@ def generate_self_signed_ecdsa(cert_path: Path, key_path: Path) -> None:
             "-out",
             str(cert_path),
             "-days",
-            "2",
+            "7",
             "-nodes",
             "-subj",
             "/CN=localhost",
@@ -353,8 +354,14 @@ def main() -> int:
     parser.add_argument("--reload-interval", type=int, default=10, help="Hot reload interval in seconds (default: 10)")
     parser.add_argument("--max-rss-growth-kib", type=int, default=24576, help="Max allowed RSS growth after warmup in KiB")
     parser.add_argument("--max-fd-growth", type=int, default=32, help="Max allowed FD growth after settle")
+    parser.add_argument("--workers", type=int, help="Number of GateAegis Tokio workers")
+    parser.add_argument("--stall-seconds", type=int, default=30, help="Maximum interval without progress per worker")
     parser.add_argument("--output-json", help="Optional path to write JSON soak report")
     args = parser.parse_args()
+    if min(args.duration, args.reload_interval, args.stall_seconds) <= 0 or (
+        args.workers is not None and args.workers <= 0
+    ):
+        parser.error("durations and worker counts must be positive")
 
     if not Path(args.gateaegis_bin).is_file():
         print(f"ERROR: gateaegis binary not found: {args.gateaegis_bin}", file=sys.stderr)
@@ -410,10 +417,14 @@ def main() -> int:
         )
         log_path = tmp_dir / "gateaegis.log"
         log_fp = log_path.open("w", encoding="utf-8")
+        env = os.environ.copy()
+        if args.workers is not None:
+            env["TOKIO_WORKER_THREADS"] = str(args.workers)
         server = subprocess.Popen(
             [args.gateaegis_bin, "run", "--config", str(cfg_path)],
             stdout=log_fp,
             stderr=subprocess.STDOUT,
+            env=env,
         )
 
         stop_load = threading.Event()
@@ -439,8 +450,8 @@ def main() -> int:
                         conn.request("GET", f"/proxy/w{worker_id}/{seq}", headers={"Host": "localhost"})
                         resp = conn.getresponse()
                         body = resp.read()
-                        if resp.status != 200 or len(body) != 4096:
-                            st.record_err(f"status={resp.status} len={len(body)}")
+                        if resp.status != 200 or body != SoakOriginHandler.payload_4k:
+                            st.record_err(f"status={resp.status} len={len(body)} payload_match={body == SoakOriginHandler.payload_4k}")
                         else:
                             st.ok += 1
                         seq += 1
@@ -466,8 +477,8 @@ def main() -> int:
                         conn.request("GET", f"/cache/item-{key_id}", headers={"Host": "localhost"})
                         resp = conn.getresponse()
                         body = resp.read()
-                        if resp.status != 200 or len(body) != 4096:
-                            st.record_err(f"status={resp.status} len={len(body)}")
+                        if resp.status != 200 or body != SoakOriginHandler.payload_4k:
+                            st.record_err(f"status={resp.status} len={len(body)} payload_match={body == SoakOriginHandler.payload_4k}")
                         else:
                             st.ok += 1
                         seq += 1
@@ -485,9 +496,8 @@ def main() -> int:
             st = stats["https_tls"]
             conn: http.client.HTTPSConnection | None = None
             try:
-                ctx = ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
+                ctx = ssl.create_default_context(cafile=str(cert_path))
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_3
                 conn = http.client.HTTPSConnection("127.0.0.1", https_port, context=ctx, timeout=5)
                 seq = 0
                 while not stop_load.is_set():
@@ -495,8 +505,8 @@ def main() -> int:
                         conn.request("GET", f"/tls/w{worker_id}/{seq}", headers={"Host": "localhost"})
                         resp = conn.getresponse()
                         body = resp.read()
-                        if resp.status != 200 or len(body) != 4096:
-                            st.record_err(f"status={resp.status} len={len(body)}")
+                        if resp.status != 200 or body != SoakOriginHandler.payload_4k:
+                            st.record_err(f"status={resp.status} len={len(body)} payload_match={body == SoakOriginHandler.payload_4k}")
                         else:
                             st.ok += 1
                         seq += 1
@@ -577,10 +587,14 @@ def main() -> int:
                 ("stream_tcp", threading.Thread(target=tcp_stream_worker, daemon=True)),
                 ("stream_udp", threading.Thread(target=udp_stream_worker, daemon=True)),
             ]
+            if len({id(stats[name]) for name, _ in workers}) != len(workers):
+                raise RuntimeError("each worker requires independent progress counters")
             for _, w in workers:
                 w.start()
 
             t0 = time.monotonic()
+            progress = {name: (0, t0) for name, _ in workers}
+            stalled = set()
             end_time = t0 + args.duration
             next_reload = t0 + args.reload_interval
             reload_gen = 0
@@ -589,6 +603,17 @@ def main() -> int:
                 now = time.monotonic()
                 elapsed = now - t0
                 if now >= end_time:
+                    break
+                if server.poll() is not None:
+                    raise RuntimeError(f"GateAegis exited early: {server.returncode}")
+                for name, thread in workers:
+                    prev, last = progress[name]
+                    count = stats[name].ok
+                    if not thread.is_alive() or (prev == count and now - last >= args.stall_seconds):
+                        stalled.add(name)
+                    if count != prev:
+                        progress[name] = (count, now)
+                if stalled:
                     break
 
                 s = sample_proc(server.pid)
@@ -728,6 +753,8 @@ def main() -> int:
 
             report = {
                 "duration_sec": args.duration,
+                "tokio_workers": env.get("TOKIO_WORKER_THREADS", "auto"),
+                "stalled": sorted(stalled),
                 "reloads_attempted": reload_gen,
                 "purged_entries_total": purged_entries_total,
                 "shutdown_exit_code": shutdown_rc,
@@ -764,6 +791,9 @@ def main() -> int:
                 out_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
             failed = False
+            if stalled:
+                print(f"FAIL: workers stopped making progress: {sorted(stalled)}", file=sys.stderr)
+                failed = True
             if total_err > 0:
                 print(f"FAIL: observed {total_err} total errors during soak", file=sys.stderr)
                 failed = True

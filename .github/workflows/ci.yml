@@ -135,3 +135,8 @@ jobs:
             --gateaegis-bin target/debug/gateaegis \
             --duration 15 \
             --reload-interval 5
+
+      - name: Check Linux keep-alive density, response integrity and FD recovery
+        run: |
+          python3 scripts/capacity_test.py --gateaegis-bin target/debug/gateaegis \
+            --workers 1 --connections 256 --active 8 --samples 2000 --rps 1000

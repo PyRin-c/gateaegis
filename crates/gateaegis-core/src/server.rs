@@ -3462,7 +3462,9 @@ async fn handle_accepted_stream<S>(
                 peer_addr: effective_peer_addr,
                 tls: Some(tls_info),
             };
-            let bounded_io = IdleTimeoutIo::new(tls_stream, idle_timeout);
+            // Indirection limits the size of the HTTP driver variant of the shared
+            // accept future. The smaller handshake variant still lives inline.
+            let bounded_io = IdleTimeoutIo::new(Box::new(tls_stream), idle_timeout);
             serve_http_io(bounded_io, conn_info, runtime, shutdown).await;
         } else {
             let tls_stream = tokio::select! {
@@ -3501,7 +3503,7 @@ async fn handle_accepted_stream<S>(
                 peer_addr: effective_peer_addr,
                 tls: Some(tls_info),
             };
-            let bounded_io = IdleTimeoutIo::new(tls_stream, idle_timeout);
+            let bounded_io = IdleTimeoutIo::new(Box::new(tls_stream), idle_timeout);
             serve_http_io(bounded_io, conn_info, runtime, shutdown).await;
         }
     } else {
@@ -3634,7 +3636,11 @@ async fn serve_http_io<I>(
         h1.timer(TokioTimer::new())
             .header_read_timeout(Duration::from_millis(limits.header_read_timeout_ms))
             .max_buf_size(limits.max_header_bytes.max(65_536));
-        let conn = h1.serve_connection(io, svc).with_upgrades();
+        // Hyper's H1 dispatcher embeds Option<Service::Future> in every connection, even
+        // between requests. Keep the full proxy/cache dispatch state only while a request
+        // is active. H2 already schedules each stream independently.
+        let compact = service_fn(move |req| Box::pin(hyper::service::Service::call(&svc, req)));
+        let conn = h1.serve_connection(io, compact).with_upgrades();
         tokio::pin!(conn);
         tokio::select! {
             biased;
@@ -6969,30 +6975,38 @@ struct IdleTimeoutIo<T> {
     inner: T,
     framing: Option<(Arc<HttpConnection>, framing::Framing)>,
     timeout: Duration,
-    reset_granularity: Duration,
+    deadline: TokioInstant,
     sleep: Pin<Box<Sleep>>,
 }
 
 impl<T> IdleTimeoutIo<T> {
     fn new(inner: T, timeout: Duration) -> Self {
-        let reset_granularity = (timeout / 4).min(Duration::from_millis(250));
+        let sleep = Box::pin(tokio::time::sleep(timeout));
         Self {
             inner,
             timeout,
-            reset_granularity,
+            deadline: sleep.deadline(),
             framing: None,
-            sleep: Box::pin(tokio::time::sleep(timeout)),
+            sleep,
         }
     }
 
     fn reset_deadline(&mut self) {
-        let target = TokioInstant::now() + self.timeout;
-        if target.saturating_duration_since(self.sleep.deadline()) >= self.reset_granularity {
-            self.sleep.as_mut().reset(target);
-        }
+        // Traffic can only postpone the deadline. Avoid moving an active timer between
+        // wheel slots on every burst, without rounding away the last part of a timeout.
+        self.deadline = TokioInstant::now()
+            .checked_add(self.timeout)
+            .unwrap_or(self.deadline);
     }
 
     fn poll_idle_expired(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.sleep.as_mut().poll(cx).is_pending() {
+            return false;
+        }
+        if TokioInstant::now() >= self.deadline {
+            return true;
+        }
+        self.sleep.as_mut().reset(self.deadline);
         self.sleep.as_mut().poll(cx).is_ready()
     }
 
@@ -7499,26 +7513,45 @@ mod idle_timeout_tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn vectored_write_forwards_buffers_and_keeps_idle_timeout() -> Result<()> {
         let mut io = IdleTimeoutIo::new(VectoredSink::default(), Duration::from_secs(1));
         assert!(io.is_write_vectored());
-        let now = Instant::now();
-        io.sleep.as_mut().reset(now);
+        let old_timer = io.sleep.deadline();
+        tokio::time::advance(Duration::from_millis(150)).await;
         let bufs = [IoSlice::new(b"ab"), IoSlice::new(b"cd")];
 
         assert_eq!(io.write_vectored(&bufs).await?, 4);
         assert_eq!(io.inner.written, b"abcd");
-        let deadline = io.sleep.deadline();
-        assert!(deadline > now);
+        let deadline = io.deadline;
+        assert_eq!(deadline, old_timer + Duration::from_millis(150));
+        assert_eq!(io.sleep.deadline(), old_timer);
 
         assert_eq!(io.write_vectored(&[]).await?, 0);
-        assert_eq!(io.sleep.deadline(), deadline);
+        assert_eq!(io.deadline, deadline);
 
         io.inner.stalled = true;
-        io.sleep.as_mut().reset(Instant::now());
-        let result = io.write_vectored(&bufs).await;
+        // Let Tokio drive the old wake and the newly registered timer without further IO.
+        let result = tokio::time::timeout(Duration::from_secs(2), io.write_vectored(&bufs)).await?;
         assert!(matches!(result, Err(err) if err.kind() == ErrorKind::TimedOut));
+        assert!(Instant::now() >= deadline);
+        assert!(Instant::now() <= deadline + Duration::from_millis(2));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_read_wakes_at_postponed_deadline() -> Result<()> {
+        use tokio::io::AsyncReadExt;
+        let (stream, _client) = tokio::io::duplex(64);
+        let mut io = IdleTimeoutIo::new(stream, Duration::from_secs(10));
+        tokio::time::advance(Duration::from_secs(9)).await;
+        io.write_all(b"data").await?;
+        let renewed = io.deadline;
+        // With time paused, Tokio automatically advances to the next timer when idle.
+        let result = io.read_u8().await;
+        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::TimedOut));
+        assert!(Instant::now() >= renewed);
+        assert!(Instant::now() <= renewed + Duration::from_millis(2));
         Ok(())
     }
 }
