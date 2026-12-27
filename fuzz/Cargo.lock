@@ -1233,9 +1233,9 @@ dependencies = [
 
 [[package]]
 name = "quantaegis-rustls"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f261e5d6b4236ceaafa35997309faca891aca15515fcf7e3078eb8709e693db8"
+checksum = "2d341bd794d0b1e4d53a1a3ee66a20ffff8414ed4e9fa92eadcab6476bc40fd2"
 dependencies = [
  "aes",
  "aes-gcm",
