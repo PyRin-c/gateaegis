@@ -274,6 +274,8 @@ async fn uwsgi_gateway_e2e_chunked_headers_cache_ssrf_and_reload() {
             max_vary_variants: 8,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
 
@@ -465,6 +467,8 @@ async fn scgi_gateway_e2e_netstring_cgi_and_http_responses_and_cache() {
             max_vary_variants: 8,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
 
@@ -1497,6 +1501,8 @@ async fn gateway_incomplete_responses_return_502_and_synthetic_errors_bypass_val
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
 
@@ -2291,6 +2297,8 @@ async fn cached_uwsgi_and_scgi_isolate_handler_rewritten_host_a_b_a() {
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
 

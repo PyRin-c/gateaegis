@@ -19,6 +19,7 @@ cap-std.workspace = true
 chacha20poly1305.workspace = true
 ed25519-dalek.workspace = true
 flate2.workspace = true
+fs2 = "0.4.3"
 gateaegis-platform.workspace = true
 gateaegis-tls.workspace = true
 h3.workspace = true

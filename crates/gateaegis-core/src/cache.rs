@@ -4,6 +4,8 @@
 //! (`206`) + strong-ETag `If-Range`, binary-framed Pure-Rust AEAD L2 encryption at rest, and
 //! exact/prefix/tag Purge.
 
+mod fill;
+
 #[cfg(test)]
 use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +40,15 @@ use crate::proxy::{ProxyHeaderOverrides, copy_end_to_end_headers};
 const L2_MAGIC_PLAIN: &[u8; 4] = b"GAP2";
 const L2_MAGIC_ENCRYPTED: &[u8; 4] = b"GAE2";
 const MAX_EXTERNAL_VARIANT_KEYS: usize = 4096;
+mod purge;
+use purge::DurablePurgeBus;
+
+/// Only cacheable public fetches may use the configured shield.
+#[derive(Clone, Copy)]
+pub(crate) struct ShieldFetch;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ShieldRoute;
 
 /// Post-filter outbound request header snapshot attached to responses produced inside
 /// upstream forwarding so RFC 9111 cacheability (`Authorization`) and `Vary` secondary keys
@@ -339,6 +350,9 @@ enum FreshnessState {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteCacheRules {
+    /// Stream eligible shared GET fills to followers after variant and policy checks.
+    #[serde(default)]
+    pub streaming_fill: bool,
     /// Fallback cache TTL in seconds keyed by HTTP status code string (`"200"`, `"404"`) or
     /// `"any"` (used when origin omits explicit `max-age`/`s-maxage`, Nginx `proxy_cache_valid`).
     #[serde(default)]
@@ -439,6 +453,8 @@ pub struct HierarchicalCacheSpec {
     /// Optional path to a persistent 32-byte raw or 64-hex-char symmetric key file for encrypted
     /// L2 persistence across restarts.
     pub l2_key_file: Option<PathBuf>,
+    /// Optional operator-owned directory used for durable cross-process purge events.
+    pub distributed_purge_dir: Option<PathBuf>,
 }
 
 /// Pure-Rust compact 4-bit Count-Min Sketch + Doorkeeper for W-TinyLFU frequency-biased L1
@@ -547,9 +563,10 @@ impl TinyLfuSketch {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone)]
 enum CoalesceOutcome {
     InFlight,
+    Streaming(Arc<fill::Stream>),
     Committed,
     Bypass,
 }
@@ -828,7 +845,9 @@ pub struct HierarchicalCache {
     disk_commit: Mutex<()>,
     state: Mutex<L1Inner>,
     inflight: Mutex<HashMap<String, watch::Receiver<CoalesceOutcome>>>,
+    fill_slots: Arc<tokio::sync::Semaphore>,
     swr_inflight: Mutex<HashSet<String>>,
+    purge_bus: Option<Arc<DurablePurgeBus>>,
     seq: AtomicU64,
     purge_epoch: AtomicU64,
 }
@@ -849,6 +868,12 @@ impl HierarchicalCache {
         spec: HierarchicalCacheSpec,
         share_dir_with_live_gen: bool,
     ) -> Result<Self, Error> {
+        let purge_bus = spec
+            .distributed_purge_dir
+            .as_deref()
+            .map(|dir| DurablePurgeBus::new(dir, spec.id.clone()))
+            .transpose()?
+            .map(Arc::new);
         if let Some(dir) = &spec.disk_dir {
             std::fs::create_dir_all(dir).map_err(|source| Error::Io {
                 context: format!("creating L2 cache directory '{}'", dir.display()),
@@ -1061,7 +1086,9 @@ impl HierarchicalCache {
                 last_ext_epoch: 0,
             }),
             inflight: Mutex::new(HashMap::new()),
+            fill_slots: Arc::new(tokio::sync::Semaphore::new(fill::MAX_FILLS)),
             swr_inflight: Mutex::new(HashSet::new()),
+            purge_bus,
             seq: AtomicU64::new(init_seq),
             purge_epoch: AtomicU64::new(1),
         })
@@ -1242,14 +1269,14 @@ impl HierarchicalCache {
         if method != Method::GET && method != Method::HEAD {
             let mut resp = fetch_upstream(req).await;
             if resp.status().is_success() || resp.status().is_redirection() {
-                let _ = self.purge_entries(&PurgeMode::Exact, &primary_key);
+                self.invalidate_uri(primary_key).await;
                 // Also invalidate same-origin relative `Location` / `Content-Location` targets.
                 for hdr_name in [LOCATION, http::header::CONTENT_LOCATION] {
                     if let Some(val) = resp.headers().get(&hdr_name).and_then(|v| v.to_str().ok())
                         && val.starts_with('/')
                     {
                         let target_key = format!("{scheme}://{authority}{val}");
-                        let _ = self.purge_entries(&PurgeMode::Exact, &target_key);
+                        self.invalidate_uri(target_key).await;
                     }
                 }
             }
@@ -1286,7 +1313,7 @@ impl HierarchicalCache {
             hook_policy,
             CachePolicyDecision::Bypass | CachePolicyDecision::NoStore
         ) || rules.should_not_store(req.headers());
-        if req_cc.no_store || (bypass_lookup && disable_store) {
+        if req_cc.no_store || (bypass_lookup && disable_store) || !self.distributed_ready().await {
             let mut resp = fetch_upstream(req).await;
             insert_x_cache(&mut resp, "BYPASS");
             return resp;
@@ -1294,6 +1321,19 @@ impl HierarchicalCache {
 
         let has_authorization = req.headers().contains_key(AUTHORIZATION)
             || req.extensions().get::<RouteAuthenticated>().is_some();
+        if req.extensions().get::<ShieldRoute>().is_some()
+            && (has_authorization || req.headers().contains_key("cookie"))
+        {
+            let mut resp = fetch_upstream(req).await;
+            insert_x_cache(&mut resp, "BYPASS");
+            return resp;
+        }
+        let shield = !has_authorization
+            && !bypass_lookup
+            && !disable_store
+            && !req_cc.no_cache
+            && !req.headers().contains_key("cookie")
+            && !req.headers().contains_key(RANGE);
         let now_secs = unix_now_secs();
         let _ = self.sync_ext_epoch_and_unlink();
         let start_epoch = self.purge_epoch.load(Ordering::Acquire);
@@ -1328,7 +1368,7 @@ impl HierarchicalCache {
                         let hdrs_bg = req.headers().clone();
                         let uri_bg = req.uri().clone();
                         let rules_bg = rules.clone();
-                        let bg_req = build_revalidation_request(
+                        let mut bg_req = build_revalidation_request(
                             &uri_bg,
                             &hdrs_bg,
                             req.extensions().get::<ProxyHeaderOverrides>(),
@@ -1339,6 +1379,9 @@ impl HierarchicalCache {
                         let bg_epoch = start_epoch;
                         let bg_ext_epoch = start_ext_epoch;
                         let bg_shutdown = shutdown.clone();
+                        if shield {
+                            bg_req.extensions_mut().insert(ShieldFetch);
+                        }
                         let fut = fetch_upstream(bg_req);
                         tokio::spawn(async move {
                             let _swr_guard = SwrInflightGuard {
@@ -1366,13 +1409,16 @@ impl HierarchicalCache {
                 }
                 FreshnessState::StaleIfErrorOnly | FreshnessState::Expired => {
                     // Synchronous conditional revalidation (`If-None-Match` / `If-Modified-Since`).
-                    let reval_req = build_revalidation_request(
+                    let mut reval_req = build_revalidation_request(
                         req.uri(),
                         req.headers(),
                         req.extensions().get::<ProxyHeaderOverrides>(),
                         &entry,
                         normalize_accept_encoding(req.headers()),
                     );
+                    if shield {
+                        reval_req.extensions_mut().insert(ShieldFetch);
+                    }
                     let reval_started = unix_now_secs();
                     let mut upstream_resp = fetch_upstream(reval_req).await;
                     let reval_received = unix_now_secs();
@@ -1501,15 +1547,34 @@ impl HierarchicalCache {
                     // Wait for leader to either commit a cacheable response OR signal `Bypass`
                     // (the instant upstream sends `private`/`no-store`/`Set-Cookie`/`Vary: *`).
                     let outcome = loop {
-                        let cur = *rx.borrow();
-                        if cur != CoalesceOutcome::InFlight {
-                            break cur;
+                        let cur = rx.borrow_and_update().clone();
+                        match cur {
+                            CoalesceOutcome::InFlight => {}
+                            CoalesceOutcome::Streaming(stream) => {
+                                if rules.streaming_fill
+                                    && let Some(response) = stream.subscribe(
+                                        self,
+                                        upstream_id,
+                                        &primary_key,
+                                        &req_headers_snapshot,
+                                        shutdown.clone(),
+                                    )
+                                {
+                                    return response;
+                                }
+                                if rules.streaming_fill {
+                                    break CoalesceOutcome::Bypass;
+                                }
+                            }
+                            terminal => break terminal,
                         }
                         if rx.changed().await.is_err() {
                             break CoalesceOutcome::Bypass;
                         }
                     };
-                    if outcome == CoalesceOutcome::Committed {
+                    if matches!(outcome, CoalesceOutcome::Committed)
+                        && self.distributed_ready().await
+                    {
                         let follow_now = unix_now_secs();
                         if let Some(entry) = self
                             .lookup_matching_variant_async(
@@ -1534,6 +1599,9 @@ impl HierarchicalCache {
                         let f_started = unix_now_secs();
                         let f_epoch = self.purge_epoch.load(Ordering::Acquire);
                         let f_ext_epoch = self.current_ext_epoch();
+                        if shield {
+                            req.extensions_mut().insert(ShieldFetch);
+                        }
                         let upstream_resp = fetch_upstream(req).await;
                         return self.tee_or_bypass(
                             upstream_id.to_string(),
@@ -1561,6 +1629,9 @@ impl HierarchicalCache {
             None
         };
 
+        if shield {
+            req.extensions_mut().insert(ShieldFetch);
+        }
         let fetch_started = unix_now_secs();
         let upstream_resp = fetch_upstream(req).await;
         // Move `OwnedCoalesceGuard` directly into `tee_or_bypass` (no `mem::forget`!) so Drop
@@ -1762,6 +1833,29 @@ impl HierarchicalCache {
             return resp;
         }
 
+        let mut live = None;
+        if rules.streaming_fill
+            && parts.status == StatusCode::OK
+            && !effective_has_auth
+            && !req_headers.contains_key("cookie")
+            && !req_headers.contains_key(RANGE)
+            && let Some(tx) = coalesce_guard.as_ref().and_then(|guard| guard.tx.as_ref())
+            && let Some((writer, stream)) = fill::Writer::start(
+                self,
+                &clean_headers,
+                &upstream_id,
+                &primary_key,
+                &secondary_key,
+                &policy,
+                resp_received_secs,
+                initial_age_secs,
+                (start_epoch, start_ext_epoch),
+            )
+        {
+            tx.send_replace(CoalesceOutcome::Streaming(stream));
+            live = Some(writer);
+        }
+
         let (pipe, downstream) = ResponsePipe::channel();
         tokio::spawn(async move {
             let mut coalesce_guard = coalesce_guard;
@@ -1775,6 +1869,14 @@ impl HierarchicalCache {
                         return Ok(());
                     };
                     let frame = frame?;
+                    if let Some(writer) = &live
+                        && frame.data_ref().is_none_or(|chunk| !writer.append(chunk))
+                    {
+                        // Dropping the writer signals an error to followers.
+                        live = None;
+                        exceeded = true;
+                        tee_buf = Vec::new();
+                    }
                     if has_non_ok_grpc_trailer(&frame) {
                         exceeded = true;
                         tee_buf = Vec::new();
@@ -1795,7 +1897,7 @@ impl HierarchicalCache {
             let clean_eof = pipe.forward(&mut shutdown, transfer).await;
             drop(body);
 
-            if clean_eof && !exceeded {
+            if clean_eof && !exceeded && live.is_none_or(fill::Writer::finish) {
                 let entry = Arc::new(CachedEntry {
                     primary_key: primary_key.clone(),
                     secondary_key: secondary_key.clone(),
@@ -1972,6 +2074,28 @@ impl HierarchicalCache {
             start_ext_epoch,
         )
         .await;
+    }
+
+    async fn invalidate_uri(self: &Arc<Self>, key: String) {
+        if self.purge_bus.is_some() {
+            let cache = Arc::clone(self);
+            let _ =
+                tokio::task::spawn_blocking(move || cache.purge_entries(&PurgeMode::Exact, &key))
+                    .await;
+        } else {
+            self.purge_entries(&PurgeMode::Exact, &key);
+        }
+    }
+
+    async fn distributed_ready(self: &Arc<Self>) -> bool {
+        if self.purge_bus.is_none() {
+            return true;
+        }
+        let cache = Arc::clone(self);
+        matches!(
+            tokio::task::spawn_blocking(move || cache.poll_distributed_purges()).await,
+            Ok(Ok(_))
+        )
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2901,6 +3025,52 @@ impl HierarchicalCache {
         (local_purged, unlink_failures)
     }
 
+    fn poll_distributed_purges(&self) -> Result<usize, Error> {
+        self.purge_bus.as_ref().map_or(Ok(0), |bus| {
+            bus.poll(|mode, target| self.purge_internal(mode, target))
+        })
+    }
+
+    pub(crate) fn try_purge(&self, mode: &PurgeMode, target: &str) -> Result<usize, Error> {
+        if let Some(bus) = &self.purge_bus {
+            if let Err(error) = bus.publish(mode, target) {
+                self.purge_internal(mode, target);
+                return Err(error);
+            }
+            return self.poll_distributed_purges();
+        }
+        Ok(self.purge_internal(mode, target))
+    }
+
+    fn purge_internal(&self, mode: &PurgeMode, target: &str) -> usize {
+        // Strict global lock order: `coord.lock -> disk_commit -> state`.
+        let _ext_lock = self
+            .external_storage
+            .as_ref()
+            .and_then(|(_, coord)| coord.acquire_lock().ok());
+        let mut ext_purged = 0usize;
+        let (ext_epochs, active_other) = if let Some((ext, coord)) = &self.external_storage {
+            let prev_epoch = coord.epoch.fetch_add(1, Ordering::AcqRel);
+            let next_epoch = prev_epoch.wrapping_add(1);
+            ext_purged = ext.purge(mode, target);
+            let active = coord
+                .active_cache()
+                .filter(|c| !std::ptr::eq(Arc::as_ptr(c), self));
+            (Some((prev_epoch, next_epoch)), active)
+        } else {
+            (None, None)
+        };
+        let (self_purged, mut failed_unlinks) = self.purge_local_locked(mode, target, ext_epochs);
+        let mut local_purged = self_purged;
+        if let Some(active) = active_other {
+            let (act_purged, act_failed) = active.purge_local_locked(mode, target, ext_epochs);
+            local_purged = local_purged.max(act_purged);
+            failed_unlinks += act_failed;
+        }
+        // Never allow an external backend purge count to hide failed local L2 disk unlinks.
+        ext_purged.max(local_purged).saturating_sub(failed_unlinks)
+    }
+
     /// Removes all matching L1 and L2 entries and returns the exact count of distinct entries purged.
     pub fn purge_entries(&self, mode: &PurgeMode, target: &str) -> usize {
         self.purge(mode, target)
@@ -2918,6 +3088,7 @@ impl HierarchicalCache {
 
 impl CacheStorage for HierarchicalCache {
     fn get(&self, primary_key: &str, secondary_key: &str) -> Option<Arc<CachedEntry>> {
+        self.poll_distributed_purges().ok()?;
         let _ = self.sync_ext_epoch_and_unlink();
         let ext_epoch_before = self
             .external_storage
@@ -2951,6 +3122,9 @@ impl CacheStorage for HierarchicalCache {
     }
 
     fn put(&self, primary_key: &str, secondary_key: &str, entry: Arc<CachedEntry>) {
+        if self.poll_distributed_purges().is_err() {
+            return;
+        }
         let epoch = self.purge_epoch.load(Ordering::Acquire);
         if let Some(ticket) = self.store_l1(primary_key, secondary_key, &entry, epoch) {
             self.write_l2_entry(&entry, epoch, None, ticket);
@@ -2958,32 +3132,10 @@ impl CacheStorage for HierarchicalCache {
     }
 
     fn purge(&self, mode: &PurgeMode, target: &str) -> usize {
-        // Strict global lock order: `coord.lock -> disk_commit -> state`.
-        let _ext_lock = self
-            .external_storage
-            .as_ref()
-            .and_then(|(_, coord)| coord.acquire_lock().ok());
-        let mut ext_purged = 0usize;
-        let (ext_epochs, active_other) = if let Some((ext, coord)) = &self.external_storage {
-            let prev_epoch = coord.epoch.fetch_add(1, Ordering::AcqRel);
-            let next_epoch = prev_epoch.wrapping_add(1);
-            ext_purged = ext.purge(mode, target);
-            let active = coord
-                .active_cache()
-                .filter(|c| !std::ptr::eq(Arc::as_ptr(c), self));
-            (Some((prev_epoch, next_epoch)), active)
-        } else {
-            (None, None)
-        };
-        let (self_purged, mut failed_unlinks) = self.purge_local_locked(mode, target, ext_epochs);
-        let mut local_purged = self_purged;
-        if let Some(active) = active_other {
-            let (act_purged, act_failed) = active.purge_local_locked(mode, target, ext_epochs);
-            local_purged = local_purged.max(act_purged);
-            failed_unlinks += act_failed;
-        }
-        // Never allow an external backend purge count to hide failed local L2 disk unlinks.
-        ext_purged.max(local_purged).saturating_sub(failed_unlinks)
+        self.try_purge(mode, target).unwrap_or_else(|err| {
+            tracing::error!(cache = %self.id, error = %err, "failed to publish distributed purge");
+            0
+        })
     }
 }
 
@@ -3978,6 +4130,7 @@ mod tests {
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            distributed_purge_dir: None,
         }
     }
 
@@ -4027,6 +4180,83 @@ mod tests {
             (state.live_entries, state.current_bytes, state.stale_bytes),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn distributed_purge_event_reaches_another_cache_instance() {
+        static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "gateaegis-distributed-purge-{}-{}",
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("purge bus dir");
+        let mut spec = cache_fixture(32 * 1024, None, 0);
+        spec.id = "distributed".into();
+        spec.distributed_purge_dir = Some(dir.clone());
+        let first = HierarchicalCache::new(spec.clone()).expect("first cache");
+        let second = HierarchicalCache::new(spec).expect("second cache");
+        let entry = object("site.example/item", 7, 32);
+        let other = object("site.example/other", 8, 32);
+        first.put(
+            "site.example/item",
+            &entry.secondary_key,
+            Arc::clone(&entry),
+        );
+        second.put(
+            "site.example/item",
+            &entry.secondary_key,
+            Arc::clone(&entry),
+        );
+        first.put(
+            "site.example/other",
+            &other.secondary_key,
+            Arc::clone(&other),
+        );
+        second.put(
+            "site.example/other",
+            &other.secondary_key,
+            Arc::clone(&other),
+        );
+        assert!(
+            second
+                .get("site.example/item", &entry.secondary_key)
+                .is_some()
+        );
+
+        assert_eq!(
+            first.purge_entries(&PurgeMode::Exact, "site.example/item"),
+            1
+        );
+        assert_eq!(
+            first.purge_entries(&PurgeMode::Exact, "site.example/other"),
+            1
+        );
+        assert!(
+            second
+                .get("site.example/item", &entry.secondary_key)
+                .is_none()
+        );
+        assert!(
+            second
+                .get("site.example/other", &other.secondary_key)
+                .is_none()
+        );
+        assert!(
+            std::fs::read_dir(&dir)
+                .expect("read purge bus")
+                .flatten()
+                .any(|item| item
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("purge-head-"))
+        );
+        assert!(
+            first
+                .try_purge(&PurgeMode::Tag, &"\\n".repeat(40_000))
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -4250,6 +4480,146 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn streaming_fill_shares_only_matching_fresh_complete_responses() {
+        use http_body::Frame;
+        use tokio::time::{Duration, timeout};
+        for case in [
+            "complete",
+            "truncated",
+            "purged",
+            "cancel",
+            "overrun",
+            "trailers",
+            "slow",
+        ] {
+            let cache =
+                Arc::new(HierarchicalCache::new(cache_fixture(4096, None, 0)).expect("cache"));
+            let (_stop, shutdown) = watch::channel(false);
+            let rules = RouteCacheRules {
+                streaming_fill: true,
+                ..RouteCacheRules::default()
+            };
+            let (source, upstream) = ResponsePipe::channel();
+            let origin = Mutex::new(Some(upstream));
+            let request = |language: &str| {
+                Request::get("/item")
+                    .header("accept-language", language)
+                    .body(RequestBody::empty(0))
+                    .expect("request")
+            };
+            let leader = cache
+                .handle_cached_request_with_rules(
+                    "backend",
+                    "http",
+                    "site",
+                    "/item",
+                    None,
+                    &rules,
+                    request("en"),
+                    shutdown.clone(),
+                    |_| {
+                        let body = origin
+                            .lock()
+                            .expect("lock")
+                            .take()
+                            .expect("one origin call");
+                        async move {
+                            Response::builder()
+                                .header(CONTENT_LENGTH, 6)
+                                .header(VARY, "accept-language")
+                                .header(CACHE_CONTROL, "public, max-age=60")
+                                .body(body)
+                                .expect("response")
+                        }
+                    },
+                )
+                .await;
+            let follow = |lang: &str| {
+                cache.handle_cached_request_with_rules(
+                    "backend",
+                    "http",
+                    "site",
+                    "/item",
+                    None,
+                    &rules,
+                    request(lang),
+                    shutdown.clone(),
+                    |_| async {
+                        Response::builder()
+                            .status(418)
+                            .body(GateBody::empty())
+                            .expect("fallback")
+                    },
+                )
+            };
+            source
+                .reserve()
+                .await
+                .expect("slot")
+                .send(Ok(Frame::data(Bytes::from_static(b"abc"))));
+            let wait = Duration::from_secs(2);
+            let mismatch = timeout(wait, follow("fr")).await.expect("vary bypass");
+            assert_eq!(mismatch.status(), 418);
+            let follower = timeout(wait, follow("en")).await.expect("stream ready");
+            assert_eq!(follower.headers()["x-cache"], "FILL");
+            let slow = if case == "slow" {
+                Some(follow("en").await)
+            } else {
+                None
+            };
+            let mut body = follower.into_body();
+            let first = timeout(wait, body.frame())
+                .await
+                .expect("first before EOF")
+                .expect("frame")
+                .expect("ok");
+            assert_eq!(first.data_ref().expect("data").as_ref(), b"ab");
+            if case == "cancel" {
+                drop(leader);
+                assert!(
+                    timeout(wait, body.collect())
+                        .await
+                        .expect("cancel")
+                        .is_err()
+                );
+                continue;
+            }
+            if case == "purged" {
+                cache.purge_entries(&PurgeMode::Exact, "http://site/item");
+                assert_eq!(
+                    timeout(wait, follow("en"))
+                        .await
+                        .expect("epoch bypass")
+                        .status(),
+                    418
+                );
+            }
+            if case != "truncated" {
+                source.reserve().await.expect("slot").send(Ok(match case {
+                    "overrun" => Frame::data(Bytes::from_static(b"defg")),
+                    "trailers" => Frame::trailers(HeaderMap::new()),
+                    _ => Frame::data(Bytes::from_static(b"def")),
+                }));
+            }
+            drop(source);
+            let _ = leader.into_body().collect().await;
+            let rest = timeout(wait, body.collect()).await.expect("terminal");
+            drop(slow);
+            if matches!(case, "truncated" | "overrun" | "trailers") {
+                assert!(rest.is_err());
+            } else {
+                assert_eq!(rest.expect("completed stream").to_bytes().as_ref(), b"cdef");
+            }
+            if matches!(case, "complete" | "slow") {
+                assert_eq!(follow("en").await.headers()["x-cache"], "HIT");
+            } else {
+                assert_eq!(follow("en").await.status(), 418);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn stalled_tee_releases_both_queues_and_unblocks_followers_on_cancel() {
         use crate::body::BodyError;
         use http_body::Frame;
@@ -4266,6 +4636,7 @@ mod tests {
                     max_vary_variants: 4,
                     encrypt_l2_at_rest: false,
                     l2_key_file: None,
+                    distributed_purge_dir: None,
                 })
                 .expect("cache"),
             );
@@ -4340,7 +4711,7 @@ mod tests {
                     .expect("blocked source")
                     .expect("join")
             );
-            assert_eq!(*follower.borrow(), CoalesceOutcome::Bypass);
+            assert!(matches!(*follower.borrow(), CoalesceOutcome::Bypass));
             assert!(cache.state.lock().expect("state").buckets.is_empty());
             assert_eq!(Arc::strong_count(&owner), 1);
         }
@@ -4423,6 +4794,7 @@ mod tests {
             max_vary_variants: 4,
             encrypt_l2_at_rest: true,
             l2_key_file: None,
+            distributed_purge_dir: None,
         })
         .expect("init cache");
 
@@ -4583,6 +4955,7 @@ mod tests {
                 max_vary_variants: 4,
                 encrypt_l2_at_rest: false,
                 l2_key_file: None,
+                distributed_purge_dir: None,
             })
             .expect("cache")
             .with_external_storage_coordinated(
@@ -4666,6 +5039,7 @@ mod tests {
                 max_vary_variants: 4,
                 encrypt_l2_at_rest: false,
                 l2_key_file: None,
+                distributed_purge_dir: None,
             })
             .expect("gen2")
             .with_external_storage_coordinated(
@@ -4809,6 +5183,7 @@ mod tests {
                 max_vary_variants: 4,
                 encrypt_l2_at_rest: false,
                 l2_key_file: None,
+                distributed_purge_dir: None,
             })
             .expect("gated")
             .with_external_storage_coordinated(
@@ -4919,6 +5294,7 @@ mod tests {
                 max_vary_variants: 4,
                 encrypt_l2_at_rest: false,
                 l2_key_file: None,
+                distributed_purge_dir: None,
             })
             .expect("mp")
             .with_external_storage_coordinated(
@@ -5026,6 +5402,7 @@ mod tests {
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            distributed_purge_dir: None,
         };
         let d_gen1 = Arc::new(
             HierarchicalCache::new_for_reload(disk_spec(), false)
@@ -5264,6 +5641,7 @@ mod tests {
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            distributed_purge_dir: None,
         })
         .expect("local");
         local_cache.put(pk_a, &sk, make_entry_for(pk_a, b"LA"));

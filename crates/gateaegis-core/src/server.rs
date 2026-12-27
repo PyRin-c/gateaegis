@@ -963,6 +963,7 @@ fn build_data_plane_snapshot(
                 max_vary_variants: cache_cfg.max_vary_variants,
                 encrypt_l2_at_rest: cache_cfg.encrypt_l2_at_rest,
                 l2_key_file: cache_cfg.l2_key_file.clone(),
+                distributed_purge_dir: cache_cfg.distributed_purge_dir.clone(),
             },
             share_dir,
         )?;
@@ -1214,6 +1215,7 @@ struct RequestCache<'a> {
     extra_scope: Option<String>,
     authority: String,
     custom_key: Option<String>,
+    origin_shield: Option<Arc<UpstreamRuntime>>,
 }
 
 impl<'a> RequestCache<'a> {
@@ -1223,6 +1225,7 @@ impl<'a> RequestCache<'a> {
         prefix: &'a str,
         vars: &RequestVars<'a>,
         port: u16,
+        origin_shield: Option<Arc<UpstreamRuntime>>,
     ) -> Self {
         Self {
             cache,
@@ -1235,6 +1238,7 @@ impl<'a> RequestCache<'a> {
                 .key_template
                 .as_deref()
                 .map(|tmpl| expand_request_vars(tmpl, vars)),
+            origin_shield,
         }
     }
 
@@ -1245,6 +1249,7 @@ impl<'a> RequestCache<'a> {
         public_vars: &RequestVars<'a>,
         post_vars: &RequestVars<'_>,
         port: u16,
+        origin_shield: Option<Arc<UpstreamRuntime>>,
     ) -> Self {
         let norm_target = normalize_gateway_scope_authority(post_vars.http_host);
         Self {
@@ -1263,13 +1268,14 @@ impl<'a> RequestCache<'a> {
                 .key_template
                 .as_deref()
                 .map(|tmpl| expand_request_vars(tmpl, post_vars)),
+            origin_shield,
         }
     }
 
     async fn serve<F, Fut>(
         self,
         meta: &RequestMeta,
-        req: Request<RequestBody>,
+        mut req: Request<RequestBody>,
         shutdown: watch::Receiver<bool>,
         fetch: F,
     ) -> Response<GateBody>
@@ -1277,6 +1283,9 @@ impl<'a> RequestCache<'a> {
         F: Fn(Request<RequestBody>) -> Fut + Send + Sync,
         Fut: Future<Output = Response<GateBody>> + Send + 'static,
     {
+        if self.origin_shield.is_some() {
+            req.extensions_mut().insert(crate::cache::ShieldRoute);
+        }
         let changed_path =
             (req.uri().path() != meta.normalized_path).then(|| req.uri().path().to_owned());
         let path = changed_path.as_deref().unwrap_or(&meta.normalized_path);
@@ -1761,7 +1770,7 @@ impl ReloadController {
                 "unknown cache '{cache_id}'"
             )));
         };
-        Ok(cache.purge_entries(mode, target))
+        cache.try_purge(mode, target)
     }
 
     /// Lists all active upstream clusters and their live endpoint statuses.
@@ -4689,15 +4698,27 @@ pub(crate) async fn dispatch_http_request(
                             );
                         };
                         let cache_ctx = cache.as_deref().and_then(|cid| {
-                            let (_, cache) = snap.caches.get(cid)?;
+                            let (cache_cfg, cache) = snap.caches.get(cid)?;
                             let prefix = snap.cache_scopes.proxy.get(effective_upstream)?;
-                            Some(RequestCache::new(
+                            let origin_shield = cache_cfg
+                                .origin_shield_upstream
+                                .as_deref()
+                                .and_then(|id| snap.upstreams.get(id).cloned());
+                            let mut ctx = RequestCache::new(
                                 cache,
                                 m.cache_rules,
                                 prefix,
                                 &vars,
                                 conn_info.local_addr.port(),
-                            ))
+                                origin_shield,
+                            );
+                            if let Some(shield) = &ctx.origin_shield {
+                                ctx.extra_scope = Some(format!(
+                                    "shield:{}:",
+                                    snap.cache_scopes.proxy.get(&shield.id)?
+                                ));
+                            }
+                            Some(ctx)
                         });
 
                         if m.propagate_pqc_headers {
@@ -4854,10 +4875,28 @@ pub(crate) async fn dispatch_http_request(
                                                             chosen_up_id.as_str(),
                                                             String::as_str,
                                                         );
-                                                    Some((Arc::clone(cache_arc), prefix.to_owned()))
+                                                    let origin_shield = snap_for_hook
+                                                        .caches
+                                                        .get(cid)
+                                                        .and_then(|(cfg, _)| {
+                                                            cfg.origin_shield_upstream
+                                                                .as_deref()
+                                                                .and_then(|id| {
+                                                                    snap_for_hook
+                                                                        .upstreams
+                                                                        .get(id)
+                                                                        .cloned()
+                                                                })
+                                                        });
+                                                    let prefix = if let Some(shield) = &origin_shield {
+                                                        format!("{prefix}shield:{}:", snap_for_hook.cache_scopes.proxy.get(&shield.id)?)
+                                                    } else { prefix.to_owned() };
+                                                    Some((Arc::clone(cache_arc), prefix, origin_shield))
                                                 });
 
-                                            if let Some((cache_arc, prefix)) = hook_cache {
+                                            if let Some((cache_arc, prefix, origin_shield)) =
+                                                hook_cache
+                                            {
                                                 let fail_slot: Arc<Mutex<Option<StatusCode>>> =
                                                     Arc::new(Mutex::new(None));
                                                 let fail_slot_cb = Arc::clone(&fail_slot);
@@ -4870,7 +4909,7 @@ pub(crate) async fn dispatch_http_request(
                                                 let path = changed_path
                                                     .as_deref()
                                                     .unwrap_or(&meta_ref.normalized_path);
-                                                let mut scope = if effective_custom_key.is_some() {
+                                                let scope = if effective_custom_key.is_some() {
                                                     prefix
                                                 } else {
                                                     let mut s = String::with_capacity(
@@ -4881,7 +4920,7 @@ pub(crate) async fn dispatch_http_request(
                                                     s.push_str(&meta_ref.forwarded_path);
                                                     s
                                                 };
-                                                let _ = &mut scope;
+                                                if origin_shield.is_some() { req.extensions_mut().insert(crate::cache::ShieldRoute); }
                                                 let resp = cache_arc
                                                     .handle_cached_request_with_rules(
                                                         &scope,
@@ -4893,7 +4932,11 @@ pub(crate) async fn dispatch_http_request(
                                                         req,
                                                         sh_proxy.clone(),
                                                         move |up_req| {
-                                                            let up = Arc::clone(&chosen_up);
+                                                            let up = origin_shield
+                                                                .as_ref().filter(|_| up_req.extensions().get::<crate::cache::ShieldFetch>().is_some()).cloned()
+                                                                .unwrap_or_else(|| {
+                                                                    Arc::clone(&chosen_up)
+                                                                });
                                                             let filter = Arc::clone(&up_filter);
                                                             let conn = conn_info.clone();
                                                             let m_owned = meta_ref.clone();
@@ -4993,8 +5036,19 @@ pub(crate) async fn dispatch_http_request(
                                 let meta_ref = &meta;
                                 let metrics = Arc::clone(&runtime.metrics);
                                 let sh_proxy = shutdown.clone();
+                                let shield = ctx.origin_shield.clone();
                                 ctx.serve(meta_ref, req, sh_proxy.clone(), move |mut up_req| {
-                                    let up = Arc::clone(&up);
+                                    let up = Arc::clone(
+                                        shield
+                                            .as_ref()
+                                            .filter(|_| {
+                                                up_req
+                                                    .extensions()
+                                                    .get::<crate::cache::ShieldFetch>()
+                                                    .is_some()
+                                            })
+                                            .unwrap_or(&up),
+                                    );
                                     let conn = conn_info.clone();
                                     let m_owned = meta_ref.clone();
                                     let metrics = Arc::clone(&metrics);
@@ -5073,6 +5127,7 @@ pub(crate) async fn dispatch_http_request(
                                 prefix,
                                 &vars,
                                 conn_info.local_addr.port(),
+                                None,
                             ))
                         });
                         let r = if let Some(fcgi) = snap.fastcgi_upstreams.get(upstream).cloned() {
@@ -5250,6 +5305,7 @@ pub(crate) async fn dispatch_http_request(
                                                                                 conn_info
                                                                                     .local_addr
                                                                                     .port(),
+                                                                                None,
                                                                             ),
                                                                         )
                                                                     });
@@ -5327,6 +5383,7 @@ pub(crate) async fn dispatch_http_request(
                                             prefix,
                                             &gw_vars,
                                             conn_info.local_addr.port(),
+                                            None,
                                         ))
                                     });
                                     if let Some(ctx) = cache_ctx {
@@ -5458,6 +5515,7 @@ pub(crate) async fn dispatch_http_request(
                                                                                 conn_info
                                                                                     .local_addr
                                                                                     .port(),
+                                                                                None,
                                                                             ),
                                                                         )
                                                                     });
@@ -5529,6 +5587,7 @@ pub(crate) async fn dispatch_http_request(
                                             prefix,
                                             &gw_vars,
                                             conn_info.local_addr.port(),
+                                            None,
                                         ))
                                     });
                                     if let Some(ctx) = cache_ctx {
