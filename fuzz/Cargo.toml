@@ -85,3 +85,10 @@ path = "fuzz_targets/auth_parsers.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "gateway_parsers"
+path = "fuzz_targets/gateway_parsers.rs"
+test = false
+doc = false
+bench = false

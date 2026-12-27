@@ -30,6 +30,7 @@ use crate::auth::{AuthBasicConfig, AuthJwtConfig, AuthRequestConfig, SecureLinkC
 use crate::cache::RouteCacheRules;
 use crate::compression::{CompressionConfig, SubFilterConfig};
 use crate::fastcgi::{FastCgiEndpoint, validate_safe_fs_segment};
+use crate::gateway::{MemcachedUpstreamConfig, ScgiUpstreamConfig, UwsgiUpstreamConfig};
 use crate::http_sec::IpNet;
 use crate::lb::{CircuitBreakerConfig, ConsistentHashKey, LbPolicyKind, OutlierDetectionConfig};
 use crate::proxy::{HealthCheckConfig, RetryPolicyConfig, UpstreamHttpVersion, UpstreamScheme};
@@ -82,6 +83,15 @@ pub struct Config {
     /// Declarative FastCGI (PHP-FPM) upstreams.
     #[serde(default)]
     pub fastcgi_upstreams: Vec<FastCgiUpstreamConfig>,
+    /// Declarative uWSGI (Python/WSGI) upstreams (`[[uwsgi_upstreams]]`).
+    #[serde(default)]
+    pub uwsgi_upstreams: Vec<UwsgiUpstreamConfig>,
+    /// Declarative SCGI 1.0 upstreams (`[[scgi_upstreams]]`).
+    #[serde(default)]
+    pub scgi_upstreams: Vec<ScgiUpstreamConfig>,
+    /// Declarative Memcached ASCII cache upstreams (`[[memcached_upstreams]]`).
+    #[serde(default)]
+    pub memcached_upstreams: Vec<MemcachedUpstreamConfig>,
     /// Named RFC 9111 L1/L2 hierarchical HTTP caches (`[caches.<id>]`).
     #[serde(default)]
     pub caches: BTreeMap<String, CacheConfig>,
@@ -422,6 +432,60 @@ pub enum RouteAction {
         #[serde(default)]
         cache: Option<String>,
     },
+    /// Dispatch matching requests to a named uWSGI upstream (`[[uwsgi_upstreams]]`).
+    Uwsgi {
+        /// Target uWSGI upstream identifier.
+        upstream: String,
+        /// uWSGI wire protocol `modifier1` byte (default `0` = Python WSGI).
+        #[serde(default)]
+        modifier1: u8,
+        /// uWSGI wire protocol `modifier2` byte (default `0`).
+        #[serde(default)]
+        modifier2: u8,
+        /// Additional uWSGI parameters supporting `$var` expansion (Nginx `uwsgi_param`).
+        #[serde(default)]
+        params: BTreeMap<String, String>,
+        /// Optional named RFC 9111 L1/L2 cache (`[caches.<id>]`) sitting in front of uWSGI
+        /// (Nginx `uwsgi_cache` equivalent).
+        #[serde(default)]
+        cache: Option<String>,
+    },
+    /// Dispatch matching requests to a named SCGI 1.0 upstream (`[[scgi_upstreams]]`).
+    Scgi {
+        /// Target SCGI upstream identifier.
+        upstream: String,
+        /// Additional SCGI parameters supporting `$var` expansion (Nginx `scgi_param`).
+        #[serde(default)]
+        params: BTreeMap<String, String>,
+        /// Optional named RFC 9111 L1/L2 cache (`[caches.<id>]`) sitting in front of SCGI
+        /// (Nginx `scgi_cache` equivalent).
+        #[serde(default)]
+        cache: Option<String>,
+    },
+    /// Serve matching `GET`/`HEAD` requests directly from a named Memcached upstream
+    /// (`[[memcached_upstreams]]`), returning `404` on miss for `error_page 404` fallback chaining.
+    Memcached {
+        /// Target Memcached upstream identifier.
+        upstream: String,
+        /// Key template supporting `$var` expansion (default `"$request_uri"`).
+        #[serde(default = "default_memcached_key_template")]
+        key_template: String,
+        /// Default `Content-Type` header on cache hit (default `"application/octet-stream"`).
+        #[serde(default = "default_memcached_content_type")]
+        default_content_type: String,
+        /// Optional bitmask matched against Memcached item flags to emit `Content-Encoding: gzip`
+        /// (Nginx `memcached_gzip_flag` equivalent).
+        #[serde(default)]
+        gzip_flag: Option<u32>,
+    },
+}
+
+fn default_memcached_key_template() -> String {
+    "$request_uri".to_string()
+}
+
+fn default_memcached_content_type() -> String {
+    "application/octet-stream".to_string()
 }
 
 /// Declarative RFC 9111 hierarchical L1 (memory) + L2 (disk) HTTP cache configuration.
@@ -943,6 +1007,12 @@ struct ConfigFragment {
     #[serde(default)]
     fastcgi_upstreams: Vec<FastCgiUpstreamConfig>,
     #[serde(default)]
+    uwsgi_upstreams: Vec<UwsgiUpstreamConfig>,
+    #[serde(default)]
+    scgi_upstreams: Vec<ScgiUpstreamConfig>,
+    #[serde(default)]
+    memcached_upstreams: Vec<MemcachedUpstreamConfig>,
+    #[serde(default)]
     caches: BTreeMap<String, CacheConfig>,
     #[serde(default)]
     rate_limits: BTreeMap<String, RateLimitConfig>,
@@ -1213,6 +1283,9 @@ impl Config {
         self.certificates.extend(frag.certificates);
         self.upstreams.extend(frag.upstreams);
         self.fastcgi_upstreams.extend(frag.fastcgi_upstreams);
+        self.uwsgi_upstreams.extend(frag.uwsgi_upstreams);
+        self.scgi_upstreams.extend(frag.scgi_upstreams);
+        self.memcached_upstreams.extend(frag.memcached_upstreams);
         self.routes.extend(frag.routes);
         self.stream_upstreams.extend(frag.stream_upstreams);
         self.stream_listeners.extend(frag.stream_listeners);
@@ -1273,12 +1346,22 @@ impl Config {
         let listener_ids = self.validate_listeners(&cert_ids)?;
         let upstream_ids = self.validate_upstreams()?;
         let fastcgi_ids = self.validate_fastcgi_upstreams()?;
+        let uwsgi_ids = self.validate_uwsgi_upstreams()?;
+        let scgi_ids = self.validate_scgi_upstreams()?;
+        let memcached_ids = self.validate_memcached_upstreams()?;
         self.validate_caches_and_rate_limits()?;
         for (pid, pcfg) in &self.wasm_plugins {
             validate_wasm_plugin_config(pid, pcfg, extra_wasm_ids.contains(pid.as_str()))?;
         }
         let _ = CompiledTrafficEngine::compile(&self.geos, &self.maps, &self.split_clients)?;
-        self.validate_routes(&listener_ids, &upstream_ids, &fastcgi_ids)?;
+        self.validate_routes(
+            &listener_ids,
+            &upstream_ids,
+            &fastcgi_ids,
+            &uwsgi_ids,
+            &scgi_ids,
+            &memcached_ids,
+        )?;
         let tls_profile_names: HashSet<&str> =
             self.tls_profiles.keys().map(String::as_str).collect();
         validate_stream_config(
@@ -1959,12 +2042,140 @@ impl Config {
         Ok(ids)
     }
 
-    #[allow(clippy::too_many_lines)]
+    fn validate_uwsgi_upstreams(&self) -> Result<HashSet<&str>, Error> {
+        let mut ids = HashSet::with_capacity(self.uwsgi_upstreams.len());
+        for up in &self.uwsgi_upstreams {
+            if up.id.trim().is_empty() {
+                return Err(Error::ConfigValidation(
+                    "uwsgi_upstream id must not be empty".into(),
+                ));
+            }
+            if !ids.insert(up.id.as_str()) {
+                return Err(Error::ConfigValidation(format!(
+                    "duplicate uwsgi_upstream id '{}'",
+                    up.id
+                )));
+            }
+            FastCgiEndpoint::parse(&up.endpoint)?;
+            for cidr in &up.allowed_cidrs {
+                IpNet::parse(cidr).map_err(|e| {
+                    Error::ConfigValidation(format!(
+                        "uwsgi_upstream '{}' invalid allowed_cidrs entry: {e}",
+                        up.id
+                    ))
+                })?;
+            }
+            validate_permit_count(
+                format_args!("uwsgi_upstream '{}'.max_connections", up.id),
+                up.max_connections,
+            )?;
+            if up.connect_timeout_ms == 0
+                || up.response_timeout_ms == 0
+                || up.max_connections == 0
+                || up.max_response_header_bytes < 1024
+                || up.max_response_body_bytes == 0
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "uwsgi_upstream '{}' limits and timeouts must be positive",
+                    up.id
+                )));
+            }
+        }
+        Ok(ids)
+    }
+
+    fn validate_scgi_upstreams(&self) -> Result<HashSet<&str>, Error> {
+        let mut ids = HashSet::with_capacity(self.scgi_upstreams.len());
+        for up in &self.scgi_upstreams {
+            if up.id.trim().is_empty() {
+                return Err(Error::ConfigValidation(
+                    "scgi_upstream id must not be empty".into(),
+                ));
+            }
+            if !ids.insert(up.id.as_str()) {
+                return Err(Error::ConfigValidation(format!(
+                    "duplicate scgi_upstream id '{}'",
+                    up.id
+                )));
+            }
+            FastCgiEndpoint::parse(&up.endpoint)?;
+            for cidr in &up.allowed_cidrs {
+                IpNet::parse(cidr).map_err(|e| {
+                    Error::ConfigValidation(format!(
+                        "scgi_upstream '{}' invalid allowed_cidrs entry: {e}",
+                        up.id
+                    ))
+                })?;
+            }
+            validate_permit_count(
+                format_args!("scgi_upstream '{}'.max_connections", up.id),
+                up.max_connections,
+            )?;
+            if up.connect_timeout_ms == 0
+                || up.response_timeout_ms == 0
+                || up.max_connections == 0
+                || up.max_response_header_bytes < 1024
+                || up.max_response_body_bytes == 0
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "scgi_upstream '{}' limits and timeouts must be positive",
+                    up.id
+                )));
+            }
+        }
+        Ok(ids)
+    }
+
+    fn validate_memcached_upstreams(&self) -> Result<HashSet<&str>, Error> {
+        let mut ids = HashSet::with_capacity(self.memcached_upstreams.len());
+        for up in &self.memcached_upstreams {
+            if up.id.trim().is_empty() {
+                return Err(Error::ConfigValidation(
+                    "memcached_upstream id must not be empty".into(),
+                ));
+            }
+            if !ids.insert(up.id.as_str()) {
+                return Err(Error::ConfigValidation(format!(
+                    "duplicate memcached_upstream id '{}'",
+                    up.id
+                )));
+            }
+            FastCgiEndpoint::parse(&up.endpoint)?;
+            for cidr in &up.allowed_cidrs {
+                IpNet::parse(cidr).map_err(|e| {
+                    Error::ConfigValidation(format!(
+                        "memcached_upstream '{}' invalid allowed_cidrs entry: {e}",
+                        up.id
+                    ))
+                })?;
+            }
+            validate_permit_count(
+                format_args!("memcached_upstream '{}'.max_connections", up.id),
+                up.max_connections,
+            )?;
+            if up.connect_timeout_ms == 0
+                || up.response_timeout_ms == 0
+                || up.max_connections == 0
+                || up.max_response_body_bytes == 0
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "memcached_upstream '{}' limits and timeouts must be positive",
+                    up.id
+                )));
+            }
+        }
+        Ok(ids)
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn validate_routes(
         &self,
         listener_ids: &HashSet<&str>,
         upstream_ids: &HashSet<&str>,
         fastcgi_ids: &HashSet<&str>,
+        uwsgi_ids: &HashSet<&str>,
+        scgi_ids: &HashSet<&str>,
+        memcached_ids: &HashSet<&str>,
     ) -> Result<(), Error> {
         let mut route_ids: HashSet<Cow<'_, str>> = HashSet::with_capacity(self.routes.len());
         for (idx, route) in self.routes.iter().enumerate() {
@@ -2422,6 +2633,82 @@ impl Config {
                 {
                     return Err(Error::ConfigValidation(format!(
                         "route[{idx}] fast_cgi references unknown cache '{cache_id}'"
+                    )));
+                }
+            }
+            if let RouteAction::Uwsgi {
+                upstream,
+                params,
+                cache,
+                ..
+            } = &route.action
+            {
+                if !uwsgi_ids.contains(upstream.as_str()) {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] references unknown uwsgi_upstream '{upstream}'"
+                    )));
+                }
+                for (k, v) in params {
+                    if k.is_empty() || k.bytes().any(|b| b == 0) || v.bytes().any(|b| b == 0) {
+                        return Err(Error::ConfigValidation(format!(
+                            "route[{idx}] uwsgi param '{k}' must be non-empty without NUL bytes"
+                        )));
+                    }
+                }
+                if let Some(cache_id) = cache
+                    && !self.caches.contains_key(cache_id)
+                {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] uwsgi references unknown cache '{cache_id}'"
+                    )));
+                }
+            }
+            if let RouteAction::Scgi {
+                upstream,
+                params,
+                cache,
+            } = &route.action
+            {
+                if !scgi_ids.contains(upstream.as_str()) {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] references unknown scgi_upstream '{upstream}'"
+                    )));
+                }
+                for (k, v) in params {
+                    if k.is_empty() || k.bytes().any(|b| b == 0) || v.bytes().any(|b| b == 0) {
+                        return Err(Error::ConfigValidation(format!(
+                            "route[{idx}] scgi param '{k}' must be non-empty without NUL bytes"
+                        )));
+                    }
+                }
+                if let Some(cache_id) = cache
+                    && !self.caches.contains_key(cache_id)
+                {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] scgi references unknown cache '{cache_id}'"
+                    )));
+                }
+            }
+            if let RouteAction::Memcached {
+                upstream,
+                key_template,
+                default_content_type,
+                ..
+            } = &route.action
+            {
+                if !memcached_ids.contains(upstream.as_str()) {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] references unknown memcached_upstream '{upstream}'"
+                    )));
+                }
+                if key_template.trim().is_empty() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] memcached key_template must not be empty"
+                    )));
+                }
+                if http::header::HeaderValue::from_str(default_content_type).is_err() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] memcached default_content_type '{default_content_type}' is not a valid HTTP header value"
                     )));
                 }
             }

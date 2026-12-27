@@ -17,6 +17,7 @@ pub mod compression;
 pub mod config;
 pub mod error;
 pub mod fastcgi;
+pub mod gateway;
 pub mod h3_server;
 pub mod handler;
 pub mod http_sec;
@@ -60,6 +61,10 @@ pub use compression::{CompressionAlgo, CompressionConfig, SubFilterConfig, SubFi
 pub use config::Config;
 pub use error::Error;
 pub use fastcgi::{FastCgiEndpoint, FastCgiRouteParams, FastCgiRuntime};
+pub use gateway::{
+    MemcachedRuntime, MemcachedUpstreamConfig, ScgiRuntime, ScgiUpstreamConfig, UwsgiRuntime,
+    UwsgiUpstreamConfig,
+};
 pub use handler::{
     CachePolicyDecision, ConnectionInfo, DefaultHandler, ProxyFailureInfo, ProxyHandler,
     RequestMeta, UpstreamPeerOverride,

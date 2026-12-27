@@ -73,6 +73,7 @@ use crate::config::{
     UpstreamConfig,
 };
 use crate::fastcgi::{FastCgiEndpoint, FastCgiRouteParams, FastCgiRuntime, FastCgiRuntimeSpec};
+use crate::gateway::{MemcachedRuntime, ScgiRuntime, UwsgiRuntime, resolve_gateway_params};
 use crate::h3_server::{H3ListenerContext, run_h3_listener_loop};
 use crate::handler::{
     CachePolicyDecision, ConnectionInfo, DefaultHandler, ErasedProxyHandler, HandlerAdapter,
@@ -786,6 +787,9 @@ pub(crate) struct DataPlaneSnapshot {
     pub(crate) route_table: Arc<RouteTable>,
     pub(crate) upstreams: Arc<HashMap<String, Arc<UpstreamRuntime>>>,
     pub(crate) fastcgi_upstreams: Arc<HashMap<String, Arc<FastCgiRuntime>>>,
+    pub(crate) uwsgi_upstreams: Arc<HashMap<String, Arc<UwsgiRuntime>>>,
+    pub(crate) scgi_upstreams: Arc<HashMap<String, Arc<ScgiRuntime>>>,
+    pub(crate) memcached_upstreams: Arc<HashMap<String, Arc<MemcachedRuntime>>>,
     cache_scopes: Arc<CacheScopes>,
     pub(crate) caches: Arc<HashMap<String, (CacheConfig, Arc<HierarchicalCache>)>>,
     pub(crate) static_mounts: Arc<HashMap<String, Arc<StaticFileMount>>>,
@@ -859,6 +863,9 @@ fn build_data_plane_snapshot(
         prev_upstreams,
     )?);
     let fastcgi_upstreams = Arc::new(build_fastcgi_runtimes(&config)?);
+    let uwsgi_upstreams = Arc::new(build_uwsgi_runtimes(&config)?);
+    let scgi_upstreams = Arc::new(build_scgi_runtimes(&config)?);
+    let memcached_upstreams = Arc::new(build_memcached_runtimes(&config)?);
 
     // Open and validate static roots and rate limiters BEFORE constructing any new disk cache so
     // a rejected hot reload can never touch or mutate a live generation's L2 disk cache (G4).
@@ -994,6 +1001,9 @@ fn build_data_plane_snapshot(
         route_table,
         upstreams,
         fastcgi_upstreams,
+        uwsgi_upstreams,
+        scgi_upstreams,
+        memcached_upstreams,
         caches: Arc::new(caches),
         static_mounts: Arc::new(static_mounts),
         rate_limiters: Arc::new(rate_limiters),
@@ -1008,9 +1018,12 @@ fn build_data_plane_snapshot(
 struct CacheScopes {
     proxy: HashMap<String, String>,
     fastcgi: HashMap<String, String>,
+    uwsgi: HashMap<String, String>,
+    scgi: HashMap<String, String>,
 }
 
 impl CacheScopes {
+    #[allow(clippy::too_many_lines)]
     fn compile(config: &Config) -> Self {
         let mut scopes = Self::default();
         if config.caches.is_empty() {
@@ -1018,6 +1031,8 @@ impl CacheScopes {
         }
         let mut has_cached_proxy = false;
         let mut endpoints = HashMap::new();
+        let mut uwsgi_endpoints = HashMap::new();
+        let mut scgi_endpoints = HashMap::new();
         for (idx, route) in config.routes.iter().enumerate() {
             match &route.action {
                 RouteAction::Proxy { cache: Some(_), .. } => {
@@ -1055,6 +1070,52 @@ impl CacheScopes {
                         .fastcgi
                         .insert(key, format!("fastcgi:{upstream}:{fp}:"));
                 }
+                RouteAction::Uwsgi {
+                    upstream,
+                    modifier1,
+                    modifier2,
+                    params,
+                    cache: Some(_),
+                } => {
+                    if uwsgi_endpoints.is_empty() {
+                        uwsgi_endpoints.extend(
+                            config
+                                .uwsgi_upstreams
+                                .iter()
+                                .map(|u| (u.id.as_str(), u.endpoint.as_str())),
+                        );
+                    }
+                    let fp = compute_uwsgi_cache_fingerprint(
+                        uwsgi_endpoints.get(upstream.as_str()).copied(),
+                        upstream,
+                        *modifier1,
+                        *modifier2,
+                        params,
+                    );
+                    let key = route.id.clone().unwrap_or_else(|| format!("route_{idx}"));
+                    scopes.uwsgi.insert(key, format!("uwsgi:{upstream}:{fp}:"));
+                }
+                RouteAction::Scgi {
+                    upstream,
+                    params,
+                    cache: Some(_),
+                } => {
+                    if scgi_endpoints.is_empty() {
+                        scgi_endpoints.extend(
+                            config
+                                .scgi_upstreams
+                                .iter()
+                                .map(|u| (u.id.as_str(), u.endpoint.as_str())),
+                        );
+                    }
+                    let fp = compute_scgi_cache_fingerprint(
+                        scgi_endpoints.get(upstream.as_str()).copied(),
+                        upstream,
+                        params,
+                    );
+                    let key = route.id.clone().unwrap_or_else(|| format!("route_{idx}"));
+                    scopes.scgi.insert(key, format!("scgi:{upstream}:{fp}:"));
+                }
                 _ => {}
             }
         }
@@ -1075,11 +1136,82 @@ impl CacheScopes {
 
 // Shared by proxy and FastCGI, with and without a handler. Expand the custom
 // key before delegation, but choose the public URI after the handler runs.
+fn with_post_delegate_vars<R>(
+    base: &RequestVars<'_>,
+    meta: &RequestMeta,
+    req: &Request<RequestBody>,
+    f: impl FnOnce(&RequestVars<'_>) -> R,
+) -> R {
+    let uri_path = req.uri().path();
+    let uri_args = req.uri().query().unwrap_or("");
+    let uri_changed = uri_path != meta.normalized_path || uri_args != base.args;
+    let rebuilt_uri = if uri_changed {
+        if uri_args.is_empty() {
+            uri_path.to_owned()
+        } else {
+            format!("{uri_path}?{uri_args}")
+        }
+    } else {
+        String::new()
+    };
+    let post_http_host = req
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri().authority().map(http::uri::Authority::as_str))
+        .unwrap_or("");
+    let mut post_xff = String::new();
+    for val in req.headers().get_all("x-forwarded-for") {
+        if let Ok(s) = val.to_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                if !post_xff.is_empty() {
+                    post_xff.push_str(", ");
+                }
+                post_xff.push_str(trimmed);
+            }
+        }
+    }
+    let post_vars = RequestVars {
+        http_host: post_http_host,
+        uri: uri_path,
+        args: uri_args,
+        request_uri: if uri_changed {
+            &rebuilt_uri
+        } else {
+            base.request_uri
+        },
+        x_forwarded_for: (!post_xff.is_empty()).then_some(post_xff.as_str()),
+        req_headers: Some(req.headers()),
+        ..*base
+    };
+    f(&post_vars)
+}
+
+fn normalize_gateway_scope_authority(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((host, after)) = rest.split_once(']')
+    {
+        let mut out = String::with_capacity(trimmed.len());
+        out.push('[');
+        out.push_str(&host.to_ascii_lowercase());
+        out.push(']');
+        out.push_str(after);
+        return out;
+    }
+    trimmed.to_ascii_lowercase()
+}
+
 struct RequestCache<'a> {
     cache: &'a Arc<HierarchicalCache>,
     rules: &'a RouteCacheRules,
     scheme: &'a str,
     prefix: &'a str,
+    extra_scope: Option<String>,
     authority: String,
     custom_key: Option<String>,
 }
@@ -1096,12 +1228,41 @@ impl<'a> RequestCache<'a> {
             cache,
             rules,
             prefix,
+            extra_scope: None,
             scheme: vars.scheme,
             authority: format_cache_authority(vars.scheme, vars.host, vars.http_host, port),
             custom_key: rules
                 .key_template
                 .as_deref()
                 .map(|tmpl| expand_request_vars(tmpl, vars)),
+        }
+    }
+
+    fn new_for_post_delegate(
+        cache: &'a Arc<HierarchicalCache>,
+        rules: &'a RouteCacheRules,
+        prefix: &'a str,
+        public_vars: &RequestVars<'a>,
+        post_vars: &RequestVars<'_>,
+        port: u16,
+    ) -> Self {
+        let norm_target = normalize_gateway_scope_authority(post_vars.http_host);
+        Self {
+            cache,
+            rules,
+            prefix,
+            extra_scope: Some(format!("host={norm_target}:")),
+            scheme: public_vars.scheme,
+            authority: format_cache_authority(
+                public_vars.scheme,
+                public_vars.host,
+                public_vars.http_host,
+                port,
+            ),
+            custom_key: rules
+                .key_template
+                .as_deref()
+                .map(|tmpl| expand_request_vars(tmpl, post_vars)),
         }
     }
 
@@ -1119,8 +1280,11 @@ impl<'a> RequestCache<'a> {
         let changed_path =
             (req.uri().path() != meta.normalized_path).then(|| req.uri().path().to_owned());
         let path = changed_path.as_deref().unwrap_or(&meta.normalized_path);
-        let mut scope = String::with_capacity(self.prefix.len() + meta.forwarded_path.len());
+        let extra = self.extra_scope.as_deref().unwrap_or("");
+        let mut scope =
+            String::with_capacity(self.prefix.len() + extra.len() + meta.forwarded_path.len());
         scope.push_str(self.prefix);
+        scope.push_str(extra);
         scope.push_str(&meta.forwarded_path);
         self.cache
             .handle_cached_request_with_rules(
@@ -1185,6 +1349,68 @@ fn compute_fastcgi_cache_fingerprint(
     h.update([u8::from(params.split_path_info)]);
     h.update(b"|vlr=");
     h.update([u8::from(params.verify_local_root)]);
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use core::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn compute_uwsgi_cache_fingerprint(
+    endpoint: Option<&str>,
+    upstream_id: &str,
+    modifier1: u8,
+    modifier2: u8,
+    params: &std::collections::BTreeMap<String, String>,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut h = Sha256::new();
+    h.update(b"gateaegis-uwsgi-cache-scope-v1:");
+    h.update(upstream_id.as_bytes());
+    if let Some(ep) = endpoint {
+        h.update(b"|ep=");
+        h.update(ep.as_bytes());
+    }
+    h.update(b"|mod=");
+    h.update([modifier1, modifier2]);
+    for (k, v) in params {
+        h.update(b"|p=");
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update(v.as_bytes());
+    }
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use core::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn compute_scgi_cache_fingerprint(
+    endpoint: Option<&str>,
+    upstream_id: &str,
+    params: &std::collections::BTreeMap<String, String>,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut h = Sha256::new();
+    h.update(b"gateaegis-scgi-cache-scope-v1:");
+    h.update(upstream_id.as_bytes());
+    if let Some(ep) = endpoint {
+        h.update(b"|ep=");
+        h.update(ep.as_bytes());
+    }
+    for (k, v) in params {
+        h.update(b"|p=");
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update(v.as_bytes());
+    }
     let digest = h.finalize();
     let mut hex = String::with_capacity(16);
     for b in &digest[..8] {
@@ -1449,6 +1675,35 @@ fn build_fastcgi_runtimes(config: &Config) -> Result<HashMap<String, Arc<FastCgi
             max_response_body_bytes: fcgi.max_response_body_bytes,
         }));
         map.insert(fcgi.id.clone(), runtime);
+    }
+    Ok(map)
+}
+
+fn build_uwsgi_runtimes(config: &Config) -> Result<HashMap<String, Arc<UwsgiRuntime>>, Error> {
+    let mut map = HashMap::with_capacity(config.uwsgi_upstreams.len());
+    for cfg in &config.uwsgi_upstreams {
+        map.insert(cfg.id.clone(), Arc::new(UwsgiRuntime::from_config(cfg)?));
+    }
+    Ok(map)
+}
+
+fn build_scgi_runtimes(config: &Config) -> Result<HashMap<String, Arc<ScgiRuntime>>, Error> {
+    let mut map = HashMap::with_capacity(config.scgi_upstreams.len());
+    for cfg in &config.scgi_upstreams {
+        map.insert(cfg.id.clone(), Arc::new(ScgiRuntime::from_config(cfg)?));
+    }
+    Ok(map)
+}
+
+fn build_memcached_runtimes(
+    config: &Config,
+) -> Result<HashMap<String, Arc<MemcachedRuntime>>, Error> {
+    let mut map = HashMap::with_capacity(config.memcached_upstreams.len());
+    for cfg in &config.memcached_upstreams {
+        map.insert(
+            cfg.id.clone(),
+            Arc::new(MemcachedRuntime::from_config(cfg)?),
+        );
     }
     Ok(map)
 }
@@ -2320,6 +2575,12 @@ impl Server {
         let mut bound = Vec::with_capacity(self.listeners.len());
         let mut quic_endpoints = HashMap::new();
         let handshake_handle = self.handshake_pool.as_ref().and_then(HandshakePool::handle);
+        let inline_crypto_pace = Arc::new(Semaphore::new(
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_workers()
+                .max(1),
+        ));
 
         for listener in self.listeners {
             let tcp = if let Some(adopted) = inherited_tcp.remove(&listener.id) {
@@ -2426,6 +2687,7 @@ impl Server {
                 next_request_id: Arc::clone(&next_request_id),
                 conn_permits: Arc::clone(&conn_permits),
                 handshake_permits: Arc::clone(&handshake_permits),
+                inline_crypto_pace: Arc::clone(&inline_crypto_pace),
                 handshake_handle: handshake_handle.clone(),
                 acme_challenges: Arc::clone(&self.acme_challenges),
                 telemetry: Arc::clone(&telemetry),
@@ -2635,6 +2897,7 @@ struct ListenerLoopContext {
     next_request_id: Arc<AtomicU64>,
     conn_permits: Arc<Semaphore>,
     handshake_permits: Arc<Semaphore>,
+    inline_crypto_pace: Arc<Semaphore>,
     handshake_handle: Option<tokio::runtime::Handle>,
     acme_challenges: Arc<AcmeChallengeStore>,
     telemetry: Arc<ArcSwap<Option<Arc<TelemetryRuntime>>>>,
@@ -2655,6 +2918,7 @@ struct AcceptedSetup {
 struct HandshakeSetup {
     acceptor: TlsAcceptor,
     permits: Arc<Semaphore>,
+    inline_crypto_pace: Arc<Semaphore>,
     handle: Option<tokio::runtime::Handle>,
 }
 
@@ -2710,6 +2974,7 @@ impl ListenerLoopContext {
             tls: live.map(|v| HandshakeSetup {
                 acceptor: v.acceptor.clone(),
                 permits: Arc::clone(&self.handshake_permits),
+                inline_crypto_pace: Arc::clone(&self.inline_crypto_pace),
                 handle: self.handshake_handle.clone(),
             }),
             runtime,
@@ -2759,17 +3024,21 @@ async fn run_listener_loop(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut conn_tasks = JoinSet::new();
+    let mut accept_burst: u8 = 0;
     loop {
         tokio::select! {
             biased;
             () = wait_shutdown(&mut shutdown) => {
                 break;
             }
-            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
+            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {
+                accept_burst = 0;
+            }
             accept_res = tcp.accept() => {
                 let (stream, peer_addr) = match accept_res {
                     Ok(pair) => pair,
                     Err(err) => {
+                        accept_burst = 0;
                         tracing::warn!(listener_id = %ctx.id, error = %err, "TCP accept failed; backing off");
                         tokio::select! {
                             () = wait_shutdown(&mut shutdown) => break,
@@ -2792,6 +3061,11 @@ async fn run_listener_loop(
                     let _ = stream.set_nodelay(setup.tcp_nodelay);
                     handle_accepted_stream(stream, peer_addr, setup, conn_shutdown, read_tcp_proxy_header).await;
                 });
+                accept_burst = accept_burst.saturating_add(1);
+                if accept_burst >= 4 {
+                    accept_burst = 0;
+                    tokio::task::yield_now().await;
+                }
             }
         }
     }
@@ -2802,8 +3076,9 @@ async fn run_listener_loop(
 async fn run_tls_handshake<S>(
     acceptor: TlsAcceptor,
     stream: S,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
     handshake_handle: Option<tokio::runtime::Handle>,
+    inline_crypto_pace: Arc<Semaphore>,
     hs_permit: OwnedSemaphorePermit,
 ) -> Result<Result<TlsStream<S>, std::io::Error>, tokio::time::error::Elapsed>
 where
@@ -2820,13 +3095,34 @@ where
                 Err(_) => Err(std::io::Error::other("crypto handshake task cancelled")),
             }
         };
-        tokio::time::timeout(timeout, fut).await
+        tokio::time::timeout_at(deadline, fut).await
     } else {
+        // Split inline TLS handshakes into three phases so slow WAN clients never serialize
+        // network reads while bursts of new PQC handshakes cooperatively yield to active HTTP/2
+        // connections between synchronous key-exchange/signature steps:
+        // 1. Concurrent non-blocking read of ClientHello (`LazyConfigAcceptor`, within
+        //    `max_handshakes` without extra crypto serialization).
+        // 2. Fair worker-bounded pacing only around synchronous `into_stream` crypto + yield.
+        // 3. Concurrent non-blocking flush of ServerHello & read of Client Finished.
         let fut = async move {
             let _hs_permit = hs_permit;
-            acceptor.accept(stream).await
+            let start = tokio_rustls::LazyConfigAcceptor::new(
+                tokio_rustls::rustls::server::Acceptor::default(),
+                stream,
+            )
+            .await?;
+            let accept_fut = {
+                let _pace = inline_crypto_pace
+                    .acquire()
+                    .await
+                    .map_err(|_| std::io::Error::other("inline handshake pacer closed"))?;
+                let accept_fut = start.into_stream(Arc::clone(acceptor.config()));
+                tokio::task::yield_now().await;
+                accept_fut
+            };
+            accept_fut.await
         };
-        tokio::time::timeout(timeout, fut).await
+        tokio::time::timeout_at(deadline, fut).await
     }
 }
 
@@ -2903,9 +3199,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<T> {
 /// fingerprinting without losing any bytes — the returned buffer is replayed to `TlsAcceptor`.
 async fn sniff_tls_client_hello_for_ja4<S: AsyncRead + Unpin>(
     stream: &mut S,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<(Vec<u8>, Option<ClientHelloFingerprint>), std::io::Error> {
-    tokio::time::timeout(timeout, async {
+    tokio::time::timeout_at(deadline, async {
         let mut header = [0u8; 5];
         stream.read_exact(&mut header).await?;
         let Some(total_len) = expected_tls_record_len(&header) else {
@@ -3091,6 +3387,7 @@ async fn handle_accepted_stream<S>(
     if let Some(HandshakeSetup {
         acceptor,
         permits: handshake_permits,
+        inline_crypto_pace,
         handle: handshake_handle,
     }) = tls
     {
@@ -3107,13 +3404,19 @@ async fn handle_accepted_stream<S>(
             return;
         };
         let hs_started = Instant::now();
+        let hs_deadline = tokio::time::Instant::now() + hs_timeout;
         if ja4_enabled {
             let (peeked, ja4_fp) = tokio::select! {
                 biased;
                 () = wait_shutdown(&mut shutdown) => return,
-                res = sniff_tls_client_hello_for_ja4(&mut stream, hs_timeout) => {
+                res = sniff_tls_client_hello_for_ja4(&mut stream, hs_deadline) => {
                     match res {
                         Ok(pair) => pair,
+                        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                            runtime.metrics.inc_handshake_timed_out();
+                            tracing::debug!(listener_id = %runtime.listener_id, peer = %effective_peer_addr, "JA4 ClientHello sniff timed out");
+                            return;
+                        }
                         Err(err) => {
                             runtime.metrics.inc_handshake_failed();
                             tracing::debug!(listener_id = %runtime.listener_id, peer = %effective_peer_addr, error = %err, "JA4 ClientHello sniff failed");
@@ -3126,7 +3429,7 @@ async fn handle_accepted_stream<S>(
             let tls_stream = tokio::select! {
                 biased;
                 () = wait_shutdown(&mut shutdown) => return,
-                res = run_tls_handshake(acceptor, prefixed, hs_timeout, handshake_handle, hs_permit) => {
+                res = run_tls_handshake(acceptor, prefixed, hs_deadline, handshake_handle, inline_crypto_pace, hs_permit) => {
                     match res {
                         Ok(Ok(s)) => s,
                         Ok(Err(err)) => {
@@ -3167,7 +3470,7 @@ async fn handle_accepted_stream<S>(
                 () = wait_shutdown(&mut shutdown) => {
                     return;
                 }
-                res = run_tls_handshake(acceptor, stream, hs_timeout, handshake_handle, hs_permit) => {
+                res = run_tls_handshake(acceptor, stream, hs_deadline, handshake_handle, inline_crypto_pace, hs_permit) => {
                     match res {
                         Ok(Ok(stream)) => stream,
                         Ok(Err(err)) => {
@@ -3900,7 +4203,13 @@ pub(crate) async fn dispatch_http_request(
                     || m.secure_link.is_some()
                     || m.mirror.as_ref().is_some_and(|mir| mir.uri.is_some())
                     || m.cache_rules.key_template.is_some()
-                    || matches!(m.action, RouteAction::Redirect { .. });
+                    || matches!(
+                        m.action,
+                        RouteAction::Redirect { .. }
+                            | RouteAction::Uwsgi { .. }
+                            | RouteAction::Scgi { .. }
+                            | RouteAction::Memcached { .. }
+                    );
                 if need_vars && remote_addr_str.is_empty() {
                     remote_addr_str = client_ip.to_string();
                 }
@@ -4796,6 +5105,498 @@ pub(crate) async fn dispatch_http_request(
                         };
                         break 'dispatch (r, Some(route));
                     }
+                    RouteAction::Uwsgi {
+                        upstream,
+                        modifier1,
+                        modifier2,
+                        params,
+                        cache,
+                    } => {
+                        if m.propagate_pqc_headers {
+                            inject_pqc_telemetry_headers(
+                                &mut parts.headers,
+                                conn_info.tls.as_ref(),
+                            );
+                        }
+                        let req_args = parts.uri.query().unwrap_or("").to_string();
+                        let gw_vars = RequestVars {
+                            uri: &current_path,
+                            args: &req_args,
+                            ..vars
+                        };
+                        let body_idle_timeout =
+                            Duration::from_millis(snap.config.limits.idle_timeout_ms);
+                        let req = Request::from_parts(
+                            parts,
+                            body_opt.take().unwrap_or_else(|| RequestBody::empty(0)),
+                        );
+                        let meta = RequestMeta {
+                            request_id: runtime.next_request_id.fetch_add(1, Ordering::Relaxed),
+                            host: host.clone(),
+                            normalized_path: current_path.clone(),
+                            forwarded_path,
+                            matched_route_id: Some(m.id.to_owned()),
+                            from_trusted_proxy,
+                            started_at: req_started,
+                        };
+                        let m1 = *modifier1;
+                        let m2 = *modifier2;
+                        let r = Box::pin(async {
+                            if let Some(uwsgi) = snap.uwsgi_upstreams.get(upstream).cloned() {
+                                if let Some(handler) = &runtime.handler {
+                                    let meta_ref = &meta;
+                                    let sh_gw = shutdown.clone();
+                                    let gw_vars_ref = &gw_vars;
+                                    let snap_ref = &snap;
+                                    let route_id = m.id;
+                                    let cache_rules = m.cache_rules;
+                                    let cache_id = cache.as_deref();
+                                    handler
+                                        .execute_with_delegate(
+                                            conn_info,
+                                            meta_ref,
+                                            req,
+                                            Box::new(move |req| {
+                                                Box::pin(async move {
+                                                    let (rp_res, cache_ctx) =
+                                                        with_post_delegate_vars(
+                                                            gw_vars_ref,
+                                                            meta_ref,
+                                                            &req,
+                                                            |post_vars| {
+                                                                let rp = resolve_gateway_params(
+                                                                    params, post_vars,
+                                                                );
+                                                                let ctx =
+                                                                    cache_id.and_then(|cid| {
+                                                                        let (_, cache_inst) =
+                                                                            snap_ref
+                                                                                .caches
+                                                                                .get(cid)?;
+                                                                        let prefix = snap_ref
+                                                                            .cache_scopes
+                                                                            .uwsgi
+                                                                            .get(route_id)?;
+                                                                        Some(
+                                                                            RequestCache::new_for_post_delegate(
+                                                                                cache_inst,
+                                                                                cache_rules,
+                                                                                prefix,
+                                                                                gw_vars_ref,
+                                                                                post_vars,
+                                                                                conn_info
+                                                                                    .local_addr
+                                                                                    .port(),
+                                                                            ),
+                                                                        )
+                                                                    });
+                                                                (rp, ctx)
+                                                            },
+                                                        );
+                                                    let Ok(rp) = rp_res else {
+                                                        return simple_text_response(
+                                                            StatusCode::BAD_REQUEST,
+                                                            "invalid uWSGI request parameters",
+                                                        );
+                                                    };
+                                                    let rp = Arc::new(rp);
+                                                    if let Some(ctx) = cache_ctx {
+                                                        ctx.serve(
+                                                            meta_ref,
+                                                            req,
+                                                            sh_gw.clone(),
+                                                            move |gw_req| {
+                                                                let uwsgi = Arc::clone(&uwsgi);
+                                                                let conn = conn_info.clone();
+                                                                let m_owned = meta_ref.clone();
+                                                                let rp = Arc::clone(&rp);
+                                                                let sh = sh_gw.clone();
+                                                                async move {
+                                                                    uwsgi
+                                                                        .execute_request(
+                                                                            &conn,
+                                                                            &m_owned,
+                                                                            gw_req,
+                                                                            m1,
+                                                                            m2,
+                                                                            &rp,
+                                                                            body_idle_timeout,
+                                                                            sh,
+                                                                        )
+                                                                        .await
+                                                                }
+                                                            },
+                                                        )
+                                                        .await
+                                                    } else {
+                                                        uwsgi
+                                                            .execute_request(
+                                                                conn_info,
+                                                                meta_ref,
+                                                                req,
+                                                                m1,
+                                                                m2,
+                                                                &rp,
+                                                                body_idle_timeout,
+                                                                sh_gw,
+                                                            )
+                                                            .await
+                                                    }
+                                                })
+                                            }),
+                                        )
+                                        .await
+                                } else {
+                                    let Ok(resolved_params) =
+                                        resolve_gateway_params(params, &gw_vars)
+                                    else {
+                                        return simple_text_response(
+                                            StatusCode::BAD_REQUEST,
+                                            "invalid uWSGI request parameters",
+                                        );
+                                    };
+                                    let cache_ctx = cache.as_deref().and_then(|cid| {
+                                        let (_, cache_inst) = snap.caches.get(cid)?;
+                                        let prefix = snap.cache_scopes.uwsgi.get(m.id)?;
+                                        Some(RequestCache::new(
+                                            cache_inst,
+                                            m.cache_rules,
+                                            prefix,
+                                            &gw_vars,
+                                            conn_info.local_addr.port(),
+                                        ))
+                                    });
+                                    if let Some(ctx) = cache_ctx {
+                                        let meta_ref = &meta;
+                                        let sh_gw = shutdown.clone();
+                                        let rp = Arc::new(resolved_params);
+                                        ctx.serve(meta_ref, req, sh_gw.clone(), move |gw_req| {
+                                            let uwsgi = Arc::clone(&uwsgi);
+                                            let conn = conn_info.clone();
+                                            let m_owned = meta_ref.clone();
+                                            let rp = Arc::clone(&rp);
+                                            let sh = sh_gw.clone();
+                                            async move {
+                                                uwsgi
+                                                    .execute_request(
+                                                        &conn,
+                                                        &m_owned,
+                                                        gw_req,
+                                                        m1,
+                                                        m2,
+                                                        &rp,
+                                                        body_idle_timeout,
+                                                        sh,
+                                                    )
+                                                    .await
+                                            }
+                                        })
+                                        .await
+                                    } else {
+                                        uwsgi
+                                            .execute_request(
+                                                conn_info,
+                                                &meta,
+                                                req,
+                                                m1,
+                                                m2,
+                                                &resolved_params,
+                                                body_idle_timeout,
+                                                shutdown.clone(),
+                                            )
+                                            .await
+                                    }
+                                }
+                            } else {
+                                simple_text_response(
+                                    StatusCode::BAD_GATEWAY,
+                                    "configured uWSGI upstream not found",
+                                )
+                            }
+                        })
+                        .await;
+                        break 'dispatch (r, Some(route));
+                    }
+                    RouteAction::Scgi {
+                        upstream,
+                        params,
+                        cache,
+                    } => {
+                        if m.propagate_pqc_headers {
+                            inject_pqc_telemetry_headers(
+                                &mut parts.headers,
+                                conn_info.tls.as_ref(),
+                            );
+                        }
+                        let req_args = parts.uri.query().unwrap_or("").to_string();
+                        let gw_vars = RequestVars {
+                            uri: &current_path,
+                            args: &req_args,
+                            ..vars
+                        };
+                        let body_idle_timeout =
+                            Duration::from_millis(snap.config.limits.idle_timeout_ms);
+                        let req = Request::from_parts(
+                            parts,
+                            body_opt.take().unwrap_or_else(|| RequestBody::empty(0)),
+                        );
+                        let meta = RequestMeta {
+                            request_id: runtime.next_request_id.fetch_add(1, Ordering::Relaxed),
+                            host: host.clone(),
+                            normalized_path: current_path.clone(),
+                            forwarded_path,
+                            matched_route_id: Some(m.id.to_owned()),
+                            from_trusted_proxy,
+                            started_at: req_started,
+                        };
+                        let r = Box::pin(async {
+                            if let Some(scgi) = snap.scgi_upstreams.get(upstream).cloned() {
+                                if let Some(handler) = &runtime.handler {
+                                    let meta_ref = &meta;
+                                    let sh_gw = shutdown.clone();
+                                    let gw_vars_ref = &gw_vars;
+                                    let snap_ref = &snap;
+                                    let route_id = m.id;
+                                    let cache_rules = m.cache_rules;
+                                    let cache_id = cache.as_deref();
+                                    handler
+                                        .execute_with_delegate(
+                                            conn_info,
+                                            meta_ref,
+                                            req,
+                                            Box::new(move |req| {
+                                                Box::pin(async move {
+                                                    let (rp_res, cache_ctx) =
+                                                        with_post_delegate_vars(
+                                                            gw_vars_ref,
+                                                            meta_ref,
+                                                            &req,
+                                                            |post_vars| {
+                                                                let rp = resolve_gateway_params(
+                                                                    params, post_vars,
+                                                                );
+                                                                let ctx =
+                                                                    cache_id.and_then(|cid| {
+                                                                        let (_, cache_inst) =
+                                                                            snap_ref
+                                                                                .caches
+                                                                                .get(cid)?;
+                                                                        let prefix = snap_ref
+                                                                            .cache_scopes
+                                                                            .scgi
+                                                                            .get(route_id)?;
+                                                                        Some(
+                                                                            RequestCache::new_for_post_delegate(
+                                                                                cache_inst,
+                                                                                cache_rules,
+                                                                                prefix,
+                                                                                gw_vars_ref,
+                                                                                post_vars,
+                                                                                conn_info
+                                                                                    .local_addr
+                                                                                    .port(),
+                                                                            ),
+                                                                        )
+                                                                    });
+                                                                (rp, ctx)
+                                                            },
+                                                        );
+                                                    let Ok(rp) = rp_res else {
+                                                        return simple_text_response(
+                                                            StatusCode::BAD_REQUEST,
+                                                            "invalid SCGI request parameters",
+                                                        );
+                                                    };
+                                                    let rp = Arc::new(rp);
+                                                    if let Some(ctx) = cache_ctx {
+                                                        ctx.serve(
+                                                            meta_ref,
+                                                            req,
+                                                            sh_gw.clone(),
+                                                            move |gw_req| {
+                                                                let scgi = Arc::clone(&scgi);
+                                                                let conn = conn_info.clone();
+                                                                let m_owned = meta_ref.clone();
+                                                                let rp = Arc::clone(&rp);
+                                                                let sh = sh_gw.clone();
+                                                                async move {
+                                                                    scgi.execute_request(
+                                                                        &conn,
+                                                                        &m_owned,
+                                                                        gw_req,
+                                                                        &rp,
+                                                                        body_idle_timeout,
+                                                                        sh,
+                                                                    )
+                                                                    .await
+                                                                }
+                                                            },
+                                                        )
+                                                        .await
+                                                    } else {
+                                                        scgi.execute_request(
+                                                            conn_info,
+                                                            meta_ref,
+                                                            req,
+                                                            &rp,
+                                                            body_idle_timeout,
+                                                            sh_gw,
+                                                        )
+                                                        .await
+                                                    }
+                                                })
+                                            }),
+                                        )
+                                        .await
+                                } else {
+                                    let Ok(resolved_params) =
+                                        resolve_gateway_params(params, &gw_vars)
+                                    else {
+                                        return simple_text_response(
+                                            StatusCode::BAD_REQUEST,
+                                            "invalid SCGI request parameters",
+                                        );
+                                    };
+                                    let cache_ctx = cache.as_deref().and_then(|cid| {
+                                        let (_, cache_inst) = snap.caches.get(cid)?;
+                                        let prefix = snap.cache_scopes.scgi.get(m.id)?;
+                                        Some(RequestCache::new(
+                                            cache_inst,
+                                            m.cache_rules,
+                                            prefix,
+                                            &gw_vars,
+                                            conn_info.local_addr.port(),
+                                        ))
+                                    });
+                                    if let Some(ctx) = cache_ctx {
+                                        let meta_ref = &meta;
+                                        let sh_gw = shutdown.clone();
+                                        let rp = Arc::new(resolved_params);
+                                        ctx.serve(meta_ref, req, sh_gw.clone(), move |gw_req| {
+                                            let scgi = Arc::clone(&scgi);
+                                            let conn = conn_info.clone();
+                                            let m_owned = meta_ref.clone();
+                                            let rp = Arc::clone(&rp);
+                                            let sh = sh_gw.clone();
+                                            async move {
+                                                scgi.execute_request(
+                                                    &conn,
+                                                    &m_owned,
+                                                    gw_req,
+                                                    &rp,
+                                                    body_idle_timeout,
+                                                    sh,
+                                                )
+                                                .await
+                                            }
+                                        })
+                                        .await
+                                    } else {
+                                        scgi.execute_request(
+                                            conn_info,
+                                            &meta,
+                                            req,
+                                            &resolved_params,
+                                            body_idle_timeout,
+                                            shutdown.clone(),
+                                        )
+                                        .await
+                                    }
+                                }
+                            } else {
+                                simple_text_response(
+                                    StatusCode::BAD_GATEWAY,
+                                    "configured SCGI upstream not found",
+                                )
+                            }
+                        })
+                        .await;
+                        break 'dispatch (r, Some(route));
+                    }
+                    RouteAction::Memcached {
+                        upstream,
+                        key_template,
+                        default_content_type,
+                        gzip_flag,
+                    } => {
+                        let req_args = parts.uri.query().unwrap_or("").to_string();
+                        let mc_vars = RequestVars {
+                            uri: &current_path,
+                            args: &req_args,
+                            ..vars
+                        };
+                        let method = parts.method.clone();
+                        let meta = RequestMeta {
+                            request_id: runtime.next_request_id.fetch_add(1, Ordering::Relaxed),
+                            host: host.clone(),
+                            normalized_path: current_path.clone(),
+                            forwarded_path,
+                            matched_route_id: Some(m.id.to_owned()),
+                            from_trusted_proxy,
+                            started_at: req_started,
+                        };
+                        let r = Box::pin(async {
+                            if let Some(mc) = snap.memcached_upstreams.get(upstream).cloned() {
+                                if let Some(handler) = &runtime.handler {
+                                    let req = Request::from_parts(
+                                        parts,
+                                        body_opt.take().unwrap_or_else(|| RequestBody::empty(0)),
+                                    );
+                                    let meta_ref = &meta;
+                                    let mc_vars_ref = &mc_vars;
+                                    let sh_mc = shutdown.clone();
+                                    let key_tmpl = key_template.as_str();
+                                    let default_ct = default_content_type.as_str();
+                                    let gf = *gzip_flag;
+                                    handler
+                                        .execute_with_delegate(
+                                            conn_info,
+                                            meta_ref,
+                                            req,
+                                            Box::new(move |req| {
+                                                Box::pin(async move {
+                                                    let expanded_key = with_post_delegate_vars(
+                                                        mc_vars_ref,
+                                                        meta_ref,
+                                                        &req,
+                                                        |post_vars| {
+                                                            expand_request_vars(key_tmpl, post_vars)
+                                                        },
+                                                    );
+                                                    mc.execute_request_with_expanded_key(
+                                                        req.method(),
+                                                        &expanded_key,
+                                                        default_ct,
+                                                        gf,
+                                                        sh_mc,
+                                                    )
+                                                    .await
+                                                })
+                                            }),
+                                        )
+                                        .await
+                                } else {
+                                    let _ = body_opt.take();
+                                    mc.execute_request(
+                                        &method,
+                                        key_template,
+                                        default_content_type,
+                                        *gzip_flag,
+                                        &mc_vars,
+                                        shutdown.clone(),
+                                    )
+                                    .await
+                                }
+                            } else {
+                                simple_text_response(
+                                    StatusCode::BAD_GATEWAY,
+                                    "configured Memcached upstream not found",
+                                )
+                            }
+                        })
+                        .await;
+                        break 'dispatch (r, Some(route));
+                    }
                     RouteAction::Default => {
                         if m.propagate_pqc_headers {
                             inject_pqc_telemetry_headers(
@@ -5595,7 +6396,17 @@ async fn maybe_apply_error_page(
             }
             let target_args = parsed_uri.query().unwrap_or("").to_string();
             let target_headers = clean_headers.clone();
+            let target_remote_addr = if vars.remote_addr.is_empty() {
+                client_ip.to_string()
+            } else {
+                String::new()
+            };
             let target_vars = RequestVars {
+                remote_addr: if vars.remote_addr.is_empty() {
+                    &target_remote_addr
+                } else {
+                    vars.remote_addr
+                },
                 uri: &norm,
                 args: &target_args,
                 request_uri: &norm,
@@ -5795,6 +6606,189 @@ async fn maybe_apply_error_page(
                             &params,
                             internal_req,
                             &metrics,
+                            shutdown,
+                        )
+                        .await
+                    }
+                }
+                RouteAction::Uwsgi {
+                    upstream,
+                    modifier1,
+                    modifier2,
+                    params,
+                    ..
+                } => {
+                    let Some(uwsgi) = snap.uwsgi_upstreams.get(upstream).cloned() else {
+                        return orig_resp;
+                    };
+                    let body_idle_timeout =
+                        Duration::from_millis(snap.config.limits.idle_timeout_ms);
+                    let m1 = *modifier1;
+                    let m2 = *modifier2;
+                    let target_vars_ref = &target_vars;
+                    if let Some(handler) = &runtime.handler {
+                        handler
+                            .execute_with_delegate(
+                                conn_info,
+                                meta_ref,
+                                internal_req,
+                                Box::new(move |req| {
+                                    Box::pin(async move {
+                                        let Ok(resolved_params) = with_post_delegate_vars(
+                                            target_vars_ref,
+                                            meta_ref,
+                                            &req,
+                                            |post_vars| resolve_gateway_params(params, post_vars),
+                                        ) else {
+                                            return simple_text_response(
+                                                StatusCode::BAD_REQUEST,
+                                                "invalid uWSGI request parameters",
+                                            );
+                                        };
+                                        uwsgi
+                                            .execute_request(
+                                                conn_info,
+                                                meta_ref,
+                                                req,
+                                                m1,
+                                                m2,
+                                                &resolved_params,
+                                                body_idle_timeout,
+                                                shutdown,
+                                            )
+                                            .await
+                                    })
+                                }),
+                            )
+                            .await
+                    } else {
+                        let Ok(resolved_params) = resolve_gateway_params(params, &target_vars)
+                        else {
+                            return simple_text_response(
+                                StatusCode::BAD_REQUEST,
+                                "invalid uWSGI request parameters",
+                            );
+                        };
+                        uwsgi
+                            .execute_request(
+                                conn_info,
+                                meta_ref,
+                                internal_req,
+                                m1,
+                                m2,
+                                &resolved_params,
+                                body_idle_timeout,
+                                shutdown,
+                            )
+                            .await
+                    }
+                }
+                RouteAction::Scgi {
+                    upstream, params, ..
+                } => {
+                    let Some(scgi) = snap.scgi_upstreams.get(upstream).cloned() else {
+                        return orig_resp;
+                    };
+                    let body_idle_timeout =
+                        Duration::from_millis(snap.config.limits.idle_timeout_ms);
+                    let target_vars_ref = &target_vars;
+                    if let Some(handler) = &runtime.handler {
+                        handler
+                            .execute_with_delegate(
+                                conn_info,
+                                meta_ref,
+                                internal_req,
+                                Box::new(move |req| {
+                                    Box::pin(async move {
+                                        let Ok(resolved_params) = with_post_delegate_vars(
+                                            target_vars_ref,
+                                            meta_ref,
+                                            &req,
+                                            |post_vars| resolve_gateway_params(params, post_vars),
+                                        ) else {
+                                            return simple_text_response(
+                                                StatusCode::BAD_REQUEST,
+                                                "invalid SCGI request parameters",
+                                            );
+                                        };
+                                        scgi.execute_request(
+                                            conn_info,
+                                            meta_ref,
+                                            req,
+                                            &resolved_params,
+                                            body_idle_timeout,
+                                            shutdown,
+                                        )
+                                        .await
+                                    })
+                                }),
+                            )
+                            .await
+                    } else {
+                        let Ok(resolved_params) = resolve_gateway_params(params, &target_vars)
+                        else {
+                            return simple_text_response(
+                                StatusCode::BAD_REQUEST,
+                                "invalid SCGI request parameters",
+                            );
+                        };
+                        scgi.execute_request(
+                            conn_info,
+                            meta_ref,
+                            internal_req,
+                            &resolved_params,
+                            body_idle_timeout,
+                            shutdown,
+                        )
+                        .await
+                    }
+                }
+                RouteAction::Memcached {
+                    upstream,
+                    key_template,
+                    default_content_type,
+                    gzip_flag,
+                } => {
+                    let Some(mc) = snap.memcached_upstreams.get(upstream).cloned() else {
+                        return orig_resp;
+                    };
+                    if let Some(handler) = &runtime.handler {
+                        let target_vars_ref = &target_vars;
+                        let key_tmpl = key_template.as_str();
+                        let default_ct = default_content_type.as_str();
+                        let gf = *gzip_flag;
+                        handler
+                            .execute_with_delegate(
+                                conn_info,
+                                meta_ref,
+                                internal_req,
+                                Box::new(move |req| {
+                                    Box::pin(async move {
+                                        let expanded_key = with_post_delegate_vars(
+                                            target_vars_ref,
+                                            meta_ref,
+                                            &req,
+                                            |post_vars| expand_request_vars(key_tmpl, post_vars),
+                                        );
+                                        mc.execute_request_with_expanded_key(
+                                            req.method(),
+                                            &expanded_key,
+                                            default_ct,
+                                            gf,
+                                            shutdown,
+                                        )
+                                        .await
+                                    })
+                                }),
+                            )
+                            .await
+                    } else {
+                        mc.execute_request(
+                            internal_req.method(),
+                            key_template,
+                            default_content_type,
+                            *gzip_flag,
+                            &target_vars,
                             shutdown,
                         )
                         .await
@@ -6120,10 +7114,12 @@ mod accept_tests {
             let (mut sender, mut reader) = tokio::io::duplex(3);
             let write = async { sender.write_all(&wire).await.expect("write") };
             let read = async {
-                let (prefix, fp) =
-                    super::sniff_tls_client_hello_for_ja4(&mut reader, Duration::from_secs(4))
-                        .await
-                        .expect("sniff");
+                let (prefix, fp) = super::sniff_tls_client_hello_for_ja4(
+                    &mut reader,
+                    tokio::time::Instant::now() + Duration::from_secs(4),
+                )
+                .await
+                .expect("sniff");
                 assert!(fp.is_none());
                 let count = if len > 16_379 {
                     5

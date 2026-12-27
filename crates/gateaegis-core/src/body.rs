@@ -212,6 +212,41 @@ impl RequestBody {
             }
         }
     }
+
+    /// Collects the bounded request body into contiguous [`Bytes`] while enforcing a per-frame
+    /// no-progress timeout (`frame_idle_timeout`) so a stalled sender—or a sender emitting only
+    /// empty zero-length frames—cannot block indefinitely.
+    pub async fn collect_bytes_with_idle_timeout(
+        mut self,
+        frame_idle_timeout: Duration,
+    ) -> Result<Bytes, BodyError> {
+        if self.is_known_empty() {
+            return Ok(Bytes::new());
+        }
+        let mut out = bytes::BytesMut::new();
+        let mut deadline = Instant::now() + frame_idle_timeout;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(BodyError::Timeout);
+            }
+            match tokio::time::timeout_at(deadline, BodyExt::frame(&mut self)).await {
+                Ok(Some(frame_res)) => {
+                    let frame = frame_res?;
+                    if let Some(data) = frame.data_ref()
+                        && !data.is_empty()
+                    {
+                        if out.len().saturating_add(data.len()) > self.limit {
+                            return Err(BodyError::BodyTooLarge { limit: self.limit });
+                        }
+                        out.extend_from_slice(data);
+                        deadline = Instant::now() + frame_idle_timeout;
+                    }
+                }
+                Ok(None) => return Ok(out.freeze()),
+                Err(_) => return Err(BodyError::Timeout),
+            }
+        }
+    }
 }
 
 impl Body for RequestBody {
@@ -238,6 +273,9 @@ impl Body for RequestBody {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Ready(Some(Err(err))) => {
+                    if is_timeout_hyper_error(&err) {
+                        return Poll::Ready(Some(Err(BodyError::Timeout)));
+                    }
                     Poll::Ready(Some(Err(BodyError::Transport(err.to_string()))))
                 }
                 Poll::Ready(Some(Ok(frame))) => {
@@ -684,6 +722,19 @@ impl Body for QueuedBody {
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<FrameResult>> {
         self.rx.poll_recv(cx)
     }
+}
+
+fn is_timeout_hyper_error(err: &hyper::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && io_err.kind() == std::io::ErrorKind::TimedOut
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
 }
 
 #[cfg(test)]

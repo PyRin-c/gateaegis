@@ -63,14 +63,14 @@ GateAegis は `QuantAegis` および `quantaegis-rustls` を基盤とする 100%
 | 転送ヘッダー・PQC ヘッダー偽装 | 非信頼クライアントからの `X-Forwarded-For`, `Forwarded`, `Sec-GateAegis-PQC-KX` や `-`/`_` 混在表記の送付 | `sanitize_incoming_headers` が外部からの `Sec-GateAegis-*` ヘッダーを `-`/`_` 全変種含め無条件除去し、`server.trusted_proxies` CIDR（IPv4 射影 IPv6 正規化対応）外からの転送ヘッダーも全変種除去。 |
 | レート制限器でのメモリ枯渇 | 偽装ヘッダー／IP の高カーディナリティ投入による状態肥大やロック障害 | 固定 32 バイト SHA-256 キー、IPv6 `/64` プレフィックス正規化、非リセット溢れバケット付き `max_entries` 上限（`>= 64`）、O(1) 償却リング期限切れ、および GCRA `RateLimiter` のロックポイズン時 Fail-Closed 拒否。 |
 
-### 境界 3: GateAegis → 上流・FastCGI・ACME CA
+### 境界 3: GateAegis → 上流・アプリケーション／キャッシュゲートウェイ・ACME CA
 
 | 脅威 | 攻撃ベクトル | GateAegis の対策 |
 |---|---|---|
-| SSRF および DNS リバインディング | ホスト名が `127.0.0.1`, `169.254.169.254`, RFC 1918, `fc00::/7`, IPv4 射影 IPv6 へ解決される攻撃 | `SsrfPolicy` が既定でプライベート／ループバック／リンクローカル／未指定／マルチキャスト IP を拒否（`allow_private_ips = false`）。検証済みの解決 IP を直接 TCP ダイヤラへ固定（TOCTOU DNS リバインディング排除）し、HTTP 上流・FastCGI `tcp:`・ACME クライアントすべてに `allowed_cidrs` 許可リストを強制。 |
+| SSRF および DNS リバインディング | ホスト名が `127.0.0.1`, `169.254.169.254`, RFC 1918, `fc00::/7`, IPv4 射影 IPv6 へ解決される攻撃 | `SsrfPolicy` が既定でプライベート／ループバック／リンクローカル／未指定／マルチキャスト IP を拒否（`allow_private_ips = false`）。検証済みの解決 IP を直接 TCP ダイヤラへ固定（TOCTOU DNS リバインディング排除）し、HTTP 上流・FastCGI/uWSGI/SCGI/Memcached `tcp:` ゲートウェイ・ACME クライアントすべてに `allowed_cidrs` 許可リストを強制。 |
 | 上流 TLS ダウングレード／MITM | クラスタ内部リンクでの弱い証明書や古典鍵交換の強制 | 明示的な `trust_bundle` + `sni_server_name` + `tls_profile`（`PqcStrict` は `ML-KEM` + `ML-DSA-65/87` + mTLS を強制）。証明書検証スキップ機能は存在しない。 |
 | 接続プールの古い信頼状態・枯渇 | 信頼バンドル更新後の古いプール接続残存、低速バックエンドによるソケット枯渇 | 世代タグ付き有界接続プールがリロード時に旧世代アイドル接続を破棄。`max_connections_per_endpoint` + `max_pending_requests` およびリトライ予算（`retry_budget_percent`）によりリトライ増幅嵐を防止。 |
-| FastCGI パス／ヘッダー注入 | `document_root` 外への脱出、`HTTP_PROXY`（httpoxy）やアンダースコア経由の `SCRIPT_FILENAME` 注入 | `document_root` 内への正規化パス拘束、厳格なセグメント検証、`HTTP_PROXY` 除去、および有界 CGI ヘッダー／ボディ上限。 |
+| ゲートウェイ パス／ヘッダー／コマンド注入 | `document_root` 外への脱出、`HTTP_PROXY`（httpoxy）やアンダースコア経由の変数注入、Memcached ASCII `get` への CR/LF・空白コマンド注入 | `document_root` 内への正規化パス拘束（FastCGI）、厳格セグメント検証、アンダースコア／`HTTP_PROXY` 除去および NUL バイト拒否（FastCGI/uWSGI/SCGI）、Memcached キーの厳格な `0x21..=0x7e` 検証（1〜250 バイト、空白・CR/LF・制御文字禁止）＋アイドル返却前の `\r\nEND\r\n` 完全検証、および有界ヘッダー／ボディ／同時実行上限。 |
 | ACME TLS-ALPN-01 隔離違反・アカウント鍵漏洩 | 通常 HTTPS 通信でのチャレンジ証明書送出や鍵の不用意なパーミッション保存 | 単独 ALPN（`acme-tls/1`）の厳格隔離（非チャレンジ握手での拒否および mTLS リスナーでの禁止）、アトミックな `0600` 鍵・証明書保存、SSRF 防御付き ACME クライアント、`Zeroizing` 鍵バッファ。 |
 
 ### 境界 4: 静的ファイル配信および L1/L2 階層型キャッシュ
@@ -117,7 +117,7 @@ GateAegis は `QuantAegis` および `quantaegis-rustls` を基盤とする 100%
 
 - **HTTP/1.1 スマグリング＆デシンクコーパス**: 15 件以上の生ワイヤデシンク、重複 `CL`、`CL+TE`、パストラバーサル、偽装ヘッダー試験（`crates/gateaegis-core/tests/conformance_harness.rs`）。
 - **HTTP/2 & HTTP/3 パリティおよび外部 `h2spec` 適合性試験**: 内部の多重化・`:authority`/Host 不一致（`400`）・SNI コアレッシング（`421`）・Rapid Reset 回復・H1==H2==H3 バイト一致・グレースフル `GOAWAY` ドレイン試験に加え、外部 `h2spec`（v2.6.0 `-S` 厳格 RFC モード、Pure-Rust Policy B TLS 1.3 上で `fixed_response` と `reverse_proxy` 両経路を CI 検証、[`scripts/h2spec_conformance.py`](../../scripts/h2spec_conformance.py)）を運用。
-- **継続ファジング（`fuzz/`）**: HTTP セキュリティ正規化・TOML 設定・Nginx 移行・PROXY protocol v1/v2・FastCGI CGI/パス拘束・キャッシュヘッダー・TLS `ClientHello`/JA4/`ssl_preread`・PKCS#8 PBES2・`wasmi` プラグインロード・認証パーサーを網羅する 10 ターゲットの隔離 `cargo-fuzz`（libFuzzer + AddressSanitizer）スイート（[`fuzz/README.md`](../../fuzz/README.md)、`.github/workflows/fuzz.yml` で定期実行）。
+- **継続ファジング（`fuzz/`）**: HTTP セキュリティ正規化・TOML 設定・Nginx 移行・PROXY protocol v1/v2・FastCGI CGI/パス拘束・uWSGI/SCGI/Memcached ゲートウェイパーサー・キャッシュヘッダー・TLS `ClientHello`/JA4/`ssl_preread`・PKCS#8 PBES2・`wasmi` プラグインロード・認証パーサーを網羅する 11 ターゲットの隔離 `cargo-fuzz`（libFuzzer + AddressSanitizer）スイート（[`fuzz/README.md`](../../fuzz/README.md)、`.github/workflows/fuzz.yml` で定期実行）。
 - **多プロトコル長期安定性ソーク試験**: HTTP/1.1・HTTPS TLS 1.3・L1/L2 キャッシュ＆パージ・L4 TCP/UDP ストリーム・ライブホットリロードを同時負荷し、エラー 0 件と RSS／FD の有界性を検証（[`scripts/soak_test.py`](../../scripts/soak_test.py)、CI でスモーク実行）。
 - **TLS & PQC 否定マトリクス**: `PqcStrict` 下での `ML-DSA-44` 拒否、RSA/TLS 1.2 オプトイン隔離、ポリシー不一致時の QUIC `PROTOCOL_VIOLATION`、ACME `tls-alpn-01` 隔離。
 - **脆弱性の報告**: [SECURITY_ja.md](../../SECURITY_ja.md)（[English](../../SECURITY.md)）を参照してください。

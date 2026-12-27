@@ -31,6 +31,8 @@ use crate::config::{
     ListenerConfig, ListenerProtocol, RouteAction, RouteConfig, ServerConfigSection,
     UpstreamConfig, UpstreamEndpointConfig,
 };
+use crate::fastcgi::FastCgiEndpoint;
+use crate::gateway::{MemcachedUpstreamConfig, ScgiUpstreamConfig, UwsgiUpstreamConfig};
 use crate::lb::{ConsistentHashKey, LbPolicyKind};
 use crate::proxy::{RetryPolicyConfig, UpstreamHttpVersion, UpstreamScheme};
 use crate::proxy_protocol::ProxyProtocolVersion;
@@ -332,6 +334,12 @@ struct NginxConverter {
     upstream_names: HashMap<String, usize>,
     fastcgi_upstreams: Vec<FastCgiUpstreamConfig>,
     fastcgi_by_endpoint: HashMap<String, String>,
+    uwsgi_upstreams: Vec<UwsgiUpstreamConfig>,
+    uwsgi_by_endpoint: HashMap<String, String>,
+    scgi_upstreams: Vec<ScgiUpstreamConfig>,
+    scgi_by_endpoint: HashMap<String, String>,
+    memcached_upstreams: Vec<MemcachedUpstreamConfig>,
+    memcached_by_endpoint: HashMap<String, String>,
     caches: BTreeMap<String, CacheConfig>,
     rate_limits: BTreeMap<String, RateLimitConfig>,
     conn_limits: BTreeMap<String, ConnLimitConfig>,
@@ -382,8 +390,9 @@ impl NginxConverter {
                         self.convert_stream_block(block);
                     }
                 }
-                "server" | "upstream" | "proxy_cache_path" | "limit_req_zone"
-                | "limit_conn_zone" | "map" | "geo" | "split_clients" => {
+                "server" | "upstream" | "proxy_cache_path" | "fastcgi_cache_path"
+                | "uwsgi_cache_path" | "scgi_cache_path" | "limit_req_zone" | "limit_conn_zone"
+                | "map" | "geo" | "split_clients" => {
                     standalone_http_stmts.push(stmt);
                 }
                 "events" => {
@@ -438,7 +447,8 @@ impl NginxConverter {
         for stmt in stmts {
             match stmt.name.as_str() {
                 "upstream" => self.convert_upstream(stmt),
-                "proxy_cache_path" => self.convert_proxy_cache_path(stmt),
+                "proxy_cache_path" | "fastcgi_cache_path" | "uwsgi_cache_path"
+                | "scgi_cache_path" => self.convert_proxy_cache_path(stmt),
                 "limit_req_zone" => self.convert_limit_req_zone(stmt),
                 "limit_conn_zone" => self.convert_limit_conn_zone(stmt),
                 "map" => self.convert_map_block(stmt),
@@ -450,8 +460,9 @@ impl NginxConverter {
         // Pass 2: servers and remaining http-level directives.
         for stmt in stmts {
             match stmt.name.as_str() {
-                "upstream" | "proxy_cache_path" | "limit_req_zone" | "limit_conn_zone" | "map"
-                | "geo" | "split_clients" => {}
+                "upstream" | "proxy_cache_path" | "fastcgi_cache_path" | "uwsgi_cache_path"
+                | "scgi_cache_path" | "limit_req_zone" | "limit_conn_zone" | "map" | "geo"
+                | "split_clients" => {}
                 "server" => {
                     if let Some(block) = &stmt.block {
                         self.convert_server_block(block, stmt.line);
@@ -1493,6 +1504,18 @@ impl NginxConverter {
         let mut proxy_cache: Option<String> = None;
         let mut fastcgi_pass: Option<(String, usize)> = None;
         let mut fastcgi_index: Option<String> = None;
+        let mut uwsgi_pass: Option<(String, usize)> = None;
+        let mut uwsgi_modifier1: u8 = 0;
+        let mut uwsgi_modifier2: u8 = 0;
+        let mut uwsgi_params: BTreeMap<String, String> = BTreeMap::new();
+        let mut loc_uwsgi_cache: Option<(String, usize)> = None;
+        let mut scgi_pass: Option<(String, usize)> = None;
+        let mut scgi_params: BTreeMap<String, String> = BTreeMap::new();
+        let mut loc_scgi_cache: Option<(String, usize)> = None;
+        let mut memcached_pass: Option<(String, usize)> = None;
+        let mut memcached_key: Option<String> = None;
+        let mut memcached_key_unsupported = false;
+        let mut memcached_gzip_flag: Option<u32> = None;
         let mut loc_root: Option<PathBuf> = defaults.root.cloned();
         let mut loc_alias = false;
         let mut loc_index = defaults.index.to_string();
@@ -1697,6 +1720,161 @@ impl NginxConverter {
                         && c != "off"
                     {
                         loc_fastcgi_cache = Some((c.clone(), sub.line));
+                    }
+                }
+                "uwsgi_pass" => {
+                    if let Some(ep) = sub.args.first() {
+                        uwsgi_pass = Some((ep.clone(), sub.line));
+                    }
+                }
+                "uwsgi_param" => {
+                    if let (Some(k), Some(v)) = (sub.args.first(), sub.args.get(1)) {
+                        if sub.args.len() > 2 {
+                            self.diag(
+                                sub.line,
+                                MigrationSeverity::ManualActionRequired,
+                                "uwsgi_param",
+                                format!(
+                                    "`uwsgi_param {}` uses extra modifier(s) (e.g. `if_not_empty`) that require manual review in gateaegis.toml",
+                                    sub.args.join(" ")
+                                ),
+                            );
+                        } else {
+                            let unsupported = self.unsupported_gateway_vars(v);
+                            if unsupported.is_empty() {
+                                uwsgi_params.insert(k.clone(), v.clone());
+                            } else {
+                                self.diag(
+                                    sub.line,
+                                    MigrationSeverity::ManualActionRequired,
+                                    "uwsgi_param",
+                                    format!(
+                                        "`uwsgi_param {k} {v}` references unsupported Nginx variable(s) ({}) and was omitted; configure manually in gateaegis.toml",
+                                        unsupported.join(", ")
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                "uwsgi_modifier1" => {
+                    if let Some(raw) = sub.args.first() {
+                        if let Ok(m) = raw.parse::<u8>() {
+                            uwsgi_modifier1 = m;
+                        } else {
+                            self.diag(
+                                sub.line,
+                                MigrationSeverity::ManualActionRequired,
+                                "uwsgi_modifier1",
+                                format!("invalid uwsgi_modifier1 value '{raw}' (expected 0..=255)"),
+                            );
+                        }
+                    }
+                }
+                "uwsgi_modifier2" => {
+                    if let Some(raw) = sub.args.first() {
+                        if let Ok(m) = raw.parse::<u8>() {
+                            uwsgi_modifier2 = m;
+                        } else {
+                            self.diag(
+                                sub.line,
+                                MigrationSeverity::ManualActionRequired,
+                                "uwsgi_modifier2",
+                                format!("invalid uwsgi_modifier2 value '{raw}' (expected 0..=255)"),
+                            );
+                        }
+                    }
+                }
+                "uwsgi_cache" => {
+                    if let Some(c) = sub.args.first()
+                        && c != "off"
+                    {
+                        loc_uwsgi_cache = Some((c.clone(), sub.line));
+                    }
+                }
+                "scgi_pass" => {
+                    if let Some(ep) = sub.args.first() {
+                        scgi_pass = Some((ep.clone(), sub.line));
+                    }
+                }
+                "scgi_param" => {
+                    if let (Some(k), Some(v)) = (sub.args.first(), sub.args.get(1)) {
+                        if sub.args.len() > 2 {
+                            self.diag(
+                                sub.line,
+                                MigrationSeverity::ManualActionRequired,
+                                "scgi_param",
+                                format!(
+                                    "`scgi_param {}` uses extra modifier(s) (e.g. `if_not_empty`) that require manual review in gateaegis.toml",
+                                    sub.args.join(" ")
+                                ),
+                            );
+                        } else {
+                            let unsupported = self.unsupported_gateway_vars(v);
+                            if unsupported.is_empty() {
+                                scgi_params.insert(k.clone(), v.clone());
+                            } else {
+                                self.diag(
+                                    sub.line,
+                                    MigrationSeverity::ManualActionRequired,
+                                    "scgi_param",
+                                    format!(
+                                        "`scgi_param {k} {v}` references unsupported Nginx variable(s) ({}) and was omitted; configure manually in gateaegis.toml",
+                                        unsupported.join(", ")
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                "scgi_cache" => {
+                    if let Some(c) = sub.args.first()
+                        && c != "off"
+                    {
+                        loc_scgi_cache = Some((c.clone(), sub.line));
+                    }
+                }
+                "memcached_pass" => {
+                    if let Some(ep) = sub.args.first() {
+                        memcached_pass = Some((ep.clone(), sub.line));
+                    }
+                }
+                "memcached_gzip_flag" => {
+                    if let Some(raw) = sub.args.first() {
+                        if let Ok(flag) = raw.parse::<u32>() {
+                            memcached_gzip_flag = Some(flag);
+                        } else {
+                            self.diag(
+                                sub.line,
+                                MigrationSeverity::ManualActionRequired,
+                                "memcached_gzip_flag",
+                                format!(
+                                    "invalid memcached_gzip_flag '{raw}' (expected u32 bitmask)"
+                                ),
+                            );
+                        }
+                    }
+                }
+                "set"
+                    if sub.args.first().map(String::as_str) == Some("$memcached_key")
+                        && sub.args.len() >= 2 =>
+                {
+                    let tmpl = &sub.args[1];
+                    let unsupported = self.unsupported_gateway_vars(tmpl);
+                    if unsupported.is_empty() {
+                        memcached_key = Some(tmpl.clone());
+                        memcached_key_unsupported = false;
+                    } else {
+                        memcached_key_unsupported = true;
+                        self.diag(
+                            sub.line,
+                            MigrationSeverity::ManualActionRequired,
+                            "set",
+                            format!(
+                                "`set $memcached_key {tmpl}` references unsupported Nginx variable(s) ({}); configure `key_template` manually in gateaegis.toml",
+                                unsupported.join(", ")
+                            ),
+                        );
                     }
                 }
                 "autoindex" => {
@@ -2077,6 +2255,75 @@ impl NginxConverter {
                 verify_local_root: false,
                 cache: fcgi_cache_ref,
             }
+        } else if let Some((ep, gw_line)) = uwsgi_pass {
+            if let Some(uwsgi_id) = self.ensure_uwsgi_upstream(&ep, gw_line) {
+                let cache_ref = if let Some((c, c_line)) = loc_uwsgi_cache {
+                    if self.caches.contains_key(&c) {
+                        Some(c)
+                    } else {
+                        self.diag(
+                            c_line,
+                            MigrationSeverity::ManualActionRequired,
+                            "uwsgi_cache",
+                            format!(
+                                "`uwsgi_cache {c}` references unknown cache zone '{c}'; declare `[caches.{c}]` in gateaegis.toml"
+                            ),
+                        );
+                        None
+                    }
+                } else {
+                    None
+                };
+                RouteAction::Uwsgi {
+                    upstream: uwsgi_id,
+                    modifier1: uwsgi_modifier1,
+                    modifier2: uwsgi_modifier2,
+                    params: uwsgi_params,
+                    cache: cache_ref,
+                }
+            } else {
+                RouteAction::Default
+            }
+        } else if let Some((ep, gw_line)) = scgi_pass {
+            if let Some(scgi_id) = self.ensure_scgi_upstream(&ep, gw_line) {
+                let cache_ref = if let Some((c, c_line)) = loc_scgi_cache {
+                    if self.caches.contains_key(&c) {
+                        Some(c)
+                    } else {
+                        self.diag(
+                            c_line,
+                            MigrationSeverity::ManualActionRequired,
+                            "scgi_cache",
+                            format!(
+                                "`scgi_cache {c}` references unknown cache zone '{c}'; declare `[caches.{c}]` in gateaegis.toml"
+                            ),
+                        );
+                        None
+                    }
+                } else {
+                    None
+                };
+                RouteAction::Scgi {
+                    upstream: scgi_id,
+                    params: scgi_params,
+                    cache: cache_ref,
+                }
+            } else {
+                RouteAction::Default
+            }
+        } else if let Some((ep, gw_line)) = memcached_pass {
+            if memcached_key_unsupported {
+                RouteAction::Default
+            } else if let Some(mc_id) = self.ensure_memcached_upstream(&ep, gw_line) {
+                RouteAction::Memcached {
+                    upstream: mc_id,
+                    key_template: memcached_key.unwrap_or_else(|| "$request_uri".to_string()),
+                    default_content_type: "application/octet-stream".to_string(),
+                    gzip_flag: memcached_gzip_flag,
+                }
+            } else {
+                RouteAction::Default
+            }
         } else if let Some(root) = loc_root {
             RouteAction::StaticFiles {
                 root,
@@ -2323,6 +2570,243 @@ impl NginxConverter {
         });
         self.fastcgi_by_endpoint.insert(normalized, id.clone());
         id
+    }
+
+    fn unsupported_gateway_vars(&self, template: &str) -> Vec<String> {
+        let mut unsupported = Vec::new();
+        let bytes = template.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let Some(offset) = template[i..].find('$') else {
+                break;
+            };
+            i += offset;
+            let start = i + 1;
+            let (var_name, end) = if bytes.get(start) == Some(&b'{') {
+                if let Some(close) = template[start + 1..].find('}') {
+                    (&template[start + 1..start + 1 + close], start + 2 + close)
+                } else {
+                    i = start;
+                    continue;
+                }
+            } else {
+                let mut e = start;
+                while e < bytes.len() && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_') {
+                    e += 1;
+                }
+                (&template[start..e], e)
+            };
+            i = end;
+            if var_name.is_empty() {
+                continue;
+            }
+            let supported = matches!(
+                var_name,
+                "scheme"
+                    | "host"
+                    | "http_host"
+                    | "remote_addr"
+                    | "uri"
+                    | "args"
+                    | "query_string"
+                    | "request_uri"
+                    | "proxy_add_x_forwarded_for"
+                    | "ssl_protocol"
+                    | "tls_protocol"
+                    | "ssl_cipher"
+                    | "tls_cipher"
+                    | "tls_kx"
+                    | "tls_ja4"
+                    | "ja4"
+                    | "tls_client_spiffe_id"
+                    | "ssl_client_spiffe_id"
+                    | "spiffe_id"
+            ) || var_name
+                .strip_prefix("http_")
+                .is_some_and(|s| !s.is_empty())
+                || self.maps.contains_key(var_name)
+                || self.geos.contains_key(var_name)
+                || self.split_clients.contains_key(var_name);
+            if !supported {
+                let rendered = format!("${var_name}");
+                if !unsupported.contains(&rendered) {
+                    unsupported.push(rendered);
+                }
+            }
+        }
+        unsupported
+    }
+
+    fn normalize_gateway_endpoint(
+        &mut self,
+        directive: &str,
+        raw_ep: &str,
+        allowed_scheme: Option<&str>,
+        line: usize,
+    ) -> Option<String> {
+        if raw_ep.starts_with("suwsgi://") {
+            self.diag(
+                line,
+                MigrationSeverity::ManualActionRequired,
+                directive,
+                format!(
+                    "`{directive} {raw_ep}` uses TLS-wrapped suwsgi://; GateAegis uWSGI upstreams speak plaintext TCP/UDS — route was not emitted as plaintext TCP; terminate TLS via an HTTPS proxy/tunnel or switch to local Unix socket"
+                ),
+            );
+            return None;
+        }
+        if raw_ep.contains('$') {
+            self.diag(
+                line,
+                MigrationSeverity::ManualActionRequired,
+                directive,
+                format!(
+                    "`{directive} {raw_ep}` uses dynamic Nginx variable(s) that cannot be statically mapped to a gateway upstream; configure explicitly in gateaegis.toml"
+                ),
+            );
+            return None;
+        }
+        let stripped = if let Some(scheme) = allowed_scheme
+            && let Some(rest) = raw_ep.strip_prefix(scheme)
+        {
+            rest
+        } else if raw_ep.contains("://") {
+            self.diag(
+                line,
+                MigrationSeverity::ManualActionRequired,
+                directive,
+                format!(
+                    "`{directive} {raw_ep}` uses an unsupported URL scheme for this gateway; configure an explicit tcp:<host:port> or unix:<path> endpoint manually"
+                ),
+            );
+            return None;
+        } else {
+            raw_ep
+        };
+
+        if stripped.starts_with("unix:") || stripped.starts_with("pipe:") {
+            if FastCgiEndpoint::parse(stripped).is_err() {
+                self.diag(
+                    line,
+                    MigrationSeverity::ManualActionRequired,
+                    directive,
+                    format!(
+                        "`{directive} {raw_ep}` is not a valid local socket/pipe endpoint; configure manually in gateaegis.toml"
+                    ),
+                );
+                return None;
+            }
+            return Some(stripped.to_string());
+        }
+
+        let tcp_part = stripped.strip_prefix("tcp:").unwrap_or(stripped);
+        if self.upstream_names.contains_key(tcp_part) {
+            self.diag(
+                line,
+                MigrationSeverity::ManualActionRequired,
+                directive,
+                format!(
+                    "`{directive} {raw_ep}` references named Nginx upstream `{tcp_part}`; gateway upstreams take a single `tcp:<host:port>` or `unix:<path>` endpoint — configure explicitly in gateaegis.toml"
+                ),
+            );
+            return None;
+        }
+        let normalized = format!("tcp:{tcp_part}");
+        if FastCgiEndpoint::parse(&normalized).is_err() {
+            self.diag(
+                line,
+                MigrationSeverity::ManualActionRequired,
+                directive,
+                format!(
+                    "`{directive} {raw_ep}` could not be parsed as a `host:port` gateway endpoint; configure explicitly in gateaegis.toml"
+                ),
+            );
+            return None;
+        }
+        Some(normalized)
+    }
+
+    fn ensure_uwsgi_upstream(&mut self, raw_ep: &str, line: usize) -> Option<String> {
+        let normalized =
+            self.normalize_gateway_endpoint("uwsgi_pass", raw_ep, Some("uwsgi://"), line)?;
+        if let Some(existing) = self.uwsgi_by_endpoint.get(&normalized) {
+            return Some(existing.clone());
+        }
+        let id = format!("uwsgi_{}", self.uwsgi_upstreams.len() + 1);
+        let allowed_cidrs = self.collect_ssrf_allowlist_for_endpoints(
+            line,
+            "uwsgi_pass",
+            &id,
+            &[normalized.as_str()],
+        );
+        self.uwsgi_upstreams.push(UwsgiUpstreamConfig {
+            id: id.clone(),
+            endpoint: normalized.clone(),
+            allow_private_ips: false,
+            allowed_cidrs,
+            connect_timeout_ms: 2_000,
+            response_timeout_ms: 30_000,
+            max_connections: 64,
+            max_response_header_bytes: 32_768,
+            max_response_body_bytes: 64 * 1024 * 1024,
+        });
+        self.uwsgi_by_endpoint.insert(normalized, id.clone());
+        Some(id)
+    }
+
+    fn ensure_scgi_upstream(&mut self, raw_ep: &str, line: usize) -> Option<String> {
+        let normalized =
+            self.normalize_gateway_endpoint("scgi_pass", raw_ep, Some("scgi://"), line)?;
+        if let Some(existing) = self.scgi_by_endpoint.get(&normalized) {
+            return Some(existing.clone());
+        }
+        let id = format!("scgi_{}", self.scgi_upstreams.len() + 1);
+        let allowed_cidrs = self.collect_ssrf_allowlist_for_endpoints(
+            line,
+            "scgi_pass",
+            &id,
+            &[normalized.as_str()],
+        );
+        self.scgi_upstreams.push(ScgiUpstreamConfig {
+            id: id.clone(),
+            endpoint: normalized.clone(),
+            allow_private_ips: false,
+            allowed_cidrs,
+            connect_timeout_ms: 2_000,
+            response_timeout_ms: 30_000,
+            max_connections: 64,
+            max_response_header_bytes: 32_768,
+            max_response_body_bytes: 64 * 1024 * 1024,
+        });
+        self.scgi_by_endpoint.insert(normalized, id.clone());
+        Some(id)
+    }
+
+    fn ensure_memcached_upstream(&mut self, raw_ep: &str, line: usize) -> Option<String> {
+        let normalized = self.normalize_gateway_endpoint("memcached_pass", raw_ep, None, line)?;
+        if let Some(existing) = self.memcached_by_endpoint.get(&normalized) {
+            return Some(existing.clone());
+        }
+        let id = format!("memcached_{}", self.memcached_upstreams.len() + 1);
+        let allowed_cidrs = self.collect_ssrf_allowlist_for_endpoints(
+            line,
+            "memcached_pass",
+            &id,
+            &[normalized.as_str()],
+        );
+        self.memcached_upstreams.push(MemcachedUpstreamConfig {
+            id: id.clone(),
+            endpoint: normalized.clone(),
+            allow_private_ips: false,
+            allowed_cidrs,
+            connect_timeout_ms: 2_000,
+            response_timeout_ms: 30_000,
+            max_connections: 64,
+            keepalive: true,
+            max_response_body_bytes: 16 * 1024 * 1024,
+        });
+        self.memcached_by_endpoint.insert(normalized, id.clone());
+        Some(id)
     }
 
     /// Computes minimal exact-host `allowed_cidrs` (`/32` or `/128`) for literal non-global IP
@@ -2790,6 +3274,9 @@ impl NginxConverter {
                 certificates: self.certificates,
                 upstreams: self.upstreams,
                 fastcgi_upstreams: self.fastcgi_upstreams,
+                uwsgi_upstreams: self.uwsgi_upstreams,
+                scgi_upstreams: self.scgi_upstreams,
+                memcached_upstreams: self.memcached_upstreams,
                 caches: self.caches,
                 rate_limits: self.rate_limits,
                 conn_limits: self.conn_limits,

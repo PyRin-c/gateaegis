@@ -16,6 +16,7 @@ Isolated [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) / libFuzzer wor
 | `pbes2_pkcs8` | PKCS#8 `EncryptedPrivateKeyInfo` (PBES2 / PBKDF2-SHA2 / AES-CBC) DER/PEM parser |
 | `wasm_plugin_loader` | Pure-Rust `wasmi` module compilation, validation, and hook ABI verification |
 | `auth_parsers` | `auth_basic` password record parser/verifier and `auth_jwt` JWKS JSON parser/validator |
+| `gateway_parsers` | uWSGI packet encoder, SCGI 1.0 netstring encoder, HTTP/CGI gateway response parsers, and Memcached key/VALUE line parsers |
 
 ## Running Locally (Linux / macOS / WSL)
 

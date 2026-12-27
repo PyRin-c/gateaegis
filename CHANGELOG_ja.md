@@ -19,12 +19,16 @@
 - **Pure-Rust サンドボックス WASM プラグイン（`gateaegis-core::wasm_plugin`）**:
   - 100% Pure-Rust インタプリタ `wasmi` ベースの `[wasm_plugins.<id>]` リクエスト／レスポンスプラグイン（`#![forbid(unsafe_code)]`、JIT/W^X メモリゼロ、ネイティブ C 依存ゼロ）を実装。決定的命令燃料制限、`ResourceLimiter` 線形メモリ・テーブル上限、同時実行数上限、最小権限ケイパビリティ（`read_request`, `mutate_request_headers`, `mutate_response_headers`, `short_circuit_response`）、フレーミングヘッダー保護、Fail-Closed／Fail-Open 制御、Prometheus メトリクス、およびホットリロードに対応。
 - **継続ファジング基盤（`fuzz/`, `.github/workflows/fuzz.yml`）**:
-  - HTTP セキュリティ正規化、TOML 設定解析・検証、Nginx 移行、PROXY protocol v1/v2、FastCGI CGI／パス拘束、HTTP キャッシュヘッダー、TLS `ClientHello`/JA4/`ssl_preread`、PKCS#8 PBES2 復号、`wasmi` プラグインロード、認証パーサーを網羅する 10 ターゲットの隔離 `cargo-fuzz`（libFuzzer + AddressSanitizer）ワークスペースを追加。
+  - HTTP セキュリティ正規化、TOML 設定解析・検証、Nginx 移行、PROXY protocol v1/v2、FastCGI CGI／パス拘束、HTTP キャッシュヘッダー、TLS `ClientHello`/JA4/`ssl_preread`、PKCS#8 PBES2 復号、`wasmi` プラグインロード、認証パーサー、および uWSGI/SCGI/Memcached ゲートウェイパーサーを網羅する 11 ターゲットの隔離 `cargo-fuzz`（libFuzzer + AddressSanitizer）ワークスペースを追加。
+- **Pure-Rust uWSGI・SCGI 1.0・Memcached ゲートウェイ（`gateaegis-core::gateway`, `config`, `server`, `migrate_nginx`）**:
+  - 宣言的 `[[uwsgi_upstreams]]`・`[[scgi_upstreams]]`・`[[memcached_upstreams]]` および `RouteAction::{Uwsgi, Scgi, Memcached}` を追加。SSRF IP ピン留め、アンダースコア／`HTTP_PROXY`（httpoxy）ヘッダー防御、有界レスポンスヘッダー／ボディ（uWSGI チャンク転送対応）、リロード連動フィンガープリント付き RFC 9111 L1/L2 キャッシュ（uWSGI/SCGI）、Memcached ASCII コマンドインジェクション防御、有界 keepalive 接続プール＆失効ソケット透過再接続、`gzip_flag`（`Content-Encoding: gzip`）、`404` ミス時の `error_page` フォールバック連携、および `gateaegis migrate nginx` 変換（`uwsgi_*`, `scgi_*`, `memcached_pass`, `memcached_gzip_flag`, `set $memcached_key`）を実装。
 - **外部 HTTP/2 適合性および多プロトコル長期安定性ソークハーネス（`scripts/h2spec_conformance.py`, `scripts/soak_test.py`, `.github/workflows/ci.yml`）**:
   - Pure-Rust Policy B TLS 1.3 上で `fixed_response` と `reverse_proxy` の両経路を検証する外部 `h2spec`（v2.6.0、通常および `-S` 厳格 RFC モード）自動ハーネスを整備し、GitHub Actions CI へ組み込み。
   - HTTP/1.1・HTTPS TLS 1.3・L1/L2 キャッシュ＆ライブパージ・L4 TCP/UDP ストリーム・ライブホットリロードを同時負荷し、エラー 0 件および RSS／FD 増加上限を検証する多プロトコルソークハーネスを追加。
 
 ### 修正
+- **TLS 1.3 耐量子ハンドシェイクバースト時の HTTP/2 テールレイテンシ改善（`gateaegis-core::server`）**:
+  - インライン TLS ハンドシェイクを `tokio_rustls::LazyConfigAcceptor` で 3 段階に分離し、非同期 `ClientHello` 受信は `max_handshakes` の上限内で追加の直列化を掛けず、同期インメモリ PQC 暗号演算のみを Tokio ワーカー数上限で協調イールド制御（リスナー accept バーストイールド併用）することで、Docker 1-vCPU 環境の HTTPS HTTP/2 `h2_4k_2000` p99 テールレイテンシを `4.34 ms` から `1.09 ms`（`-74.9%`）へ短縮し、コールドハンドシェイク性能も劣化させない構成を実現。
 - **HTTP/2 `FixedResponse` の未読リクエストストリームドレイン（`gateaegis-core::body`, `server`）**:
   - ゼロバッファリングの `RequestBody::drain` を追加し、HTTP/2 `FixedResponse` 経路で応答完了前に未読リクエストストリームをドレインするよう修正。これにより `h2` が RFC 9113 §5.1/§8.1.2 の `Content-Length` 整合・トレーラー擬似ヘッダー禁止・ストリーム状態遷移（`h2spec --strict` で固定応答・リバースプロキシ双方 147/147 全合格）および `max_body_bytes`（`413`）を厳格に強制。
 - **クロスプラットフォーム `upstream_pool` テストの決定性向上**:

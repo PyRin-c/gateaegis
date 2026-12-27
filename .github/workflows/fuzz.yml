@@ -19,7 +19,7 @@ env:
 
 jobs:
   fuzz:
-    name: Build & Run All 10 Fuzz Targets (ASan + libFuzzer)
+    name: Build & Run All 11 Fuzz Targets (ASan + libFuzzer)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,7 +51,8 @@ jobs:
             tls_client_hello \
             pbes2_pkcs8 \
             wasm_plugin_loader \
-            auth_parsers; do
+            auth_parsers \
+            gateway_parsers; do
             echo "=== Fuzzing ${target} (${FUZZ_SECS}s) ==="
             cargo +nightly fuzz run --fuzz-dir fuzz "${target}" -- \
               -max_total_time="${FUZZ_SECS}" -timeout=5
