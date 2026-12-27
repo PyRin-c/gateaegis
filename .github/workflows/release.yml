@@ -261,10 +261,20 @@ jobs:
             "gateaegis-${TAG}-x86_64-pc-windows-msvc.zip"
           )
           cd release-assets
+          shopt -s nullglob dotglob
+          actual=(*)
+          if (( ${#actual[@]} != ${#EXPECTED[@]} )); then
+            echo "ERROR: expected ${#EXPECTED[@]} release archives, found ${#actual[@]}" >&2
+            exit 1
+          fi
           for f in "${EXPECTED[@]}"; do
-            test -s "$f" || { echo "ERROR: missing or empty release asset $f" >&2; exit 1; }
+            if [[ ! -f "$f" || -L "$f" || ! -s "$f" ]]; then
+              echo "ERROR: expected a nonempty regular file for $f" >&2
+              exit 1
+            fi
           done
           LC_ALL=C sha256sum "${EXPECTED[@]}" > SHA256SUMS.txt
+          printf 'release-assets/%s\n' "${EXPECTED[@]}" SHA256SUMS.txt > "$RUNNER_TEMP/release-files"
           cat SHA256SUMS.txt
 
       - name: Generate release notes from CHANGELOG.md
@@ -323,20 +333,23 @@ jobs:
           PY
 
       - name: Create or update GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          mapfile -t assets < "$RUNNER_TEMP/release-files"
+          (cd release-assets && sha256sum --check --strict SHA256SUMS.txt)
           PRERELEASE_FLAG=""
           if [[ "$TAG" == *-* ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "GitHub Release $TAG already exists; uploading assets with --clobber."
-            gh release upload "$TAG" release-assets/* --clobber
+            gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            gh release create "$TAG" release-assets/* \
+            gh release create "$TAG" "${assets[@]}" --verify-tag \
               --title "GateAegis $TAG" \
               --notes-file release-notes.md \
               $PRERELEASE_FLAG

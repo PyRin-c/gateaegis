@@ -8,6 +8,7 @@ All notable changes to **GateAegis** are documented in this file.
 
 ### Changed
 - Check the resolved Cargo packages and features for every native target in `deny.toml` and for each release binary.
+- Validate the release archive list and recheck SHA-256 before uploading the named assets.
 
 ### Fixed
 - Preserve the current loopback admin token file when the new listener cannot bind.
