@@ -519,6 +519,14 @@ pub struct CacheConfig {
     /// When omitted, an ephemeral OS-CSPRNG key is generated per process boot.
     #[serde(default)]
     pub l2_key_file: Option<PathBuf>,
+    /// Optional HTTP upstream used for cache misses and revalidations (origin shield).
+    /// Cache keys remain scoped to the route's selected upstream.
+    #[serde(default)]
+    pub origin_shield_upstream: Option<String>,
+    /// Optional operator-owned absolute directory for durable cross-process purge events.
+    /// Every process sharing this cache must point at the same local/shared directory.
+    #[serde(default)]
+    pub distributed_purge_dir: Option<PathBuf>,
 }
 
 /// Endpoint entry inside an HTTP/HTTPS upstream cluster.
@@ -1354,7 +1362,7 @@ impl Config {
         let uwsgi_ids = self.validate_uwsgi_upstreams()?;
         let scgi_ids = self.validate_scgi_upstreams()?;
         let memcached_ids = self.validate_memcached_upstreams()?;
-        self.validate_caches_and_rate_limits()?;
+        self.validate_caches_and_rate_limits(&upstream_ids)?;
         for (pid, pcfg) in &self.wasm_plugins {
             validate_wasm_plugin_config(pid, pcfg, extra_wasm_ids.contains(pid.as_str()))?;
         }
@@ -1477,7 +1485,7 @@ impl Config {
         Ok(())
     }
 
-    fn validate_caches_and_rate_limits(&self) -> Result<(), Error> {
+    fn validate_caches_and_rate_limits(&self, upstream_ids: &HashSet<&str>) -> Result<(), Error> {
         for (id, cache) in &self.caches {
             if id.trim().is_empty() {
                 return Err(Error::ConfigValidation("cache id must not be empty".into()));
@@ -1501,6 +1509,32 @@ impl Config {
                 return Err(Error::ConfigValidation(format!(
                     "cache '{id}' specifies l2_key_file without disk_dir"
                 )));
+            }
+            if let Some(shield) = &cache.origin_shield_upstream
+                && !upstream_ids.contains(shield.as_str())
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "cache '{id}' origin_shield_upstream references unknown upstream '{shield}'"
+                )));
+            }
+            if let Some(dir) = &cache.distributed_purge_dir {
+                if !dir.is_absolute() {
+                    return Err(Error::ConfigValidation(format!(
+                        "cache '{id}' distributed_purge_dir must be absolute"
+                    )));
+                }
+                let metadata = std::fs::symlink_metadata(dir).map_err(|source| Error::Io {
+                    context: format!(
+                        "checking cache '{id}' distributed_purge_dir '{}'",
+                        dir.display()
+                    ),
+                    source,
+                })?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(Error::ConfigValidation(format!(
+                        "cache '{id}' distributed_purge_dir must be an existing non-symlink directory"
+                    )));
+                }
             }
         }
         for (id, rl) in &self.rate_limits {

@@ -272,6 +272,8 @@ async fn rfc9111_l1_l2_cache_collapsed_forwarding_revalidation_range_and_admin_p
             max_vary_variants: 4,
             encrypt_l2_at_rest: true,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
 

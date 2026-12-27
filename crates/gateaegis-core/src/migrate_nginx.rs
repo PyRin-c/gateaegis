@@ -838,6 +838,8 @@ impl NginxConverter {
                 max_vary_variants: 8,
                 encrypt_l2_at_rest: false,
                 l2_key_file: None,
+                origin_shield_upstream: None,
+                distributed_purge_dir: None,
             },
         );
     }

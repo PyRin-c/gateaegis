@@ -963,6 +963,8 @@ async fn admin_client_cross_platform_and_production_config_validation() {
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
 
@@ -1268,6 +1270,8 @@ async fn audit_hardening_drain_reload_cache_retry_head_range_and_resumption() {
             max_vary_variants: 4,
             encrypt_l2_at_rest: true,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
 

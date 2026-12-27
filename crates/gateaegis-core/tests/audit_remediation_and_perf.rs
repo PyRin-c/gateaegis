@@ -553,6 +553,7 @@ async fn h3_encrypted_l2_rejects_tampered_plaintext_envelope_on_disk() {
                 max_vary_variants: 4,
                 encrypt_l2_at_rest: false,
                 l2_key_file: None,
+                distributed_purge_dir: None,
             })
             .expect("plain cache"),
         );
@@ -615,6 +616,7 @@ async fn h3_encrypted_l2_rejects_tampered_plaintext_envelope_on_disk() {
                 max_vary_variants: 4,
                 encrypt_l2_at_rest: true,
                 l2_key_file: Some(key_file.clone()),
+                distributed_purge_dir: None,
             })
             .expect("enc writer"),
         );
@@ -676,6 +678,7 @@ async fn h3_encrypted_l2_rejects_tampered_plaintext_envelope_on_disk() {
             max_vary_variants: 4,
             encrypt_l2_at_rest: true,
             l2_key_file: Some(key_file),
+            distributed_purge_dir: None,
         })
         .expect("enc cache"),
     );
@@ -787,6 +790,8 @@ async fn h4_cookie_jwt_cache_isolation_and_206_never_cached() {
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
 

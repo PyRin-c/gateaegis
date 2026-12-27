@@ -739,6 +739,7 @@ dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
  "flate2",
+ "fs2",
  "gateaegis-platform",
  "gateaegis-tls",
  "h3",

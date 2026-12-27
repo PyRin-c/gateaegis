@@ -236,6 +236,7 @@ async fn cache_isolates_scheme_and_port_caps_swr_body_and_preserves_revalidation
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            distributed_purge_dir: None,
         })
         .expect("cache"),
     );
@@ -504,6 +505,8 @@ async fn cache_isolates_scheme_and_port_caps_swr_body_and_preserves_revalidation
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
 
