@@ -1,0 +1,101 @@
+schema_version = 1
+
+[[requirements]]
+id = "SEC-001"
+implementation = ["crates/gateaegis-core/src/admin.rs", "crates/gateaegis-platform/src/lib.rs"]
+title = "Administrative control-plane isolation"
+status = "implemented"
+control = "The isolated loopback admin endpoint requires its bearer token and publishes a new token only after binding succeeds."
+tests = [
+  "crates/gateaegis-core/tests/cache_static_reload_admin.rs::gcra_rate_limit_atomic_reload_ticketer_preservation_and_admin_api",
+  "crates/gateaegis-core/tests/conformance_harness.rs::admin_startup_preserves_existing_token_when_bind_fails",
+]
+evidence = "cargo test --workspace --all-targets --locked"
+scope = "repository regression tests"
+verification = "cargo-tests"
+
+[[requirements]]
+id = "SEC-002"
+implementation = ["crates/gateaegis-core/src/http_sec.rs", "crates/gateaegis-core/src/handler.rs"]
+title = "Secret hygiene at HTTP boundaries"
+status = "implemented"
+control = "Authorization, Proxy-Authorization, Cookie and Set-Cookie values are marked sensitive before debug-capable hooks, upstream forwarding, final responses and admin requests."
+tests = [
+  "crates/gateaegis-core/src/http_sec.rs::http_sec::tests::sanitized_headers_mask_all_credential_values_without_changing_them",
+  "crates/gateaegis-core/tests/programmable_hooks.rs::proxy_handler_supports_full_pingora_class_lifecycle_hooks",
+]
+evidence = "cargo test --workspace --all-targets --locked"
+scope = "repository regression tests"
+verification = "cargo-tests"
+
+[[requirements]]
+id = "SEC-003"
+implementation = ["crates/gateaegis-core/src/cache.rs", "crates/gateaegis-core/src/server.rs"]
+title = "Cache isolation"
+status = "implemented"
+control = "Cache keys include origin scope and non-cacheable or authenticated responses do not populate collapsed forwarding caches."
+tests = [
+  "crates/gateaegis-core/tests/cache_static_reload_admin.rs::rfc9111_l1_l2_cache_collapsed_forwarding_revalidation_range_and_admin_purge",
+  "crates/gateaegis-core/tests/security_hardening.rs::cache_isolates_scheme_and_port_caps_swr_body_and_preserves_revalidation_headers",
+  "crates/gateaegis-core/tests/programmable_hooks.rs::proxy_set_header_authorization_prevents_shared_caching",
+]
+evidence = "cargo test --workspace --all-targets --locked"
+scope = "repository regression tests"
+verification = "cargo-tests"
+
+[[requirements]]
+id = "SEC-004"
+implementation = ["crates/gateaegis-tls/src/lib.rs", "crates/gateaegis-core/src/server.rs"]
+title = "TLS and post-quantum policy enforcement"
+status = "implemented"
+control = "Strict policy rejects incompatible identities. A tightened TLS policy applies to existing connections on reload."
+tests = [
+  "crates/gateaegis-core/tests/tls_server_poc.rs::pqc_strict_listener_rejects_preloaded_ed25519_in_memory_certificate",
+  "crates/gateaegis-core/tests/audit_remediation_and_perf.rs::h7_reload_tls_policy_tightening_421_and_sticky_cookie_continuity",
+]
+evidence = "cargo test --workspace --all-targets --locked"
+scope = "repository regression tests"
+verification = "cargo-tests"
+
+[[requirements]]
+id = "SEC-005"
+implementation = ["crates/gateaegis-core/src/server.rs"]
+title = "Fail-safe configuration reload"
+status = "implemented"
+control = "Reload performs preflight validation before publishing a generation and preserves active traffic on failure."
+tests = [
+  "crates/gateaegis-core/src/server.rs::server::accept_tests::disk_reloads_serialize_before_read_and_retain_last_good_state",
+  "crates/gateaegis-core/tests/audit_remediation_and_perf.rs::h7_reload_tls_policy_tightening_421_and_sticky_cookie_continuity",
+]
+evidence = "cargo test --workspace --all-targets --locked"
+scope = "repository regression tests"
+verification = "cargo-tests"
+
+[[requirements]]
+id = "SEC-006"
+implementation = ["deny.toml", "scripts/policy_b_check.py"]
+title = "Policy B dependency purity"
+status = "implemented"
+control = "The resolved dependency graph contains none of the deny.toml native crypto/compression crates or forbidden hazmat features on supported native targets."
+tests = [
+  "scripts/policy_b_check.py",
+  "scripts/test_policy_b_check.py",
+]
+evidence = "python scripts/policy_b_check.py --all-targets"
+scope = "native targets listed in deny.toml"
+verification = "policy-script"
+
+[[requirements]]
+id = "SEC-007"
+implementation = ["scripts/release_sbom.py", "scripts/release_assets.py", ".github/workflows/release.yml"]
+title = "Release SBOM and provenance"
+status = "partial"
+control = "Every release should publish an SBOM and a verifiable build-provenance attestation bound to the exact archive digest."
+tests = [
+  ".github/workflows/release.yml",
+  "scripts/test_release_assets.py",
+  "scripts/test_release_sbom.py",
+]
+evidence = "Verify the release workflow's SBOM and attestation against a published tag before treating this requirement as passed."
+scope = "published release artifacts"
+verification = "release-workflow"

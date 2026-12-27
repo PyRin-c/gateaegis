@@ -29,6 +29,7 @@ jobs:
     outputs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
+      matrix: ${{ steps.ver.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,6 +40,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          echo "matrix=$(jq -c . .github/release-targets.json)" >> "$GITHUB_OUTPUT"
           CARGO_VER="$(python3 -c '
           import tomllib
           data = tomllib.load(open("Cargo.toml", "rb"))
@@ -69,43 +71,9 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            archive: tar.gz
-            smoke: true
-            musl: false
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            archive: tar.gz
-            smoke: true
-            musl: true
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-            archive: tar.gz
-            smoke: true
-            musl: false
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
-            archive: tar.gz
-            smoke: true
-            musl: true
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            smoke: true
-            musl: false
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            smoke: false
-            musl: false
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            archive: zip
-            smoke: true
-            musl: false
+      matrix: ${{ fromJSON(needs.verify-tag.outputs.matrix) }}
+    env:
+      ARCHIVE: gateaegis-${{ needs.verify-tag.outputs.tag }}-${{ matrix.target }}.${{ matrix.archive }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -215,19 +183,153 @@ jobs:
           Compress-Archive -Path $stage -DestinationPath "dist\$pkgName.zip" -CompressionLevel Optimal
           Get-Item "dist\$pkgName.zip" | Format-Table Name, Length
 
-      - name: Upload release archive artifact
+      - name: Generate target-specific CycloneDX SBOM
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          python scripts/release_sbom.py --target "$TARGET" \
+            --archive "dist/$ARCHIVE" --output "dist/$ARCHIVE.cdx.json"
+
+      - name: Upload archive and SBOM
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-asset-${{ matrix.target }}
           path: |
-            dist/*.tar.gz
-            dist/*.zip
+            dist/${{ env.ARCHIVE }}
+            dist/${{ env.ARCHIVE }}.cdx.json
           if-no-files-found: error
           retention-days: 7
 
+  prepare-assets:
+    name: Verify archive and SBOM pairs
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    outputs:
+      manifest-hash: ${{ steps.manifest.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-asset-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Match all archive digests and generate SHA256SUMS.txt
+        id: manifest
+        run: |
+          python3 scripts/release_assets.py release-assets
+          cd release-assets
+          sha256sum --check --strict SHA256SUMS.txt
+          echo "digest=$(sha256sum SHA256SUMS.txt | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-release
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Signing jobs never run repository code. Manual builds stop at the unsigned set.
+  attest-provenance:
+    name: Sign and verify SLSA build provenance
+    needs: [ci-gate, prepare-assets]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-release
+          path: release-assets
+
+      - name: Verify the manifest and enumerate subjects
+        id: subjects
+        working-directory: release-assets
+        env:
+          MANIFEST_HASH: ${{ needs.prepare-assets.outputs.manifest-hash }}
+        run: |
+          echo "$MANIFEST_HASH  SHA256SUMS.txt" | sha256sum --check --strict -
+          sha256sum --check --strict SHA256SUMS.txt
+          {
+            echo 'paths<<END'
+            sed 's/^[a-f0-9]*  /release-assets\//' SHA256SUMS.txt
+            echo release-assets/SHA256SUMS.txt
+            echo END
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: provenance
+        with:
+          subject-path: ${{ steps.subjects.outputs.paths }}
+
+      - name: Verify signed provenance for each file
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+          SUBJECTS: ${{ steps.subjects.outputs.paths }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          while IFS= read -r subject; do
+            gh attestation verify "$subject" --bundle "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done <<< "$SUBJECTS"
+
+  attest-sbom:
+    name: Sign and verify CycloneDX (${{ matrix.target }})
+    needs: [ci-gate, prepare-assets, verify-tag]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJSON(needs.verify-tag.outputs.matrix) }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      ARCHIVE: gateaegis-${{ needs.verify-tag.outputs.tag }}-${{ matrix.target }}.${{ matrix.archive }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-release
+          path: release-assets
+
+      - name: Verify the selected archive and SBOM
+        working-directory: release-assets
+        env:
+          MANIFEST_HASH: ${{ needs.prepare-assets.outputs.manifest-hash }}
+        run: |
+          echo "$MANIFEST_HASH  SHA256SUMS.txt" | sha256sum --check --strict -
+          sha256sum --check --strict SHA256SUMS.txt
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: sbom
+        with:
+          subject-path: release-assets/${{ env.ARCHIVE }}
+          sbom-path: release-assets/${{ env.ARCHIVE }}.cdx.json
+
+      - name: Verify signed SBOM and compare the predicate with the published JSON
+        working-directory: release-assets
+        env:
+          BUNDLE: ${{ steps.sbom.outputs.bundle-path }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify "$ARCHIVE" --bundle "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners \
+            --predicate-type https://cyclonedx.org/bom --format json > "$RUNNER_TEMP/verified.json"
+          jq -e --slurpfile bom "$ARCHIVE.cdx.json" \
+            'any(.[]; .verificationResult.statement.predicate == $bom[0])' "$RUNNER_TEMP/verified.json"
+
   publish-release:
-    name: Publish GitHub Release (Binaries & SHA256SUMS)
-    needs: [ci-gate, verify-tag, build-binaries]
+    name: Publish verified binaries, SBOMs and checksums
+    needs: [verify-tag, prepare-assets, attest-provenance, attest-sbom]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -238,44 +340,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download all target release archives
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: release-asset-*
+          name: verified-release
           path: release-assets
-          merge-multiple: true
-
-      - name: Verify asset completeness & generate SHA256SUMS.txt
-        shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          EXPECTED=(
-            "gateaegis-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
-            "gateaegis-${TAG}-x86_64-unknown-linux-musl.tar.gz"
-            "gateaegis-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
-            "gateaegis-${TAG}-aarch64-unknown-linux-musl.tar.gz"
-            "gateaegis-${TAG}-aarch64-apple-darwin.tar.gz"
-            "gateaegis-${TAG}-x86_64-apple-darwin.tar.gz"
-            "gateaegis-${TAG}-x86_64-pc-windows-msvc.zip"
-          )
-          cd release-assets
-          shopt -s nullglob dotglob
-          actual=(*)
-          if (( ${#actual[@]} != ${#EXPECTED[@]} )); then
-            echo "ERROR: expected ${#EXPECTED[@]} release archives, found ${#actual[@]}" >&2
-            exit 1
-          fi
-          for f in "${EXPECTED[@]}"; do
-            if [[ ! -f "$f" || -L "$f" || ! -s "$f" ]]; then
-              echo "ERROR: expected a nonempty regular file for $f" >&2
-              exit 1
-            fi
-          done
-          LC_ALL=C sha256sum "${EXPECTED[@]}" > SHA256SUMS.txt
-          printf 'release-assets/%s\n' "${EXPECTED[@]}" SHA256SUMS.txt > "$RUNNER_TEMP/release-files"
-          cat SHA256SUMS.txt
 
       - name: Generate release notes from CHANGELOG.md
         shell: bash
@@ -321,6 +389,10 @@ jobs:
 
               Each archive includes `gateaegis` (`gateaegis.exe` on Windows), `LICENSE`, `README.md`, `README_ja.md`, and `examples/gateaegis.{{quickstart,production}}.toml`.
 
+              Each archive has a matching `.cdx.json` Cargo dependency inventory. See the
+              [verification guide](https://github.com/PyRin-c/gateaegis/blob/{tag}/docs/security/release-verification.md)
+              for SLSA provenance and signed CycloneDX verification.
+
               ### Checksum Verification
 
               ```sh
@@ -336,11 +408,14 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          MANIFEST_HASH: ${{ needs.prepare-assets.outputs.manifest-hash }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          mapfile -t assets < "$RUNNER_TEMP/release-files"
+          echo "$MANIFEST_HASH  release-assets/SHA256SUMS.txt" | sha256sum --check --strict -
           (cd release-assets && sha256sum --check --strict SHA256SUMS.txt)
+          mapfile -t assets < <(sed 's/^[a-f0-9]*  /release-assets\//' release-assets/SHA256SUMS.txt)
+          assets+=(release-assets/SHA256SUMS.txt)
           PRERELEASE_FLAG=""
           if [[ "$TAG" == *-* ]]; then
             PRERELEASE_FLAG="--prerelease"

@@ -19,7 +19,7 @@ When modifying protocol parsing, TLS policy defaults, caching isolation, authent
 
 ## Standard Verification Commands
 
-The Policy B checks require Python 3.11 or later and use only the standard library.
+Security evidence and release scripts use the Python 3.11+ standard library. Update the [requirements register](docs/security/requirements.md) when renaming tests or changing controls. The evidence command below runs the locked workspace tests and all-target Policy B check.
 
 ```sh
 cargo fmt --all -- --check
@@ -27,11 +27,10 @@ cargo fmt --manifest-path benches/Cargo.toml -- --check
 cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --manifest-path benches/Cargo.toml --all-targets --locked -- -D warnings
-cargo test --workspace --all-targets --locked
+python scripts/security_evidence.py --report target/security-evidence.json
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo deny check --locked
-python scripts/test_policy_b_check.py
-python scripts/policy_b_check.py --all-targets
+python -m unittest discover -s scripts -p "test_*.py"
 ```
 
 For extended verification on Linux/WSL, see [`fuzz/README.md`](fuzz/README.md) (`cargo +nightly fuzz`), [`scripts/h2spec_conformance.py`](scripts/h2spec_conformance.py) (external strict `h2spec`), and [`scripts/soak_test.py`](scripts/soak_test.py) (multi-protocol stability soak).

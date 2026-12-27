@@ -29,6 +29,10 @@
 - **プロキシおよびキャッシュの隔離**: セキュリティポリシーをまたぐ SNI / `Host` / `:authority` 不一致は `421 Misdirected Request` を返却します。Collapsed Forwarding はキャッシュ不可応答（`private`, `no-store`, `Set-Cookie`）を決して共有しません。上流 DNS 解決は明示許可しない限りプライベート／リンクローカル IP を既定で遮断します。静的ファイル配信は OS ケイパビリティに基づくオープン（`cap-std`）を使用します。
 - **機密情報の衛生管理**: 秘密鍵、ACME アカウント鍵、TLS セッション秘密、`Authorization`・`Cookie`・`Set-Cookie` ヘッダーは、通常ログ・デバッグログ・メトリクス・トレース・管理ステータス応答へ一切出力しません。
 
+## 検証記録
+
+[要件台帳](docs/security/requirements_ja.md)に各対策の実装箇所と CI の確認項目を記載しています。署名付きビルド証明の確認方法と、アーカイブの署名付き SBOM と配布ファイルの照合方法は[配布物の検証手順](docs/security/release-verification_ja.md)を参照してください。
+
 ## 脆弱性の報告
 
 **セキュリティ上の脆弱性を公開の GitHub Issue・Discussion・Pull Request へ投稿しないでください。**

@@ -29,6 +29,10 @@
 - **Proxy & cache isolation**: SNI / `Host` / `:authority` mismatches across security policies return `421 Misdirected Request`; collapsed cache forwarding never shares uncacheable (`private`, `no-store`, `Set-Cookie`) responses; upstream DNS resolution blocks private/link-local IPs by default unless explicitly permitted; static file serving uses capability-based opens (`cap-std`).
 - **Secret hygiene**: Private keys, ACME account keys, TLS session secrets, `Authorization`, `Cookie`, and `Set-Cookie` headers are never emitted to standard/debug logs, metrics, traces, or admin status responses.
 
+## Verification records
+
+The [requirements register](docs/security/requirements.md) links controls to their implementation and CI checks. The [release guide](docs/security/release-verification.md) explains how to verify signed provenance and compare an archive's signed SBOM with the published inventory.
+
 ## Reporting a Vulnerability
 
 **Please do not report security vulnerabilities through public GitHub issues, discussions, or pull requests.**

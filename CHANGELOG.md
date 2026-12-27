@@ -6,6 +6,10 @@ All notable changes to **GateAegis** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- A security requirements register and per-OS CI reports with commit, mapped test outcomes and Policy B results.
+- Target-specific CycloneDX 1.6 inventories and tag-only GitHub attestations for build provenance and SBOMs, verified before publication.
+
 ### Changed
 - Check the resolved Cargo packages and features for every native target in `deny.toml` and for each release binary.
 - Validate the release archive list and recheck SHA-256 before uploading the named assets.

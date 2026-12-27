@@ -36,6 +36,8 @@
 
 主要ターゲット向け（Linux `x86_64`/`aarch64` の `gnu` および静的 `musl`、Apple Silicon／Intel macOS、Windows `x86_64`）のビルド済みアーカイブと `SHA256SUMS.txt` を [GitHub Releases](https://github.com/PyRin-c/gateaegis/releases) ページで配布しています。
 
+`v0.1.0-alpha.1` より後のリリースでは、展開前に[署名付きビルド証明と CycloneDX 形式の SBOM を検証](docs/security/release-verification_ja.md)してください。コミットごとの確認項目は[セキュリティ要件と検証記録](docs/security/requirements_ja.md)を参照してください。
+
 ### スタンドアロン CLI（ソースから実行）
 
 ```bash

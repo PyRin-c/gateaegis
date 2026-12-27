@@ -1,0 +1,30 @@
+# Security requirements and verification records
+
+**English** | [???](requirements_ja.md)
+
+[requirements.toml](requirements.toml) maps each requirement to implementation files, checks and their scope. The register describes available controls. The JSON report records the checks observed for one commit. A passing test covers its assertions only.
+
+| ID | Control | Evidence |
+| --- | --- | --- |
+| SEC-001 | Admin endpoint isolation | Loopback authentication and token preservation on bind failure |
+| SEC-002 | HTTP credential handling | Header sensitivity and forwarding through Rust hooks |
+| SEC-003 | Cache isolation | Origin scope, response sharing and authenticated forwarding |
+| SEC-004 | TLS policy | Identity compatibility and policy changes on reload |
+| SEC-005 | Reload safety | Last good configuration and concurrent reloads |
+| SEC-006 | Policy B | Resolved dependencies and features on all supported native targets |
+| SEC-007 | Release integrity and provenance | [Signed build and SBOM verification](release-verification.md) for a specific tag |
+
+## Reproduce the CI checks
+
+Run from a clean checkout with Rust, Git and Python 3.11 or newer.
+
+```sh
+python scripts/security_evidence.py --report target/security-evidence.json
+python -m unittest discover -s scripts -p "test_*.py"
+```
+
+The first command runs the full locked workspace tests and the all-target Policy B check. The report records UTC times, Git HEAD, runner OS, Rust host and version, command exit codes, test totals and outcomes for each mapped test. Local changes are outside the recorded commit. CI uploads `security-evidence-<OS>` for 30 days, including reports from failing checks when available. A PR run may use a synthetic merge commit. Use the report's commit when comparing results.
+
+For SEC-001 through SEC-005, use `source/path.rs::full_test_name` in the register. Copy the full name printed by the Rust test harness, including module prefixes. Missing, ambiguous or unsuccessful mapped tests fail the check, as do missing summaries, ignored or filtered tests and failed commands. Keep implementation and test paths current when moving files. For SEC-006, check the policy command's target list and exit code.
+
+`ci_checks_passed` covers the commands in this report. SEC-007 stays `requires-tag-verification` in CI. The release workflow records signed evidence for tagged releases separately. The [security policy](../../SECURITY.md) describes the limits of internal verification.

@@ -1,0 +1,53 @@
+"""Exercise evidence matching without invoking Cargo again."""
+
+import unittest
+
+from security_evidence import assess, load_requirements
+
+
+class EvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.records = load_requirements()
+        self.names = sorted({
+            ref.partition("::")[2] for item in self.records if item["verification"] == "cargo-tests"
+            for ref in item["tests"]
+        })
+        self.log = "\n".join(f"test {name} ... ok" for name in self.names)
+        self.summary = (
+            f"\ntest result: ok. {len(self.names)} passed; 0 failed; 0 ignored; "
+            "0 measured; 0 filtered out; finished in 0.02s\n"
+        )
+
+    def test_only_executed_requirements_pass(self):
+        log = self.log.replace("... ok", "... \x1b[32mok\x1b[0m") + self.summary
+        result = assess(self.records, log, 0, 0)
+        self.assertTrue(result["ci_checks_passed"])
+        by_id = {r["id"]: r["result"] for r in result["requirements"]}
+        self.assertEqual(by_id["SEC-007"], "requires-tag-verification")
+        self.assertEqual(sum(s == "passed" for s in by_id.values()), 6)
+
+    def test_missing_duplicate_ignored_or_different_module_fails(self):
+        name = self.names[0]
+        for change in ("", f"test other::{name} ... ok", f"test {name} ... ignored",
+                       f"test {name} ... FAILED", f"test {name} ... ok\ntest {name} ... ok"):
+            with self.subTest(replacement=change):
+                log = self.log.replace(f"test {name} ... ok", change) + self.summary
+                self.assertFalse(assess(self.records, log, 0, 0)["ci_checks_passed"])
+
+    def test_command_failure_is_preserved(self):
+        for cargo, policy in [(101, 0), (0, 1)]:
+            result = assess(self.records, self.log + self.summary, cargo, policy)
+            self.assertFalse(result["ci_checks_passed"])
+            if policy:
+                policy_result = next(row for row in result["requirements"] if row["id"] == "SEC-006")
+                self.assertEqual(policy_result["result"], "failed")
+
+    def test_empty_or_incomplete_suite_fails(self):
+        for summary in ["", self.summary.replace("0 ignored", "1 ignored"),
+                        self.summary.replace("0 filtered", "1 filtered"), self.summary.replace("ok.", "FAILED.")]:
+            with self.subTest(summary=summary):
+                self.assertFalse(assess(self.records, self.log + summary, 0, 0)["ci_checks_passed"])
+
+
+if __name__ == "__main__":
+    unittest.main()
