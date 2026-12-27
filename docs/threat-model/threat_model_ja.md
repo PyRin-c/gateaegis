@@ -2,7 +2,7 @@
 
 [English](threat_model.md) | **日本語**
 
-> **成熟度ステータス**: Stage 2（`v0.1.0-alpha.1` Early Public Preview）。コアプロトコル・TLS/PQC・L4 ストリームプロキシ・uWSGI/SCGI/Memcached ゲートウェイ・サーキットブレーカー・統計的外れ値検出・Pure-Rust サンドボックス WASM プラグイン・キャッシュ・認証・動的圧縮・可観測性・内部適合性・外部 `h2spec` 厳格適合性・11 ターゲット隔離 `cargo-fuzz` スイート・多プロトコル長期安定性ソーク試験を実装しています。マルチホスト Linux 比較ベンチマーク、および `QuantAegis`・`quantaegis-rustls`・`GateAegis` に対する独立した第三者暗号・セキュリティ監査は `v1.0.0` に向けて計画しています。成熟度定義の詳細は [SECURITY_ja.md](../../SECURITY_ja.md)（[English](../../SECURITY.md)）を参照してください。
+> **成熟度ステータス**: Stage 2（`v0.1.0-alpha.1` Early Public Preview）。コアプロトコル・TLS/PQC・L4 ストリームプロキシ・uWSGI/SCGI/Memcached ゲートウェイ・VOD／ライブ動画配信最適化＆静止 L2 キャッシュ・サーキットブレーカー・統計的外れ値検出・Pure-Rust サンドボックス WASM プラグイン・キャッシュ・認証・動的圧縮・可観測性・内部適合性・外部 `h2spec` 厳格適合性・12 ターゲット隔離 `cargo-fuzz` スイート・多プロトコル長期安定性ソーク試験を実装しています。マルチホスト Linux 比較ベンチマーク、および `QuantAegis`・`quantaegis-rustls`・`GateAegis` に対する独立した第三者暗号・セキュリティ監査は `v1.0.0` に向けて計画しています。成熟度定義の詳細は [SECURITY_ja.md](../../SECURITY_ja.md)（[English](../../SECURITY.md)）を参照してください。
 
 ---
 
@@ -80,7 +80,8 @@ GateAegis は `QuantAegis` および `quantaegis-rustls` を基盤とする 100%
 |---|---|---|
 | シンボリックリンク／TOCTOU トラバーサル・Windows NTFS 罠 | オープン途中の symlink 差し替え、`..`、ADS（`file:stream`）、予約デバイス名（`CON`, `NUL`） | `cap-std`（`Dir::open_ambient_dir`）によるディレクトリハンドル基準のケイパビリティ拘束、symlink・`:` 文字・Windows 予約デバイス名の全プラットフォーム共通拒否。 |
 | キャッシュ汚染／クロステナント漏洩 | `Set-Cookie`, `Authorization`, `Cache-Control: private` 応答の Collapsed Forwarding 共有、`strip_prefix` やオリジン変更時の衝突、非安全メソッド後の古い読み出し | キャッシュキーに `upstream_id + origin_fingerprint + forwarded_path + host + public_path`（および `scheme`/`port`）を含め、キャッシュ不可応答は保存も Collapsed 共有も決して行わない。RFC 9111 §4.4 非安全メソッド無効化、§4.2.3 初期 `Age`/`Date`、`purge_epoch` フェンシング、有界 `max_vary_variants`（`1..=32`）、`Vary: *` 非保存を強制。 |
-| L2 ディスクキャッシュ露出／改ざん | 共有ディスク上の平文キャッシュ読取、ファイルすり替え、クラッシュ時の破損書き込み | 任意の Pure-Rust ChaCha20-Poly1305 AEAD 保存時暗号化（`encrypt_l2_at_rest = true`、一時または永続 `Zeroizing` 鍵）、ファイル単位のランダム 96-bit ナンスとファイル名ステムの明示 AAD バインド（改ざん・切り詰め・すり替えを拒否）、一時ファイル経由のアトミックリネーム、一時鍵暗号化 L2 における世代別ファイル名分離（`enc-<tag>-<hash>`；永続 `l2_key_file` 構成は鍵由来ステム、平文 L2 はハッシュのみのファイル名でリロード・再起動をまたぎ整合維持）、有界 `disk_max_bytes` / `max_object_bytes`。 |
+| L2 ディスクキャッシュ露出／改ざん | 共有ディスク上の平文キャッシュ読取、ファイルすり替え、クラッシュ時の破損書き込み | 64 KiB チャンク化 L2 形式として平文 `GAP3` と任意の Pure-Rust ChaCha20-Poly1305 AEAD 保存時暗号化（`encrypt_l2_at_rest = true`、`GAE3`、一時または永続 `Zeroizing` 鍵）を提供。`GAE3` はチャンク単位のランダム 96-bit ナンスとファイル名ステム・世代・チャンク番号の明示 AAD バインドで改ざん・切り詰め・すり替えを拒否し、一時ファイル経由のアトミックリネーム、公開前耐久性検証付き静止リコンサイル（`QuiescentIoGate` + `reconcile_l2_blocking`）、有界 `disk_max_bytes` / `max_object_bytes` を強制。 |
+| 動画ストリーミング境界の悪用（MP4 異常ボックス、CMCD 増幅、署名 Cookie 迂回、MoQ 無権限配信） | 不正な ISO BMFF サンプル数／オフセットによる OOM、偽装 CMCD `nor` によるトラバーサル／増幅、署名 Cookie 利用時のクロステナント共有、無権限 MoQ パブリッシュ | ゼロアロケーション ISO BMFF 作業メモリ事前見積（`estimate_mp4_working_memory_bytes`）＋有界 Pure-Rust MP4 トリマー、資格情報除去・同一ルート限定の CMCD `nor` 先読みに対するクライアント単位スライディング窓＆全体セマフォ上限、定数時間プレフィックス HMAC-SHA256 `signed_cookie` 検証による `RouteAuthenticated` 付与（RWW/SWR を抑止し、オリジンが RFC 9111 に従い明示的に `public` または `s-maxage` を返さない限り共有キャッシュを禁止）、および名前空間／mTLS／SPIFFE 許可リスト・有界メモリ予算・信頼設定変更時ドレインを備えた Fail-Closed MoQ（`moq-00`）リレー。 |
 
 ### 境界 5: 管理コントロールプレーン → データプレーン
 
@@ -154,7 +155,7 @@ TCP フックにはメタデータの読み取りのみを許可する。鍵の�
 
 - **HTTP/1.1 スマグリング＆デシンクコーパス**: 15 件以上の生ワイヤデシンク、重複 `CL`、`CL+TE`、パストラバーサル、偽装ヘッダー試験（`crates/gateaegis-core/tests/conformance_harness.rs`）。
 - **HTTP/2 & HTTP/3 パリティおよび外部 `h2spec` 適合性試験**: 内部の多重化・`:authority`/Host 不一致（`400`）・SNI コアレッシング（`421`）・Rapid Reset 回復・H1==H2==H3 バイト一致・グレースフル `GOAWAY` ドレイン試験に加え、外部 `h2spec`（v2.6.0 `-S` 厳格 RFC モード、Pure-Rust Policy B TLS 1.3 上で `fixed_response` と `reverse_proxy` 両経路を CI 検証、[`scripts/h2spec_conformance.py`](../../scripts/h2spec_conformance.py)）を運用。
-- **継続ファジング（`fuzz/`）**: HTTP セキュリティ正規化・TOML 設定・Nginx 移行・PROXY protocol v1/v2・FastCGI CGI/パス拘束・uWSGI/SCGI/Memcached ゲートウェイパーサー・キャッシュヘッダー・TLS `ClientHello`/JA4/`ssl_preread`・PKCS#8 PBES2・`wasmi` プラグインロード・認証パーサーを網羅する 11 ターゲットの隔離 `cargo-fuzz`（libFuzzer + AddressSanitizer）スイート（[`fuzz/README.md`](../../fuzz/README.md)、`.github/workflows/fuzz.yml` で定期実行）。
+- **継続ファジング（`fuzz/`）**: HTTP セキュリティ正規化・TOML 設定・Nginx 移行・PROXY protocol v1/v2・FastCGI CGI/パス拘束・uWSGI/SCGI/Memcached ゲートウェイパーサー・MP4/CMCD/RFC 9218/署名 Cookie メディアパーサー・キャッシュヘッダー・TLS `ClientHello`/JA4/`ssl_preread`・PKCS#8 PBES2・`wasmi` プラグインロード・認証パーサーを網羅する 12 ターゲットの隔離 `cargo-fuzz`（libFuzzer + AddressSanitizer）スイート（[`fuzz/README.md`](../../fuzz/README.md)、`.github/workflows/fuzz.yml` で定期実行）。
 - **多プロトコル長期安定性ソーク試験**: HTTP/1.1・HTTPS TLS 1.3・L1/L2 キャッシュ＆パージ・L4 TCP/UDP ストリーム・ライブホットリロードを同時負荷し、エラー 0 件と RSS／FD の有界性を検証（[`scripts/soak_test.py`](../../scripts/soak_test.py)、CI でスモーク実行）。
 - **TLS & PQC 否定マトリクス**: `PqcStrict` 下での `ML-DSA-44` 拒否、RSA/TLS 1.2 オプトイン隔離、ポリシー不一致時の QUIC `PROTOCOL_VIOLATION`、ACME `tls-alpn-01` 隔離。
 - **脆弱性の報告**: [SECURITY_ja.md](../../SECURITY_ja.md)（[English](../../SECURITY.md)）を参照してください。

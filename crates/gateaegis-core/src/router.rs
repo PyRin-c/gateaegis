@@ -22,11 +22,12 @@ use crate::acl::{
     AddHeaderConfig, CompiledAccessList, CompiledRewriteRule, CookieFlagRule, ErrorPageTarget,
     ExpiresConfig, RewritePrefixRule, compile_bounded_regex,
 };
-use crate::auth::{AuthRequestConfig, SecureLinkConfig};
+use crate::auth::{AuthRequestConfig, SecureLinkConfig, SignedCookieConfig};
 use crate::cache::RouteCacheRules;
 use crate::compression::{CompressionConfig, SubFilterConfig};
 use crate::config::{RouteAction, RouteConfig};
-use crate::traffic::{MirrorConfig, ValidReferersConfig};
+use crate::media::MediaStreamingConfig;
+use crate::traffic::{CorsConfig, MirrorConfig, ValidReferersConfig};
 
 /// Pre-compiled immutable response payload for [`RouteAction::FixedResponse`], eliminating
 /// per-request `String` clones and `HeaderValue::from_str` parsing on the hot path.
@@ -192,6 +193,9 @@ pub(crate) struct CompiledRoute {
     cache_rules: RouteCacheRules,
     auth_request: Option<AuthRequestConfig>,
     secure_link: Option<SecureLinkConfig>,
+    signed_cookie: Option<SignedCookieConfig>,
+    cors: Option<CorsConfig>,
+    media: MediaStreamingConfig,
     allowed_spiffe_trust_domains: Vec<String>,
     allowed_spiffe_ids: Vec<String>,
     pub(crate) compression: Option<CompressionConfig>,
@@ -201,6 +205,7 @@ pub(crate) struct CompiledRoute {
     mirror: Option<MirrorConfig>,
     upstream_var: Option<String>,
     pub(crate) wasm_plugins: Vec<String>,
+    response_header_timeout_ms: Option<u64>,
     pub(crate) access_log: Option<AccessLogConfig>,
     action: RouteAction,
     fixed_response: Option<PrecompiledFixedResponse>,
@@ -310,6 +315,12 @@ pub struct MatchedRoute<'a> {
     pub auth_request: Option<&'a AuthRequestConfig>,
     /// Optional signed expiring URL verification (`secure_link`).
     pub secure_link: Option<&'a SecureLinkConfig>,
+    /// Optional prefix-scoped signed streaming cookie authorization (`signed_cookie`).
+    pub signed_cookie: Option<&'a SignedCookieConfig>,
+    /// Optional media-ready CORS & Resource-Timing policy (`cors`).
+    pub cors: Option<&'a CorsConfig>,
+    /// Media streaming intelligence (`CMCD`/`CMSD`, RFC 9218 priority, MP4 pseudo-streaming).
+    pub media: &'a MediaStreamingConfig,
     /// Optional SPIFFE trust domains required on inbound mTLS peer X.509-SVIDs.
     pub allowed_spiffe_trust_domains: &'a [String],
     /// Optional exact SPIFFE workload IDs required on inbound mTLS peer X.509-SVIDs.
@@ -328,6 +339,8 @@ pub struct MatchedRoute<'a> {
     pub upstream_var: Option<&'a str>,
     /// Ordered sandboxed WASM plugin IDs attached to this route.
     pub wasm_plugins: &'a [String],
+    /// Optional per-route upstream response header timeout override in milliseconds.
+    pub response_header_timeout_ms: Option<u64>,
     /// Optional per-route access log override.
     pub access_log: Option<&'a AccessLogConfig>,
     /// Action configured for this route.
@@ -419,6 +432,9 @@ impl RouteTable {
                 cache_rules: cfg.cache_rules.clone(),
                 auth_request: cfg.auth_request.clone(),
                 secure_link: cfg.secure_link.clone(),
+                signed_cookie: cfg.signed_cookie.clone(),
+                cors: cfg.cors.clone(),
+                media: cfg.media.clone(),
                 allowed_spiffe_trust_domains: cfg.allowed_spiffe_trust_domains.clone(),
                 allowed_spiffe_ids: cfg.allowed_spiffe_ids.clone(),
                 compression: cfg.compression.clone(),
@@ -431,6 +447,7 @@ impl RouteTable {
                     .as_deref()
                     .map(|v| v.trim().strip_prefix('$').unwrap_or(v.trim()).to_string()),
                 wasm_plugins: cfg.wasm_plugins.clone(),
+                response_header_timeout_ms: cfg.response_header_timeout_ms,
                 access_log: cfg.access_log.clone(),
                 action: cfg.action.clone(),
                 fixed_response,
@@ -565,6 +582,9 @@ pub(crate) fn build_matched_route<'a>(
         cache_rules: &route.cache_rules,
         auth_request: route.auth_request.as_ref(),
         secure_link: route.secure_link.as_ref(),
+        signed_cookie: route.signed_cookie.as_ref(),
+        cors: route.cors.as_ref(),
+        media: &route.media,
         allowed_spiffe_trust_domains: &route.allowed_spiffe_trust_domains,
         allowed_spiffe_ids: &route.allowed_spiffe_ids,
         compression: route.compression.as_ref(),
@@ -574,6 +594,7 @@ pub(crate) fn build_matched_route<'a>(
         mirror: route.mirror.as_ref(),
         upstream_var: route.upstream_var.as_deref(),
         wasm_plugins: &route.wasm_plugins,
+        response_header_timeout_ms: route.response_header_timeout_ms,
         access_log: route.access_log.as_ref(),
         action: &route.action,
         fixed_response: route.fixed_response.as_ref(),

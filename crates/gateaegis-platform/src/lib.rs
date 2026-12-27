@@ -89,6 +89,53 @@ pub struct SocketOptionsConfig {
     /// Enable `TCP_NODELAY` on accepted sockets (default `true`).
     #[serde(default = "default_true")]
     pub tcp_nodelay: bool,
+    /// Optional TCP socket send buffer size hint in bytes (`SO_SNDBUF`, e.g. `4_194_304` for
+    /// high-BDP video delivery).
+    #[serde(default)]
+    pub send_buffer_bytes: Option<usize>,
+    /// Optional TCP socket receive buffer size hint in bytes (`SO_RCVBUF`).
+    #[serde(default)]
+    pub recv_buffer_bytes: Option<usize>,
+    /// Reserved for future Linux/macOS `TCP_NOTSENT_LOWAT` support; rejected fail-closed in the
+    /// Pure-Safe `socket2` build so operators never assume an unapplied option took effect (M10).
+    #[serde(default)]
+    pub tcp_notsent_lowat: Option<u32>,
+    /// Reserved for future Linux `TCP_CONGESTION` support; rejected fail-closed in the Pure-Safe
+    /// `socket2` build (QUIC BBR is configured independently via `quic.congestion_control = "bbr"`).
+    #[serde(default)]
+    pub tcp_congestion: Option<String>,
+}
+
+impl SocketOptionsConfig {
+    /// Validates socket tuning bounds and fails closed on platform options that are not applied
+    /// at bind time (M10).
+    pub fn validate(&self, context: &str) -> Result<(), PlatformError> {
+        if let Some(snd) = self.send_buffer_bytes
+            && !(4_096..=67_108_864).contains(&snd)
+        {
+            return Err(PlatformError::InvalidSocketOptions(format!(
+                "{context}.socket_options.send_buffer_bytes must be in 4096..=67108864, got {snd}"
+            )));
+        }
+        if let Some(rcv) = self.recv_buffer_bytes
+            && !(4_096..=67_108_864).contains(&rcv)
+        {
+            return Err(PlatformError::InvalidSocketOptions(format!(
+                "{context}.socket_options.recv_buffer_bytes must be in 4096..=67108864, got {rcv}"
+            )));
+        }
+        if self.tcp_notsent_lowat.is_some() {
+            return Err(PlatformError::InvalidSocketOptions(format!(
+                "{context}.socket_options.tcp_notsent_lowat is unsupported in this Pure-Safe socket2 build (rejected fail-closed rather than silently ignored)"
+            )));
+        }
+        if self.tcp_congestion.is_some() {
+            return Err(PlatformError::InvalidSocketOptions(format!(
+                "{context}.socket_options.tcp_congestion is unsupported in this Pure-Safe socket2 build; use quic.congestion_control = \"bbr\" for Pure-Rust QUIC BBR"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Default for SocketOptionsConfig {
@@ -101,6 +148,10 @@ impl Default for SocketOptionsConfig {
             tcp_keepalive_interval_secs: None,
             ipv6_only: None,
             tcp_nodelay: true,
+            send_buffer_bytes: None,
+            recv_buffer_bytes: None,
+            tcp_notsent_lowat: None,
+            tcp_congestion: None,
         }
     }
 }
@@ -114,12 +165,15 @@ const fn default_true() -> bool {
 pub enum PlatformError {
     /// Configured admin endpoint is invalid or unsafe.
     InvalidAdminEndpoint(String),
+    /// Configured listener socket option is invalid or unsupported on this build.
+    InvalidSocketOptions(String),
 }
 
 impl fmt::Display for PlatformError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidAdminEndpoint(msg) => write!(f, "invalid admin endpoint: {msg}"),
+            Self::InvalidSocketOptions(msg) => write!(f, "invalid socket options: {msg}"),
         }
     }
 }
@@ -197,6 +251,12 @@ pub fn bind_tcp_listener_with_options(
         sock.set_tcp_keepalive(&ka)?;
     }
     let _ = sock.set_tcp_nodelay(opts.tcp_nodelay);
+    if let Some(snd) = opts.send_buffer_bytes {
+        sock.set_send_buffer_size(snd)?;
+    }
+    if let Some(rcv) = opts.recv_buffer_bytes {
+        sock.set_recv_buffer_size(rcv)?;
+    }
     sock.set_nonblocking(true)?;
     sock.bind(&bind.into())?;
     let backlog =
@@ -419,6 +479,7 @@ mod tests {
             tcp_keepalive_interval_secs: Some(10),
             ipv6_only: None,
             tcp_nodelay: true,
+            ..SocketOptionsConfig::default()
         };
         let listener = bind_tcp_listener_with_options("127.0.0.1:0".parse().expect("addr"), &opts)
             .expect("bind");

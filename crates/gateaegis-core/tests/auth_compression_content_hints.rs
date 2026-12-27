@@ -98,6 +98,7 @@ fn make_http_upstream(id: &str, addr: SocketAddr) -> UpstreamConfig {
         lb_policy: LbPolicyKind::WeightedRr,
         consistent_hash_key: ConsistentHashKey::Path,
         http_version: UpstreamHttpVersion::H1,
+        http2: gateaegis_core::Http2TuningConfig::default(),
         connect_timeout_ms: 2_000,
         response_header_timeout_ms: 5_000,
         stream_idle_timeout_ms: 5_000,
