@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod fleet;
+
 #[cfg(all(feature = "idle-trim", target_os = "linux", target_env = "gnu"))]
 mod idle_trim;
 
@@ -54,6 +56,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Deploy validated configuration generations across GateAegis nodes.
+    Fleet {
+        #[command(subcommand)]
+        action: fleet::Action,
+    },
     /// Run GateAegis in the foreground using the specified configuration file.
     Run {
         /// Path to `gateaegis.toml`.
@@ -336,6 +343,7 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Fleet { action } => fleet::execute(action).await,
         Commands::Version => {
             println!("gateaegis {}", env!("CARGO_PKG_VERSION"));
             println!(

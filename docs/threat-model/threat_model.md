@@ -113,6 +113,15 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 
 ---
 
+## Fleet management
+
+Treat writers to the [fleet store](../pl15-fleet.md) as fully trusted configuration
+administrators. The store contains complete configurations. Restrict access and
+protect transport, retained versions, receipts and local backups. Generation and
+digest checks detect stale or mismatched publication. They do not authenticate
+writers or protect assets referenced outside the TOML. The existing Admin API
+remains local. Only a preconfigured loopback endpoint may be probed.
+
 ## 4. Security Verification & Conformance Coverage
 
 - **HTTP/1.1 Smuggling & Desync Corpus**: 15+ raw-wire desync, duplicate `CL`, `CL+TE`, path traversal, and spoofed-header tests (`crates/gateaegis-core/tests/conformance_harness.rs`).

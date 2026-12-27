@@ -44,6 +44,17 @@ use crate::server::{ReloadController, ReloadOutcome};
 
 const ADMIN_MAX_CONCURRENT_CONNS: usize = 16;
 const ADMIN_MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// SHA-256 identity of a single-file configuration for conditional reloads.
+pub fn config_digest(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(data) {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
 const ADMIN_CLIENT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const ADMIN_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const ADMIN_CONN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -64,6 +75,10 @@ pub struct BoundAdmin {
 struct ReloadRequestBody {
     #[serde(default)]
     force_ticket_rotation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_config_sha256: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -572,6 +587,8 @@ async fn handle_admin_reload(
     let parsed: ReloadRequestBody = if bytes.is_empty() {
         ReloadRequestBody {
             force_ticket_rotation: query_force,
+            expected_generation: None,
+            expected_config_sha256: None,
         }
     } else {
         match serde_json::from_slice(&bytes) {
@@ -596,7 +613,21 @@ async fn handle_admin_reload(
 
     drop(bytes);
     let force = parsed.force_ticket_rotation || query_force;
-    match ctx.controller.reload_from_file(cfg_path, force).await {
+    let result = match (parsed.expected_generation, parsed.expected_config_sha256) {
+        (None, None) => ctx.controller.reload_from_file(cfg_path, force).await,
+        (Some(generation), Some(hash)) => {
+            ctx.controller
+                .reload_if_current(cfg_path, generation, hash, force)
+                .await
+        }
+        _ => {
+            return admin_json_response(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"both reload preconditions are required"}"#,
+            );
+        }
+    };
+    match result {
         Ok(outcome) => {
             let body = serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".to_string());
             admin_json_response(StatusCode::OK, body)
@@ -866,8 +897,31 @@ impl AdminClient {
 
     /// Triggers an atomic zero-downtime reload via `POST /reload`.
     pub async fn reload(&self, force_ticket_rotation: bool) -> Result<ReloadOutcome, Error> {
+        self.reload_with_preconditions(force_ticket_rotation, None, None)
+            .await
+    }
+
+    /// Publish only the named generation's successor and only if the single-file
+    /// configuration read by the server has exactly this SHA-256 digest (lowercase hex).
+    pub async fn reload_if_current(
+        &self,
+        generation: u64,
+        digest: String,
+    ) -> Result<ReloadOutcome, Error> {
+        self.reload_with_preconditions(false, Some(generation), Some(digest))
+            .await
+    }
+
+    async fn reload_with_preconditions(
+        &self,
+        force_ticket_rotation: bool,
+        expected_generation: Option<u64>,
+        expected_config_sha256: Option<String>,
+    ) -> Result<ReloadOutcome, Error> {
         let payload = serde_json::to_vec(&ReloadRequestBody {
             force_ticket_rotation,
+            expected_generation,
+            expected_config_sha256,
         })
         .map_err(|err| Error::Admin(format!("serializing admin /reload request: {err}")))?;
         let body = self
