@@ -12,6 +12,9 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use gateaegis_core::config::{
@@ -19,11 +22,13 @@ use gateaegis_core::config::{
     UpstreamEndpointConfig,
 };
 use gateaegis_core::server::ServerBuilder;
+use gateaegis_core::stream::{StreamListenerConfig, StreamProtocol, StreamUpstreamConfig};
 use gateaegis_core::wasm_plugin::{WasmCapability, WasmPluginConfig};
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 async fn send_get(
@@ -145,6 +150,8 @@ async fn wasm_plugin_mutates_headers_blocks_framing_and_short_circuits_admin() {
         "waf".into(),
         WasmPluginConfig {
             module_path: None,
+            plugin_store: None,
+            plugin_trust_store: None,
             max_fuel: 50_000,
             max_memory_bytes: 256 * 1024,
             max_concurrent_invocations: 16,
@@ -155,6 +162,7 @@ async fn wasm_plugin_mutates_headers_blocks_framing_and_short_circuits_admin() {
                 WasmCapability::ShortCircuitResponse,
             ],
             fail_open: false,
+            cache_pure: false,
         },
     );
 
@@ -240,6 +248,205 @@ async fn wasm_plugin_mutates_headers_blocks_framing_and_short_circuits_admin() {
 }
 
 #[tokio::test]
+async fn wasm_stream_hooks_deny_before_dial_allow_forward_and_close() {
+    let backend_hits = Arc::new(AtomicUsize::new(0));
+    let backend_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("backend bind");
+    let backend_addr = backend_listener.local_addr().expect("backend addr");
+    let backend_hits_task = Arc::clone(&backend_hits);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = backend_listener.accept().await {
+            let hits = Arc::clone(&backend_hits_task);
+            tokio::spawn(async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut input = [0u8; 1024];
+                if let Ok(n) = stream.read(&mut input).await
+                    && n > 0
+                {
+                    let mut output = b"backend:".to_vec();
+                    output.extend_from_slice(&input[..n]);
+                    let _ = stream.write_all(&output).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let allow_wat = r#"
+    (module
+      (memory (export "memory") 1)
+      (func (export "on_stream_open") (result i32) (i32.const 0))
+      (func (export "on_stream_close") (param i32) (result i32) (i32.const 0))
+    )
+    "#;
+    let deny_wat = r#"
+    (module
+      (memory (export "memory") 1)
+      (func (export "on_stream_open") (result i32) (i32.const 1))
+      (func (export "on_stream_close") (param i32) (result i32) (i32.const 0))
+    )
+    "#;
+    let deny_wasm = wat::parse_str(deny_wat).expect("deny wat");
+    let allow_wasm = wat::parse_str(allow_wat).expect("allow wat");
+
+    let mut wasm_plugins = BTreeMap::new();
+    wasm_plugins.insert("deny_stream".into(), WasmPluginConfig::default());
+    wasm_plugins.insert("allow_stream".into(), WasmPluginConfig::default());
+    let stream_upstream = StreamUpstreamConfig {
+        id: "echo".into(),
+        lb_policy: gateaegis_core::lb::LbPolicyKind::WeightedRr,
+        allow_private_ips: true,
+        allowed_cidrs: Vec::new(),
+        connect_timeout_ms: 2_000,
+        idle_timeout_ms: 5_000,
+        proxy_protocol: None,
+        passive_unhealthy_threshold: 3,
+        passive_eject_ms: 10_000,
+        endpoints: vec![UpstreamEndpointConfig {
+            addr: backend_addr.to_string(),
+            weight: 1,
+            backup: false,
+            down: false,
+            slow_start_ms: 0,
+        }],
+    };
+    let cfg = Config {
+        wasm_plugins,
+        stream_upstreams: vec![stream_upstream],
+        stream_listeners: vec![
+            StreamListenerConfig {
+                id: "deny".into(),
+                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+                protocol: StreamProtocol::Tcp,
+                upstream: Some("echo".into()),
+                wasm_plugins: vec!["deny_stream".into()],
+                ..StreamListenerConfig::default()
+            },
+            StreamListenerConfig {
+                id: "allow".into(),
+                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+                protocol: StreamProtocol::Tcp,
+                upstream: Some("echo".into()),
+                wasm_plugins: vec!["allow_stream".into()],
+                ..StreamListenerConfig::default()
+            },
+        ],
+        ..Config::default()
+    };
+    let handle = ServerBuilder::new(cfg)
+        .with_in_memory_wasm_module("deny_stream", deny_wasm)
+        .with_in_memory_wasm_module("allow_stream", allow_wasm)
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let deny_addr = handle
+        .bound_stream_listeners()
+        .iter()
+        .find(|listener| listener.id == "deny")
+        .expect("deny listener")
+        .local_addr;
+    let allow_addr = handle
+        .bound_stream_listeners()
+        .iter()
+        .find(|listener| listener.id == "allow")
+        .expect("allow listener")
+        .local_addr;
+
+    // The denied stream hook runs before endpoint selection/dial: no backend accept occurs.
+    let mut denied = TcpStream::connect(deny_addr).await.expect("deny connect");
+    let mut denied_buf = [0u8; 32];
+    let denied_read = tokio::time::timeout(Duration::from_secs(2), denied.read(&mut denied_buf))
+        .await
+        .expect("deny close")
+        .expect("deny read");
+    assert_eq!(denied_read, 0);
+    assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
+
+    // The allowed stream forwards bytes and the close hook is invoked after the copy completes.
+    let mut allowed = TcpStream::connect(allow_addr).await.expect("allow connect");
+    allowed.write_all(b"ping").await.expect("allow write");
+    allowed.shutdown().await.expect("allow shutdown");
+    let mut forwarded = Vec::new();
+    allowed
+        .read_to_end(&mut forwarded)
+        .await
+        .expect("allow read");
+    assert_eq!(forwarded, b"backend:ping");
+    assert_eq!(backend_hits.load(Ordering::SeqCst), 1);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while handle.metrics().snapshot().wasm_invocations < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("close hook");
+    let snapshot = handle.metrics().snapshot();
+    assert_eq!(snapshot.wasm_short_circuits, 1);
+    assert_eq!(snapshot.wasm_invocations, 3);
+    assert_eq!(snapshot.wasm_traps, 0);
+    handle.shutdown_gracefully().await.expect("shutdown");
+}
+
+#[test]
+fn wasm_stream_hooks_are_rejected_for_udp_listeners() {
+    let wat_bytes = wat::parse_str(
+        r#"
+        (module
+          (memory (export "memory") 1)
+          (func (export "on_stream_open") (result i32) (i32.const 1))
+          (func (export "on_stream_close") (param i32) (result i32) (i32.const 0))
+        )
+        "#,
+    )
+    .expect("wat");
+    let mut wasm_plugins = BTreeMap::new();
+    wasm_plugins.insert("udp_hook".into(), WasmPluginConfig::default());
+    let cfg = Config {
+        wasm_plugins,
+        stream_upstreams: vec![StreamUpstreamConfig {
+            id: "udp_upstream".into(),
+            lb_policy: gateaegis_core::lb::LbPolicyKind::WeightedRr,
+            allow_private_ips: true,
+            allowed_cidrs: Vec::new(),
+            connect_timeout_ms: 2_000,
+            idle_timeout_ms: 5_000,
+            proxy_protocol: None,
+            passive_unhealthy_threshold: 3,
+            passive_eject_ms: 10_000,
+            endpoints: vec![UpstreamEndpointConfig {
+                addr: "127.0.0.1:9".into(),
+                weight: 1,
+                backup: false,
+                down: false,
+                slow_start_ms: 0,
+            }],
+        }],
+        stream_listeners: vec![StreamListenerConfig {
+            id: "udp_hooked".into(),
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            protocol: StreamProtocol::Udp,
+            upstream: Some("udp_upstream".into()),
+            wasm_plugins: vec!["udp_hook".into()],
+            ..StreamListenerConfig::default()
+        }],
+        ..Config::default()
+    };
+    let result = ServerBuilder::new(cfg)
+        .with_in_memory_wasm_module("udp_hook", wat_bytes)
+        .build();
+    let error = result.err().expect("UDP stream hooks must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("cannot configure wasm_plugins for UDP")
+    );
+}
+
+#[tokio::test]
 async fn wasm_plugin_traps_infinite_loop_via_fuel_and_caps_memory_growth() {
     // 1. Infinite loop module: MUST trap deterministically via `max_fuel`.
     let loop_wat = r#"
@@ -280,33 +487,42 @@ async fn wasm_plugin_traps_infinite_loop_via_fuel_and_caps_memory_growth() {
         "spin_closed".into(),
         WasmPluginConfig {
             module_path: None,
+            plugin_store: None,
+            plugin_trust_store: None,
             max_fuel: 2_000,
             max_memory_bytes: 64 * 1024,
             max_concurrent_invocations: 8,
             allowed_capabilities: Vec::new(),
             fail_open: false,
+            cache_pure: false,
         },
     );
     wasm_plugins.insert(
         "spin_open".into(),
         WasmPluginConfig {
             module_path: None,
+            plugin_store: None,
+            plugin_trust_store: None,
             max_fuel: 2_000,
             max_memory_bytes: 64 * 1024,
             max_concurrent_invocations: 8,
             allowed_capabilities: Vec::new(),
             fail_open: true,
+            cache_pure: false,
         },
     );
     wasm_plugins.insert(
         "mem_bomb".into(),
         WasmPluginConfig {
             module_path: None,
+            plugin_store: None,
+            plugin_trust_store: None,
             max_fuel: 20_000,
             max_memory_bytes: 64 * 1024, // 1 page max -> grow(100) MUST fail!
             max_concurrent_invocations: 8,
             allowed_capabilities: vec![WasmCapability::MutateResponseHeaders],
             fail_open: false,
+            cache_pure: false,
         },
     );
 

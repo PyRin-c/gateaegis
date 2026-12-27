@@ -49,6 +49,7 @@ use crate::proxy_protocol::{
 };
 use crate::rate_limit::RateLimitKey;
 use crate::ssrf::{SsrfPolicy, resolve_and_validate_endpoint};
+use crate::wasm_plugin::WasmPluginRuntime;
 
 /// Default per-listener L4 connection / UDP session cap when not explicitly configured.
 const DEFAULT_STREAM_MAX_CONNECTIONS: usize = 4096;
@@ -247,6 +248,9 @@ pub struct StreamListenerConfig {
     /// Optional structured JSON stream session logger.
     #[serde(default)]
     pub access_log: Option<StreamLogConfig>,
+    /// Ordered WASM stream hooks executed after ACL and before upstream dialing.
+    #[serde(default)]
+    pub wasm_plugins: Vec<String>,
 }
 
 impl Default for StreamListenerConfig {
@@ -272,6 +276,7 @@ impl Default for StreamListenerConfig {
             udp_max_datagram_bytes: default_udp_max_datagram_bytes(),
             socket_options: SocketOptionsConfig::default(),
             access_log: None,
+            wasm_plugins: Vec::new(),
         }
     }
 }
@@ -311,8 +316,8 @@ pub struct StreamLogRecord<'a> {
     pub sni: Option<&'a str>,
     /// Extracted first ALPN protocol from `ssl_preread`, if available.
     pub alpn: Option<&'a str>,
-    /// Terminal session status (`"ok"`, `"denied"`, `"limited"`, `"no_route"`, `"upstream_error"`,
-    /// `"tls_error"`, `"timeout"`).
+    /// Terminal session status (`"ok"`, `"denied"`, `"wasm_denied"`, `"limited"`, `"no_route"`,
+    /// `"upstream_error"`, `"tls_error"`, `"timeout"`).
     pub status: &'a str,
     /// Bytes received from client and forwarded to upstream.
     pub bytes_in: u64,
@@ -330,6 +335,7 @@ pub(crate) fn validate_stream_config(
     tls_profile_names: &HashSet<&str>,
     cert_ids: &HashSet<&str>,
     http_listener_ids: &HashSet<&str>,
+    wasm_plugin_ids: &HashSet<&str>,
 ) -> Result<(), Error> {
     let mut stream_upstream_ids = HashSet::with_capacity(upstreams.len());
     for up in upstreams {
@@ -382,6 +388,14 @@ pub(crate) fn validate_stream_config(
                 "stream_listeners[].id must not be empty".into(),
             ));
         }
+        for plugin_id in &listener.wasm_plugins {
+            if !wasm_plugin_ids.contains(plugin_id.as_str()) {
+                return Err(Error::ConfigValidation(format!(
+                    "stream_listener '{}' references unknown wasm_plugin '{}'",
+                    listener.id, plugin_id
+                )));
+            }
+        }
         if !listener_ids.insert(listener.id.as_str())
             || http_listener_ids.contains(listener.id.as_str())
         {
@@ -405,6 +419,12 @@ pub(crate) fn validate_stream_config(
             )));
         }
         if listener.protocol == StreamProtocol::Udp {
+            if !listener.wasm_plugins.is_empty() {
+                return Err(Error::ConfigValidation(format!(
+                    "stream_listener '{}' cannot configure wasm_plugins for UDP; stream hooks are TCP-only",
+                    listener.id
+                )));
+            }
             if listener.tls_profile.is_some() {
                 return Err(Error::ConfigValidation(format!(
                     "stream_listener '{}' cannot enable `tls_profile` on UDP",
@@ -709,6 +729,7 @@ pub(crate) struct CompiledStreamListener {
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) udp_max_datagram_bytes: usize,
     pub(crate) logger: Option<Arc<StreamLogger>>,
+    pub(crate) wasm_plugins: Vec<String>,
 }
 
 /// Immutable per-generation L4 stream data-plane snapshot swapped atomically on reload.
@@ -716,6 +737,7 @@ pub(crate) struct StreamDataPlane {
     pub(crate) upstreams: HashMap<String, Arc<StreamUpstreamRuntime>>,
     pub(crate) listeners: HashMap<String, Arc<CompiledStreamListener>>,
     pub(crate) trusted_proxies: Vec<IpNet>,
+    pub(crate) wasm_plugins: Arc<HashMap<String, Arc<WasmPluginRuntime>>>,
 }
 
 impl StreamDataPlane {
@@ -724,6 +746,7 @@ impl StreamDataPlane {
         listener_cfgs: &[StreamListenerConfig],
         listener_tls: &HashMap<String, TlsAcceptor>,
         trusted_proxies: Vec<IpNet>,
+        wasm_plugins: Arc<HashMap<String, Arc<WasmPluginRuntime>>>,
         prev: Option<&Self>,
     ) -> Result<Self, Error> {
         let mut upstreams = HashMap::with_capacity(upstream_cfgs.len());
@@ -788,6 +811,7 @@ impl StreamDataPlane {
                     idle_timeout: lcfg.idle_timeout_ms.map(Duration::from_millis),
                     udp_max_datagram_bytes: lcfg.udp_max_datagram_bytes,
                     logger,
+                    wasm_plugins: lcfg.wasm_plugins.clone(),
                 }),
             );
         }
@@ -796,6 +820,7 @@ impl StreamDataPlane {
             upstreams,
             listeners,
             trusted_proxies,
+            wasm_plugins,
         })
     }
 
@@ -1233,6 +1258,73 @@ enum PrereadAbort {
     Closed,
 }
 
+async fn invoke_stream_open_hooks(
+    plane: &StreamDataPlane,
+    listener: &CompiledStreamListener,
+    sni: Option<&str>,
+    alpn: Option<&str>,
+    client_addr: SocketAddr,
+    ctx: &StreamListenerContext,
+) -> bool {
+    let client_ip = client_addr.ip().to_string();
+    for plugin_id in &listener.wasm_plugins {
+        let Some(plugin) = plane.wasm_plugins.get(plugin_id) else {
+            continue;
+        };
+        if !plugin.has_on_stream_open() {
+            continue;
+        }
+        ctx.metrics.inc_wasm_invocation();
+        match plugin
+            .invoke_on_stream_open_async(sni, alpn, &client_ip)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                ctx.metrics.inc_wasm_short_circuit();
+                tracing::info!(plugin = %plugin.id(), listener = %listener.id, "WASM stream-open hook rejected connection");
+                return false;
+            }
+            Err(err) => {
+                ctx.metrics.inc_wasm_trap();
+                tracing::warn!(plugin = %plugin.id(), listener = %listener.id, error = ?err, "WASM stream-open hook trapped or saturated");
+                if !plugin.fail_open() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+async fn invoke_stream_close_hooks(
+    plane: &StreamDataPlane,
+    listener: &CompiledStreamListener,
+    sni: Option<&str>,
+    alpn: Option<&str>,
+    client_addr: SocketAddr,
+    status: i32,
+    ctx: &StreamListenerContext,
+) {
+    let client_ip = client_addr.ip().to_string();
+    for plugin_id in &listener.wasm_plugins {
+        let Some(plugin) = plane.wasm_plugins.get(plugin_id) else {
+            continue;
+        };
+        if !plugin.has_on_stream_close() {
+            continue;
+        }
+        ctx.metrics.inc_wasm_invocation();
+        if let Err(err) = plugin
+            .invoke_on_stream_close_async(sni, alpn, &client_ip, status)
+            .await
+        {
+            ctx.metrics.inc_wasm_trap();
+            tracing::warn!(plugin = %plugin.id(), listener = %listener.id, error = ?err, "WASM stream-close hook trapped or saturated");
+        }
+    }
+}
+
 async fn read_client_hello_prefix(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
@@ -1309,14 +1401,7 @@ async fn forward_tcp_to_upstream<S>(
         return;
     };
 
-    let client_ip_str = client_addr.ip().to_string();
-    let key = LbSelectionKey {
-        client_ip: &client_ip_str,
-        path: sni.unwrap_or("/"),
-        header_value: alpn,
-    };
-    let Some(mut selected) = upstream.pool.select(&key, &[]) else {
-        ctx.metrics.inc_upstream_error();
+    if !invoke_stream_open_hooks(plane, listener, sni, alpn, client_addr, ctx).await {
         emit_stream_log(
             listener.logger.as_deref(),
             &listener.id,
@@ -1326,71 +1411,44 @@ async fn forward_tcp_to_upstream<S>(
             None,
             sni,
             alpn,
-            "upstream_error",
+            "wasm_denied",
             0,
             0,
             started,
         );
         return;
-    };
-
-    let ep_addr = selected.address.clone();
-    let dial_start = Instant::now();
-    let Ok(addrs) = resolve_and_validate_endpoint(&ep_addr, &upstream.ssrf).await else {
-        selected.guard.record_outcome(dial_start.elapsed(), false);
-        ctx.metrics.inc_upstream_error();
-        emit_stream_log(
-            listener.logger.as_deref(),
-            &listener.id,
-            "tcp",
-            client_addr.ip(),
-            Some(upstream_id),
-            Some(&ep_addr),
-            sni,
-            alpn,
-            "upstream_error",
-            0,
-            0,
-            started,
-        );
-        return;
-    };
-
-    let mut connected: Option<TcpStream> = None;
-    for target in addrs {
-        if let Ok(Ok(stream)) =
-            tokio::time::timeout(upstream.connect_timeout, TcpStream::connect(target)).await
-        {
-            let _ = stream.set_nodelay(true);
-            connected = Some(stream);
-            break;
-        }
     }
-    let Some(mut backend_io) = connected else {
-        selected.guard.record_outcome(dial_start.elapsed(), false);
-        ctx.metrics.inc_upstream_error();
-        emit_stream_log(
-            listener.logger.as_deref(),
-            &listener.id,
-            "tcp",
-            client_addr.ip(),
-            Some(upstream_id),
-            Some(&ep_addr),
-            sni,
-            alpn,
-            "upstream_error",
-            0,
-            0,
-            started,
-        );
-        return;
-    };
-    selected.guard.record_outcome(dial_start.elapsed(), true);
 
-    // Optional outbound PROXY protocol header before any application / TLS bytes.
-    if let Some(pp_ver) = upstream.proxy_protocol {
-        let hdr = encode_proxy_protocol_header(pp_ver, client_addr, dst_addr);
-        if backend_io.write_all(&hdr).await.is_err() {
+    let close_status = 'forward: {
+        let client_ip_str = client_addr.ip().to_string();
+        let key = LbSelectionKey {
+            client_ip: &client_ip_str,
+            path: sni.unwrap_or("/"),
+            header_value: alpn,
+        };
+        let Some(mut selected) = upstream.pool.select(&key, &[]) else {
+            ctx.metrics.inc_upstream_error();
+            emit_stream_log(
+                listener.logger.as_deref(),
+                &listener.id,
+                "tcp",
+                client_addr.ip(),
+                Some(upstream_id),
+                None,
+                sni,
+                alpn,
+                "upstream_error",
+                0,
+                0,
+                started,
+            );
+            break 'forward 2;
+        };
+
+        let ep_addr = selected.address.clone();
+        let dial_start = Instant::now();
+        let Ok(addrs) = resolve_and_validate_endpoint(&ep_addr, &upstream.ssrf).await else {
+            selected.guard.record_outcome(dial_start.elapsed(), false);
             ctx.metrics.inc_upstream_error();
             emit_stream_log(
                 listener.logger.as_deref(),
@@ -1406,14 +1464,21 @@ async fn forward_tcp_to_upstream<S>(
                 0,
                 started,
             );
-            return;
-        }
-    }
+            break 'forward 2;
+        };
 
-    // Replay untouched ClientHello bytes when ssl_preread buffered them.
-    let mut bytes_in = 0u64;
-    if !prefix.is_empty() {
-        if backend_io.write_all(prefix).await.is_err() {
+        let mut connected: Option<TcpStream> = None;
+        for target in addrs {
+            if let Ok(Ok(stream)) =
+                tokio::time::timeout(upstream.connect_timeout, TcpStream::connect(target)).await
+            {
+                let _ = stream.set_nodelay(true);
+                connected = Some(stream);
+                break;
+            }
+        }
+        let Some(mut backend_io) = connected else {
+            selected.guard.record_outcome(dial_start.elapsed(), false);
             ctx.metrics.inc_upstream_error();
             emit_stream_log(
                 listener.logger.as_deref(),
@@ -1429,46 +1494,99 @@ async fn forward_tcp_to_upstream<S>(
                 0,
                 started,
             );
-            return;
-        }
-        bytes_in = bytes_in.saturating_add(prefix.len() as u64);
-    }
+            break 'forward 2;
+        };
+        selected.guard.record_outcome(dial_start.elapsed(), true);
 
-    let idle_timeout = listener.idle_timeout.unwrap_or(upstream.idle_timeout);
-    let mut cancel_rx = ctx.force_cancel.clone();
-    let copy_outcome = copy_bidirectional_with_idle(
-        &mut downstream,
-        &mut backend_io,
-        idle_timeout,
-        &mut cancel_rx,
-    )
-    .await;
-
-    let (status, c2u, u2c) = match copy_outcome {
-        CopyOutcome::Completed { c2u, u2c } | CopyOutcome::Cancelled { c2u, u2c } => {
-            ("ok", c2u, u2c)
+        // Optional outbound PROXY protocol header before any application / TLS bytes.
+        if let Some(pp_ver) = upstream.proxy_protocol {
+            let hdr = encode_proxy_protocol_header(pp_ver, client_addr, dst_addr);
+            if backend_io.write_all(&hdr).await.is_err() {
+                ctx.metrics.inc_upstream_error();
+                emit_stream_log(
+                    listener.logger.as_deref(),
+                    &listener.id,
+                    "tcp",
+                    client_addr.ip(),
+                    Some(upstream_id),
+                    Some(&ep_addr),
+                    sni,
+                    alpn,
+                    "upstream_error",
+                    0,
+                    0,
+                    started,
+                );
+                break 'forward 2;
+            }
         }
-        CopyOutcome::IdleTimeout { c2u, u2c } => ("timeout", c2u, u2c),
-        CopyOutcome::Error { c2u, u2c } => ("upstream_error", c2u, u2c),
+
+        // Replay untouched ClientHello bytes when ssl_preread buffered them.
+        let mut bytes_in = 0u64;
+        if !prefix.is_empty() {
+            if backend_io.write_all(prefix).await.is_err() {
+                ctx.metrics.inc_upstream_error();
+                emit_stream_log(
+                    listener.logger.as_deref(),
+                    &listener.id,
+                    "tcp",
+                    client_addr.ip(),
+                    Some(upstream_id),
+                    Some(&ep_addr),
+                    sni,
+                    alpn,
+                    "upstream_error",
+                    0,
+                    0,
+                    started,
+                );
+                break 'forward 2;
+            }
+            bytes_in = bytes_in.saturating_add(prefix.len() as u64);
+        }
+
+        let idle_timeout = listener.idle_timeout.unwrap_or(upstream.idle_timeout);
+        let mut cancel_rx = ctx.force_cancel.clone();
+        let copy_outcome = copy_bidirectional_with_idle(
+            &mut downstream,
+            &mut backend_io,
+            idle_timeout,
+            &mut cancel_rx,
+        )
+        .await;
+
+        let (status, c2u, u2c) = match copy_outcome {
+            CopyOutcome::Completed { c2u, u2c } | CopyOutcome::Cancelled { c2u, u2c } => {
+                ("ok", c2u, u2c)
+            }
+            CopyOutcome::IdleTimeout { c2u, u2c } => ("timeout", c2u, u2c),
+            CopyOutcome::Error { c2u, u2c } => ("upstream_error", c2u, u2c),
+        };
+        bytes_in = bytes_in.saturating_add(c2u);
+        let bytes_out = u2c;
+        ctx.metrics.add_stream_bytes(bytes_in, bytes_out);
+
+        emit_stream_log(
+            listener.logger.as_deref(),
+            &listener.id,
+            "tcp",
+            client_addr.ip(),
+            Some(upstream_id),
+            Some(&ep_addr),
+            sni,
+            alpn,
+            status,
+            bytes_in,
+            bytes_out,
+            started,
+        );
+        match status {
+            "ok" => 0,
+            "timeout" => 1,
+            _ => 2,
+        }
     };
-    bytes_in = bytes_in.saturating_add(c2u);
-    let bytes_out = u2c;
-    ctx.metrics.add_stream_bytes(bytes_in, bytes_out);
-
-    emit_stream_log(
-        listener.logger.as_deref(),
-        &listener.id,
-        "tcp",
-        client_addr.ip(),
-        Some(upstream_id),
-        Some(&ep_addr),
-        sni,
-        alpn,
-        status,
-        bytes_in,
-        bytes_out,
-        started,
-    );
+    invoke_stream_close_hooks(plane, listener, sni, alpn, client_addr, close_status, ctx).await;
 }
 
 enum CopyOutcome {

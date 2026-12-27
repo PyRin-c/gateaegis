@@ -26,6 +26,7 @@ pub mod http_sec;
 pub mod lb;
 pub mod metrics;
 pub mod migrate_nginx;
+pub mod plugin_manager;
 pub mod pqc_ops;
 pub mod proxy;
 pub mod proxy_protocol;
@@ -91,6 +92,11 @@ pub use lb::{
 pub use metrics::{LatencyHistogram, MetricsSnapshot, ServerMetrics};
 pub use migrate_nginx::{
     MigrationDiagnostic, MigrationSeverity, NginxMigrationReport, migrate_nginx_conf,
+};
+pub use plugin_manager::{
+    PluginManifest, PluginTrustKey, PluginTrustStore, PluginVerification, PluginVersionInfo,
+    install_package, list_versions, read_verified_module, rollback, trust_add, trust_list,
+    trust_remove, verify_installed,
 };
 pub use pqc_ops::{
     PqcCertificateInventory, PqcListenerInventory, PqcLiveMetrics, PqcOpsReport,

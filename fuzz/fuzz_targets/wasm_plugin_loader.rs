@@ -10,6 +10,8 @@ fuzz_target!(|data: &[u8]| {
 
     let cfg = WasmPluginConfig {
         module_path: None,
+        plugin_store: None,
+        plugin_trust_store: None,
         max_fuel: 10_000,
         max_memory_bytes: 64 * 1024,
         max_concurrent_invocations: 4,
@@ -20,6 +22,7 @@ fuzz_target!(|data: &[u8]| {
             WasmCapability::ShortCircuitResponse,
         ],
         fail_open: false,
+        cache_pure: false,
     };
 
     let _ = WasmPluginRuntime::from_bytes("fuzz".to_string(), &cfg, data);

@@ -20,6 +20,10 @@ use gateaegis_core::config_inspect::{
 };
 use gateaegis_core::lb::UpstreamMutationOp;
 use gateaegis_core::migrate_nginx::{MigrationDiagnostic, MigrationSeverity, migrate_nginx_conf};
+use gateaegis_core::plugin_manager::{
+    PluginTrustKey, install_package, list_versions, rollback, trust_add, trust_list, trust_remove,
+    verify_installed,
+};
 use gateaegis_core::pqc_ops::{build_pqc_report, render_human};
 use gateaegis_core::server::ServerBuilder;
 use gateaegis_platform::AdminEndpoint;
@@ -123,6 +127,11 @@ enum Commands {
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+    /// Manage locally installed, signature-verified WASM plugin versions.
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
     },
     /// Print build, version, and Pure-Rust PQC provider information.
     Version,
@@ -337,6 +346,88 @@ enum ConfigAction {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum PluginAction {
+    /// Verify and install a package directory containing manifest.json and module.wasm.
+    Install {
+        /// Package directory.
+        package: PathBuf,
+        /// Versioned plugin store root.
+        #[arg(long, default_value = "plugins")]
+        store: PathBuf,
+        /// Trusted Ed25519 key store.
+        #[arg(long, default_value = "plugins/trust.json")]
+        trust_store: PathBuf,
+        /// Replace an already installed version.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Verify the active or explicitly selected installed plugin version.
+    Verify {
+        /// Plugin identifier.
+        id: String,
+        /// Optional version; defaults to the active pointer.
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long, default_value = "plugins")]
+        store: PathBuf,
+        #[arg(long, default_value = "plugins/trust.json")]
+        trust_store: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Activate a previously installed and signature-verified version.
+    Rollback {
+        /// Plugin identifier.
+        id: String,
+        /// Version to activate.
+        version: String,
+        #[arg(long, default_value = "plugins")]
+        store: PathBuf,
+        #[arg(long, default_value = "plugins/trust.json")]
+        trust_store: PathBuf,
+    },
+    /// List installed versions and the active pointer.
+    Version {
+        /// Plugin identifier.
+        id: String,
+        #[arg(long, default_value = "plugins")]
+        store: PathBuf,
+    },
+    /// Manage trusted Ed25519 signing keys.
+    Trust {
+        #[command(subcommand)]
+        action: PluginTrustAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PluginTrustAction {
+    /// Add or replace a trusted key (32-byte hexadecimal public key).
+    Add {
+        #[arg(long, default_value = "plugins/trust.json")]
+        trust_store: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        public_key: String,
+    },
+    /// Remove a trusted signing key.
+    Remove {
+        #[arg(long, default_value = "plugins/trust.json")]
+        trust_store: PathBuf,
+        #[arg(long)]
+        id: String,
+    },
+    /// List trusted signing keys.
+    List {
+        #[arg(long, default_value = "plugins/trust.json")]
+        trust_store: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
 async fn main() -> ExitCode {
@@ -478,6 +569,41 @@ async fn main() -> ExitCode {
                 json,
                 fail_on_expectation,
             } => run_config_diff(&old, &new, replay.as_deref(), json, fail_on_expectation),
+        },
+        Commands::Plugin { action } => match action {
+            PluginAction::Install {
+                package,
+                store,
+                trust_store,
+                replace,
+            } => run_plugin_install(&package, &store, &trust_store, replace),
+            PluginAction::Verify {
+                id,
+                version,
+                store,
+                trust_store,
+                json,
+            } => run_plugin_verify(&id, version.as_deref(), &store, &trust_store, json),
+            PluginAction::Rollback {
+                id,
+                version,
+                store,
+                trust_store,
+            } => run_plugin_rollback(&id, &version, &store, &trust_store),
+            PluginAction::Version { id, store } => run_plugin_versions(&id, &store),
+            PluginAction::Trust { action } => match action {
+                PluginTrustAction::Add {
+                    trust_store,
+                    id,
+                    public_key,
+                } => run_plugin_trust_add(&trust_store, &id, &public_key),
+                PluginTrustAction::Remove { trust_store, id } => {
+                    run_plugin_trust_remove(&trust_store, &id)
+                }
+                PluginTrustAction::List { trust_store, json } => {
+                    run_plugin_trust_list(&trust_store, json)
+                }
+            },
         },
         Commands::Run { config } => run_server(&config).await,
     }
@@ -966,6 +1092,99 @@ fn print_json_report<T: serde::Serialize>(report: &T, name: &str) -> ExitCode {
     }
 }
 
+fn run_plugin_install(package: &Path, store: &Path, trust_store: &Path, replace: bool) -> ExitCode {
+    match install_package(package, store, trust_store, replace) {
+        Ok(result) => {
+            println!(
+                "plugin install OK: id={} version={} signer={} module={}",
+                result.id,
+                result.version,
+                result.signing_key_id,
+                result.module_path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("plugin install FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_plugin_verify(
+    id: &str,
+    version: Option<&str>,
+    store: &Path,
+    trust_store: &Path,
+    json: bool,
+) -> ExitCode {
+    match verify_installed(store, trust_store, id, version) {
+        Ok(result) => {
+            if json {
+                match serde_json::to_string_pretty(&result) {
+                    Ok(value) => println!("{value}"),
+                    Err(err) => {
+                        eprintln!("plugin verify JSON serialization FAILED: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!(
+                    "plugin verify OK: id={} version={} current={} signer={} module={}",
+                    result.id,
+                    result.version,
+                    result.current,
+                    result.signing_key_id,
+                    result.module_path.display()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("plugin verify FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_plugin_rollback(id: &str, version: &str, store: &Path, trust_store: &Path) -> ExitCode {
+    match rollback(store, trust_store, id, version) {
+        Ok(result) => {
+            println!(
+                "plugin rollback OK: id={} active_version={} signer={}",
+                result.id, result.version, result.signing_key_id
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("plugin rollback FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_plugin_versions(id: &str, store: &Path) -> ExitCode {
+    match list_versions(store, id) {
+        Ok(versions) => {
+            if versions.is_empty() {
+                println!("plugin {id}: no installed versions");
+            } else {
+                for version in versions {
+                    println!(
+                        "plugin {} version={} current={}",
+                        version.id, version.version, version.current
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("plugin version FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn test_nginx_config(executable: &Path, input: &Path) -> std::io::Result<()> {
     let status = std::process::Command::new(executable)
         .arg("-t")
@@ -1075,6 +1294,65 @@ fn run_verify_nginx(
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn run_plugin_trust_add(path: &Path, id: &str, public_key: &str) -> ExitCode {
+    match trust_add(
+        path,
+        PluginTrustKey {
+            id: id.to_string(),
+            public_key: public_key.to_string(),
+        },
+    ) {
+        Ok(()) => {
+            println!("plugin trust add OK: key={id}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("plugin trust add FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_plugin_trust_remove(path: &Path, id: &str) -> ExitCode {
+    match trust_remove(path, id) {
+        Ok(()) => {
+            println!("plugin trust remove OK: key={id}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("plugin trust remove FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_plugin_trust_list(path: &Path, json: bool) -> ExitCode {
+    match trust_list(path) {
+        Ok(store) => {
+            if json {
+                match serde_json::to_string_pretty(&store) {
+                    Ok(value) => println!("{value}"),
+                    Err(err) => {
+                        eprintln!("plugin trust list JSON serialization FAILED: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else if store.keys.is_empty() {
+                println!("(no trusted plugin keys)");
+            } else {
+                for key in store.keys {
+                    println!("key={} public_key={}", key.id, key.public_key);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("plugin trust list FAILED: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 

@@ -131,6 +131,14 @@ access controls, coherent locks and atomic replacement. Keep the L2 directories
 local. A generation gap invalidates all local entries. Never reset the head
 without draining the fleet and clearing persistent entries.
 
+### WASM lifecycle
+
+The [plugin store](../wasm-plugins.md) and signer trust file are operator
+assets. Restrict writes and use immutable versions. Signed modules still execute
+under the configured fuel, memory and capability limits. HTTP and TCP share
+the same invocation limit. TCP hooks only receive read access to metadata.
+Revocation takes effect on a successful reload or restart.
+
 ## 4. Security Verification & Conformance Coverage
 
 - **HTTP/1.1 Smuggling & Desync Corpus**: 15+ raw-wire desync, duplicate `CL`, `CL+TE`, path traversal, and spoofed-header tests (`crates/gateaegis-core/tests/conformance_harness.rs`).
