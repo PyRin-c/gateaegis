@@ -1,0 +1,113 @@
+# GateAegis 脅威モデル（Threat Model）
+
+[English](threat_model.md) | **日本語**
+
+> **成熟度ステータス**: Stage 2（`v0.1.0-alpha.0` Early Public Preview）。コアプロトコル・TLS/PQC・プロキシ・キャッシュ・認証・動的圧縮・可観測性および内部適合性／ベンチマークスイートを実装しています。継続的な `cargo-fuzz`、外部 `h2spec`、マルチホスト Linux 比較ベンチマーク、および `QuantAegis`・`quantaegis-rustls`・`GateAegis` に対する独立した第三者暗号・セキュリティ監査は `v1.0.0` に向けて計画しています。成熟度定義の詳細は [SECURITY_ja.md](../../SECURITY_ja.md)（[English](../../SECURITY.md)）を参照してください。
+
+---
+
+## 1. 対象範囲とセキュリティ目標
+
+GateAegis は `QuantAegis` および `quantaegis-rustls` を基盤とする 100% Pure-Rust のリバースプロキシ／Web サーバー／ロードバランサー／階層型 HTTP キャッシュです。中核となるセキュリティ目標は以下の 3 点です：
+
+1. **メモリ安全性とサプライチェーン純度（Policy B）**:
+   - データプレーン・プロトコル・TLS・キャッシュ・ACME・設定・CLI の全クレート（`gateaegis-tls`, `gateaegis-core`, `gateaegis`, `benches`）で `#![forbid(unsafe_code)]` を強制。
+   - OS 固有 FFI は `gateaegis-platform`（`#![deny(unsafe_code)]`、局所 `// SAFETY:` 証明付き）に厳格隔離。
+   - すべてのサポート対象ネイティブサーバー環境（Linux / Windows / macOS）でネイティブ C/C++/ASM の暗号・圧縮依存（`openssl*`, `aws-lc*`, `ring`, `boring`, `zstd-sys`, `libz-sys`）、`sha1`、`num-bigint-dig`、および QuantAegis/RSA の `hazmat` feature 伝播を完全に禁止（`deny.toml` および `cargo tree --workspace -e features` で強制）。（※ `quinn-proto 0.11` は `Cargo.lock` 内の `cfg(wasm32-unknown-unknown)` 専用に `ring` を宣言していますが、ネイティブ環境ではコンパイルされません。）
+2. **耐量子暗号（PQC）の完全性**:
+   - `Compatible`（エッジ移行）、`HybridRequired`（PQ ハイブリッド鍵交換必須）、`PqcStrict`（`ML-KEM` + `ML-DSA-65/87` ゼロトラスト mTLS）のポリシーを厳格分離。
+   - `HybridRequired` / `PqcStrict` から古典鍵交換・RSA・TLS 1.2 への暗黙ダウングレードを一切禁止。
+   - いかなる HTTP リクエスト処理より前に、ネゴシエート済み TLS/QUIC パラメータのポリシー適合性を強制。
+3. **Fail-Closed 解析と境界隔離**:
+   - すべての外部境界（HTTP/1.1, HTTP/2, HTTP/3, QUIC, FastCGI, ACME, TOML, 静的ファイルシステム, キャッシュストレージ, Admin IPC）で有界バッファ・明示タイムアウト・`#[serde(deny_unknown_fields)]` を適用。
+   - 秘密情報（秘密鍵、ACME 鍵、ベアラートークン、`Authorization`、`Cookie`、`Set-Cookie`）をログ・メトリクス・エラー本文・管理応答へ一切露出させない。
+
+---
+
+## 2. 信頼境界と対策
+
+```text
+  [信頼できないインターネット]
+          │  (境界 1: リスナー / TLS / QUIC / HTTP パーサー)
+          ▼
+  ┌───────────────────┐     (境界 2: TLS SNI ↔ ルーティング / 認証 / テレメトリ)
+  │ GateAegis データ   │────────────────────────────────────────────────────────┐
+  │ プレーン (TCP/UDP) │                                                        │
+  └───────┬───────────┘                                                        │
+          │                                                                    ▼
+          ├── (境界 3: 上流プロキシ / FastCGI / ACME)          ──► [バックエンド / ACME CA]
+          ├── (境界 4: 静的ルート & L1/L2 キャッシュストレージ) ──► [cap-std Dir / Disk L2]
+          └── (境界 5: 分離型管理コントロールプレーン IPC)      ◄── [ローカル運用 CLI]
+              (境界 6: ビルド＆依存サプライチェーン)            ◄── [Cargo.lock / deny.toml]
+```
+
+### 境界 1: インターネット → リスナー（TCP / UDP / TLS / HTTP）
+
+| 脅威 | 攻撃ベクトル | GateAegis の対策 |
+|---|---|---|
+| Slowloris／接続枯渇 | 大量のアイドル接続・低速ヘッダー送信によるソケット占有 | 有界 `max_connections` セマフォ、`header_read_timeout_ms`、`idle_timeout_ms`、`max_header_bytes`、`max_body_bytes`（`Content-Length` とチャンク／ストリーミング双方で強制）。 |
+| PQC CPU DoS（ハンドシェイク嵐） | ML-KEM / ML-DSA ハンドシェイクの大量投入による既存通信の枯渇 | 二段階 Admission Control（`max_handshakes` セマフォ＋`tls_handshake_timeout_ms`）および TCP TLS ハンドシェイク CPU をデータプレーンから分離する任意の専用 `handshake_pool_threads` Tokio ランタイム（HTTP/3 QUIC ハンドシェイクは Quinn/Tokio 上で実行）。 |
+| HTTP/1.1 Request Smuggling / Desync | 重複 `Content-Length`、`CL`+`TE` 併存、多段／難読化 `TE`、不正フレーミング、`Connection` ヘッダー削除細工 | 厳格な RFC 9110/9112 `validate_content_length`（重複・多段・未知 `Transfer-Encoding` を拒否）、Hyper 厳格 H1 フレーミング、保護対象フレーミング／テレメトリヘッダーを守った生バイト単位の `Connection` hop-by-hop 除去。 |
+| HTTP/2 Rapid Reset（CVE-2023-44487） | `HEADERS` + `RST_STREAM` フレームのバースト投入 | 有界 `h2_max_concurrent_streams`、Hyper H2 リセット上限（`.max_pending_accept_reset_streams(20)`）、シャットダウン時のグレースフル `GOAWAY` ドレイン（受付ドレインと強制キャンセル期限を分離）。 |
+| QUIC UDP 増幅攻撃（ML-DSA フライト） | 送信元 IP 詐称による大きな PQC ServerHello/Certificate フライトの誘発 | `quic_require_retry = true` により ServerHello/Certificate 送出前に RFC 9000 Retry アドレス検証を強制。`gateaegis check` が IW10 や QUIC 3 倍増幅予算を超過する証明書フライトを警告。 |
+| QUIC/TLS ポリシー迂回（0-RTT／ダウングレード） | `HybridRequired` / `PqcStrict` 下での 0-RTT リプレイや古典 KX の試行 | 既定で 0-RTT 無効（`max_early_data_size = 0`）。`verify_quic_connection_policy` がハンドシェイク結果を検査し、ポリシー不一致時は H3 ストリーム処理前に `PROTOCOL_VIOLATION` で切断。 |
+| HTTP/3 疑似ヘッダー／フレーミング注入 | H3 上での `Connection`/`Upgrade`/`Keep-Alive` 混入や巨大ボディ | RFC 9114 §4.2 禁止ヘッダーの明示拒否、有界 H3 ヘッダー読取タイムアウト、`max_body_bytes` を強制する有界ストリーミング本文ポンプ（`413`）。 |
+
+### 境界 2: TLS 終端 → ルーティング・認証・テレメトリ
+
+| 脅威 | 攻撃ベクトル | GateAegis の対策 |
+|---|---|---|
+| HTTP/2・HTTP/3 Connection Coalescing 迂回 | `a.example` 向けに認証された TLS 接続で `b.example` を要求 | `check_sni_host_coalescing` がハンドシェイク時と最新リロード後双方のリゾルバを照合（`default_cert` フォールバックなし）し、不一致やリロード後の vhost 失効時は `421 Misdirected Request` を返却。 |
+| パス正規化差異／ACL 回避 | `/%61dmin`, `/api/..;/secret`, `/api//v1`, `%2f`, `%5c`, `%00`, `\` | ルーティング・ACL・静的配信・キャッシュキー・上流転送のすべてに先立ち、単一の RFC 3986 §6.2.2.2 正規化（`validate_and_normalize_path`）を 1 回だけ適用。 |
+| `Host` / `:authority` 不一致・オープンリダイレクト | `:authority` と `Host` の矛盾、ポート不一致、`evil?.example.com`、括弧なし IPv6 | 厳格な RFC 1123/5952 許可リスト（`extract_and_validate_host`）によりホスト・ポートの完全一致を強制（不一致時は `400 Bad Request`）。 |
+| 転送ヘッダー・PQC ヘッダー偽装 | 非信頼クライアントからの `X-Forwarded-For`, `Forwarded`, `Sec-GateAegis-PQC-KX` や `-`/`_` 混在表記の送付 | `sanitize_incoming_headers` が外部からの `Sec-GateAegis-*` ヘッダーを `-`/`_` 全変種含め無条件除去し、`server.trusted_proxies` CIDR（IPv4 射影 IPv6 正規化対応）外からの転送ヘッダーも全変種除去。 |
+| レート制限器でのメモリ枯渇 | 偽装ヘッダー／IP の高カーディナリティ投入による状態肥大やロック障害 | 固定 32 バイト SHA-256 キー、IPv6 `/64` プレフィックス正規化、非リセット溢れバケット付き `max_entries` 上限（`>= 64`）、O(1) 償却リング期限切れ、および GCRA `RateLimiter` のロックポイズン時 Fail-Closed 拒否。 |
+
+### 境界 3: GateAegis → 上流・FastCGI・ACME CA
+
+| 脅威 | 攻撃ベクトル | GateAegis の対策 |
+|---|---|---|
+| SSRF および DNS リバインディング | ホスト名が `127.0.0.1`, `169.254.169.254`, RFC 1918, `fc00::/7`, IPv4 射影 IPv6 へ解決される攻撃 | `SsrfPolicy` が既定でプライベート／ループバック／リンクローカル／未指定／マルチキャスト IP を拒否（`allow_private_ips = false`）。検証済みの解決 IP を直接 TCP ダイヤラへ固定（TOCTOU DNS リバインディング排除）し、HTTP 上流・FastCGI `tcp:`・ACME クライアントすべてに `allowed_cidrs` 許可リストを強制。 |
+| 上流 TLS ダウングレード／MITM | クラスタ内部リンクでの弱い証明書や古典鍵交換の強制 | 明示的な `trust_bundle` + `sni_server_name` + `tls_profile`（`PqcStrict` は `ML-KEM` + `ML-DSA-65/87` + mTLS を強制）。証明書検証スキップ機能は存在しない。 |
+| 接続プールの古い信頼状態・枯渇 | 信頼バンドル更新後の古いプール接続残存、低速バックエンドによるソケット枯渇 | 世代タグ付き有界接続プールがリロード時に旧世代アイドル接続を破棄。`max_connections_per_endpoint` + `max_pending_requests` およびリトライ予算（`retry_budget_percent`）によりリトライ増幅嵐を防止。 |
+| FastCGI パス／ヘッダー注入 | `document_root` 外への脱出、`HTTP_PROXY`（httpoxy）やアンダースコア経由の `SCRIPT_FILENAME` 注入 | `document_root` 内への正規化パス拘束、厳格なセグメント検証、`HTTP_PROXY` 除去、および有界 CGI ヘッダー／ボディ上限。 |
+| ACME TLS-ALPN-01 隔離違反・アカウント鍵漏洩 | 通常 HTTPS 通信でのチャレンジ証明書送出や鍵の不用意なパーミッション保存 | 単独 ALPN（`acme-tls/1`）の厳格隔離（非チャレンジ握手での拒否および mTLS リスナーでの禁止）、アトミックな `0600` 鍵・証明書保存、SSRF 防御付き ACME クライアント、`Zeroizing` 鍵バッファ。 |
+
+### 境界 4: 静的ファイル配信および L1/L2 階層型キャッシュ
+
+| 脅威 | 攻撃ベクトル | GateAegis の対策 |
+|---|---|---|
+| シンボリックリンク／TOCTOU トラバーサル・Windows NTFS 罠 | オープン途中の symlink 差し替え、`..`、ADS（`file:stream`）、予約デバイス名（`CON`, `NUL`） | `cap-std`（`Dir::open_ambient_dir`）によるディレクトリハンドル基準のケイパビリティ拘束、symlink・`:` 文字・Windows 予約デバイス名の全プラットフォーム共通拒否。 |
+| キャッシュ汚染／クロステナント漏洩 | `Set-Cookie`, `Authorization`, `Cache-Control: private` 応答の Collapsed Forwarding 共有、`strip_prefix` やオリジン変更時の衝突、非安全メソッド後の古い読み出し | キャッシュキーに `upstream_id + origin_fingerprint + forwarded_path + host + public_path`（および `scheme`/`port`）を含め、キャッシュ不可応答は保存も Collapsed 共有も決して行わない。RFC 9111 §4.4 非安全メソッド無効化、§4.2.3 初期 `Age`/`Date`、`purge_epoch` フェンシング、有界 `max_vary_variants`（`1..=32`）、`Vary: *` 非保存を強制。 |
+| L2 ディスクキャッシュ露出／改ざん | 共有ディスク上の平文キャッシュ読取、ファイルすり替え、クラッシュ時の破損書き込み | 任意の Pure-Rust ChaCha20-Poly1305 AEAD 保存時暗号化（`encrypt_l2_at_rest = true`、一時または永続 `Zeroizing` 鍵）、ファイル単位のランダム 96-bit ナンスとファイル名ステムの明示 AAD バインド（改ざん・切り詰め・すり替えを拒否）、一時ファイル経由のアトミックリネーム、世代別ファイル名分離、有界 `disk_max_bytes` / `max_object_bytes`。 |
+
+### 境界 5: 管理コントロールプレーン → データプレーン
+
+| 脅威 | 攻撃ベクトル | GateAegis の対策 |
+|---|---|---|
+| 無権限のリロード／キャッシュパージ | 公開リスナーへの `/reload` や `/cache/purge` 露出、誰でも書ける IPC ソケット | 厳格分離された `AdminTransport`: Unix `0600` UDS（`0700` 専用ディレクトリ内でステージング後にアトミックリネーム、非ソケットの削除拒否）、Windows ローカル限定 Named Pipe（`reject_remote_clients(true)`）、または `LoopbackToken`（ループバック専用 TCP ＋ CSPRNG 256-bit トークンの定数時間検証）。 |
+| 不正リロードによる通信断 | ライブ更新時の不正設定・鍵不一致・L2 消失 | アトミックな `ArcSwap` 公開前に完全なプリフライト検証（TOML 解析、意味論、再起動必須ガード、リーフ SPKI＋ダミー署名検証、キャッシュ生成前の上流／静的構築）を完了し、失敗時は稼働世代と L2 ファイルを無傷維持。暗号・トランスポートアイデンティティ不変時は TLS セッション状態と QUIC Retry トークン鍵を維持、変化時または強制時は即時ローテーション。 |
+
+### 境界 6: ビルドおよび依存サプライチェーン
+
+| 脅威 | 攻撃ベクトル | GateAegis の対策 |
+|---|---|---|
+| ネイティブ C 暗号／非安全依存のサイレント混入 | 推移依存による `ring`, `aws-lc-rs`, `openssl-sys`, `sha1`, `hazmat` の有効化 | QUIC/TLS クレートでの `default-features = false`、`deny.toml` 禁止リスト、および CI での `cargo tree --workspace -e features` Policy B 監査ゲート。 |
+
+---
+
+## 3. 明示的な非目標と受容済み残存リスク（監査前）
+
+- **独立第三者監査の未完了**: 暗号プリミティブ（`QuantAegis`, `quantaegis-rustls`）および GateAegis のプロトコル実装は内部レビューと適合性試験を経ており、外部の独立第三者暗号監査は**まだ完了していません**。外部認証が必須の規制本番環境では `v1.0.0`（Stage 4 Audited）をお待ちください。
+- **データプレーン内の無制限動的スクリプティング非採用**: データプレーン内での Lua/`njs` 実行は採用せず、型安全なコンパイル済み Rust（`ProxyHandler`）で拡張性を提供します。
+- **Rust コンパイラ保証を超えるサイドチャネル対策**: `QuantAegis` / `quantaegis-rustls` は定数時間アルゴリズムを採用し秘密依存分岐を回避していますが、マイクロアーキテクチャレベルのサイドチャネル（Spectre/Meltdown や LLVM コード生成回帰等）には継続的な実機検証と正式監査が必要です。
+- **OS カーネル／ボリュメトリック L3/L4 DDoS**: L7 の Slowloris、H2 Rapid Reset、PQC ハンドシェイク嵐、QUIC 増幅攻撃は緩和しますが、大規模な帯域飽和型フラッドには上流のネットワーク／BGP／XDP フィルタリングが必要です。
+
+---
+
+## 4. セキュリティ検証と適合性カバレッジ
+
+- **HTTP/1.1 スマグリング＆デシンクコーパス**: 15 件以上の生ワイヤデシンク、重複 `CL`、`CL+TE`、パストラバーサル、偽装ヘッダー試験（`crates/gateaegis-core/tests/conformance_harness.rs`）。
+- **HTTP/2 & HTTP/3 パリティおよび悪用試験**: 多重化、`:authority`/Host 不一致（`400`）、SNI コアレッシング（`421`）、Rapid Reset 回復、H1==H2==H3 バイト一致、グレースフル `GOAWAY` ドレイン。
+- **TLS & PQC 否定マトリクス**: `PqcStrict` 下での `ML-DSA-44` 拒否、RSA/TLS 1.2 オプトイン隔離、ポリシー不一致時の QUIC `PROTOCOL_VIOLATION`、ACME `tls-alpn-01` 隔離。
+- **脆弱性の報告**: [SECURITY_ja.md](../../SECURITY_ja.md)（[English](../../SECURITY.md)）を参照してください。

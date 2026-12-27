@@ -1,0 +1,84 @@
+//! Library-first programmable Rust web server, reverse proxy, load balancer, and HTTP cache core
+//! for GateAegis.
+//!
+//! Never mutates process-global Tokio runtimes, `rustls` default crypto providers, loggers, or
+//! process exit state.
+
+#![forbid(unsafe_code)]
+
+pub mod access_log;
+pub mod acl;
+pub mod acme;
+pub mod admin;
+pub mod auth;
+pub mod body;
+pub mod cache;
+pub mod compression;
+pub mod config;
+pub mod error;
+pub mod fastcgi;
+pub mod h3_server;
+pub mod handler;
+pub mod http_sec;
+pub mod lb;
+pub mod metrics;
+pub mod migrate_nginx;
+pub mod proxy;
+pub mod proxy_protocol;
+pub mod rate_limit;
+pub mod router;
+pub mod server;
+pub mod ssrf;
+pub mod static_files;
+pub mod telemetry;
+pub mod traffic;
+
+pub use access_log::{
+    AccessLogConfig, AccessLogFormat, AccessLogRecord, AccessLogSink, AccessLogger,
+};
+pub use acl::{
+    AccessAction, AddHeaderConfig, CompiledAccessList, CompiledRewriteRule, ConnLimitConfig,
+    ConnLimiter, ConnPermit, CookieFlagRule, ErrorPageTarget, ExpiresConfig, IpAccessRule,
+    RewriteFlag, RewritePrefixRule, RewriteRuleConfig,
+};
+pub use acme::{
+    AcmeChallengeStore, AcmeChallengeType, AcmeClient, AcmeKeyType, AcmeProviderConfig,
+    Dns01Provider, dns01_txt_record,
+};
+pub use admin::{AdminClient, AdminHealthz, BoundAdmin};
+pub use auth::{
+    AuthBasicConfig, AuthJwtConfig, AuthRequestConfig, CompiledBasicAuth, CompiledJwtAuth,
+    JwtAlgorithm, SecureLinkConfig,
+};
+pub use body::{BodyError, GateBody, RequestBody};
+pub use cache::{
+    CacheStorage, CachedEntry, HierarchicalCache, HierarchicalCacheSpec, PurgeMode, RouteCacheRules,
+};
+pub use compression::{CompressionAlgo, CompressionConfig, SubFilterConfig, SubFilterRule};
+pub use config::Config;
+pub use error::Error;
+pub use fastcgi::{FastCgiEndpoint, FastCgiRouteParams, FastCgiRuntime};
+pub use handler::{ConnectionInfo, DefaultHandler, ProxyHandler, RequestMeta};
+pub use lb::{
+    ConsistentHashKey, EndpointSpec, LbPolicyKind, LoadBalancer, UpstreamEndpointStatus,
+    UpstreamMutationOp, UpstreamPool, UpstreamSummary,
+};
+pub use metrics::{LatencyHistogram, MetricsSnapshot, ServerMetrics};
+pub use migrate_nginx::{
+    MigrationDiagnostic, MigrationSeverity, NginxMigrationReport, migrate_nginx_conf,
+};
+pub use proxy::{
+    EarlyHintsLinks, HealthCheckConfig, RetryPolicyConfig, UpstreamHttpVersion, UpstreamRuntime,
+    UpstreamScheme,
+};
+pub use proxy_protocol::{ProxyProtocolHeader, ProxyProtocolVersion};
+pub use rate_limit::{RateLimitConfig, RateLimitDecision, RateLimitKey, RateLimiter};
+pub use router::{MatchedRoute, RouteTable};
+pub use server::{BoundListener, ReloadOutcome, Server, ServerBuilder, ServerHandle};
+pub use ssrf::SsrfPolicy;
+pub use static_files::{AutoIndexFormat, StaticFileMount, StaticMountSpec};
+pub use telemetry::{CompletedSpan, TelemetryConfig, TraceContext};
+pub use traffic::{
+    GeoConfig, GeoEntry, MapConfig, MapEntry, MirrorConfig, SplitClientBucket, SplitClientsConfig,
+    SrvRecord, StickyCookieConfig, ValidReferersConfig, resolve_dns_srv,
+};

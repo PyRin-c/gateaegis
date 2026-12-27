@@ -1,0 +1,98 @@
+# GateAegis
+
+**English** | [日本語](README_ja.md)
+
+**GateAegis** is a high-performance, memory-safe, 100% Pure-Rust web server, reverse proxy, load balancer, and hierarchical HTTP cache server—built as a modern alternative to Nginx with Cloudflare Pingora-class programmable Rust extensibility, powered by the [QuantAegis](https://github.com/PyRin-c/quantaegis) and [`quantaegis-rustls`](https://github.com/PyRin-c/quantaegis-rustls) post-quantum cryptography stack.
+
+> **Current Status: Early Public Preview (`v0.1.0-alpha.0`, Stage 2)**
+>
+> GateAegis implements HTTP/1.1, HTTP/2, Pure-Rust HTTP/3 (QUIC), TLS 1.3 with hybrid/strict post-quantum cryptography, declarative Nginx-style routing and migration, W-TinyLFU L1 + optional encrypted L2 HTTP/FastCGI caching, Pure-Rust edge auth and dynamic `zstd`/`br`/`gzip` compression, traffic control, PROXY protocol v1/v2, client UDS & OS socket tuning, atomic reload + systemd FD activation, lock-free Prometheus histograms/gauges, and Pure-Rust W3C TraceContext + OTLP/HTTP JSON tracing. **Independent third-party security and cryptographic audits have not yet been completed.** See [SECURITY.md](SECURITY.md) and the [Threat Model](docs/threat-model/threat_model.md) for maturity definitions and security invariants.
+
+## Core Pillars
+
+1. **Memory Safety & Policy B Supply-Chain Purity (Zero Native C Crypto)**:
+   - `#![forbid(unsafe_code)]` across all data-plane, protocol, TLS, cache, ACME, config, and CLI crates (`gateaegis-tls`, `gateaegis-core`, `gateaegis`, `benches`), with `unwrap_used` / `expect_used` / `panic` denied by Clippy.
+   - Zero OpenSSL, AWS-LC, BoringSSL, `ring`, `sha1`, `num-bigint-dig`, `zstd-sys`, `libz-sys`, or QuantAegis/RSA `hazmat` feature propagation on all supported native server targets (Linux / Windows / macOS)—enforced by [`deny.toml`](deny.toml) and native-target `cargo tree` CI checks. *(Note: `quinn-proto 0.11` declares `ring` exclusively under `cfg(wasm32-unknown-unknown)` in `Cargo.lock`; it is never compiled on native server targets.)*
+2. **Post-Quantum Cryptography Ready**:
+   - Seamless Nginx migration (`Compatible`: RSA/ECDSA/Ed25519/ML-DSA certs, TLS 1.3 default + opt-in safe ECDHE+AEAD TLS 1.2) with automatic RFC 10024 hybrid key exchange (`X25519MLKEM768` / `SecP256r1MLKEM768`) at the edge.
+   - Zero-trust internal cluster mTLS (`PqcStrict`: `ML-KEM` + `ML-DSA-65/87` only, zero classical downgrade).
+   - Pure-Rust HTTP/3 (QUIC) via `quinn-proto` cryptographic bridge with RFC 9000 Retry address validation and pre-dispatch policy enforcement.
+3. **Full-Featured Nginx Alternative + Programmable Rust Library**:
+   - **Protocols**: HTTP/1.1, HTTP/2 (Rapid Reset protection, `421` SNI coalescing, graceful `GOAWAY` drain), HTTP/3 (QUIC), WebSocket (RFC 6455 & 8441), SSE, gRPC trailers, Pure-Rust FastCGI v1 (PHP-FPM), HAProxy PROXY protocol v1/v2 (inbound trusted-peer gated & outbound), client Unix Domain Socket listeners, and low-level TCP socket tuning (`SO_REUSEPORT`, `backlog`, `TCP_KEEPALIVE`, `IPV6_V6ONLY`).
+   - **Edge TLS/PQC & Identity**: Dual/multi-algorithm certificates per SNI host (e.g., ML-DSA-65/87 + ECDSA/Ed25519/RSA on one SNI), OCSP stapling (`ocsp_staple_file`), inbound mTLS CRL revocation (`client_auth_crl_files`), RFC 8018 PBES2 encrypted private keys (`private_key_password_file`), SPIFFE/SPIRE ML-DSA-65/87 X.509-SVID mTLS policy enforcement (inbound & outbound), non-destructive JA4 + PQC ClientHello fingerprinting, and Pure-Rust RFC 8555 ACME (`http-01`, RFC 8737 `tls-alpn-01`, and `dns-01` wildcards).
+   - **Traffic, Caching & Ops**: WRR / P2C / Peak EWMA / Consistent Hashing LB (with `backup` / `down` / `slow_start`, HMAC-SHA256 sticky cookies, UDP DNS SRV discovery, and live Admin API upstream mutation), Active & Passive health checks, SSRF / DNS-rebinding defense, RFC 9111 L1 (W-TinyLFU) + optional ChaCha20-Poly1305 AEAD L2 HTTP/FastCGI cache (ephemeral per-start key or persistent `l2_key_file` with strict mode enforcement), declarative routing (`path_exact`/`^~`/`regex`/`alias`/`try_files`/`rewrite`/`redirect`/`add_header`/`add_trailer`/`proxy_*`/`error_page`/IP ACL/`limit_conn`/`limit_rate`/`access_log`/`include`), Pure-Rust auth (`auth_basic`, `auth_jwt` + JWKS, `auth_request`, `secure_link`), `geo`/`map`/`split_clients`/`valid_referers`/`mirror`/`103 Early Hints`, `cap-std` TOCTOU-safe static files (`autoindex` HTML/JSON, multipart Range) + Pure-Rust dynamic `zstd` (`ruzstd`) / `br` / `gzip` compression + `sub_filter`, memory-bounded GCRA rate limiting, atomic zero-downtime `ArcSwap` reload (`POST /reload` & Unix `SIGHUP`), systemd socket activation (`LISTEN_PID`/`LISTEN_FDS`/`LISTEN_FDNAMES`), lock-free Prometheus histograms/3-way KX/upstream health gauges + Pure-Rust W3C TraceContext & OTLP/HTTP JSON span export, isolated cross-platform Admin IPC, and `gateaegis migrate nginx [--strict]`.
+   - **Programmable Library-First Core**: Typed Rust lifecycle hooks ([`ProxyHandler`](crates/gateaegis-core/src/handler.rs): `new_ctx`, `early_request_filter`, `handle_request`, `response_filter`, `logging`) with zero process-global side effects.
+
+### Operational Notes (Policy B & Reload)
+- **Configuration limits and logging**: The default loader counts the root and repeated includes toward 64 MiB and 4,096 files. Library callers can use `Config::load_file_with_limits`. Nginx import accepts up to 128 nested blocks. File logging remains synchronous by default. The optional `async_file` sink requires explicit `overflow = "drop_newest"` and can drop records under sustained backpressure.
+- **Optional Linux/glibc memory reclamation**: Build the CLI with `cargo build --release --locked -p gateaegis --features idle-trim` to request page reclamation after at least 32 accepted connections and 65 seconds of observed inactivity (or 15 seconds after a dynamic Brotli/gzip compression burst releasing at least 1 MiB). This experimental feature is off by default and applies only to the standalone GNU/Linux binary.
+- **Explicit `trust_bundle` required for outbound HTTPS**: Under Pure-Rust Policy B (no OS CA store / `webpki-roots`), every `scheme = "https"` upstream and `https://` ACME provider must configure `trust_bundle = "/path/to/roots.pem"`.
+- **Restart-only limits**: Changes to `[admin]`, listener bind topology, `[acme]` initial activation, `limits.{max_connections, max_handshakes, handshake_pool_threads}`, or `server.graceful_shutdown_timeout_ms` are explicitly rejected on hot reload (restart required). `handshake_pool_threads` offloads TCP TLS handshakes; HTTP/3 QUIC handshakes run on the Quinn/Tokio runtime.
+- **Encrypted L2 cache lifetime**: Enabling `encrypt_l2_at_rest = true` uses a fresh CSPRNG 256-bit key on each cold start by default (ephemeral across restarts), or persists encrypted L2 entries across restarts when configured with a raw 32-byte `l2_key_file`. Plaintext `.cache` files are strictly rejected when `encrypt_l2_at_rest = true`.
+
+## Quickstart
+
+### Standalone CLI
+
+```bash
+# 1. Validate & run the self-contained local quickstart immediately on a fresh clone
+cargo run -p gateaegis -- check --config examples/gateaegis.quickstart.toml
+cargo run --release -p gateaegis -- run --config examples/gateaegis.quickstart.toml
+
+# 2. Validate production reference schema/semantics without local PEMs on disk
+cargo run -p gateaegis -- check --syntax-only --config examples/gateaegis.production.toml
+
+# 3. Convert an existing nginx.conf into gateaegis.toml with line-numbered diagnostics
+cargo run -p gateaegis -- migrate nginx /etc/nginx/nginx.conf -o gateaegis.toml
+
+# 4. Zero-downtime reload, live status/metrics, upstream pool control, and instant cache purge (via isolated Admin IPC)
+cargo run -p gateaegis -- reload --config examples/gateaegis.quickstart.toml
+cargo run -p gateaegis -- status --config examples/gateaegis.quickstart.toml
+cargo run -p gateaegis -- upstream list --config examples/gateaegis.quickstart.toml
+cargo run -p gateaegis -- cache purge --config gateaegis.toml --cache edge_cache --mode prefix --key "api.example.com/v1/"
+```
+
+### Library-First Programmable Proxy
+
+See [`crates/gateaegis-core/examples/programmable_proxy.rs`](crates/gateaegis-core/examples/programmable_proxy.rs):
+
+```bash
+cargo run -p gateaegis-core --example programmable_proxy
+```
+
+## Pure-Rust Performance Highlights (Loopback Baseline)
+
+Measured via the isolated open-loop & throughput harness ([`benches/`](benches/src/main.rs)) on 100% Pure Safe Rust (`quantaegis-rustls` Policy B, 0 errors across all scenarios):
+
+- **HTTP/1.1 Keep-Alive (100-vhost O(1) Router)**: `73,641 RPS` (`p50 = 100 us`, `p99.9 = 276 us`)
+- **HTTPS HTTP/2 (`Compatible` X25519MLKEM768+Ed25519)**: `73,687 RPS` max (`p50 = 107 us`); `53 us` open-loop p50 @ 8k RPS
+- **HTTPS HTTP/2 (`PqcStrict` ML-KEM+ML-DSA-65)**: `70,649 RPS` max (`p50 = 110 us`); `50 us` open-loop p50 @ 8k RPS
+- **HTTP/3 QUIC (`HybridRequired` Pure-Rust)**: `34,646 RPS` (`p50 = 219 us`, zero `ring`/`aws-lc-rs` on native targets)
+- **RFC 9111 L1 Cache Hit (4 KiB, Verified `X-Cache: HIT`)**: `70,982 RPS` (`p50 = 106 us`, `p99.9 = 272 us`)
+- **TLS 1.3 Cold Full Handshake (Resumption Off)**: `601 us` median / `2,125 HS/s` (`Compatible` Hybrid+Ed25519) | `870 us` median / `1,737 HS/s` (`PqcStrict` ML-KEM+ML-DSA-65)
+
+Full methodology and tables: [Pure-Rust Baseline Benchmark Report](docs/benchmarks/pure-rust-baseline.md). For reproducible Docker-isolated comparisons against Nginx, Pingora, HAProxy, OpenResty, Envoy, Caddy, Varnish, and H2O, see [`benches/oss-comparison/`](benches/oss-comparison/README.md).
+
+## Position in the QuantAegis Stack
+
+```text
+QuantAegis (Pure-Rust PQC primitives: ML-KEM / ML-DSA / SLH-DSA)
+  └── quantaegis-rustls (Pure-Rust Policy B CryptoProvider for rustls: TLS 1.3 / safe TLS 1.2 / QUIC)
+        └── GateAegis (Library-First programmable Rust core + standalone `gateaegis` binary)
+```
+
+## Documentation
+
+- [Changelog](CHANGELOG.md)
+- [Self-Contained Quickstart Configuration](examples/gateaegis.quickstart.toml)
+- [Production Reference Configuration](examples/gateaegis.production.toml)
+- [Programmable Proxy Example](crates/gateaegis-core/examples/programmable_proxy.rs)
+- [Pure-Rust Baseline Benchmark Report](docs/benchmarks/pure-rust-baseline.md)
+- [Reproducible OSS Comparison Harness](benches/oss-comparison/README.md)
+- [Threat Model](docs/threat-model/threat_model.md)
+- [Security Policy](SECURITY.md)
+- [Contributing Guidelines](CONTRIBUTING.md)
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

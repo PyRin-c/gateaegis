@@ -1,0 +1,11 @@
+doc-valid-idents = [
+    "GateAegis",
+    "QuantAegis",
+    "WebPKI",
+    "OpenSSL",
+    "BoringSSL",
+    "FastCGI",
+    "ChaCha20",
+    "Poly1305",
+    "..",
+]

@@ -1,0 +1,35 @@
+[package]
+name = "gateaegis-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Cross-platform OS boundary abstractions (admin IPC, signals, future Linux FD passing isolation) for GateAegis."
+
+[features]
+idle-trim = ["dep:libc"]
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[dependencies]
+serde.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

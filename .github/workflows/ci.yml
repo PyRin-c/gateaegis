@@ -1,0 +1,97 @@
+name: GateAegis CI & Policy B Supply-Chain Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Build, Lint, Test & Policy B (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting (workspace + benches)
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path benches/Cargo.toml -- --check
+
+      - name: Clippy (-D warnings, workspace + benches)
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path benches/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Run full workspace test suite
+        run: cargo test --workspace --all-targets --locked
+
+      - name: Verify rustdoc (-D warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --locked
+
+      - name: Verify Quickstart & Production Reference Configs
+        run: |
+          cargo run --locked -p gateaegis -- check --config examples/gateaegis.quickstart.toml
+          cargo run --locked -p gateaegis -- check --syntax-only --config examples/gateaegis.production.toml
+
+      - name: Verify Standalone Workspace Packaging (all 4 crates)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo package --workspace --locked
+
+      - name: Policy B Native-Target Pure-Rust Supply-Chain Tree Audit
+        shell: bash
+        run: |
+          # Native targets (Linux/Windows/macOS) must have ZERO C crypto, ring, sha1, or QuantAegis/RSA hazmat.
+          # Note: quinn-proto 0.11 declares ring exclusively under cfg(wasm32-unknown-unknown),
+          # which is never compiled on native server targets.
+          TREE=$(cargo tree --workspace --locked -e features)
+          if echo "$TREE" | grep -E 'openssl|aws-lc|boring|zstd-sys|libz-sys|num-bigint-dig|sha1|quantaegis-.*hazmat|rsa.*hazmat|\bring\b'; then
+            echo "ERROR: Policy B supply-chain violation detected on native target!"
+            exit 1
+          fi
+          echo "Policy B Pure-Rust supply-chain tree audit PASSED."
+
+  msrv:
+    name: MSRV Check (Rust 1.88.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@b0370f15e7a32973a9170f1a645263f87c5f1d19 # 1.88.0
+
+      - name: Check workspace & benches on MSRV 1.88.0
+        run: |
+          cargo check --workspace --all-targets --all-features --locked
+          cargo check --manifest-path benches/Cargo.toml --all-targets --locked
+
+  cargo-deny:
+    name: cargo-deny Supply-Chain Policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check
+          arguments: --locked

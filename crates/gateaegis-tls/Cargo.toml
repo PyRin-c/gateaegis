@@ -1,0 +1,33 @@
+[package]
+name = "gateaegis-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Pure-Rust PQC TLS policy, SNI certificate resolution, preflight diagnostics, and quantaegis-rustls integration for GateAegis."
+
+[dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+arc-swap.workspace = true
+bytes.workspace = true
+cipher.workspace = true
+quantaegis-rustls.workspace = true
+quinn.workspace = true
+quinn-proto.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+ed25519-dalek = { version = "3", default-features = false }
+quantaegis-ml-dsa = { version = "0.3.0", default-features = false, features = ["std"] }
+rcgen = { version = "0.14", default-features = false }
+rsa = { version = "0.10", default-features = false, features = ["encoding", "pkcs1v15"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,1233 @@
+//! Isolated cross-platform Administrative Control Plane (`AdminTransport`) and HTTP/1.1 Admin API.
+//!
+//! Completely separated from public data-plane listeners:
+//! - Unix: `0600` Unix Domain Socket (`AdminEndpoint::UnixSocket`)
+//! - Windows: local-only Named Pipe (`AdminEndpoint::WindowsNamedPipe`)
+//! - Cross-platform: loopback-only TCP with CSPRNG 256-bit bearer token written to a token file
+//!   (`0600` on Unix; inherits parent directory NTFS ACLs on Windows — place inside an
+//!   owner-restricted directory or prefer `WindowsNamedPipe` on multi-user Windows hosts) and
+//!   verified in constant time (`AdminEndpoint::LoopbackToken`)
+//!
+//! Endpoints:
+//! - `GET /healthz`
+//! - `GET /metrics`
+//! - `GET /upstreams`
+//! - `POST /upstreams/mutate`
+//! - `POST /reload`
+//! - `POST /cache/purge`
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use gateaegis_platform::AdminEndpoint;
+use gateaegis_tls::fill_os_random;
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use http::{HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
+use zeroize::Zeroizing;
+
+use crate::Error;
+use crate::cache::PurgeMode;
+use crate::lb::{UpstreamMutationOp, UpstreamSummary};
+use crate::metrics::ServerMetrics;
+use crate::server::{ReloadController, ReloadOutcome};
+
+const ADMIN_MAX_CONCURRENT_CONNS: usize = 16;
+const ADMIN_MAX_BODY_BYTES: usize = 64 * 1024;
+const ADMIN_CLIENT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const ADMIN_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const ADMIN_CONN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Summary of a bound administrative control-plane endpoint.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BoundAdmin {
+    /// Human-readable description of the bound transport.
+    pub endpoint: String,
+    /// Concrete bound loopback socket address when using `LoopbackToken`.
+    pub local_addr: Option<SocketAddr>,
+    /// Path where the bearer token was written when using `LoopbackToken`.
+    pub token_file: Option<PathBuf>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReloadRequestBody {
+    #[serde(default)]
+    force_ticket_rotation: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PurgeRequestBody {
+    cache: String,
+    mode: PurgeMode,
+    key: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct MutateUpstreamRequestBody {
+    upstream: String,
+    operation: UpstreamMutationOp,
+}
+
+#[derive(Serialize)]
+struct HealthzResponse {
+    status: &'static str,
+    generation: u64,
+}
+
+/// Decoded response returned by `GET /healthz` on the isolated administrative control plane.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct AdminHealthz {
+    /// Health status string (typically `"ok"`).
+    pub status: String,
+    /// Currently active atomic configuration generation.
+    pub generation: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PurgeResponse {
+    purged: usize,
+}
+
+struct AdminContext {
+    controller: Arc<ReloadController>,
+    metrics: Arc<ServerMetrics>,
+    default_config_path: Option<PathBuf>,
+    expected_bearer: Option<Zeroizing<String>>,
+    permits: Arc<Semaphore>,
+}
+
+/// Starts the isolated administrative control-plane listener according to `endpoint` and spawns
+/// its accept loop into `tasks` wired to `shutdown`.
+pub async fn start_admin_server(
+    endpoint: &AdminEndpoint,
+    controller: Arc<ReloadController>,
+    metrics: Arc<ServerMetrics>,
+    default_config_path: Option<PathBuf>,
+    tasks: &mut JoinSet<()>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<BoundAdmin, Error> {
+    endpoint.validate()?;
+
+    match endpoint {
+        AdminEndpoint::LoopbackToken { bind, token_file } => {
+            let token = generate_bearer_token()?;
+            write_owner_only_token(token_file, &token)?;
+            let tcp = TcpListener::bind(bind).await.map_err(|source| Error::Io {
+                context: format!("binding admin loopback listener on {bind}"),
+                source,
+            })?;
+            let local_addr = tcp.local_addr().map_err(|source| Error::Io {
+                context: "reading admin local_addr".into(),
+                source,
+            })?;
+            let ctx = Arc::new(AdminContext {
+                controller,
+                metrics,
+                default_config_path,
+                expected_bearer: Some(token),
+                permits: Arc::new(Semaphore::new(ADMIN_MAX_CONCURRENT_CONNS)),
+            });
+            tasks.spawn(run_tcp_admin_loop(tcp, ctx, shutdown));
+            Ok(BoundAdmin {
+                endpoint: format!("loopback_token://{local_addr}"),
+                local_addr: Some(local_addr),
+                token_file: Some(token_file.clone()),
+            })
+        }
+        AdminEndpoint::UnixSocket { path } => start_unix_admin(
+            path,
+            controller,
+            metrics,
+            default_config_path,
+            tasks,
+            shutdown,
+        ),
+        AdminEndpoint::WindowsNamedPipe { name } => start_named_pipe_admin(
+            name,
+            controller,
+            metrics,
+            default_config_path,
+            tasks,
+            shutdown,
+        ),
+    }
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&s| s).await;
+}
+
+async fn run_tcp_admin_loop(
+    tcp: TcpListener,
+    ctx: Arc<AdminContext>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut conns = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => break,
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            accept_res = tcp.accept() => {
+                let Ok((stream, _)) = accept_res else {
+                    continue;
+                };
+                let Ok(permit) = Arc::clone(&ctx.permits).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let ctx = Arc::clone(&ctx);
+                let conn_shutdown = shutdown.clone();
+                conns.spawn(async move {
+                    let _permit = permit;
+                    serve_admin_io(stream, ctx, conn_shutdown).await;
+                });
+            }
+        }
+    }
+    while conns.join_next().await.is_some() {}
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+fn start_unix_admin(
+    path: &Path,
+    controller: Arc<ReloadController>,
+    metrics: Arc<ServerMetrics>,
+    default_config_path: Option<PathBuf>,
+    tasks: &mut JoinSet<()>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<BoundAdmin, Error> {
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+
+    // Never unlink an arbitrary regular file or symlink at `path` (H-8).
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(Error::ConfigValidation(format!(
+                    "admin unix_socket path '{}' already exists and is not a Unix domain socket",
+                    path.display()
+                )));
+            }
+            std::fs::remove_file(path).map_err(|source| Error::Io {
+                context: format!("removing stale admin Unix socket '{}'", path.display()),
+                source,
+            })?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(Error::Io {
+                context: format!("inspecting admin Unix socket path '{}'", path.display()),
+                source,
+            });
+        }
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|source| Error::Io {
+        context: format!("creating admin UDS parent '{}'", parent.display()),
+        source,
+    })?;
+
+    // Bind inside a private `0700` staging directory, chmod to `0600`, then atomically rename into
+    // `path` so there is zero `0755` race window between `bind()` and `set_permissions()` (H-8).
+    let mut rnd = [0u8; 8];
+    fill_os_random(&mut rnd)?;
+    let suffix = u64::from_le_bytes(rnd);
+    let staging_dir = parent.join(format!(".ga-adm-{suffix:016x}"));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&staging_dir)
+        .map_err(|source| Error::Io {
+            context: format!("creating private staging dir '{}'", staging_dir.display()),
+            source,
+        })?;
+    let staged_socket = staging_dir.join("s");
+
+    let bind_res = (|| -> Result<tokio::net::UnixListener, Error> {
+        let listener =
+            tokio::net::UnixListener::bind(&staged_socket).map_err(|source| Error::Io {
+                context: format!(
+                    "binding staged admin Unix socket '{}'",
+                    staged_socket.display()
+                ),
+                source,
+            })?;
+        std::fs::set_permissions(&staged_socket, std::fs::Permissions::from_mode(0o600)).map_err(
+            |source| Error::Io {
+                context: format!("setting 0600 permissions on '{}'", staged_socket.display()),
+                source,
+            },
+        )?;
+        std::fs::rename(&staged_socket, path).map_err(|source| Error::Io {
+            context: format!(
+                "publishing admin Unix socket '{}' from staging",
+                path.display()
+            ),
+            source,
+        })?;
+        Ok(listener)
+    })();
+    let _ = std::fs::remove_dir(&staging_dir);
+    let listener = bind_res?;
+
+    let ctx = Arc::new(AdminContext {
+        controller,
+        metrics,
+        default_config_path,
+        expected_bearer: None,
+        permits: Arc::new(Semaphore::new(ADMIN_MAX_CONCURRENT_CONNS)),
+    });
+    let cleanup_path = path.to_path_buf();
+    tasks.spawn(async move {
+        let mut conns = JoinSet::new();
+        loop {
+            tokio::select! {
+                biased;
+                () = wait_shutdown(&mut shutdown) => break,
+                Some(_) = conns.join_next(), if !conns.is_empty() => {}
+                accept_res = listener.accept() => {
+                    let Ok((stream, _)) = accept_res else {
+                        continue;
+                    };
+                    let Ok(permit) = Arc::clone(&ctx.permits).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let ctx = Arc::clone(&ctx);
+                    let conn_shutdown = shutdown.clone();
+                    conns.spawn(async move {
+                        let _permit = permit;
+                        serve_admin_io(stream, ctx, conn_shutdown).await;
+                    });
+                }
+            }
+        }
+        while conns.join_next().await.is_some() {}
+        if std::fs::symlink_metadata(&cleanup_path).is_ok_and(|m| m.file_type().is_socket()) {
+            let _ = std::fs::remove_file(cleanup_path);
+        }
+    });
+
+    Ok(BoundAdmin {
+        endpoint: format!("unix://{}", path.display()),
+        local_addr: None,
+        token_file: None,
+    })
+}
+
+#[cfg(not(unix))]
+fn start_unix_admin(
+    path: &Path,
+    _controller: Arc<ReloadController>,
+    _metrics: Arc<ServerMetrics>,
+    _default_config_path: Option<PathBuf>,
+    _tasks: &mut JoinSet<()>,
+    _shutdown: watch::Receiver<bool>,
+) -> Result<BoundAdmin, Error> {
+    Err(Error::ConfigValidation(format!(
+        "admin unix_socket '{}' is only supported on Unix platforms (use loopback_token or windows_named_pipe on Windows)",
+        path.display()
+    )))
+}
+
+#[cfg(windows)]
+fn start_named_pipe_admin(
+    name: &str,
+    controller: Arc<ReloadController>,
+    metrics: Arc<ServerMetrics>,
+    default_config_path: Option<PathBuf>,
+    tasks: &mut JoinSet<()>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<BoundAdmin, Error> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let first = ServerOptions::new()
+        .first_pipe_instance(true)
+        .reject_remote_clients(true)
+        .create(name)
+        .map_err(|source| Error::Io {
+            context: format!("creating admin Windows named pipe '{name}'"),
+            source,
+        })?;
+    let pipe_name = name.to_string();
+    let ctx = Arc::new(AdminContext {
+        controller,
+        metrics,
+        default_config_path,
+        expected_bearer: None,
+        permits: Arc::new(Semaphore::new(ADMIN_MAX_CONCURRENT_CONNS)),
+    });
+
+    tasks.spawn(async move {
+        let mut conns = JoinSet::new();
+        let mut server = first;
+        let mut consecutive_errors = 0u32;
+        loop {
+            tokio::select! {
+                biased;
+                () = wait_shutdown(&mut shutdown) => break,
+                Some(_) = conns.join_next(), if !conns.is_empty() => {}
+                res = server.connect() => {
+                    if let Err(err) = res {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        tracing::warn!(
+                            pipe = %pipe_name,
+                            error = %err,
+                            attempt = consecutive_errors,
+                            "admin Windows named pipe connect failed; recreating pipe instance"
+                        );
+                        let backoff = Duration::from_millis(50u64.saturating_mul(1u64 << consecutive_errors.min(5)));
+                        tokio::select! {
+                            biased;
+                            () = wait_shutdown(&mut shutdown) => break,
+                            () = tokio::time::sleep(backoff) => {}
+                        }
+                        match ServerOptions::new()
+                            .reject_remote_clients(true)
+                            .create(&pipe_name)
+                        {
+                            Ok(next_srv) => {
+                                server = next_srv;
+                                continue;
+                            }
+                            Err(create_err) => {
+                                tracing::error!(
+                                    pipe = %pipe_name,
+                                    error = %create_err,
+                                    "admin Windows named pipe recovery failed; control plane stopped"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    consecutive_errors = 0;
+                    let connected = server;
+                    match ServerOptions::new()
+                        .reject_remote_clients(true)
+                        .create(&pipe_name)
+                    {
+                        Ok(next_srv) => server = next_srv,
+                        Err(err) => {
+                            tracing::error!(
+                                pipe = %pipe_name,
+                                error = %err,
+                                "failed to create replacement admin Windows named pipe instance; control plane stopped"
+                            );
+                            break;
+                        }
+                    }
+                    let Ok(permit) = Arc::clone(&ctx.permits).try_acquire_owned() else {
+                        drop(connected);
+                        continue;
+                    };
+                    let ctx = Arc::clone(&ctx);
+                    let conn_shutdown = shutdown.clone();
+                    conns.spawn(async move {
+                        let _permit = permit;
+                        serve_admin_io(connected, ctx, conn_shutdown).await;
+                    });
+                }
+            }
+        }
+        while conns.join_next().await.is_some() {}
+    });
+
+    Ok(BoundAdmin {
+        endpoint: format!("pipe://{name}"),
+        local_addr: None,
+        token_file: None,
+    })
+}
+
+#[cfg(not(windows))]
+fn start_named_pipe_admin(
+    name: &str,
+    _controller: Arc<ReloadController>,
+    _metrics: Arc<ServerMetrics>,
+    _default_config_path: Option<PathBuf>,
+    _tasks: &mut JoinSet<()>,
+    _shutdown: watch::Receiver<bool>,
+) -> Result<BoundAdmin, Error> {
+    Err(Error::ConfigValidation(format!(
+        "admin windows_named_pipe '{name}' is only supported on Windows"
+    )))
+}
+
+async fn serve_admin_io<S>(stream: S, ctx: Arc<AdminContext>, mut shutdown: watch::Receiver<bool>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+        let ctx = Arc::clone(&ctx);
+        async move { Ok::<_, core::convert::Infallible>(handle_admin_request(&ctx, req).await) }
+    });
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .keep_alive(false)
+        .header_read_timeout(ADMIN_HEADER_TIMEOUT)
+        .max_buf_size(16 * 1024);
+
+    let conn = builder.serve_connection(TokioIo::new(stream), svc);
+    tokio::pin!(conn);
+
+    tokio::select! {
+        biased;
+        _ = tokio::time::timeout(ADMIN_CONN_TIMEOUT, conn.as_mut()) => {}
+        () = wait_shutdown(&mut shutdown) => {
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn).await;
+        }
+    }
+}
+
+async fn handle_admin_request(
+    ctx: &AdminContext,
+    req: Request<hyper::body::Incoming>,
+) -> Response<Full<Bytes>> {
+    // 1. Constant-time Bearer token verification for `LoopbackToken`.
+    if let Some(expected) = &ctx.expected_bearer {
+        let provided = req
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "));
+        let authorized =
+            provided.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
+        if !authorized {
+            return admin_json_response(
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":"missing or invalid admin bearer token"}"#,
+            );
+        }
+    }
+
+    match (req.method(), req.uri().path()) {
+        (&Method::GET, "/healthz") => {
+            let body = serde_json::to_string(&HealthzResponse {
+                status: "ok",
+                generation: ctx.controller.current_generation(),
+            })
+            .unwrap_or_else(|_| r#"{"status":"ok"}"#.to_string());
+            admin_json_response(StatusCode::OK, body)
+        }
+        (&Method::GET, "/metrics") => {
+            let upstreams = ctx.controller.list_upstreams();
+            let prom = ctx.metrics.render_prometheus_with_upstreams(&upstreams);
+            let mut resp = Response::new(Full::new(Bytes::from(prom)));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+            );
+            resp
+        }
+        (&Method::GET, "/upstreams") => handle_admin_list_upstreams(ctx),
+        (&Method::POST, "/upstreams/mutate") => handle_admin_mutate_upstream(ctx, req).await,
+        (&Method::POST, "/reload") => handle_admin_reload(ctx, req).await,
+        (&Method::POST, "/cache/purge") => handle_admin_purge(ctx, req).await,
+        _ => admin_json_response(
+            StatusCode::NOT_FOUND,
+            r#"{"error":"unknown admin endpoint"}"#,
+        ),
+    }
+}
+
+async fn handle_admin_reload(
+    ctx: &AdminContext,
+    req: Request<hyper::body::Incoming>,
+) -> Response<Full<Bytes>> {
+    let query_force = req
+        .uri()
+        .query()
+        .is_some_and(|q| q.split('&').any(|kv| kv == "force_ticket_rotation=true"));
+
+    let Ok(collected) = Limited::new(req.into_body(), ADMIN_MAX_BODY_BYTES)
+        .collect()
+        .await
+    else {
+        return admin_json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            r#"{"error":"admin request body exceeds limit"}"#,
+        );
+    };
+    let bytes = collected.to_bytes();
+    let parsed: ReloadRequestBody = if bytes.is_empty() {
+        ReloadRequestBody {
+            force_ticket_rotation: query_force,
+        }
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(body) => body,
+            Err(_) => {
+                return admin_json_response(
+                    StatusCode::BAD_REQUEST,
+                    r#"{"error":"invalid JSON reload payload"}"#,
+                );
+            }
+        }
+    };
+
+    // Only reload the server's configured startup config file path; never allow HTTP clients to
+    // supply an arbitrary filesystem or UNC path (C-3).
+    let Some(cfg_path) = ctx.default_config_path.as_deref() else {
+        return admin_json_response(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"server has no startup config file path configured for reload"}"#,
+        );
+    };
+
+    drop(bytes);
+    let force = parsed.force_ticket_rotation || query_force;
+    match ctx.controller.reload_from_file(cfg_path, force).await {
+        Ok(outcome) => {
+            let body = serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".to_string());
+            admin_json_response(StatusCode::OK, body)
+        }
+        Err(err) => {
+            let body = serde_json::json!({ "error": err.to_string() }).to_string();
+            admin_json_response(StatusCode::UNPROCESSABLE_ENTITY, body)
+        }
+    }
+}
+
+fn handle_admin_list_upstreams(ctx: &AdminContext) -> Response<Full<Bytes>> {
+    let list = ctx.controller.list_upstreams();
+    let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
+    admin_json_response(StatusCode::OK, body)
+}
+
+async fn handle_admin_mutate_upstream(
+    ctx: &AdminContext,
+    req: Request<hyper::body::Incoming>,
+) -> Response<Full<Bytes>> {
+    let Ok(collected) = Limited::new(req.into_body(), ADMIN_MAX_BODY_BYTES)
+        .collect()
+        .await
+    else {
+        return admin_json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            r#"{"error":"admin request body exceeds limit"}"#,
+        );
+    };
+    let parsed: MutateUpstreamRequestBody = match serde_json::from_slice(&collected.to_bytes()) {
+        Ok(p) => p,
+        Err(_) => {
+            return admin_json_response(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"invalid JSON upstream mutation payload"}"#,
+            );
+        }
+    };
+    match ctx
+        .controller
+        .mutate_upstream(&parsed.upstream, parsed.operation)
+    {
+        Ok(summary) => {
+            let body = serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string());
+            admin_json_response(StatusCode::OK, body)
+        }
+        Err(err) => {
+            let body = serde_json::json!({ "error": err.to_string() }).to_string();
+            admin_json_response(StatusCode::UNPROCESSABLE_ENTITY, body)
+        }
+    }
+}
+
+async fn handle_admin_purge(
+    ctx: &AdminContext,
+    req: Request<hyper::body::Incoming>,
+) -> Response<Full<Bytes>> {
+    let Ok(collected) = Limited::new(req.into_body(), ADMIN_MAX_BODY_BYTES)
+        .collect()
+        .await
+    else {
+        return admin_json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            r#"{"error":"admin request body exceeds limit"}"#,
+        );
+    };
+    let parsed: PurgeRequestBody = match serde_json::from_slice(&collected.to_bytes()) {
+        Ok(p) => p,
+        Err(_) => {
+            return admin_json_response(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"invalid JSON cache purge payload"}"#,
+            );
+        }
+    };
+
+    match ctx
+        .controller
+        .purge_cache(&parsed.cache, &parsed.mode, &parsed.key)
+    {
+        Ok(purged) => {
+            let body = serde_json::to_string(&PurgeResponse { purged })
+                .unwrap_or_else(|_| r#"{"purged":0}"#.to_string());
+            admin_json_response(StatusCode::OK, body)
+        }
+        Err(err) => {
+            let body = serde_json::json!({ "error": err.to_string() }).to_string();
+            admin_json_response(StatusCode::NOT_FOUND, body)
+        }
+    }
+}
+
+fn generate_bearer_token() -> Result<Zeroizing<String>, Error> {
+    let mut raw = Zeroizing::new([0u8; 32]);
+    fill_os_random(&mut *raw)?;
+    let mut hex = String::with_capacity(64);
+    for b in raw.iter() {
+        use core::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(Zeroizing::new(hex))
+}
+
+fn write_owner_only_token(path: &Path, token: &str) -> Result<(), Error> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|source| Error::Io {
+            context: format!("creating admin token parent '{}'", parent.display()),
+            source,
+        })?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        // Atomically create a fresh `0600` sibling file and rename over `path` so a pre-existing
+        // symlink or world-readable file at `path` can never leak the admin token (H-8).
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut rnd = [0u8; 8];
+        fill_os_random(&mut rnd)?;
+        let suffix = u64::from_le_bytes(rnd);
+        let tmp_path = parent.join(format!(".gateaegis-token-{suffix:016x}.tmp"));
+
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|source| Error::Io {
+                context: format!("creating temp admin token file '{}'", tmp_path.display()),
+                source,
+            })?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|source| Error::Io {
+                context: format!(
+                    "setting 0600 permissions on temp admin token file '{}'",
+                    tmp_path.display()
+                ),
+                source,
+            })?;
+        if let Err(source) = f.write_all(token.as_bytes()).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(Error::Io {
+                context: format!("writing admin token file '{}'", tmp_path.display()),
+                source,
+            });
+        }
+        drop(f);
+        if let Err(source) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(Error::Io {
+                context: format!("publishing admin token file '{}'", path.display()),
+                source,
+            });
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        use std::io::Write as _;
+
+        // Reject pre-existing symlinks and write via a randomly named temp file + atomic rename.
+        // Note: on Windows, file permissions inherit the parent directory's NTFS ACL; place
+        // `token_file` in an owner-only directory or prefer `AdminEndpoint::WindowsNamedPipe`.
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(Error::ConfigValidation(format!(
+                "admin token path '{}' must not be a symlink",
+                path.display()
+            )));
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut rnd = [0u8; 8];
+        fill_os_random(&mut rnd)?;
+        let suffix = u64::from_le_bytes(rnd);
+        let tmp_path = parent.join(format!(".gateaegis-token-{suffix:016x}.tmp"));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|source| Error::Io {
+                context: format!("creating temp admin token file '{}'", tmp_path.display()),
+                source,
+            })?;
+        if let Err(source) = f.write_all(token.as_bytes()).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(Error::Io {
+                context: format!("writing admin token file '{}'", tmp_path.display()),
+                source,
+            });
+        }
+        drop(f);
+        if let Err(source) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(Error::Io {
+                context: format!("publishing admin token file '{}'", path.display()),
+                source,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Constant-time byte-slice equality check preventing timing attacks on bearer token verification.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn admin_json_response(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    let mut resp = Response::new(Full::new(body.into()));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp
+}
+
+/// Public re-export helper check for `ReloadOutcome` JSON serialization.
+pub fn _assert_reload_outcome_serializable(_: &ReloadOutcome) {}
+
+/// Cross-platform client communicating with GateAegis's isolated administrative control plane
+/// (`LoopbackToken`, Unix `0600` Domain Socket, or Windows local-only Named Pipe).
+#[derive(Clone, Debug)]
+pub struct AdminClient {
+    endpoint: AdminEndpoint,
+}
+
+impl AdminClient {
+    /// Creates an [`AdminClient`] targeting `endpoint` after validating endpoint safety invariants.
+    pub fn new(endpoint: AdminEndpoint) -> Result<Self, Error> {
+        endpoint.validate()?;
+        Ok(Self { endpoint })
+    }
+
+    /// Queries `GET /healthz` and returns the active configuration generation.
+    pub async fn healthz(&self) -> Result<AdminHealthz, Error> {
+        let body = self.send_request(Method::GET, "/healthz", None).await?;
+        serde_json::from_slice(&body)
+            .map_err(|err| Error::Admin(format!("decoding admin /healthz response: {err}")))
+    }
+
+    /// Fetches Prometheus text-format metrics from `GET /metrics`.
+    pub async fn metrics(&self) -> Result<String, Error> {
+        let body = self.send_request(Method::GET, "/metrics", None).await?;
+        String::from_utf8(Vec::from(body))
+            .map_err(|err| Error::Admin(format!("admin /metrics was not valid UTF-8: {err}")))
+    }
+
+    /// Triggers an atomic zero-downtime reload via `POST /reload`.
+    pub async fn reload(&self, force_ticket_rotation: bool) -> Result<ReloadOutcome, Error> {
+        let payload = serde_json::to_vec(&ReloadRequestBody {
+            force_ticket_rotation,
+        })
+        .map_err(|err| Error::Admin(format!("serializing admin /reload request: {err}")))?;
+        let body = self
+            .send_request(Method::POST, "/reload", Some(Bytes::from(payload)))
+            .await?;
+        serde_json::from_slice(&body)
+            .map_err(|err| Error::Admin(format!("decoding admin /reload response: {err}")))
+    }
+
+    /// Purges matching entries from a named RFC 9111 L1/L2 cache via `POST /cache/purge`.
+    pub async fn purge_cache(
+        &self,
+        cache: &str,
+        mode: PurgeMode,
+        key: &str,
+    ) -> Result<usize, Error> {
+        let payload = serde_json::to_vec(&PurgeRequestBody {
+            cache: cache.to_string(),
+            mode,
+            key: key.to_string(),
+        })
+        .map_err(|err| Error::Admin(format!("serializing admin /cache/purge request: {err}")))?;
+        let body = self
+            .send_request(Method::POST, "/cache/purge", Some(Bytes::from(payload)))
+            .await?;
+        let resp: PurgeResponse = serde_json::from_slice(&body)
+            .map_err(|err| Error::Admin(format!("decoding admin /cache/purge response: {err}")))?;
+        Ok(resp.purged)
+    }
+
+    /// Lists all active upstream clusters and live endpoint health/weight states via `GET /upstreams`.
+    pub async fn list_upstreams(&self) -> Result<Vec<UpstreamSummary>, Error> {
+        let body = self.send_request(Method::GET, "/upstreams", None).await?;
+        serde_json::from_slice(&body)
+            .map_err(|err| Error::Admin(format!("decoding admin /upstreams response: {err}")))
+    }
+
+    /// Applies an atomic live upstream mutation (`add`/`remove`/`update`) via `POST /upstreams/mutate`.
+    pub async fn mutate_upstream(
+        &self,
+        upstream: &str,
+        op: UpstreamMutationOp,
+    ) -> Result<UpstreamSummary, Error> {
+        let payload = serde_json::to_vec(&MutateUpstreamRequestBody {
+            upstream: upstream.to_string(),
+            operation: op,
+        })
+        .map_err(|err| {
+            Error::Admin(format!(
+                "serializing admin /upstreams/mutate request: {err}"
+            ))
+        })?;
+        let body = self
+            .send_request(
+                Method::POST,
+                "/upstreams/mutate",
+                Some(Bytes::from(payload)),
+            )
+            .await?;
+        serde_json::from_slice(&body).map_err(|err| {
+            Error::Admin(format!("decoding admin /upstreams/mutate response: {err}"))
+        })
+    }
+
+    async fn send_request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Bytes>,
+    ) -> Result<Bytes, Error> {
+        match &self.endpoint {
+            AdminEndpoint::LoopbackToken { bind, token_file } => {
+                if bind.port() == 0 {
+                    return Err(Error::Admin(
+                        "admin loopback_token.bind port must be non-zero when connecting as a client"
+                            .into(),
+                    ));
+                }
+                let token = read_bounded_admin_token(token_file)?;
+                let stream = tokio::time::timeout(ADMIN_CONN_TIMEOUT, TcpStream::connect(*bind))
+                    .await
+                    .map_err(|_| Error::Admin(format!("timed out connecting to admin {bind}")))?
+                    .map_err(|source| Error::Io {
+                        context: format!("connecting to admin loopback endpoint {bind}"),
+                        source,
+                    })?;
+                send_admin_http1(stream, method, path, Some(token.as_str()), body).await
+            }
+            AdminEndpoint::UnixSocket { path: sock_path } => {
+                send_unix_admin_request(sock_path, method, path, body).await
+            }
+            AdminEndpoint::WindowsNamedPipe { name } => {
+                send_named_pipe_admin_request(name, method, path, body).await
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn send_unix_admin_request(
+    sock_path: &Path,
+    method: Method,
+    path: &str,
+    body: Option<Bytes>,
+) -> Result<Bytes, Error> {
+    let stream = tokio::time::timeout(
+        ADMIN_CONN_TIMEOUT,
+        tokio::net::UnixStream::connect(sock_path),
+    )
+    .await
+    .map_err(|_| {
+        Error::Admin(format!(
+            "timed out connecting to admin Unix socket '{}'",
+            sock_path.display()
+        ))
+    })?
+    .map_err(|source| Error::Io {
+        context: format!("connecting to admin Unix socket '{}'", sock_path.display()),
+        source,
+    })?;
+    send_admin_http1(stream, method, path, None, body).await
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unused_async)]
+async fn send_unix_admin_request(
+    sock_path: &Path,
+    _method: Method,
+    _path: &str,
+    _body: Option<Bytes>,
+) -> Result<Bytes, Error> {
+    Err(Error::ConfigValidation(format!(
+        "admin unix_socket '{}' is only supported on Unix platforms",
+        sock_path.display()
+    )))
+}
+
+#[cfg(windows)]
+async fn send_named_pipe_admin_request(
+    name: &str,
+    method: Method,
+    path: &str,
+    body: Option<Bytes>,
+) -> Result<Bytes, Error> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let deadline = tokio::time::Instant::now() + ADMIN_CONN_TIMEOUT;
+    let client = loop {
+        match ClientOptions::new().open(name) {
+            Ok(c) => break c,
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(Error::Admin(format!(
+                        "timed out waiting for busy admin named pipe '{name}'"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(source) => {
+                return Err(Error::Io {
+                    context: format!("opening admin Windows named pipe '{name}'"),
+                    source,
+                });
+            }
+        }
+    };
+    send_admin_http1(client, method, path, None, body).await
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::unused_async)]
+async fn send_named_pipe_admin_request(
+    name: &str,
+    _method: Method,
+    _path: &str,
+    _body: Option<Bytes>,
+) -> Result<Bytes, Error> {
+    Err(Error::ConfigValidation(format!(
+        "admin windows_named_pipe '{name}' is only supported on Windows"
+    )))
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Reads an admin bearer token with a strict 1024-byte ceiling directly into a zeroizing buffer
+/// and validates graphic ASCII syntax (`0x21..=0x7e`).
+fn read_bounded_admin_token(token_file: &Path) -> Result<Zeroizing<String>, Error> {
+    use std::io::Read as _;
+
+    const MAX_TOKEN_FILE_BYTES: usize = 1024;
+    let file = std::fs::File::open(token_file).map_err(|source| Error::Io {
+        context: format!("opening admin bearer token file '{}'", token_file.display()),
+        source,
+    })?;
+    let mut raw = Zeroizing::new([0_u8; MAX_TOKEN_FILE_BYTES + 1]);
+    let mut source = file;
+    let mut filled = 0;
+    while filled < raw.len() {
+        let n = match source.read(&mut raw[filled..]) {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result,
+        }
+        .map_err(|source| Error::Io {
+            context: format!("reading admin bearer token file '{}'", token_file.display()),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    let raw = &raw[..filled];
+    if raw.len() > MAX_TOKEN_FILE_BYTES {
+        return Err(Error::Admin(format!(
+            "admin bearer token file '{}' exceeds maximum size ({MAX_TOKEN_FILE_BYTES} bytes)",
+            token_file.display()
+        )));
+    }
+    let start = raw
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(raw.len());
+    let end = raw
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(start, |i| i + 1);
+    let slice = &raw[start..end];
+    if slice.is_empty() || !slice.iter().all(|b| (0x21..=0x7e).contains(b)) {
+        return Err(Error::Admin(format!(
+            "admin bearer token file '{}' is empty or contains invalid characters",
+            token_file.display()
+        )));
+    }
+    let token_str = String::from_utf8(slice.to_vec())
+        .map_err(|_| Error::Admin("admin bearer token was not valid ASCII".into()))?;
+    Ok(Zeroizing::new(token_str))
+}
+
+async fn send_admin_http1<S>(
+    stream: S,
+    method: Method,
+    path: &str,
+    bearer_token: Option<&str>,
+    body: Option<Bytes>,
+) -> Result<Bytes, Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = tokio::time::timeout(
+        ADMIN_CONN_TIMEOUT,
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+    )
+    .await
+    .map_err(|_| Error::Admin("timed out during admin HTTP/1.1 handshake".into()))?
+    .map_err(|err| Error::Admin(format!("admin HTTP/1.1 handshake failed: {err}")))?;
+
+    let _conn_guard = AbortOnDrop(tokio::spawn(async move {
+        let _ = conn.await;
+    }));
+
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, "localhost");
+    if let Some(tok) = bearer_token {
+        let auth_val = Zeroizing::new(format!("Bearer {tok}"));
+        builder = builder.header(AUTHORIZATION, auth_val.as_str());
+    }
+    let payload = if let Some(b) = body {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+        b
+    } else {
+        Bytes::new()
+    };
+    let req = builder
+        .body(Full::new(payload))
+        .map_err(|err| Error::Admin(format!("building admin HTTP request: {err}")))?;
+
+    let resp = tokio::time::timeout(ADMIN_CONN_TIMEOUT, sender.send_request(req))
+        .await
+        .map_err(|_| Error::Admin("timed out waiting for admin API response".into()))?
+        .map_err(|err| Error::Admin(format!("admin API request failed: {err}")))?;
+
+    let status = resp.status();
+    let collected = tokio::time::timeout(
+        ADMIN_CONN_TIMEOUT,
+        Limited::new(resp.into_body(), ADMIN_CLIENT_MAX_RESPONSE_BYTES).collect(),
+    )
+    .await
+    .map_err(|_| Error::Admin("timed out reading admin API response body".into()))?
+    .map_err(|err| Error::Admin(format!("reading admin API response body: {err}")))?;
+
+    let resp_bytes = collected.to_bytes();
+    if !status.is_success() {
+        let msg = String::from_utf8_lossy(&resp_bytes);
+        return Err(Error::Admin(format!(
+            "admin API returned HTTP {}: {}",
+            status.as_u16(),
+            msg.trim()
+        )));
+    }
+    Ok(resp_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn admin_token_checks_exact_limit_and_empty_input() {
+        let file = std::env::temp_dir().join(format!(
+            "ga-token-{}-{}",
+            std::process::id(),
+            crate::telemetry::now_unix_nanos()
+        ));
+        for (text, valid) in [
+            ("x".repeat(1024), true),
+            ("x".repeat(1025), false),
+            (" \n".into(), false),
+            (" x \t\n".into(), true),
+            ("a b".into(), false),
+        ] {
+            std::fs::write(&file, &text).expect("fixture");
+            let token = read_bounded_admin_token(&file);
+            assert_eq!(token.is_ok(), valid);
+            if let Ok(token) = token {
+                assert_eq!(token.as_str(), text.trim());
+            }
+        }
+        std::fs::remove_file(file).expect("remove");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn owned_admin_json_keeps_storage() {
+        let input = "x".repeat(4096);
+        let ptr = input.as_ptr();
+        let response = admin_json_response(StatusCode::OK, input);
+        let data = response
+            .into_body()
+            .collect()
+            .await
+            .expect("json")
+            .to_bytes();
+        assert_eq!(data.as_ptr(), ptr);
+        assert_eq!(data.len(), 4096);
+    }
+
+    #[test]
+    fn constant_time_eq_checks_exact_equality() {
+        assert!(constant_time_eq(b"abcdef0123", b"abcdef0123"));
+        assert!(!constant_time_eq(b"abcdef0123", b"abcdef0124"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
+}

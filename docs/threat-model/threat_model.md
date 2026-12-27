@@ -1,0 +1,113 @@
+# GateAegis Threat Model
+
+**English** | [日本語](threat_model_ja.md)
+
+> **Maturity Status**: Stage 2 (`v0.1.0-alpha.0` Early Public Preview). Core protocol, TLS/PQC, proxy, cache, auth, compression, observability, and internal conformance/benchmark suites are implemented; continuous `cargo-fuzz`, external `h2spec`, multi-host Linux comparative benchmarks, and independent third-party cryptographic/security audits of `QuantAegis`, `quantaegis-rustls`, and `GateAegis` are planned prior to `v1.0.0`. See [SECURITY.md](../../SECURITY.md) for full maturity definitions.
+
+---
+
+## 1. Scope & Security Objectives
+
+GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hierarchical HTTP cache powered by `QuantAegis` and `quantaegis-rustls`. Its core security objectives are:
+
+1. **Memory Safety & Supply-Chain Purity (Policy B)**:
+   - `#![forbid(unsafe_code)]` across all data-plane, protocol, TLS, cache, ACME, config, and CLI crates (`gateaegis-tls`, `gateaegis-core`, `gateaegis`, `benches`).
+   - `#![deny(unsafe_code)]` in `gateaegis-platform` (currently zero `unsafe` blocks).
+   - Zero native C/C++/ASM cryptography or compression dependencies (`openssl*`, `aws-lc*`, `ring`, `boring`, `zstd-sys`, `libz-sys`), zero `sha1`, zero `num-bigint-dig`, and zero QuantAegis/RSA `hazmat` feature propagation on all supported native server targets (Linux / Windows / macOS)—enforced by `deny.toml` and `cargo tree --workspace -e features`. *(Note: `quinn-proto 0.11` declares `ring` exclusively under `cfg(wasm32-unknown-unknown)` in `Cargo.lock`, which is never compiled on native server targets.)*
+2. **Post-Quantum Cryptography Integrity**:
+   - Strict policy separation across `Compatible` (edge migration), `HybridRequired` (PQ hybrid KX mandatory), and `PqcStrict` (`ML-KEM` + `ML-DSA-65/87` zero-trust mTLS).
+   - No implicit downgrade from `HybridRequired` / `PqcStrict` to classical key exchange, RSA, or TLS 1.2.
+   - Enforcement of negotiated TLS/QUIC parameters before any HTTP request executes.
+3. **Fail-Closed Parsing & Boundary Isolation**:
+   - Every external boundary (HTTP/1.1, HTTP/2, HTTP/3, QUIC, FastCGI, ACME, TOML, static filesystem, cache storage, Admin IPC) uses bounded buffers, explicit timeouts, and `#[serde(deny_unknown_fields)]`.
+   - Zero secret leakage (private keys, ACME keys, bearer tokens, `Authorization`, `Cookie`, `Set-Cookie`) into logs, metrics, error bodies, or admin responses.
+
+---
+
+## 2. Trust Boundaries & Mitigations
+
+```text
+  [Untrusted Internet]
+          │  (Boundary 1: Listener / TLS / QUIC / HTTP Parser)
+          ▼
+  ┌───────────────────┐     (Boundary 2: TLS SNI ↔ Routing / Auth / Telemetry)
+  │ GateAegis Data    │────────────────────────────────────────────────────────┐
+  │ Plane (TCP / UDP) │                                                        │
+  └───────┬───────────┘                                                        │
+          │                                                                    ▼
+          ├── (Boundary 3: Outbound Upstream / FastCGI / ACME) ──► [Backends / ACME CA]
+          ├── (Boundary 4: Static Root & L1/L2 Cache Storage)  ──► [cap-std Dir / Disk L2]
+          └── (Boundary 5: Isolated Admin Control Plane IPC)   ◄── [Local Operator CLI]
+              (Boundary 6: Build & Dependency Supply Chain)    ◄── [Cargo.lock / deny.toml]
+```
+
+### Boundary 1: Untrusted Internet → Listener (TCP / UDP / TLS / HTTP)
+
+| Threat | Attack Vector | GateAegis Mitigation |
+|---|---|---|
+| Slowloris / connection exhaustion | Holding thousands of idle or slow-header sockets | Bounded `max_connections` semaphore, `header_read_timeout_ms`, `idle_timeout_ms`, `max_header_bytes`, `max_body_bytes` (checked on both `Content-Length` and chunked/streaming bodies). |
+| PQC CPU DoS (Handshake storm) | Flooding ML-KEM / ML-DSA handshakes to starve active traffic | Two-stage Admission Control (`max_handshakes` semaphore + `tls_handshake_timeout_ms`) and optional dedicated `handshake_pool_threads` Tokio runtime isolating TCP TLS handshake CPU from active data-plane workers (HTTP/3 QUIC handshakes run on Quinn/Tokio). |
+| HTTP/1.1 Request Smuggling / Desync | Duplicate `Content-Length`, simultaneous `CL`+`TE`, stacked/obfuscated `TE`, malformed framing, `Connection` header-deletion gadgets | Strict RFC 9110/9112 `validate_content_length` (rejecting duplicate/stacked/unknown `Transfer-Encoding`), Hyper strict H1 framing, raw-byte `Connection` hop-by-hop stripping with protected framing/telemetry headers. |
+| HTTP/2 Rapid Reset (CVE-2023-44487) | Bursting `HEADERS` + `RST_STREAM` frames | Bounded `h2_max_concurrent_streams`, Hyper H2 reset limits (`.max_pending_accept_reset_streams(20)`), graceful `GOAWAY` drain on shutdown (separated accept-drain vs forced-cancel deadline). |
+| QUIC UDP Amplification (ML-DSA flights) | Spoofed UDP source IP triggering large PQC ServerHello/Certificate flights | `quic_require_retry = true` enforces RFC 9000 Retry address validation prior to sending ServerHello/Certificate; `gateaegis check` warns when certificate flight exceeds IW10 or QUIC 3x amplification budget. |
+| QUIC/TLS Policy Bypass (0-RTT / Downgrade) | Attempting 0-RTT replay or classical KX under `HybridRequired`/`PqcStrict` | 0-RTT disabled by default (`max_early_data_size = 0`); `verify_quic_connection_policy` inspects `quinn` handshake data and aborts with `PROTOCOL_VIOLATION` before serving any H3 stream. |
+| HTTP/3 Pseudo-Header / Framing Injection | `Connection`/`Upgrade`/`Keep-Alive` headers or oversized bodies over H3 | Explicit RFC 9114 §4.2 forbidden header rejection, bounded H3 header-read timeout, and bounded streaming body pump enforcing `max_body_bytes` (`413`). |
+
+### Boundary 2: TLS Termination → Routing, Auth & Telemetry
+
+| Threat | Attack Vector | GateAegis Mitigation |
+|---|---|---|
+| HTTP/2 & HTTP/3 Connection Coalescing Bypass | Reusing a TLS connection authenticated for `a.example` to request `b.example` | `check_sni_host_coalescing` verifies both the handshake-time resolver AND the latest hot-reloaded listener resolver (without `default_cert` fallback), returning `421 Misdirected Request` on any mismatch or post-reload vhost revocation. |
+| Path Canonicalization / ACL Confusion | `/%61dmin`, `/api/..;/secret`, `/api//v1`, `%2f`, `%5c`, `%00`, `\` | Single canonical RFC 3986 §6.2.2.2 normalization (`validate_and_normalize_path`) applied once before routing, ACLs, static lookup, cache keying, and upstream forwarding. |
+| `Host` / `:authority` Disagreement & Open Redirect | Conflicting `:authority` and `Host`, ports mismatch, `evil?.example.com`, unbracketed IPv6 | Strict RFC 1123/5952 allowlist (`extract_and_validate_host`) enforcing exact host and port equality (`400 Bad Request`). |
+| Spoofed Forwarding & PQC Headers | Untrusted client sending `X-Forwarded-For`, `Forwarded`, `Sec-GateAegis-PQC-KX`, or mixed `-`/`_` variants (`Sec-GateAegis_Pqc-Kx`, `X-Forwarded_For`) | `sanitize_incoming_headers` unconditionally strips all external `Sec-GateAegis-*` headers across all `-`/`_` separator permutations and strips forwarding headers (all `-`/`_` variants) outside validated `server.trusted_proxies` CIDRs (with IPv4-mapped IPv6 canonicalization). |
+| Route-Level Abuse & Memory Exhaustion in Rate Limiter | High-cardinality spoofed headers/IPs causing unbounded state or lock failure | Fixed 32-byte SHA-256 keys, IPv6 `/64` prefix canonicalization, `max_entries` cap (`>= 64`) with non-resetting overflow bucket, O(1)-amortized ring expiration, and fail-closed rejection on poisoned lock in GCRA `RateLimiter`. |
+
+### Boundary 3: GateAegis → Upstreams, FastCGI & ACME CA
+
+| Threat | Attack Vector | GateAegis Mitigation |
+|---|---|---|
+| SSRF & DNS Rebinding | Hostname resolving to `127.0.0.1`, `169.254.169.254`, RFC 1918, `fc00::/7`, or IPv4-mapped IPv6 | `SsrfPolicy` rejects private/loopback/link-local/unspecified/multicast IPs by default (`allow_private_ips = false`), pins the validated resolved IP directly into the TCP dialer (eliminating TOCTOU DNS rebinding), and enforces `allowed_cidrs` allowlists on HTTP upstreams, FastCGI `tcp:`, and ACME HTTP clients. |
+| Upstream TLS Downgrade / MITM | Weak upstream certificate or classical KX on internal cluster links | Explicit `trust_bundle` + `sni_server_name` + `tls_profile` (`PqcStrict` enforces `ML-KEM` + `ML-DSA-65/87` + mutual TLS); zero skip-verify escape hatches. |
+| Connection Pool Stale Trust / Exhaustion | Reloaded trust bundle leaving stale pooled connections alive; slow backend exhausting sockets | Generation-tagged bounded connection pool evicting old-generation idle connections on reload, bounded `max_connections_per_endpoint` + `max_pending_requests`, and retry budget (`retry_budget_percent`) preventing retry amplification storms. |
+| FastCGI Path / Header Injection | Escaping `document_root`, injecting `HTTP_PROXY` (httpoxy) or `SCRIPT_FILENAME` via underscores | Canonicalized path confinement inside `document_root`, strict segment validation, `HTTP_PROXY` stripping, and bounded CGI header/body limits. |
+| ACME TLS-ALPN-01 Isolation & Account Key Compromise | Serving TLS-ALPN-01 challenge certs on normal HTTPS traffic or exposing keys on disk | Strict sole-ALPN (`acme-tls/1`) isolation (rejected on non-challenge handshakes and disallowed on mTLS listeners), atomic `0600` key/cert writes, SSRF-guarded ACME client, and `Zeroizing` key buffers. |
+
+### Boundary 4: Static File Serving & L1/L2 Hierarchical Cache
+
+| Threat | Attack Vector | GateAegis Mitigation |
+|---|---|---|
+| Symlink / TOCTOU Path Traversal & Windows NTFS Traps | Swapping symlinks mid-open, `..`, ADS (`file:stream`), reserved DOS names (`CON`, `NUL`) | Directory-handle capability confinement via `cap-std` (`Dir::open_ambient_dir`), explicit rejection of symlinks, `:` characters, and Windows reserved device names on all platforms. |
+| Cache Poisoning / Cross-Tenant Leakage | Sharing `Set-Cookie`, `Authorization`, `Cache-Control: private` responses across collapsed waiters; `strip_prefix` or origin-change collision; unsafe-method stale reads | Cache key scopes `upstream_id + origin_fingerprint + forwarded_path + host + public_path`; non-cacheable responses (`private`, `no-store`, `Set-Cookie`, authenticated requests) NEVER populate cache and NEVER fan out via Collapsed Forwarding; RFC 9111 §4.4 unsafe-method invalidation, §4.2.3 initial `Age`/`Date`, `purge_epoch` fencing, and bounded `max_vary_variants` (`1..=32`) with `Vary: *` non-storable. |
+| Disk L2 Data Exposure / Corruption | Reading plaintext cached responses on shared disk, file swapping, or crash-torn writes | Optional Pure-Rust ChaCha20-Poly1305 AEAD encryption at rest (`encrypt_l2_at_rest = true`, ephemeral per-start `Zeroizing` key) with per-file random 96-bit nonce and explicit filename-stem AAD binding (rejecting tampered, truncated, or swapped files); atomic temp-file write + rename; per-generation filename isolation across reloads; bounded `disk_max_bytes` and `max_object_bytes`. |
+
+### Boundary 5: Administrative Control Plane → Data Plane
+
+| Threat | Attack Vector | GateAegis Mitigation |
+|---|---|---|
+| Unauthorized Reload / Cache Purge | Exposing `/reload` or `/cache/purge` on public listeners or world-writable IPC | Strictly isolated `AdminTransport`: Unix `0600` UDS (staged in private `0700` dir before atomic rename, refusing to unlink non-sockets), Windows local-only Named Pipe (`reject_remote_clients(true)`), or `LoopbackToken` (loopback-only TCP + CSPRNG 256-bit bearer token verified in constant time; written atomically with `0600` on Unix and inheriting parent directory NTFS ACLs on Windows — place inside an owner-only directory or prefer `windows_named_pipe` on multi-user Windows hosts). |
+| Broken Reload Taking Down Traffic | Invalid config/cert, L2 wipe, or key mismatch during live reload | Full preflight validation (TOML parse, semantics, restart-only limit guards, leaf SPKI + dummy sign verification, upstream/static build BEFORE cache creation) before atomic `ArcSwap` publish; failure leaves active generation & L2 disk files untouched. Listener TLS session state & QUIC Retry token key preserved when cryptographic & transport identity are unchanged, rotated immediately when changed or forced. |
+
+### Boundary 6: Build & Dependency Supply Chain
+
+| Threat | Attack Vector | GateAegis Mitigation |
+|---|---|---|
+| Silent Native C Crypto / Unsafe Dep Intrusion | Transitive dependency enabling `ring`, `aws-lc-rs`, `openssl-sys`, `sha1`, or `hazmat` | `default-features = false` on QUIC/TLS crates, `deny.toml` ban list, and automated `cargo tree --workspace -e features` Policy B audit gate on every milestone. |
+
+---
+
+## 3. Explicit Non-Goals & Accepted Residual Risks (Pre-Audit)
+
+- **No Independent Third-Party Audit Yet**: Cryptographic primitives (`QuantAegis`, `quantaegis-rustls`) and GateAegis protocol code have undergone internal adversarial reviews and conformance testing, but have **not yet** completed an external third-party cryptographic audit. Regulated production environments requiring formal external certification should wait for `v1.0.0` (Stage 4 Audited).
+- **No Unbounded Dynamic Scripting in Data Plane**: Lua/`njs` execution is excluded from the data plane; extensibility is provided via type-safe compiled Rust (`ProxyHandler`).
+- **Side-Channel Hardening Beyond Rust Compiler Guarantees**: While `QuantAegis` and `quantaegis-rustls` use constant-time algorithms where applicable and avoid secret-dependent branches, compiler-level microarchitectural side channels (e.g., Spectre/Meltdown or LLVM codegen regressions) require continuous hardware-level validation and formal audit.
+- **OS Kernel / Volumetric L3/L4 DDoS**: GateAegis mitigates L7 Slowloris, H2 Rapid Reset, PQC handshake storms, and QUIC amplification, but volumetric network-layer floods still require upstream network/BGP/XDP filtering.
+
+---
+
+## 4. Security Verification & Conformance Coverage
+
+- **HTTP/1.1 Smuggling & Desync Corpus**: 15+ raw-wire desync, duplicate `CL`, `CL+TE`, path traversal, and spoofed-header tests (`crates/gateaegis-core/tests/conformance_harness.rs`).
+- **HTTP/2 & HTTP/3 Parity & Abuse**: Multiplexing, `:authority`/Host mismatch (`400`), SNI coalescing (`421`), Rapid Reset recovery, H1==H2==H3 byte parity, and graceful `GOAWAY` drain.
+- **TLS & PQC Negative Matrix**: `ML-DSA-44` rejection under `PqcStrict`, RSA/TLS 1.2 opt-in isolation, QUIC `PROTOCOL_VIOLATION` on policy mismatch, and ACME `tls-alpn-01` isolation.
+- **Vulnerability Reporting**: See [SECURITY.md](../../SECURITY.md).

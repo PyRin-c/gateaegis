@@ -1,0 +1,2986 @@
+//! Strictly typed, fail-closed GateAegis configuration schema (`gateaegis.toml`).
+//!
+//! All structs enforce `#[serde(deny_unknown_fields)]` so typos never silently disable limits or
+//! security controls.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use gateaegis_platform::{AdminEndpoint, SocketOptionsConfig};
+use gateaegis_tls::{
+    CertDiagnostic, DiagnosticSeverity, TlsPolicySpec, TlsProfileKind,
+    check_quic_flight_diagnostic, load_certificate_from_files_with_options,
+    load_client_identity_from_files, load_crls_from_pem_file, load_trust_roots_from_pem_file,
+    validate_spiffe_id, validate_trust_roots,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::Error;
+use crate::access_log::AccessLogConfig;
+use crate::acl::{
+    AddHeaderConfig, CompiledAccessList, CompiledRewriteRule, ConnLimitConfig, CookieFlagRule,
+    ErrorPageTarget, ExpiresConfig, IpAccessRule, RewritePrefixRule, RewriteRuleConfig,
+    compile_bounded_regex,
+};
+use crate::acme::{AcmeChallengeType, AcmeProviderConfig, acme_cert_paths};
+use crate::auth::{AuthBasicConfig, AuthJwtConfig, AuthRequestConfig, SecureLinkConfig};
+use crate::cache::RouteCacheRules;
+use crate::compression::{CompressionConfig, SubFilterConfig};
+use crate::fastcgi::{FastCgiEndpoint, validate_safe_fs_segment};
+use crate::http_sec::IpNet;
+use crate::lb::{ConsistentHashKey, LbPolicyKind};
+use crate::proxy::{HealthCheckConfig, RetryPolicyConfig, UpstreamHttpVersion, UpstreamScheme};
+use crate::proxy_protocol::ProxyProtocolVersion;
+use crate::rate_limit::{RateLimitConfig, RateLimitKey};
+use crate::static_files::{AutoIndexFormat, StaticFileMount, StaticMountSpec};
+use crate::telemetry::TelemetryConfig;
+use crate::traffic::{
+    CompiledStickyCookie, CompiledTrafficEngine, GeoConfig, MapConfig, MirrorConfig,
+    SplitClientsConfig, StickyCookieConfig, ValidReferersConfig,
+};
+
+/// Top-level GateAegis configuration document.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Optional glob patterns of additional TOML config fragments to include relative to the
+    /// directory of this configuration file (e.g. `["conf.d/*.toml"]`).
+    #[serde(default)]
+    pub include: Vec<String>,
+    /// Global server lifecycle settings.
+    #[serde(default)]
+    pub server: ServerConfigSection,
+    /// Optional administrative control plane endpoint.
+    #[serde(default)]
+    pub admin: Option<AdminEndpoint>,
+    /// OpenTelemetry W3C `TraceContext` propagation and async OTLP/HTTP JSON span export.
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
+    /// Bounded resource limits (zero unbounded defaults).
+    #[serde(default)]
+    pub limits: LimitsConfig,
+    /// Named TLS security profiles.
+    #[serde(default)]
+    pub tls_profiles: BTreeMap<String, TlsPolicySpec>,
+    /// Named ACME automatic certificate providers (`[acme.<id>]`).
+    #[serde(default)]
+    pub acme: BTreeMap<String, AcmeProviderConfig>,
+    /// Network listeners (HTTP / HTTPS / HTTP/3).
+    #[serde(default)]
+    pub listeners: Vec<ListenerConfig>,
+    /// TLS certificates bound to server names (SNI).
+    #[serde(default)]
+    pub certificates: Vec<CertificateConfig>,
+    /// Declarative HTTP/HTTPS reverse proxy upstream clusters.
+    #[serde(default)]
+    pub upstreams: Vec<UpstreamConfig>,
+    /// Declarative FastCGI (PHP-FPM) upstreams.
+    #[serde(default)]
+    pub fastcgi_upstreams: Vec<FastCgiUpstreamConfig>,
+    /// Named RFC 9111 L1/L2 hierarchical HTTP caches (`[caches.<id>]`).
+    #[serde(default)]
+    pub caches: BTreeMap<String, CacheConfig>,
+    /// Named GCRA rate limit policies (`[rate_limits.<id>]`).
+    #[serde(default)]
+    pub rate_limits: BTreeMap<String, RateLimitConfig>,
+    /// Named bounded concurrent request limiters (`[conn_limits.<id>]`, Nginx `limit_conn`).
+    #[serde(default)]
+    pub conn_limits: BTreeMap<String, ConnLimitConfig>,
+    /// Named Nginx-style `map` variable transformation tables (`[maps.<var_name>]`).
+    #[serde(default)]
+    pub maps: BTreeMap<String, MapConfig>,
+    /// Named CIDR-based `geo` variable classification tables (`[geos.<var_name>]`).
+    #[serde(default)]
+    pub geos: BTreeMap<String, GeoConfig>,
+    /// Named deterministic hash-based A/B & canary split tables (`[split_clients.<var_name>]`).
+    #[serde(default)]
+    pub split_clients: BTreeMap<String, SplitClientsConfig>,
+    /// Declarative routing rules.
+    #[serde(default)]
+    pub routes: Vec<RouteConfig>,
+}
+
+/// Global server lifecycle settings.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfigSection {
+    /// Maximum graceful drain timeout in milliseconds during shutdown.
+    #[serde(default = "default_graceful_shutdown_timeout_ms")]
+    pub graceful_shutdown_timeout_ms: u64,
+    /// Trusted downstream proxy CIDRs permitted to supply `Forwarded` / `X-Forwarded-*`.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    /// Global structured HTTP access log configuration (applies to all routes unless overridden).
+    #[serde(default)]
+    pub access_log: Option<AccessLogConfig>,
+    /// Global ordered IP/CIDR `allow`/`deny` rules evaluated before route-level rules.
+    #[serde(default)]
+    pub access_rules: Vec<IpAccessRule>,
+    /// Global declarative response headers appended to matching responses.
+    #[serde(default)]
+    pub add_headers: Vec<AddHeaderConfig>,
+    /// Global custom error pages keyed by HTTP status code string (e.g. `"404"`, `"500"`).
+    #[serde(default)]
+    pub error_pages: BTreeMap<String, ErrorPageTarget>,
+    /// Global dynamic response compression settings (`zstd` / `br` / `gzip`) for proxy, FastCGI,
+    /// and generated responses.
+    #[serde(default)]
+    pub compression: CompressionConfig,
+    /// Global custom file-extension (lowercase, without leading `.`) -> MIME type map (Nginx `types`).
+    #[serde(default)]
+    pub mime_types: BTreeMap<String, String>,
+    /// Global default MIME type when extension is unknown (Nginx `default_type`).
+    #[serde(default)]
+    pub default_type: Option<String>,
+}
+
+impl Default for ServerConfigSection {
+    fn default() -> Self {
+        Self {
+            graceful_shutdown_timeout_ms: default_graceful_shutdown_timeout_ms(),
+            trusted_proxies: Vec::new(),
+            access_log: None,
+            access_rules: Vec::new(),
+            add_headers: Vec::new(),
+            error_pages: BTreeMap::new(),
+            compression: CompressionConfig::default(),
+            mime_types: BTreeMap::new(),
+            default_type: None,
+        }
+    }
+}
+
+/// Mandatory bounded resource limits.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsConfig {
+    /// Maximum concurrent TCP connections across the server.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    /// Maximum concurrent in-flight TLS handshakes across the server.
+    #[serde(default = "default_max_handshakes")]
+    pub max_handshakes: usize,
+    /// Dedicated crypto handshake pool threads (`0` = inline on main Tokio workers; `> 0` = isolated
+    /// dedicated Tokio handshake runtime to prevent PQC handshake head-of-line blocking).
+    #[serde(default)]
+    pub handshake_pool_threads: usize,
+    /// Timeout for completing a single TLS handshake in milliseconds.
+    #[serde(default = "default_tls_handshake_timeout_ms")]
+    pub tls_handshake_timeout_ms: u64,
+    /// Timeout for reading HTTP request headers in milliseconds.
+    #[serde(default = "default_header_read_timeout_ms")]
+    pub header_read_timeout_ms: u64,
+    /// Idle connection timeout in milliseconds.
+    #[serde(default = "default_idle_timeout_ms")]
+    pub idle_timeout_ms: u64,
+    /// Maximum total HTTP header list size in bytes.
+    #[serde(default = "default_max_header_bytes")]
+    pub max_header_bytes: usize,
+    /// Maximum HTTP request body size in bytes (enforced on both `Content-Length` and streams).
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+    /// Maximum concurrent HTTP/2 streams per connection.
+    #[serde(default = "default_h2_max_concurrent_streams")]
+    pub h2_max_concurrent_streams: u32,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: default_max_connections(),
+            max_handshakes: default_max_handshakes(),
+            handshake_pool_threads: 0,
+            tls_handshake_timeout_ms: default_tls_handshake_timeout_ms(),
+            header_read_timeout_ms: default_header_read_timeout_ms(),
+            idle_timeout_ms: default_idle_timeout_ms(),
+            max_header_bytes: default_max_header_bytes(),
+            max_body_bytes: default_max_body_bytes(),
+            h2_max_concurrent_streams: default_h2_max_concurrent_streams(),
+        }
+    }
+}
+
+/// Listener transport protocol.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListenerProtocol {
+    /// Explicit plaintext HTTP/1.1 (typically for HTTPS redirect or internal networks).
+    Http,
+    /// TLS-terminated HTTPS (HTTP/1.1 + HTTP/2 over TLS 1.3 or opt-in safe TLS 1.2).
+    Https,
+}
+
+/// Network listener specification.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ListenerConfig {
+    /// Unique listener identifier.
+    pub id: String,
+    /// Socket address to bind (`ip:port`; port `0` allowed for ephemeral test binds).
+    pub bind: SocketAddr,
+    /// Explicit protocol (`http` or `https`).
+    pub protocol: ListenerProtocol,
+    /// Referenced TLS profile name (required when `protocol = "https"`).
+    #[serde(default)]
+    pub tls_profile: Option<String>,
+    /// Reject connections whose SNI does not match any configured certificate (default `true`).
+    #[serde(default = "default_strict_sni")]
+    pub strict_sni: bool,
+    /// Certificate IDs attached to this listener (empty means all configured certificates).
+    #[serde(default)]
+    pub certificates: Vec<String>,
+    /// Optional PEM trust bundle enabling mandatory inbound mutual TLS (client authentication).
+    #[serde(default)]
+    pub client_auth_trust_bundle: Option<PathBuf>,
+    /// Optional PEM X.509 Certificate Revocation List (CRL) files checked during inbound mTLS
+    /// handshakes (Nginx `ssl_crl` equivalent; requires `client_auth_trust_bundle`).
+    #[serde(default)]
+    pub client_auth_crl_files: Vec<PathBuf>,
+    /// Enable Pure-Rust HTTP/3 (QUIC over UDP) alongside TCP HTTPS on this listener.
+    #[serde(default)]
+    pub enable_http3: bool,
+    /// Require RFC 9000 QUIC Retry address validation before completing handshakes (recommended
+    /// when serving large ML-DSA certificate flights over HTTP/3).
+    #[serde(default)]
+    pub quic_require_retry: bool,
+    /// Expect `HAProxy` PROXY protocol v1 or v2 header on accepted TCP connections (strictly
+    /// restricted to peers matching `server.trusted_proxies`, fail-closed otherwise).
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    /// Optional Unix domain socket path for client traffic listening alongside TCP (Unix only).
+    #[serde(default)]
+    pub unix_bind: Option<PathBuf>,
+    /// Optional Unix file mode (octal, e.g. `0o660`) applied to `unix_bind` socket.
+    #[serde(default)]
+    pub unix_mode: Option<u32>,
+    /// Low-level TCP socket tuning (`SO_REUSEPORT`, `backlog`, `TCP_KEEPALIVE`, `IPV6_V6ONLY`).
+    #[serde(default)]
+    pub socket_options: SocketOptionsConfig,
+    /// Enable non-destructive TLS `ClientHello` JA4 + PQC capability fingerprinting (HTTPS only).
+    #[serde(default)]
+    pub enable_ja4: bool,
+}
+
+impl Default for ListenerConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            protocol: ListenerProtocol::Http,
+            tls_profile: None,
+            strict_sni: true,
+            certificates: Vec::new(),
+            client_auth_trust_bundle: None,
+            client_auth_crl_files: Vec::new(),
+            enable_http3: false,
+            quic_require_retry: false,
+            proxy_protocol: false,
+            unix_bind: None,
+            unix_mode: None,
+            socket_options: SocketOptionsConfig::default(),
+            enable_ja4: false,
+        }
+    }
+}
+
+/// Source of a TLS certificate chain and private key.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CertificateSource {
+    /// PEM files on local storage.
+    Files {
+        /// Path to PEM certificate chain.
+        certificate: PathBuf,
+        /// Path to PEM private key (unencrypted or RFC 8018 PKCS#8 PBES2 encrypted).
+        private_key: PathBuf,
+        /// Optional passphrase file for encrypted PKCS#8 PEM private keys (`ssl_password_file`).
+        #[serde(default)]
+        private_key_password_file: Option<PathBuf>,
+        /// Optional DER-encoded `OCSPResponse` staple file (`ssl_stapling_file`).
+        #[serde(default)]
+        ocsp_staple_file: Option<PathBuf>,
+    },
+    /// Automatic certificate issuance and renewal via a configured `[acme.<provider>]`.
+    Acme {
+        /// Referenced ACME provider identifier in `[acme]`.
+        provider: String,
+    },
+}
+
+/// Certificate entry bound to one or more SNI server names.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertificateConfig {
+    /// Unique certificate identifier.
+    pub id: String,
+    /// Hostnames or single-label wildcards (`*.example.com`) matched via SNI.
+    pub server_names: Vec<String>,
+    /// Certificate material source.
+    pub source: CertificateSource,
+}
+
+/// Action taken when a declarative route matches.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RouteAction {
+    /// Delegate to the configured [`crate::ProxyHandler`].
+    #[default]
+    Default,
+    /// Redirect plaintext HTTP requests to HTTPS (`301`, `302`, `307`, or `308`).
+    RedirectHttps {
+        /// HTTP redirect status code (default `308`).
+        #[serde(default = "default_redirect_status")]
+        status: u16,
+    },
+    /// Redirect matching requests to an arbitrary target URL or path (`return 301/302/303/307/308`).
+    ///
+    /// `location` supports `$scheme`, `$host`, `$http_host`, `$uri`, `$args`, and `$request_uri`.
+    Redirect {
+        /// HTTP redirect status code (`301`, `302`, `303`, `307`, or `308`; default `302`).
+        #[serde(default = "default_temp_redirect_status")]
+        status: u16,
+        /// Target URL or relative path template.
+        location: String,
+    },
+    /// Return a fixed static response (useful for health endpoints and maintenance pages).
+    FixedResponse {
+        /// HTTP status code (e.g. `200`, `503`).
+        status: u16,
+        /// Response body UTF-8 text.
+        #[serde(default)]
+        body: String,
+        /// Content-Type header value (default `"text/plain; charset=utf-8"`).
+        #[serde(default = "default_content_type")]
+        content_type: String,
+    },
+    /// Reverse proxy matching requests to a named upstream cluster (`[[upstreams]]`).
+    Proxy {
+        /// Target upstream cluster identifier.
+        upstream: String,
+        /// Optional named RFC 9111 L1/L2 cache (`[caches.<id>]`) sitting in front of this upstream.
+        #[serde(default)]
+        cache: Option<String>,
+    },
+    /// Serve static files from a capability-confined (`cap-std`) directory root.
+    StaticFiles {
+        /// Document root directory.
+        root: PathBuf,
+        /// Directory index filename (default `"index.html"`).
+        #[serde(default = "default_static_index")]
+        index: String,
+        /// Serve pre-compressed `.zst` / `.br` / `.gz` sibling files (default `true`).
+        #[serde(default = "default_true")]
+        precompressed: bool,
+        /// Enable Pure-Rust dynamic `zstd` / `br` / `gzip` compression (default `true`).
+        #[serde(default = "default_true")]
+        dynamic_compression: bool,
+        /// Directory listing format when no index file exists (`off` | `html` | `json`).
+        #[serde(default)]
+        autoindex: AutoIndexFormat,
+        /// Per-route extension -> MIME type overrides merged over `server.mime_types`.
+        #[serde(default)]
+        mime_types: BTreeMap<String, String>,
+        /// Per-route fallback MIME type overriding `server.default_type`.
+        #[serde(default)]
+        default_type: Option<String>,
+    },
+    /// Dispatch matching requests to a named FastCGI (PHP-FPM) upstream (`[[fastcgi_upstreams]]`).
+    FastCgi {
+        /// Target FastCGI upstream identifier.
+        upstream: String,
+        /// Document root directory confining `SCRIPT_FILENAME`.
+        root: PathBuf,
+        /// Optional directory index filename (e.g. `"index.php"`).
+        #[serde(default)]
+        index: Option<String>,
+        /// Split `/script.php/extra` into `SCRIPT_NAME` + `PATH_INFO` (default `true`).
+        #[serde(default = "default_true")]
+        split_path_info: bool,
+        /// When `true`, additionally verify `SCRIPT_FILENAME` exists as a regular file inside
+        /// `root` using OS capability-confined opens (`cap-std`) before dispatching to PHP-FPM,
+        /// blocking symlink escapes and TOCTOU on shared local storage (default `false` for
+        /// remote TCP PHP-FPM containers where GateAegis cannot inspect the backend filesystem).
+        #[serde(default)]
+        verify_local_root: bool,
+        /// Optional named RFC 9111 L1/L2 cache (`[caches.<id>]`) sitting in front of FastCGI
+        /// (Nginx `fastcgi_cache` equivalent).
+        #[serde(default)]
+        cache: Option<String>,
+    },
+}
+
+/// Declarative RFC 9111 hierarchical L1 (memory) + L2 (disk) HTTP cache configuration.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheConfig {
+    /// L1 in-memory maximum byte capacity (default 64 MiB).
+    #[serde(default = "default_cache_memory_max_bytes")]
+    pub memory_max_bytes: usize,
+    /// Optional L2 persistent disk cache directory.
+    #[serde(default)]
+    pub disk_dir: Option<PathBuf>,
+    /// L2 disk maximum byte capacity (default 1 GiB).
+    #[serde(default = "default_cache_disk_max_bytes")]
+    pub disk_max_bytes: u64,
+    /// Maximum cached object size in bytes (default 10 MiB).
+    #[serde(default = "default_cache_max_object_bytes")]
+    pub max_object_bytes: usize,
+    /// Enable non-shared-safe Collapsed Forwarding (default `true`).
+    #[serde(default = "default_true")]
+    pub collapsed_forwarding: bool,
+    /// Maximum secondary `Vary` variants retained per Primary Key (default `8`).
+    #[serde(default = "default_max_vary_variants")]
+    pub max_vary_variants: usize,
+    /// Encrypt L2 disk cache files at rest using Pure-Rust ChaCha20-Poly1305 (default `false`).
+    #[serde(default)]
+    pub encrypt_l2_at_rest: bool,
+    /// Optional path to a 32-byte raw or 64-character hex symmetric key file so encrypted L2
+    /// cache entries persist across process restarts (requires `encrypt_l2_at_rest = true`).
+    /// When omitted, an ephemeral OS-CSPRNG key is generated per process boot.
+    #[serde(default)]
+    pub l2_key_file: Option<PathBuf>,
+}
+
+/// Endpoint entry inside an HTTP/HTTPS upstream cluster.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamEndpointConfig {
+    /// Target `ip:port` or `hostname:port`.
+    pub addr: String,
+    /// Relative load balancing weight (`>= 1`; default `1`).
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+    /// Only receive traffic when all primary (non-backup) endpoints are unavailable (Nginx `backup`).
+    #[serde(default)]
+    pub backup: bool,
+    /// Administratively exclude from traffic until re-enabled via reload or Admin API (Nginx `down`).
+    #[serde(default)]
+    pub down: bool,
+    /// Linearly ramp effective weight from `1` up to `weight` over this duration in milliseconds
+    /// after startup or health recovery (`0` disables slow start).
+    #[serde(default)]
+    pub slow_start_ms: u64,
+}
+
+/// Declarative HTTP/HTTPS reverse proxy upstream cluster (`[[upstreams]]`).
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamConfig {
+    /// Unique upstream cluster identifier.
+    pub id: String,
+    /// Transport scheme (`http` or `https`).
+    #[serde(default)]
+    pub scheme: UpstreamScheme,
+    /// Explicit TLS SNI server name (required for `https` upstreams).
+    #[serde(default)]
+    pub sni_server_name: Option<String>,
+    /// Referenced TLS profile name (required for `https` upstreams).
+    #[serde(default)]
+    pub tls_profile: Option<String>,
+    /// PEM trust anchor bundle verifying the upstream server certificate.
+    #[serde(default)]
+    pub trust_bundle: Option<PathBuf>,
+    /// Optional client certificate PEM file for upstream mutual TLS (mTLS).
+    #[serde(default)]
+    pub client_certificate: Option<PathBuf>,
+    /// Optional client private key PEM file for upstream mutual TLS (mTLS).
+    #[serde(default)]
+    pub client_private_key: Option<PathBuf>,
+    /// Permit private/loopback/link-local IP addresses (default `false` for SSRF defense).
+    #[serde(default)]
+    pub allow_private_ips: bool,
+    /// Additional explicitly allowed outbound CIDRs when `allow_private_ips` is `false`.
+    #[serde(default)]
+    pub allowed_cidrs: Vec<String>,
+    /// Load balancing algorithm.
+    #[serde(default)]
+    pub lb_policy: LbPolicyKind,
+    /// Consistent-hash key extractor (used when `lb_policy = "consistent_hash"`).
+    #[serde(default)]
+    pub consistent_hash_key: ConsistentHashKey,
+    /// Desired upstream HTTP version (`h1`, `h2`, or `auto`).
+    #[serde(default)]
+    pub http_version: UpstreamHttpVersion,
+    /// Connection dial timeout in milliseconds (default `2000`).
+    #[serde(default = "default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    /// Response header timeout in milliseconds (default `15000`).
+    #[serde(default = "default_response_header_timeout_ms")]
+    pub response_header_timeout_ms: u64,
+    /// Streaming/SSE/WebSocket idle timeout in milliseconds (default `60000`).
+    #[serde(default = "default_stream_idle_timeout_ms")]
+    pub stream_idle_timeout_ms: u64,
+    /// Maximum concurrent connections per endpoint (default `128`).
+    #[serde(default = "default_max_conns_per_endpoint")]
+    pub max_connections_per_endpoint: usize,
+    /// Maximum queued requests waiting for an endpoint connection slot (default `256`).
+    #[serde(default = "default_max_pending_requests")]
+    pub max_pending_requests: usize,
+    /// Retry and retry-budget settings.
+    #[serde(default)]
+    pub retry: RetryPolicyConfig,
+    /// Optional active HTTP health check settings.
+    #[serde(default)]
+    pub health_check: Option<HealthCheckConfig>,
+    /// Passive outlier ejection threshold (`0` disables; default `3`).
+    #[serde(default = "default_passive_unhealthy_threshold")]
+    pub passive_unhealthy_threshold: u32,
+    /// Passive outlier ejection cooldown in milliseconds (default `10000`).
+    #[serde(default = "default_passive_eject_ms")]
+    pub passive_eject_ms: u64,
+    /// Maximum percentage (`0..=100`, default `100`) of endpoints in this cluster that may be
+    /// passively ejected simultaneously (panic protection against cascading cluster-wide ejection).
+    #[serde(default = "default_max_ejection_percent")]
+    pub max_ejection_percent: u8,
+    /// When `true`, return `503 Service Unavailable` instead of failing open if all active-healthy
+    /// endpoints are currently passively ejected (default `false`).
+    #[serde(default)]
+    pub ejection_fail_closed: bool,
+    /// Validated outbound DNS cache TTL in milliseconds (default `2000`; Nginx `resolver` TTL).
+    #[serde(default = "default_dns_ttl_ms")]
+    pub dns_ttl_ms: u64,
+    /// Optional RFC 2782 DNS SRV service name (e.g. `"_http._tcp.api.internal"`) for dynamic
+    /// backend discovery (requires `dns_server`).
+    #[serde(default)]
+    pub srv_service: Option<String>,
+    /// Optional UDP DNS server socket address queried for `srv_service` records.
+    #[serde(default)]
+    pub dns_server: Option<SocketAddr>,
+    /// DNS SRV background refresh interval in seconds (default `30`).
+    #[serde(default = "default_srv_refresh_secs")]
+    pub srv_refresh_secs: u64,
+    /// Optional HMAC-SHA256 signed sticky session cookie (`sticky cookie`).
+    #[serde(default)]
+    pub sticky_cookie: Option<StickyCookieConfig>,
+    /// Optional outbound `HAProxy` PROXY protocol header version (`v1` or `v2`) written to fresh
+    /// upstream TCP connections before TLS or HTTP bytes (Nginx `proxy_protocol on`).
+    #[serde(default)]
+    pub proxy_protocol: Option<ProxyProtocolVersion>,
+    /// Optional SPIFFE trust domains authorized on the upstream server's X.509-SVID URI SAN
+    /// (HTTPS upstreams only; e.g. `["mesh.internal"]`).
+    #[serde(default)]
+    pub allowed_spiffe_trust_domains: Vec<String>,
+    /// Optional exact SPIFFE workload IDs authorized on the upstream server's X.509-SVID URI SAN
+    /// (HTTPS upstreams only; e.g. `["spiffe://mesh.internal/ns/prod/sa/api"]`).
+    #[serde(default)]
+    pub allowed_spiffe_ids: Vec<String>,
+    /// Target backend endpoints (at least one required unless `srv_service` + `dns_server` are set).
+    #[serde(default)]
+    pub endpoints: Vec<UpstreamEndpointConfig>,
+}
+
+impl Default for UpstreamConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            scheme: UpstreamScheme::Http,
+            sni_server_name: None,
+            tls_profile: None,
+            trust_bundle: None,
+            client_certificate: None,
+            client_private_key: None,
+            allow_private_ips: false,
+            allowed_cidrs: Vec::new(),
+            lb_policy: LbPolicyKind::WeightedRr,
+            consistent_hash_key: ConsistentHashKey::ClientIp,
+            http_version: UpstreamHttpVersion::Auto,
+            connect_timeout_ms: default_connect_timeout_ms(),
+            response_header_timeout_ms: default_response_header_timeout_ms(),
+            stream_idle_timeout_ms: default_stream_idle_timeout_ms(),
+            max_connections_per_endpoint: default_max_conns_per_endpoint(),
+            max_pending_requests: default_max_pending_requests(),
+            retry: RetryPolicyConfig::default(),
+            health_check: None,
+            passive_unhealthy_threshold: default_passive_unhealthy_threshold(),
+            passive_eject_ms: default_passive_eject_ms(),
+            max_ejection_percent: default_max_ejection_percent(),
+            ejection_fail_closed: false,
+            dns_ttl_ms: default_dns_ttl_ms(),
+            srv_service: None,
+            dns_server: None,
+            srv_refresh_secs: default_srv_refresh_secs(),
+            sticky_cookie: None,
+            proxy_protocol: None,
+            allowed_spiffe_trust_domains: Vec::new(),
+            allowed_spiffe_ids: Vec::new(),
+            endpoints: Vec::new(),
+        }
+    }
+}
+
+/// Declarative FastCGI (PHP-FPM) upstream (`[[fastcgi_upstreams]]`).
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FastCgiUpstreamConfig {
+    /// Unique FastCGI upstream identifier.
+    pub id: String,
+    /// Target endpoint (`tcp:host:port`, `unix:/path/to.sock`, or `pipe:\\.\pipe\name`).
+    pub endpoint: String,
+    /// Permit private/loopback IPs for `tcp:` endpoints (default `false` for SSRF defense).
+    #[serde(default)]
+    pub allow_private_ips: bool,
+    /// Additional explicitly allowed outbound CIDRs for `tcp:` endpoints.
+    #[serde(default)]
+    pub allowed_cidrs: Vec<String>,
+    /// Connect timeout in milliseconds (default `2000`).
+    #[serde(default = "default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    /// FastCGI execution/response timeout in milliseconds (default `30000`).
+    #[serde(default = "default_fastcgi_response_timeout_ms")]
+    pub response_timeout_ms: u64,
+    /// Maximum concurrent FastCGI connections/requests (default `64`).
+    #[serde(default = "default_fastcgi_max_connections")]
+    pub max_connections: usize,
+    /// Reuse persistent FastCGI connections (`FCGI_KEEP_CONN`; default `true`).
+    #[serde(default = "default_true")]
+    pub keep_conn: bool,
+    /// Maximum CGI response header size in bytes (default `16384`).
+    #[serde(default = "default_max_header_bytes")]
+    pub max_response_header_bytes: usize,
+    /// Maximum CGI response body size in bytes (default `67108864` = 64 MiB).
+    #[serde(default = "default_fastcgi_max_body_bytes")]
+    pub max_response_body_bytes: usize,
+}
+
+/// Declarative routing rule.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteConfig {
+    /// Optional stable route identifier.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Target listener identifier.
+    pub listener: String,
+    /// Expected HTTP `Host` / `:authority` (exact, `*.example.com`, or `*`).
+    pub host: String,
+    /// Exact URL path match (Nginx `location = /path`; highest path priority).
+    #[serde(default)]
+    pub path_exact: Option<String>,
+    /// Priority prefix URL path match that halts regex evaluation when longest (Nginx `location ^~ /prefix`).
+    #[serde(default)]
+    pub path_prefix_priority: Option<String>,
+    /// Case-sensitive regular expression path match (Nginx `location ~ pattern`).
+    #[serde(default)]
+    pub path_regex: Option<String>,
+    /// Case-insensitive regular expression path match (Nginx `location ~* pattern`).
+    #[serde(default)]
+    pub path_regex_ci: Option<String>,
+    /// Longest-prefix URL path match (Nginx `location /prefix`).
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    /// URL path suffix match (e.g. `".php"`).
+    #[serde(default)]
+    pub path_suffix: Option<String>,
+    /// Optional prefix stripped before forwarding to handlers/upstreams.
+    #[serde(default)]
+    pub strip_prefix: Option<String>,
+    /// Treat `StaticFiles.root` as Nginx `alias` (automatically strip matched `path_prefix` /
+    /// `path_prefix_priority` before resolving relative to `root`).
+    #[serde(default)]
+    pub alias: bool,
+    /// Ordered `try_files` candidates for `StaticFiles` routes (e.g. `["$uri", "$uri/", "/index.html"]`
+    /// or `["$uri", "$uri/", "/index.php?$args"]` or `["$uri", "=404"]`).
+    #[serde(default)]
+    pub try_files: Vec<String>,
+    /// Ordered regex URL rewrite rules (Nginx `rewrite pattern replacement [flag]`).
+    #[serde(default)]
+    pub rewrites: Vec<RewriteRuleConfig>,
+    /// Inject verified `Sec-GateAegis-*` TLS/PQC headers into the request (default `false`).
+    #[serde(default)]
+    pub propagate_pqc_headers: bool,
+    /// Ordered IP/CIDR `allow`/`deny` access rules evaluated after `server.access_rules`.
+    #[serde(default)]
+    pub access_rules: Vec<IpAccessRule>,
+    /// Permitted HTTP methods (Nginx `limit_except` equivalent; empty permits all methods).
+    #[serde(default)]
+    pub allowed_methods: Vec<String>,
+    /// Optional named GCRA rate limit policy (`[rate_limits.<id>]`) enforced before route execution.
+    #[serde(default)]
+    pub rate_limit: Option<String>,
+    /// Optional named concurrent connection/request limiter (`[conn_limits.<id>]`, Nginx `limit_conn`).
+    #[serde(default)]
+    pub conn_limit: Option<String>,
+    /// Optional per-response bandwidth cap in bytes/sec (Nginx `limit_rate`).
+    #[serde(default)]
+    pub limit_rate_bytes_per_sec: Option<u64>,
+    /// Initial unthrottled byte allowance before `limit_rate_bytes_per_sec` activates (Nginx `limit_rate_after`).
+    #[serde(default)]
+    pub limit_rate_after_bytes: u64,
+    /// Declarative response headers (Nginx `add_header`).
+    #[serde(default)]
+    pub add_headers: Vec<AddHeaderConfig>,
+    /// Declarative HTTP trailers appended after response body completion (Nginx `add_trailer`).
+    #[serde(default)]
+    pub add_trailers: Vec<AddHeaderConfig>,
+    /// Declarative `Expires` / `Cache-Control` directive (Nginx `expires`).
+    #[serde(default)]
+    pub expires: Option<ExpiresConfig>,
+    /// Upstream request header overrides for `Proxy` routes (Nginx `proxy_set_header`; `""` removes).
+    #[serde(default)]
+    pub proxy_set_headers: BTreeMap<String, String>,
+    /// Upstream response headers stripped before returning to clients (Nginx `proxy_hide_header`).
+    #[serde(default)]
+    pub proxy_hide_headers: Vec<String>,
+    /// Upstream `Location` header prefix rewrites (Nginx `proxy_redirect`).
+    #[serde(default)]
+    pub proxy_redirect: Vec<RewritePrefixRule>,
+    /// Upstream `Set-Cookie` `Domain=` rewrites (Nginx `proxy_cookie_domain`).
+    #[serde(default)]
+    pub proxy_cookie_domain: Vec<RewritePrefixRule>,
+    /// Upstream `Set-Cookie` `Path=` rewrites (Nginx `proxy_cookie_path`).
+    #[serde(default)]
+    pub proxy_cookie_path: Vec<RewritePrefixRule>,
+    /// Upstream `Set-Cookie` flag mutations (Nginx `proxy_cookie_flags`).
+    #[serde(default)]
+    pub proxy_cookie_flags: Vec<CookieFlagRule>,
+    /// Per-route custom error pages keyed by HTTP status code string (`"400"`..=`"599"`),
+    /// overriding `server.error_pages`.
+    #[serde(default)]
+    pub error_pages: BTreeMap<String, ErrorPageTarget>,
+    /// Per-route declarative HTTP cache policy overrides (`proxy_cache_valid` / `bypass` /
+    /// `no_cache` / custom `cache_key`) applied to cached `Proxy` and `FastCgi` routes.
+    #[serde(default)]
+    pub cache_rules: RouteCacheRules,
+    /// Optional HTTP Basic authentication policy (`auth_basic` / `auth_basic_user_file`).
+    #[serde(default)]
+    pub auth_basic: Option<AuthBasicConfig>,
+    /// Optional external subrequest authentication policy (`auth_request`).
+    #[serde(default)]
+    pub auth_request: Option<AuthRequestConfig>,
+    /// Optional Pure-Rust JWT / JWKS authentication policy (`auth_jwt`).
+    #[serde(default)]
+    pub auth_jwt: Option<AuthJwtConfig>,
+    /// Optional signed expiring URL verification policy (`secure_link`).
+    #[serde(default)]
+    pub secure_link: Option<SecureLinkConfig>,
+    /// Optional SPIFFE trust domains required on inbound mTLS client X.509-SVID URI SANs
+    /// (e.g. `["mesh.internal"]`). Non-empty enforces mTLS client SPIFFE verification (`403`).
+    #[serde(default)]
+    pub allowed_spiffe_trust_domains: Vec<String>,
+    /// Optional exact SPIFFE workload IDs required on inbound mTLS client X.509-SVID URI SANs
+    /// (e.g. `["spiffe://mesh.internal/ns/prod/sa/frontend"]`).
+    #[serde(default)]
+    pub allowed_spiffe_ids: Vec<String>,
+    /// Optional per-route dynamic response compression override (`zstd` / `br` / `gzip`).
+    #[serde(default)]
+    pub compression: Option<CompressionConfig>,
+    /// Optional response body substitution rules (`sub_filter`).
+    #[serde(default)]
+    pub sub_filter: SubFilterConfig,
+    /// RFC 8297 `103 Early Hints` `Link` preload values emitted on `2xx` responses (and as wire
+    /// `103` frames on HTTP/3).
+    #[serde(default)]
+    pub early_hints: Vec<String>,
+    /// Optional hotlink protection policy (`valid_referers`).
+    #[serde(default)]
+    pub valid_referers: Option<ValidReferersConfig>,
+    /// Optional bounded fire-and-forget asynchronous traffic mirroring (`mirror`).
+    #[serde(default)]
+    pub mirror: Option<MirrorConfig>,
+    /// Optional custom variable name (populated by `[maps]`, `[geos]`, or `[split_clients]`, e.g.
+    /// `"backend_pool"` or `"$backend_pool"`) whose non-empty runtime value dynamically overrides
+    /// `RouteAction::Proxy.upstream` for canary / A-B routing.
+    #[serde(default)]
+    pub upstream_var: Option<String>,
+    /// Optional per-route access log override (set `enabled = false` for Nginx `access_log off`).
+    #[serde(default)]
+    pub access_log: Option<AccessLogConfig>,
+    /// Action executed when this route matches.
+    #[serde(default)]
+    pub action: RouteAction,
+}
+
+/// Preflight check report returned by [`Config::preflight_check`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PreflightReport {
+    /// Non-fatal operational/migration diagnostics collected across TLS profiles and certificates.
+    pub diagnostics: Vec<CertDiagnostic>,
+}
+
+const fn default_graceful_shutdown_timeout_ms() -> u64 {
+    30_000
+}
+const fn default_max_connections() -> usize {
+    10_000
+}
+const fn default_max_handshakes() -> usize {
+    256
+}
+const fn default_tls_handshake_timeout_ms() -> u64 {
+    5_000
+}
+const fn default_header_read_timeout_ms() -> u64 {
+    10_000
+}
+const fn default_idle_timeout_ms() -> u64 {
+    60_000
+}
+const fn default_max_header_bytes() -> usize {
+    16_384
+}
+const fn default_max_body_bytes() -> usize {
+    10 * 1024 * 1024
+}
+const fn default_h2_max_concurrent_streams() -> u32 {
+    128
+}
+const fn default_strict_sni() -> bool {
+    true
+}
+const fn default_redirect_status() -> u16 {
+    308
+}
+const fn default_temp_redirect_status() -> u16 {
+    302
+}
+fn default_content_type() -> String {
+    "text/plain; charset=utf-8".to_string()
+}
+const fn default_true() -> bool {
+    true
+}
+const fn default_weight() -> u32 {
+    1
+}
+const fn default_connect_timeout_ms() -> u64 {
+    2_000
+}
+const fn default_response_header_timeout_ms() -> u64 {
+    15_000
+}
+const fn default_stream_idle_timeout_ms() -> u64 {
+    60_000
+}
+const fn default_max_conns_per_endpoint() -> usize {
+    128
+}
+const fn default_max_pending_requests() -> usize {
+    256
+}
+const fn default_passive_unhealthy_threshold() -> u32 {
+    3
+}
+const fn default_passive_eject_ms() -> u64 {
+    10_000
+}
+const fn default_max_ejection_percent() -> u8 {
+    100
+}
+const fn default_dns_ttl_ms() -> u64 {
+    2_000
+}
+const fn default_srv_refresh_secs() -> u64 {
+    30
+}
+const fn default_fastcgi_response_timeout_ms() -> u64 {
+    30_000
+}
+const fn default_fastcgi_max_connections() -> usize {
+    64
+}
+const fn default_fastcgi_max_body_bytes() -> usize {
+    64 * 1024 * 1024
+}
+fn default_static_index() -> String {
+    "index.html".to_string()
+}
+const fn default_cache_memory_max_bytes() -> usize {
+    64 * 1024 * 1024
+}
+const fn default_cache_disk_max_bytes() -> u64 {
+    1024 * 1024 * 1024
+}
+const fn default_cache_max_object_bytes() -> usize {
+    10 * 1024 * 1024
+}
+const fn default_max_vary_variants() -> usize {
+    8
+}
+
+/// Partial TOML fragment loaded via top-level `include = [...]` globs.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigFragment {
+    #[serde(default)]
+    include: Vec<String>,
+    #[serde(default)]
+    tls_profiles: BTreeMap<String, TlsPolicySpec>,
+    #[serde(default)]
+    acme: BTreeMap<String, AcmeProviderConfig>,
+    #[serde(default)]
+    listeners: Vec<ListenerConfig>,
+    #[serde(default)]
+    certificates: Vec<CertificateConfig>,
+    #[serde(default)]
+    upstreams: Vec<UpstreamConfig>,
+    #[serde(default)]
+    fastcgi_upstreams: Vec<FastCgiUpstreamConfig>,
+    #[serde(default)]
+    caches: BTreeMap<String, CacheConfig>,
+    #[serde(default)]
+    rate_limits: BTreeMap<String, RateLimitConfig>,
+    #[serde(default)]
+    conn_limits: BTreeMap<String, ConnLimitConfig>,
+    #[serde(default)]
+    maps: BTreeMap<String, MapConfig>,
+    #[serde(default)]
+    geos: BTreeMap<String, GeoConfig>,
+    #[serde(default)]
+    split_clients: BTreeMap<String, SplitClientsConfig>,
+    #[serde(default)]
+    routes: Vec<RouteConfig>,
+}
+
+const MAX_INCLUDE_DEPTH: usize = 16;
+
+/// Disk input budget for one load, including the root and every repeated inclusion.
+/// This limits source data, not the heap used by TOML, compiled rules or certificates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConfigFileLimits {
+    /// Maximum total bytes across the entire include tree.
+    pub max_bytes: usize,
+    /// Maximum total files scheduled in one load (root included).
+    pub max_files: usize,
+}
+
+impl Default for ConfigFileLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: 64 * 1024 * 1024,
+            max_files: 4096,
+        }
+    }
+}
+
+struct ConfigLoader {
+    remaining_bytes: usize,
+    remaining_files: usize,
+    ancestors: HashSet<PathBuf>,
+}
+
+fn file_limit_error() -> Error {
+    Error::ConfigValidation(
+        "config file count exceeds the load budget (including root and repeated includes)".into(),
+    )
+}
+
+impl ConfigLoader {
+    fn read(&mut self, path: &Path) -> Result<String, Error> {
+        let io_error = |source| Error::Io {
+            context: format!("reading config '{}'", path.display()),
+            source,
+        };
+        let too_large = || {
+            Error::ConfigValidation(format!(
+                "config '{}' exceeds the remaining source byte budget ({})",
+                path.display(),
+                self.remaining_bytes
+            ))
+        };
+        let file = std::fs::File::open(path).map_err(io_error)?;
+        let limit = self.remaining_bytes as u64;
+        let hint = file.metadata().map_or(0, |m| m.len());
+        if hint > limit {
+            return Err(too_large());
+        }
+        // Metadata is only a hint. Bound the read even if the file grows.
+        let capacity = usize::try_from(hint.min(8 * 1024 * 1024)).unwrap_or(0);
+        let mut text = String::with_capacity(capacity + 1);
+        file.take(limit.saturating_add(1))
+            .read_to_string(&mut text)
+            .map_err(io_error)?;
+        self.remaining_bytes = self
+            .remaining_bytes
+            .checked_sub(text.len())
+            .ok_or_else(too_large)?;
+        Ok(text)
+    }
+}
+
+fn merge_entries<T>(
+    target: &mut BTreeMap<String, T>,
+    source: BTreeMap<String, T>,
+    kind: &str,
+    path: &Path,
+) -> Result<(), Error> {
+    use std::collections::btree_map::Entry;
+    for (k, v) in source {
+        match target.entry(k) {
+            Entry::Vacant(slot) => {
+                slot.insert(v);
+            }
+            Entry::Occupied(slot) => {
+                return Err(Error::ConfigValidation(format!(
+                    "duplicate {kind} '{}' included from '{}'",
+                    slot.key(),
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Config {
+    /// Returns an informational estimate based on maximum concurrency. This is
+    /// separate from preflight diagnostics so an error-free report can stay empty.
+    pub fn capacity_diagnostic(&self) -> CertDiagnostic {
+        let limits = &self.limits;
+        let connections = limits.max_connections as u128;
+        let streams = connections * u128::from(limits.h2_max_concurrent_streams);
+        let headers = streams
+            .checked_mul(u128::from(
+                u32::try_from(limits.max_header_bytes).unwrap_or(u32::MAX),
+            ))
+            .map_or_else(|| "exceeds u128".to_owned(), |n| n.to_string());
+        let max_ja4 = if self.listeners.iter().any(|l| l.enable_ja4) {
+            limits.max_connections.min(limits.max_handshakes) as u128
+                * gateaegis_tls::MAX_JA4_CLIENT_HELLO_BYTES as u128
+        } else {
+            0
+        };
+        CertDiagnostic {
+            severity: DiagnosticSeverity::Info,
+            code: "CONFIGURED_CAPACITY",
+            message: format!(
+                "configured limits, not reserved memory or RSS: {connections} connections, {} handshakes, {streams} potential H2 streams, {headers} bytes if every H2 stream reaches the header limit, {max_ja4} bytes for concurrent JA4 prefixes",
+                limits.max_handshakes
+            ),
+        }
+    }
+
+    /// Parses and semantically validates a TOML configuration string (does not expand `include`
+    /// globs since no filesystem base path is available; reject non-empty `include` in string mode
+    /// or use [`Self::load_file`]).
+    pub fn from_toml_str(src: &str) -> Result<Self, Error> {
+        let cfg: Self = toml::from_str(src).map_err(|err| Error::ConfigParse(err.to_string()))?;
+        if !cfg.include.is_empty() {
+            return Err(Error::ConfigValidation(
+                "`include` requires loading from disk via Config::load_file".into(),
+            ));
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Reads, parses, recursively expands `include` globs (with cycle detection and bounded depth),
+    /// and semantically validates a `gateaegis.toml` file from disk.
+    pub fn load_file(path: &Path) -> Result<Self, Error> {
+        Self::load_file_with_limits(path, ConfigFileLimits::default())
+    }
+
+    /// Loads and validates a configuration under an explicit aggregate source budget.
+    pub fn load_file_with_limits(path: &Path, limits: ConfigFileLimits) -> Result<Self, Error> {
+        let mut loader = ConfigLoader {
+            remaining_files: limits
+                .max_files
+                .checked_sub(1)
+                .ok_or_else(file_limit_error)?,
+            remaining_bytes: limits.max_bytes,
+            ancestors: HashSet::new(),
+        };
+        let content = loader.read(path)?;
+        let mut cfg: Self =
+            toml::from_str(&content).map_err(|err| Error::ConfigParse(err.to_string()))?;
+        drop(content);
+        if !cfg.include.is_empty() {
+            let base_dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let canonical_root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            loader.ancestors.insert(canonical_root);
+            let root_includes = std::mem::take(&mut cfg.include);
+            for pattern in &root_includes {
+                cfg.load_include_pattern(base_dir, pattern, &mut loader, 1)?;
+            }
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn load_include_pattern(
+        &mut self,
+        base_dir: &Path,
+        pattern: &str,
+        loader: &mut ConfigLoader,
+        depth: usize,
+    ) -> Result<(), Error> {
+        if depth > MAX_INCLUDE_DEPTH {
+            return Err(Error::ConfigValidation(format!(
+                "config `include` exceeded maximum recursion depth ({MAX_INCLUDE_DEPTH}) at '{pattern}'"
+            )));
+        }
+        let matched_files = expand_include_glob(base_dir, pattern, loader.remaining_files)?;
+        // Reserve all siblings now. Nested glob expansion cannot oversubscribe the same budget.
+        loader.remaining_files = loader
+            .remaining_files
+            .checked_sub(matched_files.len())
+            .ok_or_else(file_limit_error)?;
+        for file_path in matched_files {
+            let canonical = std::fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
+            if !loader.ancestors.insert(canonical.clone()) {
+                return Err(Error::ConfigValidation(format!(
+                    "config `include` cycle or duplicate file detected: '{}'",
+                    file_path.display()
+                )));
+            }
+            let src = loader.read(&file_path)?;
+            let frag: ConfigFragment = toml::from_str(&src)
+                .map_err(|err| Error::ConfigParse(format!("{}: {err}", file_path.display())))?;
+            drop(src);
+            self.merge_fragment(&file_path, frag, loader, depth)?;
+            loader.ancestors.remove(&canonical);
+        }
+        Ok(())
+    }
+
+    fn merge_fragment(
+        &mut self,
+        file_path: &Path,
+        frag: ConfigFragment,
+        loader: &mut ConfigLoader,
+        depth: usize,
+    ) -> Result<(), Error> {
+        merge_entries(
+            &mut self.tls_profiles,
+            frag.tls_profiles,
+            "tls_profile",
+            file_path,
+        )?;
+        merge_entries(&mut self.acme, frag.acme, "acme provider", file_path)?;
+        merge_entries(&mut self.caches, frag.caches, "cache", file_path)?;
+        merge_entries(
+            &mut self.rate_limits,
+            frag.rate_limits,
+            "rate_limit",
+            file_path,
+        )?;
+        merge_entries(
+            &mut self.conn_limits,
+            frag.conn_limits,
+            "conn_limit",
+            file_path,
+        )?;
+        merge_entries(&mut self.maps, frag.maps, "map", file_path)?;
+        merge_entries(&mut self.geos, frag.geos, "geo", file_path)?;
+        merge_entries(
+            &mut self.split_clients,
+            frag.split_clients,
+            "split_clients",
+            file_path,
+        )?;
+        self.listeners.extend(frag.listeners);
+        self.certificates.extend(frag.certificates);
+        self.upstreams.extend(frag.upstreams);
+        self.fastcgi_upstreams.extend(frag.fastcgi_upstreams);
+        self.routes.extend(frag.routes);
+
+        let frag_dir = file_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        for nested in &frag.include {
+            self.load_include_pattern(frag_dir, nested, loader, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Parses all configured `server.trusted_proxies` CIDRs.
+    pub fn parsed_trusted_proxies(&self) -> Result<Vec<IpNet>, Error> {
+        self.server
+            .trusted_proxies
+            .iter()
+            .map(|cidr| IpNet::parse(cidr).map_err(Error::ConfigValidation))
+            .collect()
+    }
+
+    /// Performs semantic validation without touching certificate files on disk.
+    pub fn validate(&self) -> Result<(), Error> {
+        self.validate_with_extra_cert_ids(&HashSet::new())
+    }
+
+    /// Performs semantic validation while permitting listeners to reference programmatic in-memory
+    /// certificate IDs registered via [`crate::server::ServerBuilder::with_in_memory_certificate`]
+    /// (H-7).
+    pub fn validate_with_extra_cert_ids(
+        &self,
+        extra_cert_ids: &HashSet<&str>,
+    ) -> Result<(), Error> {
+        if let Some(admin) = &self.admin {
+            admin.validate()?;
+        }
+
+        let _ = self.parsed_trusted_proxies()?;
+        self.validate_server_section()?;
+        self.validate_telemetry()?;
+        self.validate_limits()?;
+        self.validate_tls_profiles()?;
+        self.validate_acme_providers()?;
+        let mut cert_ids = self.validate_certificates()?;
+        cert_ids.extend(extra_cert_ids.iter().copied());
+        let listener_ids = self.validate_listeners(&cert_ids)?;
+        let upstream_ids = self.validate_upstreams()?;
+        let fastcgi_ids = self.validate_fastcgi_upstreams()?;
+        self.validate_caches_and_rate_limits()?;
+        let _ = CompiledTrafficEngine::compile(&self.geos, &self.maps, &self.split_clients)?;
+        self.validate_routes(&listener_ids, &upstream_ids, &fastcgi_ids)?;
+
+        Ok(())
+    }
+
+    fn validate_server_section(&self) -> Result<(), Error> {
+        let _ = CompiledAccessList::compile(&self.server.access_rules)?;
+        validate_add_headers("server.add_headers", &self.server.add_headers)?;
+        validate_error_pages("server.error_pages", &self.server.error_pages)?;
+        if let Some(log) = &self.server.access_log {
+            validate_access_log("server.access_log", log)?;
+        }
+        validate_compression("server.compression", &self.server.compression)?;
+        Ok(())
+    }
+
+    fn validate_telemetry(&self) -> Result<(), Error> {
+        let t = &self.telemetry;
+        if t.sample_permille > 1000 {
+            return Err(Error::ConfigValidation(format!(
+                "telemetry.sample_permille {} must be in 0..=1000",
+                t.sample_permille
+            )));
+        }
+        if !t.enabled {
+            return Ok(());
+        }
+        if t.service_name.trim().is_empty() {
+            return Err(Error::ConfigValidation(
+                "telemetry.service_name must not be empty when telemetry.enabled = true".into(),
+            ));
+        }
+        if t.max_queue_size < 16 {
+            return Err(Error::ConfigValidation(
+                "telemetry.max_queue_size must be >= 16".into(),
+            ));
+        }
+        if let Some(ep) = &t.otlp_endpoint {
+            if !ep.starts_with("http://") && !ep.starts_with("https://") {
+                return Err(Error::ConfigValidation(format!(
+                    "telemetry.otlp_endpoint '{ep}' must start with 'http://' or 'https://'"
+                )));
+            }
+            if ep.starts_with("https://") && t.trust_bundle.is_none() {
+                return Err(Error::ConfigValidation(
+                    "HTTPS telemetry.otlp_endpoint requires telemetry.trust_bundle (Pure-Rust Policy B)"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_acme_providers(&self) -> Result<(), Error> {
+        for (id, prov) in &self.acme {
+            if id.trim().is_empty()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "acme provider id '{id}' must be non-empty and contain only [A-Za-z0-9_-]"
+                )));
+            }
+            if !prov.directory_url.starts_with("https://")
+                && !prov.directory_url.starts_with("http://")
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "acme.{id}.directory_url must start with 'https://' or 'http://'"
+                )));
+            }
+            if prov.contact_email.trim().is_empty() || !prov.contact_email.contains('@') {
+                return Err(Error::ConfigValidation(format!(
+                    "acme.{id}.contact_email must be a valid email address"
+                )));
+            }
+            if prov.storage_dir.as_os_str().is_empty() {
+                return Err(Error::ConfigValidation(format!(
+                    "acme.{id}.storage_dir must not be empty"
+                )));
+            }
+            if prov.renew_before_days == 0 {
+                return Err(Error::ConfigValidation(format!(
+                    "acme.{id}.renew_before_days must be >= 1"
+                )));
+            }
+            if let Some(hook) = &prov.dns01_webhook_url {
+                if !hook.starts_with("https://") && !hook.starts_with("http://") {
+                    return Err(Error::ConfigValidation(format!(
+                        "acme.{id}.dns01_webhook_url must start with 'https://' or 'http://'"
+                    )));
+                }
+                if hook.starts_with("https://") && prov.trust_bundle.is_none() {
+                    return Err(Error::ConfigValidation(format!(
+                        "HTTPS acme.{id}.dns01_webhook_url requires acme.{id}.trust_bundle (Pure-Rust Policy B)"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_caches_and_rate_limits(&self) -> Result<(), Error> {
+        for (id, cache) in &self.caches {
+            if id.trim().is_empty() {
+                return Err(Error::ConfigValidation("cache id must not be empty".into()));
+            }
+            if cache.memory_max_bytes < 4096 || cache.max_object_bytes < 1024 {
+                return Err(Error::ConfigValidation(format!(
+                    "cache '{id}' requires memory_max_bytes >= 4096 and max_object_bytes >= 1024"
+                )));
+            }
+            if !(1..=32).contains(&cache.max_vary_variants) {
+                return Err(Error::ConfigValidation(format!(
+                    "cache '{id}' max_vary_variants must be between 1 and 32"
+                )));
+            }
+            if cache.l2_key_file.is_some() && !cache.encrypt_l2_at_rest {
+                return Err(Error::ConfigValidation(format!(
+                    "cache '{id}' specifies l2_key_file without encrypt_l2_at_rest = true"
+                )));
+            }
+            if cache.l2_key_file.is_some() && cache.disk_dir.is_none() {
+                return Err(Error::ConfigValidation(format!(
+                    "cache '{id}' specifies l2_key_file without disk_dir"
+                )));
+            }
+        }
+        for (id, rl) in &self.rate_limits {
+            if id.trim().is_empty() {
+                return Err(Error::ConfigValidation(
+                    "rate_limit id must not be empty".into(),
+                ));
+            }
+            if rl.requests_per_second == 0 || rl.burst == 0 || rl.max_entries < 64 {
+                return Err(Error::ConfigValidation(format!(
+                    "rate_limit '{id}' requires requests_per_second >= 1, burst >= 1, and max_entries >= 64"
+                )));
+            }
+            if let RateLimitKey::Header { name } = &rl.key
+                && (name.trim().is_empty()
+                    || http::HeaderName::from_bytes(name.as_bytes()).is_err())
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "rate_limit '{id}' header key '{name}' is not a valid HTTP header name"
+                )));
+            }
+        }
+        for (id, cl) in &self.conn_limits {
+            if id.trim().is_empty() {
+                return Err(Error::ConfigValidation(
+                    "conn_limit id must not be empty".into(),
+                ));
+            }
+            if cl.max_concurrent == 0 || cl.max_entries < 64 {
+                return Err(Error::ConfigValidation(format!(
+                    "conn_limit '{id}' requires max_concurrent >= 1 and max_entries >= 64"
+                )));
+            }
+            if !(400..=599).contains(&cl.status) || http::StatusCode::from_u16(cl.status).is_err() {
+                return Err(Error::ConfigValidation(format!(
+                    "conn_limit '{id}' status {} must be in 400..=599",
+                    cl.status
+                )));
+            }
+            if let RateLimitKey::Header { name } = &cl.key
+                && (name.trim().is_empty()
+                    || http::HeaderName::from_bytes(name.as_bytes()).is_err())
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "conn_limit '{id}' header key '{name}' is not a valid HTTP header name"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_limits(&self) -> Result<(), Error> {
+        validate_permit_count("limits.max_connections", self.limits.max_connections)?;
+        validate_permit_count("limits.max_handshakes", self.limits.max_handshakes)?;
+        if self.server.graceful_shutdown_timeout_ms == 0 {
+            return Err(Error::ConfigValidation(
+                "server.graceful_shutdown_timeout_ms must be greater than 0".into(),
+            ));
+        }
+        if self.limits.max_connections == 0 {
+            return Err(Error::ConfigValidation(
+                "limits.max_connections must be greater than 0".into(),
+            ));
+        }
+        if self.limits.max_handshakes == 0 {
+            return Err(Error::ConfigValidation(
+                "limits.max_handshakes must be greater than 0".into(),
+            ));
+        }
+        if self.limits.tls_handshake_timeout_ms == 0 {
+            return Err(Error::ConfigValidation(
+                "limits.tls_handshake_timeout_ms must be greater than 0".into(),
+            ));
+        }
+        if self.limits.header_read_timeout_ms == 0 {
+            return Err(Error::ConfigValidation(
+                "limits.header_read_timeout_ms must be greater than 0".into(),
+            ));
+        }
+        if self.limits.idle_timeout_ms == 0 || self.limits.idle_timeout_ms >= (1u64 << 62) {
+            return Err(Error::ConfigValidation(
+                "limits.idle_timeout_ms must be between 1 and 2^62 - 1".into(),
+            ));
+        }
+        if self.limits.max_header_bytes < 8192 {
+            return Err(Error::ConfigValidation(
+                "limits.max_header_bytes must be at least 8192".into(),
+            ));
+        }
+        if self.limits.max_body_bytes == 0 {
+            return Err(Error::ConfigValidation(
+                "limits.max_body_bytes must be greater than 0".into(),
+            ));
+        }
+        if self.limits.h2_max_concurrent_streams == 0 {
+            return Err(Error::ConfigValidation(
+                "limits.h2_max_concurrent_streams must be greater than 0".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_tls_profiles(&self) -> Result<(), Error> {
+        for (name, profile) in &self.tls_profiles {
+            profile.to_tcp_policy().map_err(|err| {
+                Error::ConfigValidation(format!("tls_profiles.{name} is invalid: {err}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn validate_certificates(&self) -> Result<HashSet<&str>, Error> {
+        let mut cert_ids = HashSet::with_capacity(self.certificates.len());
+        for cert in &self.certificates {
+            if cert.id.trim().is_empty() {
+                return Err(Error::ConfigValidation(
+                    "certificate id must not be empty".into(),
+                ));
+            }
+            if !cert_ids.insert(cert.id.as_str()) {
+                return Err(Error::ConfigValidation(format!(
+                    "duplicate certificate id '{}'",
+                    cert.id
+                )));
+            }
+            if cert.server_names.is_empty() {
+                return Err(Error::ConfigValidation(format!(
+                    "certificate '{}' must declare at least one server_name",
+                    cert.id
+                )));
+            }
+            for name in &cert.server_names {
+                gateaegis_tls::validate_server_name(name).map_err(|err| {
+                    Error::ConfigValidation(format!(
+                        "certificate '{}' has invalid server_name: {err}",
+                        cert.id
+                    ))
+                })?;
+            }
+            if let CertificateSource::Acme { provider } = &cert.source {
+                if !cert
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return Err(Error::ConfigValidation(format!(
+                        "ACME certificate id '{}' must contain only [A-Za-z0-9_-] to prevent storage filename collisions",
+                        cert.id
+                    )));
+                }
+                let Some(prov) = self.acme.get(provider) else {
+                    return Err(Error::ConfigValidation(format!(
+                        "certificate '{}' references unknown acme provider '{provider}'",
+                        cert.id
+                    )));
+                };
+                if cert.server_names.iter().any(|n| n.contains('*'))
+                    && prov.challenge != AcmeChallengeType::Dns01
+                {
+                    return Err(Error::ConfigValidation(format!(
+                        "ACME certificate '{}' wildcard server_names require `challenge = \"dns01\"` (HTTP-01 / TLS-ALPN-01 only support exact DNS hostnames)",
+                        cert.id
+                    )));
+                }
+            }
+        }
+        Ok(cert_ids)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn validate_listeners(&self, cert_ids: &HashSet<&str>) -> Result<HashSet<&str>, Error> {
+        if self.listeners.is_empty() {
+            return Err(Error::ConfigValidation(
+                "at least one listener must be configured".into(),
+            ));
+        }
+
+        let mut listener_ids = HashSet::with_capacity(self.listeners.len());
+        let mut bound_addrs = HashSet::with_capacity(self.listeners.len());
+        for listener in &self.listeners {
+            if listener.id.trim().is_empty() {
+                return Err(Error::ConfigValidation(
+                    "listener id must not be empty".into(),
+                ));
+            }
+            if !listener_ids.insert(listener.id.as_str()) {
+                return Err(Error::ConfigValidation(format!(
+                    "duplicate listener id '{}'",
+                    listener.id
+                )));
+            }
+            if listener.bind.port() != 0 && !bound_addrs.insert(listener.bind) {
+                return Err(Error::ConfigValidation(format!(
+                    "duplicate listener bind address '{}'",
+                    listener.bind
+                )));
+            }
+
+            if listener.proxy_protocol && self.server.trusted_proxies.is_empty() {
+                return Err(Error::ConfigValidation(format!(
+                    "listener '{}' enables proxy_protocol = true without server.trusted_proxies (fail-closed against client IP spoofing)",
+                    listener.id
+                )));
+            }
+            if listener.socket_options.backlog == Some(0) {
+                return Err(Error::ConfigValidation(format!(
+                    "listener '{}' socket_options.backlog must be >= 1",
+                    listener.id
+                )));
+            }
+            if let Some(u) = &listener.unix_bind
+                && u.as_os_str().is_empty()
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "listener '{}' unix_bind path must not be empty",
+                    listener.id
+                )));
+            }
+
+            match listener.protocol {
+                ListenerProtocol::Http => {
+                    if listener.tls_profile.is_some() {
+                        return Err(Error::ConfigValidation(format!(
+                            "plaintext HTTP listener '{}' must not set tls_profile",
+                            listener.id
+                        )));
+                    }
+                    if listener.enable_http3 || listener.quic_require_retry {
+                        return Err(Error::ConfigValidation(format!(
+                            "plaintext HTTP listener '{}' cannot enable HTTP/3 / QUIC",
+                            listener.id
+                        )));
+                    }
+                    if !listener.client_auth_crl_files.is_empty() || listener.enable_ja4 {
+                        return Err(Error::ConfigValidation(format!(
+                            "plaintext HTTP listener '{}' cannot set client_auth_crl_files or enable_ja4",
+                            listener.id
+                        )));
+                    }
+                }
+                ListenerProtocol::Https => {
+                    if !listener.client_auth_crl_files.is_empty()
+                        && listener.client_auth_trust_bundle.is_none()
+                    {
+                        return Err(Error::ConfigValidation(format!(
+                            "HTTPS listener '{}' sets client_auth_crl_files without client_auth_trust_bundle",
+                            listener.id
+                        )));
+                    }
+                    let Some(profile_name) = &listener.tls_profile else {
+                        return Err(Error::ConfigValidation(format!(
+                            "HTTPS listener '{}' must reference a tls_profile",
+                            listener.id
+                        )));
+                    };
+                    let Some(profile) = self.tls_profiles.get(profile_name) else {
+                        return Err(Error::ConfigValidation(format!(
+                            "HTTPS listener '{}' references unknown tls_profile '{profile_name}'",
+                            listener.id
+                        )));
+                    };
+                    if listener.enable_http3 {
+                        profile.to_quic_policy().map_err(|err| {
+                            Error::ConfigValidation(format!(
+                                "HTTP/3 listener '{}' tls_profile '{profile_name}' is incompatible with QUIC: {err}",
+                                listener.id
+                            ))
+                        })?;
+                    }
+                    for cert_id in &listener.certificates {
+                        if !cert_ids.contains(cert_id.as_str()) {
+                            return Err(Error::ConfigValidation(format!(
+                                "HTTPS listener '{}' references unknown certificate '{cert_id}'",
+                                listener.id
+                            )));
+                        }
+                    }
+                    // Reject attaching classical public ACME certificates to `pqc_strict` listeners.
+                    if profile.policy == TlsProfileKind::PqcStrict {
+                        let attached_acme = self.certificates.iter().any(|c| {
+                            matches!(c.source, CertificateSource::Acme { .. })
+                                && (listener.certificates.is_empty()
+                                    || listener.certificates.contains(&c.id))
+                        });
+                        if attached_acme {
+                            return Err(Error::ConfigValidation(format!(
+                                "HTTPS listener '{}' uses pqc_strict (ML-DSA-65/87 only) and cannot use classical ACME certificates",
+                                listener.id
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(listener_ids)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn validate_upstreams(&self) -> Result<HashSet<&str>, Error> {
+        let mut ids = HashSet::with_capacity(self.upstreams.len());
+        for up in &self.upstreams {
+            if up.id.trim().is_empty() {
+                return Err(Error::ConfigValidation(
+                    "upstream id must not be empty".into(),
+                ));
+            }
+            if !ids.insert(up.id.as_str()) {
+                return Err(Error::ConfigValidation(format!(
+                    "duplicate upstream id '{}'",
+                    up.id
+                )));
+            }
+            if up.srv_service.is_some() != up.dns_server.is_some() {
+                return Err(Error::ConfigValidation(format!(
+                    "upstream '{}' must set both srv_service and dns_server together",
+                    up.id
+                )));
+            }
+            if let Some(svc) = &up.srv_service {
+                crate::traffic::encode_dns_srv_query(0, svc)?;
+            }
+            if up.dns_ttl_ms == 0 || up.srv_refresh_secs == 0 {
+                return Err(Error::ConfigValidation(format!(
+                    "upstream '{}' dns_ttl_ms and srv_refresh_secs must be >= 1",
+                    up.id
+                )));
+            }
+            if let Some(sc) = &up.sticky_cookie {
+                let _ = CompiledStickyCookie::compile(sc)?;
+            }
+            if up.endpoints.is_empty() && up.srv_service.is_none() {
+                return Err(Error::ConfigValidation(format!(
+                    "upstream '{}' must declare at least one endpoint or configure srv_service + dns_server",
+                    up.id
+                )));
+            }
+            for ep in &up.endpoints {
+                if ep.addr.trim().is_empty() {
+                    return Err(Error::ConfigValidation(format!(
+                        "upstream '{}' has an empty endpoint addr",
+                        up.id
+                    )));
+                }
+                if ep.weight == 0 {
+                    return Err(Error::ConfigValidation(format!(
+                        "upstream '{}' endpoint '{}' weight must be >= 1",
+                        up.id, ep.addr
+                    )));
+                }
+            }
+            for cidr in &up.allowed_cidrs {
+                IpNet::parse(cidr).map_err(|e| {
+                    Error::ConfigValidation(format!(
+                        "upstream '{}' invalid allowed_cidrs entry: {e}",
+                        up.id
+                    ))
+                })?;
+            }
+            validate_permit_count(
+                format_args!("upstream '{}'.max_connections_per_endpoint", up.id),
+                up.max_connections_per_endpoint,
+            )?;
+            if up.connect_timeout_ms == 0
+                || up.response_header_timeout_ms == 0
+                || up.stream_idle_timeout_ms == 0
+                || up.max_connections_per_endpoint == 0
+                || up.max_pending_requests == 0
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "upstream '{}' timeouts and pool limits must be greater than 0",
+                    up.id
+                )));
+            }
+            if up.retry.retry_budget_percent > 100 {
+                return Err(Error::ConfigValidation(format!(
+                    "upstream '{}' retry_budget_percent must be <= 100",
+                    up.id
+                )));
+            }
+            if up.max_ejection_percent > 100 {
+                return Err(Error::ConfigValidation(format!(
+                    "upstream '{}' max_ejection_percent must be <= 100",
+                    up.id
+                )));
+            }
+            if up.client_certificate.is_some() != up.client_private_key.is_some() {
+                return Err(Error::ConfigValidation(format!(
+                    "upstream '{}' must set both client_certificate and client_private_key together",
+                    up.id
+                )));
+            }
+            if (!up.allowed_spiffe_trust_domains.is_empty() || !up.allowed_spiffe_ids.is_empty())
+                && up.scheme != UpstreamScheme::Https
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "upstream '{}' SPIFFE authorization requires scheme = \"https\"",
+                    up.id
+                )));
+            }
+            validate_spiffe_policy_lists(
+                format_args!("upstream '{}'", up.id),
+                &up.allowed_spiffe_trust_domains,
+                &up.allowed_spiffe_ids,
+            )?;
+            if up.scheme == UpstreamScheme::Https {
+                let Some(profile_name) = &up.tls_profile else {
+                    return Err(Error::ConfigValidation(format!(
+                        "HTTPS upstream '{}' must reference a tls_profile",
+                        up.id
+                    )));
+                };
+                if !self.tls_profiles.contains_key(profile_name) {
+                    return Err(Error::ConfigValidation(format!(
+                        "HTTPS upstream '{}' references unknown tls_profile '{profile_name}'",
+                        up.id
+                    )));
+                }
+                let Some(sni) = &up.sni_server_name else {
+                    return Err(Error::ConfigValidation(format!(
+                        "HTTPS upstream '{}' must declare sni_server_name",
+                        up.id
+                    )));
+                };
+                gateaegis_tls::parse_sni_server_name(sni).map_err(|err| {
+                    Error::ConfigValidation(format!(
+                        "HTTPS upstream '{}' invalid sni_server_name: {err}",
+                        up.id
+                    ))
+                })?;
+            }
+            if let Some(hc) = &up.health_check {
+                if !hc.path.starts_with('/') {
+                    return Err(Error::ConfigValidation(format!(
+                        "upstream '{}' health_check.path must start with '/'",
+                        up.id
+                    )));
+                }
+                let uri = hc.path.parse::<http::Uri>().map_err(|err| {
+                    Error::ConfigValidation(format!(
+                        "upstream '{}' health_check.path '{}' is not a valid URI: {err}",
+                        up.id, hc.path
+                    ))
+                })?;
+                if uri.scheme().is_some() || uri.authority().is_some() {
+                    return Err(Error::ConfigValidation(format!(
+                        "upstream '{}' health_check.path '{}' must be origin-form without scheme/authority",
+                        up.id, hc.path
+                    )));
+                }
+                if hc.interval_ms == 0 || hc.timeout_ms == 0 {
+                    return Err(Error::ConfigValidation(format!(
+                        "upstream '{}' health_check interval_ms and timeout_ms must be > 0",
+                        up.id
+                    )));
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    fn validate_fastcgi_upstreams(&self) -> Result<HashSet<&str>, Error> {
+        let mut ids = HashSet::with_capacity(self.fastcgi_upstreams.len());
+        for fcgi in &self.fastcgi_upstreams {
+            if fcgi.id.trim().is_empty() {
+                return Err(Error::ConfigValidation(
+                    "fastcgi_upstream id must not be empty".into(),
+                ));
+            }
+            if !ids.insert(fcgi.id.as_str()) {
+                return Err(Error::ConfigValidation(format!(
+                    "duplicate fastcgi_upstream id '{}'",
+                    fcgi.id
+                )));
+            }
+            FastCgiEndpoint::parse(&fcgi.endpoint)?;
+            for cidr in &fcgi.allowed_cidrs {
+                IpNet::parse(cidr).map_err(|e| {
+                    Error::ConfigValidation(format!(
+                        "fastcgi_upstream '{}' invalid allowed_cidrs entry: {e}",
+                        fcgi.id
+                    ))
+                })?;
+            }
+            validate_permit_count(
+                format_args!("fastcgi_upstream '{}'.max_connections", fcgi.id),
+                fcgi.max_connections,
+            )?;
+            if fcgi.connect_timeout_ms == 0
+                || fcgi.response_timeout_ms == 0
+                || fcgi.max_connections == 0
+                || fcgi.max_response_header_bytes < 1024
+                || fcgi.max_response_body_bytes == 0
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "fastcgi_upstream '{}' limits and timeouts must be positive",
+                    fcgi.id
+                )));
+            }
+        }
+        Ok(ids)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn validate_routes(
+        &self,
+        listener_ids: &HashSet<&str>,
+        upstream_ids: &HashSet<&str>,
+        fastcgi_ids: &HashSet<&str>,
+    ) -> Result<(), Error> {
+        let mut route_ids: HashSet<Cow<'_, str>> = HashSet::with_capacity(self.routes.len());
+        for (idx, route) in self.routes.iter().enumerate() {
+            let effective_id = match &route.id {
+                Some(id) => {
+                    if id.trim().is_empty() {
+                        return Err(Error::ConfigValidation(format!(
+                            "route[{idx}].id must not be empty"
+                        )));
+                    }
+                    Cow::Borrowed(id.as_str())
+                }
+                None => Cow::Owned(format!("route_{idx}")),
+            };
+            // Check effective ID (including synthesized `route_{idx}`) to eliminate collisions
+            // between explicit IDs and anonymous StaticFiles mounts (H-2).
+            if !route_ids.insert(effective_id) {
+                let effective_id = route
+                    .id
+                    .as_ref()
+                    .map_or_else(|| format!("route_{idx}"), Clone::clone);
+                return Err(Error::ConfigValidation(format!(
+                    "duplicate or colliding route id '{effective_id}'"
+                )));
+            }
+            if !listener_ids.contains(route.listener.as_str()) {
+                return Err(Error::ConfigValidation(format!(
+                    "route[{idx}] references unknown listener '{}'",
+                    route.listener
+                )));
+            }
+            if route.host.trim().is_empty() {
+                return Err(Error::ConfigValidation(format!(
+                    "route[{idx}] host must not be empty"
+                )));
+            }
+            if route.host.trim() != "*" {
+                gateaegis_tls::validate_server_name(&route.host).map_err(|err| {
+                    Error::ConfigValidation(format!("route[{idx}] has invalid host: {err}"))
+                })?;
+            }
+
+            let matcher_count = usize::from(route.path_exact.is_some())
+                + usize::from(route.path_prefix_priority.is_some())
+                + usize::from(route.path_regex.is_some())
+                + usize::from(route.path_regex_ci.is_some())
+                + usize::from(route.path_prefix.is_some())
+                + usize::from(route.path_suffix.is_some());
+            if matcher_count > 1 {
+                return Err(Error::ConfigValidation(format!(
+                    "route[{idx}] may specify at most one of path_exact, path_prefix_priority, path_regex, path_regex_ci, path_prefix, or path_suffix"
+                )));
+            }
+            if let Some(exact) = &route.path_exact
+                && !exact.starts_with('/')
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "route[{idx}].path_exact must start with '/'"
+                )));
+            }
+            if let Some(prefix_prio) = &route.path_prefix_priority
+                && !prefix_prio.starts_with('/')
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "route[{idx}].path_prefix_priority must start with '/'"
+                )));
+            }
+            if let Some(pat) = &route.path_regex {
+                let _ = compile_bounded_regex(pat, false)?;
+            }
+            if let Some(pat) = &route.path_regex_ci {
+                let _ = compile_bounded_regex(pat, true)?;
+            }
+            if let Some(prefix) = &route.path_prefix
+                && !prefix.starts_with('/')
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "route[{idx}].path_prefix must start with '/'"
+                )));
+            }
+            if let Some(suffix) = &route.path_suffix
+                && suffix.is_empty()
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "route[{idx}].path_suffix must not be empty"
+                )));
+            }
+            if let Some(strip) = &route.strip_prefix
+                && !strip.starts_with('/')
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "route[{idx}].strip_prefix must start with '/'"
+                )));
+            }
+            for rw in &route.rewrites {
+                let _ = CompiledRewriteRule::compile(rw)?;
+            }
+            for item in &route.try_files {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].try_files must not contain empty entries"
+                    )));
+                }
+                if let Some(code_str) = trimmed.strip_prefix('=') {
+                    let code = code_str.parse::<u16>().map_err(|_| {
+                        Error::ConfigValidation(format!(
+                            "route[{idx}].try_files invalid status code '{trimmed}'"
+                        ))
+                    })?;
+                    if !(200..=599).contains(&code) || http::StatusCode::from_u16(code).is_err() {
+                        return Err(Error::ConfigValidation(format!(
+                            "route[{idx}].try_files status {code} must be in 200..=599"
+                        )));
+                    }
+                }
+            }
+            let _ = CompiledAccessList::compile(&route.access_rules)?;
+            for m in &route.allowed_methods {
+                if m.trim().is_empty() || http::Method::from_bytes(m.trim().as_bytes()).is_err() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].allowed_methods contains invalid HTTP method '{m}'"
+                    )));
+                }
+            }
+            if let Some(cl_id) = &route.conn_limit
+                && !self.conn_limits.contains_key(cl_id)
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "route[{idx}] references unknown conn_limit '{cl_id}'"
+                )));
+            }
+            validate_add_headers(format_args!("route[{idx}].add_headers"), &route.add_headers)?;
+            validate_add_headers(
+                format_args!("route[{idx}].add_trailers"),
+                &route.add_trailers,
+            )?;
+            for name in route.proxy_set_headers.keys() {
+                if http::HeaderName::from_bytes(name.as_bytes()).is_err() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].proxy_set_headers invalid header name '{name}'"
+                    )));
+                }
+            }
+            for name in &route.proxy_hide_headers {
+                if http::HeaderName::from_bytes(name.as_bytes()).is_err() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].proxy_hide_headers invalid header name '{name}'"
+                    )));
+                }
+            }
+            validate_error_pages(format_args!("route[{idx}].error_pages"), &route.error_pages)?;
+            if let Some(log) = &route.access_log {
+                validate_access_log(format_args!("route[{idx}].access_log"), log)?;
+            }
+            if let RouteAction::RedirectHttps { status } = route.action
+                && !matches!(status, 301 | 302 | 307 | 308)
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "route[{idx}] redirect_https status {status} must be 301, 302, 307, or 308"
+                )));
+            }
+            if let RouteAction::Redirect { status, location } = &route.action {
+                if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] redirect status {status} must be 301, 302, 303, 307, or 308"
+                    )));
+                }
+                if location.trim().is_empty() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] redirect location must not be empty"
+                    )));
+                }
+            }
+            if let RouteAction::FixedResponse {
+                status,
+                content_type,
+                ..
+            } = &route.action
+            {
+                if !(200..=599).contains(status) || http::StatusCode::from_u16(*status).is_err() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] fixed_response status {status} must be a valid final status in 200..=599"
+                    )));
+                }
+                if http::HeaderValue::from_str(content_type).is_err() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] fixed_response content_type is not a valid HTTP header value"
+                    )));
+                }
+            }
+            if let Some(rl_id) = &route.rate_limit
+                && !self.rate_limits.contains_key(rl_id)
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "route[{idx}] references unknown rate_limit '{rl_id}'"
+                )));
+            }
+            if let RouteAction::Proxy { upstream, cache } = &route.action {
+                if !upstream_ids.contains(upstream.as_str()) {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] references unknown upstream '{upstream}'"
+                    )));
+                }
+                if let Some(cache_id) = cache
+                    && !self.caches.contains_key(cache_id)
+                {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] references unknown cache '{cache_id}'"
+                    )));
+                }
+            }
+            if let RouteAction::StaticFiles { root, index, .. } = &route.action {
+                if root.as_os_str().is_empty() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] static_files root must not be empty"
+                    )));
+                }
+                validate_safe_fs_segment(index).map_err(|err| {
+                    Error::ConfigValidation(format!(
+                        "route[{idx}] static_files index '{index}' is unsafe: {err}"
+                    ))
+                })?;
+            }
+            for status_key in route.cache_rules.valid_statuses.keys() {
+                let valid = status_key.eq_ignore_ascii_case("any")
+                    || status_key
+                        .parse::<u16>()
+                        .is_ok_and(|c| (200..=599).contains(&c));
+                if !valid {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].cache_rules.valid_statuses invalid key '{status_key}' (expected 'any' or HTTP status 200..=599)"
+                    )));
+                }
+            }
+            if let Some(ab) = &route.auth_basic {
+                if ab.users.is_empty() && ab.htpasswd_file.is_none() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].auth_basic requires at least one user or htpasswd_file"
+                    )));
+                }
+                for (user, hash) in &ab.users {
+                    if user.trim().is_empty() || user.contains(':') {
+                        return Err(Error::ConfigValidation(format!(
+                            "route[{idx}].auth_basic invalid username '{user}'"
+                        )));
+                    }
+                    let _ = crate::auth::validate_password_hash_format(hash)?;
+                }
+                if let Some(hdr) = &ab.user_header {
+                    let hname = http::HeaderName::from_bytes(hdr.as_bytes()).map_err(|_| {
+                        Error::ConfigValidation(format!(
+                            "route[{idx}].auth_basic invalid user_header '{hdr}'"
+                        ))
+                    })?;
+                    if crate::auth::is_reserved_auth_output_header(hname.as_str()) {
+                        return Err(Error::ConfigValidation(format!(
+                            "route[{idx}].auth_basic.user_header '{hdr}' cannot target a reserved protocol or GateAegis header"
+                        )));
+                    }
+                }
+            }
+            if let Some(ar) = &route.auth_request {
+                if !upstream_ids.contains(ar.upstream.as_str()) {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].auth_request references unknown upstream '{}'",
+                        ar.upstream
+                    )));
+                }
+                if !ar.uri.starts_with('/') {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].auth_request.uri must start with '/'"
+                    )));
+                }
+                if http::Method::from_bytes(ar.method.trim().as_bytes()).is_err() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].auth_request invalid method '{}'",
+                        ar.method
+                    )));
+                }
+                for hdr in &ar.copy_headers {
+                    let hname = http::HeaderName::from_bytes(hdr.as_bytes()).map_err(|_| {
+                        Error::ConfigValidation(format!(
+                            "route[{idx}].auth_request invalid copy_headers entry '{hdr}'"
+                        ))
+                    })?;
+                    if crate::auth::is_reserved_auth_output_header(hname.as_str()) {
+                        return Err(Error::ConfigValidation(format!(
+                            "route[{idx}].auth_request.copy_headers '{hdr}' cannot target a reserved protocol or GateAegis header"
+                        )));
+                    }
+                }
+            }
+            if let Some(jwt) = &route.auth_jwt {
+                if jwt.allowed_algorithms.is_empty() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].auth_jwt.allowed_algorithms must not be empty"
+                    )));
+                }
+                if jwt.jwks_json.is_none() && jwt.jwks_file.is_none() && jwt.jwks_upstream.is_none()
+                {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].auth_jwt requires jwks_json, jwks_file, or jwks_upstream"
+                    )));
+                }
+                for hdr in jwt.forward_claims.values() {
+                    let hname = http::HeaderName::from_bytes(hdr.as_bytes()).map_err(|_| {
+                        Error::ConfigValidation(format!(
+                            "route[{idx}].auth_jwt invalid forward_claims header '{hdr}'"
+                        ))
+                    })?;
+                    if crate::auth::is_reserved_auth_output_header(hname.as_str()) {
+                        return Err(Error::ConfigValidation(format!(
+                            "route[{idx}].auth_jwt.forward_claims '{hdr}' cannot target a reserved protocol or GateAegis header"
+                        )));
+                    }
+                }
+                if let Some(up) = &jwt.jwks_upstream {
+                    if !upstream_ids.contains(up.as_str()) {
+                        return Err(Error::ConfigValidation(format!(
+                            "route[{idx}].auth_jwt references unknown jwks_upstream '{up}'"
+                        )));
+                    }
+                    if !jwt.jwks_path.as_deref().is_some_and(|p| p.starts_with('/')) {
+                        return Err(Error::ConfigValidation(format!(
+                            "route[{idx}].auth_jwt.jwks_path must start with '/'"
+                        )));
+                    }
+                }
+            }
+            if let Some(sl) = &route.secure_link {
+                if sl.secret.is_empty() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].secure_link.secret must not be empty"
+                    )));
+                }
+                if sl.sig_param.trim().is_empty() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].secure_link.sig_param must not be empty"
+                    )));
+                }
+                if !(400..=599).contains(&sl.expired_status)
+                    || http::StatusCode::from_u16(sl.expired_status).is_err()
+                {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].secure_link.expired_status {} must be in 400..=599",
+                        sl.expired_status
+                    )));
+                }
+                if sl.expires_param.is_some() && !sl.message_template.contains("$expires") {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].secure_link sets expires_param without binding '$expires' in message_template"
+                    )));
+                }
+            }
+            validate_spiffe_policy_lists(
+                format_args!("route[{idx}]"),
+                &route.allowed_spiffe_trust_domains,
+                &route.allowed_spiffe_ids,
+            )?;
+            if let Some(comp) = &route.compression {
+                validate_compression(format_args!("route[{idx}].compression"), comp)?;
+            }
+            for link in &route.early_hints {
+                if http::HeaderValue::from_str(link).is_err() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].early_hints contains invalid HTTP Link header value"
+                    )));
+                }
+            }
+            if let Some(vr) = &route.valid_referers
+                && (!(400..=599).contains(&vr.reject_status)
+                    || http::StatusCode::from_u16(vr.reject_status).is_err())
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "route[{idx}].valid_referers.reject_status {} must be in 400..=599",
+                    vr.reject_status
+                )));
+            }
+            if let Some(mir) = &route.mirror {
+                if !upstream_ids.contains(mir.upstream.as_str()) {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].mirror references unknown upstream '{}'",
+                        mir.upstream
+                    )));
+                }
+                if !(1..=100).contains(&mir.sample_percent) {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].mirror.sample_percent must be in 1..=100"
+                    )));
+                }
+                validate_permit_count(
+                    format_args!("route[{idx}].mirror.max_in_flight"),
+                    mir.max_in_flight,
+                )?;
+                if mir.max_in_flight == 0 {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].mirror.max_in_flight must be >= 1"
+                    )));
+                }
+                if let Some(u) = &mir.uri
+                    && !u.starts_with('/')
+                {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].mirror.uri must start with '/'"
+                    )));
+                }
+            }
+            if let Some(uv) = &route.upstream_var {
+                let clean = uv.trim().strip_prefix('$').unwrap_or(uv.trim());
+                if clean.is_empty()
+                    || !clean
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].upstream_var '{uv}' must be a valid variable name"
+                    )));
+                }
+            }
+            if let RouteAction::FastCgi {
+                upstream,
+                root,
+                index,
+                cache,
+                ..
+            } = &route.action
+            {
+                if !fastcgi_ids.contains(upstream.as_str()) {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] references unknown fastcgi_upstream '{upstream}'"
+                    )));
+                }
+                if root.as_os_str().is_empty() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] fast_cgi root must not be empty"
+                    )));
+                }
+                if let Some(idx_name) = index {
+                    validate_safe_fs_segment(idx_name).map_err(|err| {
+                        Error::ConfigValidation(format!(
+                            "route[{idx}] fast_cgi index '{idx_name}' is unsafe: {err}"
+                        ))
+                    })?;
+                }
+                if let Some(cache_id) = cache
+                    && !self.caches.contains_key(cache_id)
+                {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] fast_cgi references unknown cache '{cache_id}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs full preflight validation including loading every configured certificate file,
+    /// running pairwise dummy-signing checks, and collecting PQC/migration diagnostics.
+    #[allow(clippy::too_many_lines)]
+    pub fn preflight_check(&self) -> Result<PreflightReport, Error> {
+        self.validate()?;
+        let mut diagnostics = Vec::new();
+
+        for listener in &self.listeners {
+            if listener.protocol != ListenerProtocol::Https {
+                continue;
+            }
+            let Some(profile_name) = &listener.tls_profile else {
+                continue;
+            };
+            let Some(profile) = self.tls_profiles.get(profile_name) else {
+                continue;
+            };
+
+            let mut matching_certs = self
+                .certificates
+                .iter()
+                .filter(|c| {
+                    listener.certificates.is_empty() || listener.certificates.contains(&c.id)
+                })
+                .peekable();
+            if matching_certs.peek().is_none() {
+                return Err(Error::ConfigValidation(format!(
+                    "HTTPS listener '{}' has no configured certificates",
+                    listener.id
+                )));
+            }
+
+            let mut sni_table = gateaegis_tls::SniCertTable::new(listener.strict_sni);
+            for cert in matching_certs {
+                match &cert.source {
+                    CertificateSource::Files {
+                        certificate,
+                        private_key,
+                        private_key_password_file,
+                        ocsp_staple_file,
+                    } => {
+                        let loaded = load_certificate_from_files_with_options(
+                            &cert.id,
+                            certificate,
+                            private_key,
+                            private_key_password_file.as_deref(),
+                            ocsp_staple_file.as_deref(),
+                            profile,
+                        )?;
+                        profile.check_key_algorithm(loaded.metadata.key_algorithm)?;
+                        // Mirror ServerBuilder's duplicate SNI detection so `check` never disagrees
+                        // with `run` (M-4).
+                        sni_table.insert(&cert.server_names, &loaded)?;
+                        if listener.enable_http3
+                            && let Some(qdiag) = check_quic_flight_diagnostic(
+                                &listener.id,
+                                &loaded.metadata,
+                                listener.quic_require_retry,
+                            )
+                        {
+                            diagnostics.push(qdiag);
+                        }
+                        diagnostics.extend(loaded.metadata.diagnostics);
+                    }
+                    CertificateSource::Acme { provider } => {
+                        if let Some(prov) = self.acme.get(provider) {
+                            let (cert_p, key_p) = acme_cert_paths(&prov.storage_dir, &cert.id);
+                            if cert_p.exists() && key_p.exists() {
+                                let loaded = load_certificate_from_files_with_options(
+                                    &cert.id, &cert_p, &key_p, None, None, profile,
+                                )?;
+                                profile.check_key_algorithm(loaded.metadata.key_algorithm)?;
+                                sni_table.insert(&cert.server_names, &loaded)?;
+                                if listener.enable_http3
+                                    && let Some(qdiag) = check_quic_flight_diagnostic(
+                                        &listener.id,
+                                        &loaded.metadata,
+                                        listener.quic_require_retry,
+                                    )
+                                {
+                                    diagnostics.push(qdiag);
+                                }
+                                diagnostics.extend(loaded.metadata.diagnostics);
+                            } else {
+                                diagnostics.push(CertDiagnostic {
+                                    severity: DiagnosticSeverity::Info,
+                                    code: "ACME_PENDING_INITIAL_ISSUANCE",
+                                    message: format!(
+                                        "ACME certificate '{}' (provider '{provider}') is not yet persisted on disk and will be issued automatically at runtime",
+                                        cert.id
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ca_path) = &listener.client_auth_trust_bundle {
+                let ca_roots = load_trust_roots_from_pem_file(ca_path)?;
+                validate_trust_roots(&ca_roots)?;
+            }
+            for crl_path in &listener.client_auth_crl_files {
+                let _ = load_crls_from_pem_file(crl_path)?;
+            }
+        }
+        if self.telemetry.enabled
+            && let Some(tb) = &self.telemetry.trust_bundle
+        {
+            let roots = load_trust_roots_from_pem_file(tb)?;
+            validate_trust_roots(&roots)?;
+        }
+
+        // Validate ACME providers & challenge listener readiness.
+        let has_plaintext_listener = self
+            .listeners
+            .iter()
+            .any(|l| l.protocol == ListenerProtocol::Http);
+        let has_tls_listener = self
+            .listeners
+            .iter()
+            .any(|l| l.protocol == ListenerProtocol::Https);
+        let has_non_mtls_tls_listener = self
+            .listeners
+            .iter()
+            .any(|l| l.protocol == ListenerProtocol::Https && l.client_auth_trust_bundle.is_none());
+        for (id, prov) in &self.acme {
+            if prov.directory_url.starts_with("https://") && prov.trust_bundle.is_none() {
+                return Err(Error::ConfigValidation(format!(
+                    "HTTPS ACME provider '{id}' must declare `trust_bundle` (Pure-Rust Policy B requires explicit CA trust anchors)"
+                )));
+            }
+            if let Some(bundle) = &prov.trust_bundle {
+                let roots = load_trust_roots_from_pem_file(bundle)?;
+                validate_trust_roots(&roots)?;
+            }
+            match prov.challenge {
+                AcmeChallengeType::Http01 if !has_plaintext_listener => {
+                    diagnostics.push(CertDiagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "ACME_HTTP01_NO_HTTP_LISTENER",
+                        message: format!(
+                            "ACME provider '{id}' uses http01 challenge, but no plaintext HTTP listener is configured to serve /.well-known/acme-challenge/*"
+                        ),
+                    });
+                }
+                AcmeChallengeType::TlsAlpn01 if !has_tls_listener => {
+                    diagnostics.push(CertDiagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "ACME_TLS_ALPN01_NO_HTTPS_LISTENER",
+                        message: format!(
+                            "ACME provider '{id}' uses tls_alpn01 challenge, but no HTTPS listener is configured to serve ALPN acme-tls/1"
+                        ),
+                    });
+                }
+                AcmeChallengeType::TlsAlpn01 if !has_non_mtls_tls_listener => {
+                    diagnostics.push(CertDiagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "ACME_TLS_ALPN01_MTLS_CONFLICT",
+                        message: format!(
+                            "ACME provider '{id}' uses tls_alpn01, but all HTTPS listeners enforce mandatory mTLS (`client_auth_trust_bundle`), which will reject ACME validation probes"
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        for up in &self.upstreams {
+            if up.scheme != UpstreamScheme::Https {
+                continue;
+            }
+            let Some(profile_name) = &up.tls_profile else {
+                continue;
+            };
+            let Some(profile) = self.tls_profiles.get(profile_name) else {
+                continue;
+            };
+            let Some(bundle) = &up.trust_bundle else {
+                return Err(Error::ConfigValidation(format!(
+                    "HTTPS upstream '{}' must declare trust_bundle",
+                    up.id
+                )));
+            };
+            let roots = load_trust_roots_from_pem_file(bundle)?;
+            validate_trust_roots(&roots)?;
+            if let (Some(cert_path), Some(key_path)) =
+                (&up.client_certificate, &up.client_private_key)
+            {
+                let _ = load_client_identity_from_files(cert_path, key_path, profile)?;
+            }
+        }
+
+        // Verify all configured StaticFiles roots open cleanly via `cap-std` (L-2) and validate
+        // external auth / L2 cache key files on disk so `gateaegis check` catches operational
+        // startup failures before deployment.
+        for (cache_id, cache_cfg) in &self.caches {
+            if let Some(key_path) = &cache_cfg.l2_key_file {
+                let raw = std::fs::read(key_path).map_err(|source| Error::Io {
+                    context: format!(
+                        "reading cache '{cache_id}' l2_key_file '{}'",
+                        key_path.display()
+                    ),
+                    source,
+                })?;
+                if raw.len() != 32 {
+                    return Err(Error::ConfigValidation(format!(
+                        "cache '{cache_id}' l2_key_file '{}' must be exactly 32 raw bytes (found {})",
+                        key_path.display(),
+                        raw.len()
+                    )));
+                }
+            }
+        }
+        for route in &self.routes {
+            if let Some(ab) = &route.auth_basic {
+                let _ = crate::auth::CompiledBasicAuth::compile(ab)?;
+            }
+            if let Some(jwt) = &route.auth_jwt {
+                let _ = crate::auth::CompiledJwtAuth::compile(jwt)?;
+            }
+            if let RouteAction::StaticFiles {
+                root,
+                index,
+                precompressed,
+                dynamic_compression,
+                autoindex,
+                mime_types,
+                default_type,
+            } = &route.action
+            {
+                let mut merged_mimes = self.server.mime_types.clone();
+                merged_mimes.extend(mime_types.iter().map(|(k, v)| (k.clone(), v.clone())));
+                let _ = StaticFileMount::open(&StaticMountSpec {
+                    root: root.clone(),
+                    index: index.clone(),
+                    precompressed: *precompressed,
+                    dynamic_compression: *dynamic_compression,
+                    autoindex: *autoindex,
+                    mime_types: merged_mimes,
+                    default_type: default_type
+                        .clone()
+                        .or_else(|| self.server.default_type.clone()),
+                })?;
+            }
+        }
+
+        Ok(PreflightReport { diagnostics })
+    }
+}
+
+fn validate_permit_count(name: impl std::fmt::Display, count: usize) -> Result<(), Error> {
+    let max = tokio::sync::Semaphore::MAX_PERMITS;
+    if count > max {
+        return Err(Error::ConfigValidation(format!(
+            "{name} exceeds the runtime semaphore limit ({max})"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_spiffe_policy_lists(
+    ctx: impl std::fmt::Display,
+    trust_domains: &[String],
+    ids: &[String],
+) -> Result<(), Error> {
+    for td in trust_domains {
+        let trimmed = td.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 255
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return Err(Error::ConfigValidation(format!(
+                "{ctx} contains invalid SPIFFE trust domain '{td}'"
+            )));
+        }
+    }
+    for sid in ids {
+        validate_spiffe_id(sid).map_err(|err| {
+            Error::ConfigValidation(format!("{ctx} contains invalid SPIFFE ID '{sid}': {err}"))
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_compression(
+    ctx: impl std::fmt::Display,
+    comp: &CompressionConfig,
+) -> Result<(), Error> {
+    if comp.enabled {
+        if comp.min_length > comp.max_length {
+            return Err(Error::ConfigValidation(format!(
+                "{ctx} min_length ({}) must be <= max_length ({})",
+                comp.min_length, comp.max_length
+            )));
+        }
+        if comp.algorithms.is_empty() {
+            return Err(Error::ConfigValidation(format!(
+                "{ctx} enabled=true requires at least one compression algorithm"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_add_headers(
+    ctx: impl std::fmt::Display,
+    headers: &[AddHeaderConfig],
+) -> Result<(), Error> {
+    for h in headers {
+        if h.name.trim().is_empty() || http::HeaderName::from_bytes(h.name.as_bytes()).is_err() {
+            return Err(Error::ConfigValidation(format!(
+                "{ctx} contains invalid header name '{}'",
+                h.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_error_pages(
+    ctx: impl std::fmt::Display,
+    pages: &BTreeMap<String, ErrorPageTarget>,
+) -> Result<(), Error> {
+    for (status_str, target) in pages {
+        let Ok(status) = status_str.parse::<u16>() else {
+            return Err(Error::ConfigValidation(format!(
+                "{ctx} status key '{status_str}' must be a valid HTTP status integer in 400..=599"
+            )));
+        };
+        if !(400..=599).contains(&status) || http::StatusCode::from_u16(status).is_err() {
+            return Err(Error::ConfigValidation(format!(
+                "{ctx} status key {status} must be in 400..=599"
+            )));
+        }
+        match target {
+            ErrorPageTarget::Inline {
+                content_type,
+                status_override,
+                ..
+            } => {
+                if http::HeaderValue::from_str(content_type).is_err() {
+                    return Err(Error::ConfigValidation(format!(
+                        "{ctx}.{status} invalid content_type"
+                    )));
+                }
+                if let Some(ov) = status_override
+                    && (!(200..=599).contains(ov) || http::StatusCode::from_u16(*ov).is_err())
+                {
+                    return Err(Error::ConfigValidation(format!(
+                        "{ctx}.{status} invalid status_override {ov}"
+                    )));
+                }
+            }
+            ErrorPageTarget::File {
+                path,
+                content_type,
+                status_override,
+            } => {
+                if path.as_os_str().is_empty() {
+                    return Err(Error::ConfigValidation(format!(
+                        "{ctx}.{status} file path must not be empty"
+                    )));
+                }
+                if http::HeaderValue::from_str(content_type).is_err() {
+                    return Err(Error::ConfigValidation(format!(
+                        "{ctx}.{status} invalid content_type"
+                    )));
+                }
+                if let Some(ov) = status_override
+                    && (!(200..=599).contains(ov) || http::StatusCode::from_u16(*ov).is_err())
+                {
+                    return Err(Error::ConfigValidation(format!(
+                        "{ctx}.{status} invalid status_override {ov}"
+                    )));
+                }
+            }
+            ErrorPageTarget::InternalUri {
+                uri,
+                status_override,
+            } => {
+                if !uri.starts_with('/') {
+                    return Err(Error::ConfigValidation(format!(
+                        "{ctx}.{status} internal uri '{uri}' must start with '/'"
+                    )));
+                }
+                if let Some(ov) = status_override
+                    && (!(200..=599).contains(ov) || http::StatusCode::from_u16(*ov).is_err())
+                {
+                    return Err(Error::ConfigValidation(format!(
+                        "{ctx}.{status} invalid status_override {ov}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_access_log(ctx: impl std::fmt::Display, log: &AccessLogConfig) -> Result<(), Error> {
+    if let Some(min) = log.min_status
+        && !(100..=599).contains(&min)
+    {
+        return Err(Error::ConfigValidation(format!(
+            "{ctx}.min_status {min} must be in 100..=599"
+        )));
+    }
+    log.sink.validate(ctx)
+}
+
+/// Expands a config `include` path or wildcard pattern (`*`, `?`) relative to `base_dir`,
+/// returning deterministically sorted matching file paths.
+fn expand_include_glob(
+    base_dir: &Path,
+    pattern: &str,
+    limit: usize,
+) -> Result<Vec<PathBuf>, Error> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err(Error::ConfigValidation(
+            "config `include` pattern must not be empty".into(),
+        ));
+    }
+    let has_glob = trimmed.contains('*') || trimmed.contains('?');
+    let pat_path = Path::new(trimmed);
+    let full = if pat_path.is_absolute() {
+        pat_path.to_path_buf()
+    } else {
+        base_dir.join(pat_path)
+    };
+
+    if !has_glob {
+        if limit == 0 {
+            return Err(file_limit_error());
+        }
+        return Ok(vec![full]);
+    }
+
+    let parent = full
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(base_dir);
+    let file_pat = full.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        Error::ConfigValidation(format!("invalid `include` glob filename in '{pattern}'"))
+    })?;
+    if !parent.exists() {
+        // Matching Nginx behavior: glob includes whose directory does not exist match 0 files.
+        return Ok(Vec::new());
+    }
+    let entries = std::fs::read_dir(parent).map_err(|source| Error::Io {
+        context: format!("reading include directory '{}'", parent.display()),
+        source,
+    })?;
+    let mut matched = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|source| Error::Io {
+            context: format!("iterating include directory '{}'", parent.display()),
+            source,
+        })?;
+        if let Some(name) = entry.file_name().to_str()
+            && wildcard_match(file_pat, name)
+        {
+            let p = entry.path();
+            if p.is_file() {
+                if matched.len() >= limit {
+                    return Err(file_limit_error());
+                }
+                matched.push(p);
+            }
+        }
+    }
+    matched.sort_unstable();
+    Ok(matched)
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pat_idx, mut txt_idx) = (0usize, 0usize);
+    let (mut star_pat, mut star_txt) = (None, 0usize);
+
+    while txt_idx < t.len() {
+        if pat_idx < p.len() && (p[pat_idx] == b'?' || p[pat_idx] == t[txt_idx]) {
+            pat_idx += 1;
+            txt_idx += 1;
+        } else if pat_idx < p.len() && p[pat_idx] == b'*' {
+            star_pat = Some(pat_idx);
+            star_txt = txt_idx;
+            pat_idx += 1;
+        } else if let Some(sp) = star_pat {
+            pat_idx = sp + 1;
+            star_txt += 1;
+            txt_idx = star_txt;
+        } else {
+            return false;
+        }
+    }
+    while pat_idx < p.len() && p[pat_idx] == b'*' {
+        pat_idx += 1;
+    }
+    pat_idx == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn source_budget_counts_siblings_repeated_includes_and_exact_bytes() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ga-config-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).expect("test dir");
+        let path = dir.join("main.toml");
+        let base =
+            "include=['*.part']\n[[listeners]]\nid='a'\nbind='127.0.0.1:0'\nprotocol='http'\n";
+        let sub = "include=['empty.toml']\n";
+        std::fs::write(&path, base).expect("main");
+        for name in ["1.part", "2.part"] {
+            std::fs::write(dir.join(name), sub).expect("part");
+        }
+        std::fs::write(dir.join("empty.toml"), "#").expect("leaf");
+        let size = base.len() + 2 * (sub.len() + 1);
+        let load = |max_bytes, max_files| {
+            Config::load_file_with_limits(
+                &path,
+                ConfigFileLimits {
+                    max_bytes,
+                    max_files,
+                },
+            )
+        };
+        assert!(load(size, 5).is_ok());
+        assert!(
+            load(size - 1, 5)
+                .expect_err("byte limit")
+                .to_string()
+                .contains("byte budget")
+        );
+        for files in 0..5 {
+            assert!(
+                load(size, files)
+                    .expect_err("file count")
+                    .to_string()
+                    .contains("file count")
+            );
+        }
+        std::fs::remove_dir_all(&dir).expect("clean fixture");
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn runtime_permit_limits_checked_before_construction() {
+        let max = tokio::sync::Semaphore::MAX_PERMITS;
+        let mut cfg = Config {
+            listeners: vec![ListenerConfig {
+                id: "a".into(),
+                ..ListenerConfig::default()
+            }],
+            ..Config::default()
+        };
+        cfg.limits.max_connections = max;
+        cfg.limits.max_handshakes = max;
+        cfg.limits.max_header_bytes = usize::MAX;
+        cfg.limits.h2_max_concurrent_streams = u32::MAX;
+        assert_eq!(
+            cfg.preflight_check().expect("valid boundary"),
+            PreflightReport::default()
+        );
+        assert!(cfg.capacity_diagnostic().message.contains("not reserved"));
+        cfg.limits.max_connections = max + 1;
+        assert!(cfg.validate().is_err());
+        cfg.limits.max_connections = 1;
+        cfg.limits.max_handshakes = max + 1;
+        assert!(cfg.validate().is_err());
+        cfg.limits = LimitsConfig::default();
+        let mut up = UpstreamConfig {
+            id: "u".into(),
+            max_connections_per_endpoint: max + 1,
+            ..UpstreamConfig::default()
+        };
+        up.endpoints
+            .push(toml::from_str("addr='127.0.0.1:80'").expect("ep"));
+        cfg.upstreams.push(up);
+        assert!(
+            cfg.validate()
+                .expect_err("proxy")
+                .to_string()
+                .contains("semaphore")
+        );
+        cfg.upstreams[0].max_connections_per_endpoint = 1;
+        cfg.fastcgi_upstreams
+            .push(toml::from_str("id='f'\nendpoint='tcp:127.0.0.1:9000'").expect("fcgi"));
+        cfg.fastcgi_upstreams[0].max_connections = max + 1;
+        assert!(
+            cfg.validate()
+                .expect_err("fcgi")
+                .to_string()
+                .contains("semaphore")
+        );
+        cfg.fastcgi_upstreams.clear();
+        let mut mirror: MirrorConfig = toml::from_str("upstream='u'").expect("mirror");
+        mirror.max_in_flight = max + 1;
+        cfg.routes.push(RouteConfig {
+            listener: "a".into(),
+            host: "*".into(),
+            mirror: Some(mirror),
+            ..RouteConfig::default()
+        });
+        assert!(
+            cfg.validate()
+                .expect_err("mirror")
+                .to_string()
+                .contains("semaphore")
+        );
+    }
+
+    #[test]
+    fn denies_unknown_fields_and_contradictory_policies() {
+        let typo_toml = r#"
+[limits]
+max_conections = 500
+[[listeners]]
+id = "http"
+bind = "127.0.0.1:0"
+protocol = "http"
+"#;
+        assert!(matches!(
+            Config::from_toml_str(typo_toml),
+            Err(Error::ConfigParse(_))
+        ));
+
+        let bad_strict = r#"
+[tls_profiles.strict]
+policy = "pqc_strict"
+min_version = "1.2"
+[[listeners]]
+id = "https"
+bind = "127.0.0.1:0"
+protocol = "https"
+tls_profile = "strict"
+"#;
+        assert!(matches!(
+            Config::from_toml_str(bad_strict),
+            Err(Error::ConfigValidation(_))
+        ));
+
+        let bad_cidr = r#"
+[server]
+trusted_proxies = ["999.999.1.1/8"]
+[[listeners]]
+id = "http"
+bind = "127.0.0.1:0"
+protocol = "http"
+"#;
+        assert!(matches!(
+            Config::from_toml_str(bad_cidr),
+            Err(Error::ConfigValidation(_))
+        ));
+    }
+}

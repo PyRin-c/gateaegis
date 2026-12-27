@@ -1,0 +1,5950 @@
+//! Embeddable Tokio + Hyper 1.x server runtime with bounded admission control, optional dedicated
+//! Crypto Handshake Pool, Pure-Rust PQC TLS (`quantaegis-rustls`), ALPN-bound HTTP/1.1 & HTTP/2,
+//! SNI/`Host` `421` enforcement, URL normalization, routing, RFC 9111 L1/L2 HTTP caching,
+//! `cap-std` static files, GCRA rate limiting, zero-downtime atomic config/cert reload with
+//! `Ticketer` lifecycle management, isolated cross-platform Admin API, and graceful shutdown.
+
+mod framing;
+
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
+use bytes::Bytes;
+use gateaegis_platform::{
+    SocketOptionsConfig, bind_tcp_listener_with_options, take_systemd_tcp_listeners,
+};
+use gateaegis_tls::{
+    ACME_TLS_ALPN_PROTOCOL, CertificateDer, CertificateRevocationListDer, ClientHelloFingerprint,
+    ClientIdentity, DiagnosticSeverity, GateAegisCertResolver, LoadedCertificate,
+    MAX_JA4_CLIENT_HELLO_BYTES, NegotiatedTlsInfo, PrivateKeyDer, QuicRetryTokenKey, SniCertTable,
+    TlsProfileKind, build_quic_endpoint_config, build_quic_server_config_with_crls,
+    build_tcp_client_config, build_tcp_server_config,
+    build_tcp_server_config_with_client_auth_and_crls, check_quic_flight_diagnostic,
+    compute_listener_crypto_identity_with_crls, expected_tls_record_len,
+    load_certificate_from_files_with_options, load_client_identity_from_der,
+    load_client_identity_from_files, load_crls_from_pem_file, load_trust_roots_from_pem_file,
+    normalize_sni_for_http_authority, parse_client_hello_ja4, parse_sni_server_name,
+    spiffe_id_matches_policy,
+};
+use http::{HeaderValue, Method, Request, Response, StatusCode};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::JoinSet;
+use tokio::time::{Instant as TokioInstant, Sleep};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
+
+use crate::Error;
+use crate::access_log::{AccessLogRecord, AccessLogger};
+use crate::acl::{
+    AddHeaderConfig, CompiledAccessList, ConnLimitConfig, ConnLimiter, ConnPermit, ErrorPageTarget,
+    MAX_INTERNAL_REDIRECTS, RequestVars, RewriteOutcome, apply_proxy_response_mutations,
+    apply_response_header_mutations, evaluate_rewrites, expand_request_vars,
+    is_add_header_default_status,
+};
+use crate::acme::{
+    AcmeChallengeStore, AcmeChallengeType, AcmeClient, Dns01Provider, acme_cert_paths,
+    http01_challenge_response, persisted_acme_cert_is_fresh, run_acme_renewal_loop,
+};
+use crate::admin::{BoundAdmin, start_admin_server};
+use crate::auth::{CompiledBasicAuth, CompiledJwtAuth, evaluate_auth_request, verify_secure_link};
+use crate::body::{GateBody, RequestBody};
+use crate::cache::{
+    HierarchicalCache, HierarchicalCacheSpec, PurgeMode, RouteAuthenticated, RouteCacheRules,
+};
+use crate::compression::{
+    AcceptedEncodings, maybe_apply_sub_filter, parse_accepted_encodings, transform_with_shutdown,
+};
+use crate::config::{
+    CacheConfig, CertificateSource, Config, ListenerConfig, ListenerProtocol, RouteAction,
+    UpstreamConfig,
+};
+use crate::fastcgi::{FastCgiEndpoint, FastCgiRouteParams, FastCgiRuntime, FastCgiRuntimeSpec};
+use crate::h3_server::{H3ListenerContext, run_h3_listener_loop};
+use crate::handler::{
+    ConnectionInfo, DefaultHandler, ErasedProxyHandler, HandlerAdapter, ProxyHandler, RequestMeta,
+};
+use crate::http_sec::{
+    IpNet, check_sni_host_coalescing, extract_and_validate_host, inject_pqc_telemetry_headers,
+    rewrite_uri_path, sanitize_incoming_headers, validate_and_normalize_path,
+    validate_content_length,
+};
+use crate::lb::{
+    EndpointSpec, PassiveHealthPolicy, UpstreamMutationOp, UpstreamPool, UpstreamSummary,
+};
+use crate::metrics::ServerMetrics;
+use crate::proxy::{
+    CaptureEarlyHints, EarlyHintsLinks, ProxyHeaderOverrides, UpstreamHttpVersion, UpstreamRuntime,
+    UpstreamRuntimeSpec, UpstreamScheme, UpstreamTlsRuntime,
+};
+use crate::proxy_protocol::{ProxyProtocolError, ProxyProtocolHeader, read_tcp_proxy_header};
+use crate::rate_limit::{
+    RateLimitConfig, RateLimiter, extract_rate_limit_client_ip, rate_limit_exceeded_response,
+};
+use crate::router::{RouteTable, build_https_redirect};
+use crate::ssrf::SsrfPolicy;
+use crate::static_files::{StaticFileMount, StaticMountSpec, TryFilesResolution};
+use crate::telemetry::{CompletedSpan, TelemetryRuntime, TraceContext, now_unix_nanos};
+use crate::traffic::{CompiledStickyCookie, CompiledTrafficEngine, check_valid_referer};
+
+/// In-memory TLS override bundle retained across reloads for programmatic library callers.
+struct InMemoryTlsOverrides {
+    certs: Vec<(String, Vec<String>, LoadedCertificate)>,
+    listener_client_cas: HashMap<String, Vec<CertificateDer<'static>>>,
+    listener_crls: HashMap<String, Vec<CertificateRevocationListDer<'static>>>,
+    upstream_roots: HashMap<String, Vec<CertificateDer<'static>>>,
+    upstream_identities: HashMap<String, (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+    acme_roots: HashMap<String, Vec<CertificateDer<'static>>>,
+    dns01_providers: HashMap<String, Arc<dyn Dns01Provider>>,
+}
+
+/// Builder for assembling a [`Server`] with explicit dependencies and zero global side effects.
+pub struct ServerBuilder {
+    config: Config,
+    config_path: Option<PathBuf>,
+    handler: Option<Arc<dyn ErasedProxyHandler>>,
+    in_memory: InMemoryTlsOverrides,
+}
+
+impl ServerBuilder {
+    /// Creates a new builder from a validated or unvalidated [`Config`].
+    pub fn new(config: Config) -> Self {
+        Self {
+            config,
+            config_path: None,
+            handler: None,
+            in_memory: InMemoryTlsOverrides {
+                certs: Vec::new(),
+                listener_client_cas: HashMap::new(),
+                listener_crls: HashMap::new(),
+                upstream_roots: HashMap::new(),
+                upstream_identities: HashMap::new(),
+                acme_roots: HashMap::new(),
+                dns01_providers: HashMap::new(),
+            },
+        }
+    }
+
+    /// Registers in-memory X.509 Certificate Revocation Lists (CRLs) for inbound mTLS revocation
+    /// checking on `listener_id`.
+    #[must_use]
+    pub fn with_in_memory_listener_crls(
+        mut self,
+        listener_id: impl Into<String>,
+        crls: Vec<CertificateRevocationListDer<'static>>,
+    ) -> Self {
+        self.in_memory
+            .listener_crls
+            .insert(listener_id.into(), crls);
+        self
+    }
+
+    /// Registers a programmatic [`Dns01Provider`] for ACME `dns-01` wildcard certificate issuance
+    /// under `[acme.<provider_id>]`.
+    #[must_use]
+    pub fn with_dns01_provider(
+        mut self,
+        provider_id: impl Into<String>,
+        provider: Arc<dyn Dns01Provider>,
+    ) -> Self {
+        self.in_memory
+            .dns01_providers
+            .insert(provider_id.into(), provider);
+        self
+    }
+
+    /// Registers in-memory CA trust roots for verifying an HTTPS ACME provider's TLS certificate
+    /// (useful for local Pebble / mock ACME integration tests and private enterprise ACME CAs).
+    #[must_use]
+    pub fn with_in_memory_acme_roots(
+        mut self,
+        provider_id: impl Into<String>,
+        roots: Vec<CertificateDer<'static>>,
+    ) -> Self {
+        self.in_memory.acme_roots.insert(provider_id.into(), roots);
+        self
+    }
+
+    /// Records the filesystem path of the loaded `gateaegis.toml` so `POST /reload` on the admin
+    /// API can reload from disk without an explicit `config_path` argument.
+    #[must_use]
+    pub fn with_config_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config_path = Some(path.into());
+        self
+    }
+
+    /// Replaces the default request handler with a custom [`ProxyHandler`].
+    #[must_use]
+    pub fn with_handler<H: ProxyHandler>(mut self, handler: H) -> Self {
+        self.handler = Some(Arc::new(HandlerAdapter(handler)));
+        self
+    }
+
+    /// Registers a pre-loaded in-memory certificate in deterministic insertion order.
+    #[must_use]
+    pub fn with_in_memory_certificate(
+        mut self,
+        id: impl Into<String>,
+        server_names: Vec<String>,
+        cert: LoadedCertificate,
+    ) -> Self {
+        self.in_memory.certs.push((id.into(), server_names, cert));
+        self
+    }
+
+    /// Registers in-memory client CA trust roots for mandatory inbound mTLS on `listener_id`.
+    #[must_use]
+    pub fn with_in_memory_listener_client_ca(
+        mut self,
+        listener_id: impl Into<String>,
+        roots: Vec<CertificateDer<'static>>,
+    ) -> Self {
+        self.in_memory
+            .listener_client_cas
+            .insert(listener_id.into(), roots);
+        self
+    }
+
+    /// Registers in-memory server trust roots for an HTTPS upstream cluster.
+    #[must_use]
+    pub fn with_in_memory_upstream_roots(
+        mut self,
+        upstream_id: impl Into<String>,
+        roots: Vec<CertificateDer<'static>>,
+    ) -> Self {
+        self.in_memory
+            .upstream_roots
+            .insert(upstream_id.into(), roots);
+        self
+    }
+
+    /// Registers an in-memory mTLS client identity for an HTTPS upstream cluster.
+    #[must_use]
+    pub fn with_in_memory_upstream_client_identity(
+        mut self,
+        upstream_id: impl Into<String>,
+        cert_chain: Vec<CertificateDer<'static>>,
+        private_key: PrivateKeyDer<'static>,
+    ) -> Self {
+        self.in_memory
+            .upstream_identities
+            .insert(upstream_id.into(), (cert_chain, private_key));
+        self
+    }
+
+    /// Validates configuration, builds all policy-enforced TLS acceptors, routing tables,
+    /// upstreams, caches, static mounts, and rate limiters without opening sockets yet.
+    pub fn build(self) -> Result<Server, Error> {
+        let extra_cert_ids: HashSet<&str> = self
+            .in_memory
+            .certs
+            .iter()
+            .map(|(id, _, _)| id.as_str())
+            .collect();
+        self.config.validate_with_extra_cert_ids(&extra_cert_ids)?;
+        let in_memory = Arc::new(self.in_memory);
+        let acme_challenges = Arc::new(AcmeChallengeStore::new());
+        for (prov_id, provider) in &in_memory.dns01_providers {
+            acme_challenges.register_dns01_provider(prov_id.clone(), Arc::clone(provider));
+        }
+
+        let mut prepared_listeners = Vec::with_capacity(self.config.listeners.len());
+        let mut listener_tls_map = HashMap::new();
+        let mut listener_topology = HashMap::with_capacity(self.config.listeners.len());
+
+        for listener in &self.config.listeners {
+            listener_topology.insert(
+                listener.id.clone(),
+                (listener.bind, listener.protocol, listener.enable_http3),
+            );
+            let has_tls = match listener.protocol {
+                ListenerProtocol::Http => false,
+                ListenerProtocol::Https => {
+                    let built = build_listener_tls(
+                        &self.config,
+                        listener,
+                        &in_memory,
+                        &acme_challenges,
+                        None,
+                    )?;
+                    listener_tls_map.insert(listener.id.clone(), Arc::new(built));
+                    true
+                }
+            };
+            prepared_listeners.push(PreparedListener {
+                id: listener.id.clone(),
+                bind: listener.bind,
+                enable_http3: listener.enable_http3,
+                tls_enabled: has_tls,
+                socket_options: listener.socket_options.clone(),
+                unix_bind: listener.unix_bind.clone(),
+                #[cfg(unix)]
+                unix_mode: listener.unix_mode,
+            });
+        }
+
+        let snapshot = build_data_plane_snapshot(
+            self.config,
+            1,
+            &in_memory,
+            Arc::new(listener_tls_map),
+            None,
+            None,
+            None,
+            None,
+        )?;
+        let handshake_pool = build_handshake_pool(snapshot.config.limits.handshake_pool_threads)?;
+
+        Ok(Server {
+            config_path: self.config_path,
+            handler: self.handler,
+            snapshot: Arc::new(ArcSwap::from_pointee(snapshot)),
+            listener_topology,
+            in_memory,
+            acme_challenges,
+            listeners: prepared_listeners,
+            handshake_pool,
+        })
+    }
+}
+
+pub(crate) struct LiveListenerTls {
+    pub(crate) acceptor: TlsAcceptor,
+    pub(crate) resolver: Arc<GateAegisCertResolver>,
+    pub(crate) strict_sni: bool,
+    pub(crate) has_client_auth: bool,
+    pub(crate) policy_kind: TlsProfileKind,
+    pub(crate) crypto_identity: [u8; 32],
+    pub(crate) transport_fingerprint: [u8; 32],
+    pub(crate) quic_server_config: Option<quinn::ServerConfig>,
+    pub(crate) quic_token_key: Option<QuicRetryTokenKey>,
+    pub(crate) quic_require_retry: bool,
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_listener_tls(
+    config: &Config,
+    listener: &ListenerConfig,
+    in_memory: &InMemoryTlsOverrides,
+    acme_challenges: &Arc<AcmeChallengeStore>,
+    preserved_quic_token_key: Option<QuicRetryTokenKey>,
+) -> Result<LiveListenerTls, Error> {
+    let profile_name = listener.tls_profile.as_deref().ok_or_else(|| {
+        Error::ConfigValidation(format!(
+            "HTTPS listener '{}' missing tls_profile",
+            listener.id
+        ))
+    })?;
+    let profile = config
+        .tls_profiles
+        .get(profile_name)
+        .ok_or_else(|| Error::ConfigValidation(format!("unknown tls_profile '{profile_name}'")))?;
+
+    let mut table = SniCertTable::new(listener.strict_sni);
+    let mut loaded_entries: Vec<(&[String], LoadedCertificate)> = Vec::new();
+    let mut has_pending_acme_cert = false;
+    let selected =
+        |id: &String| listener.certificates.is_empty() || listener.certificates.contains(id);
+    for cert_cfg in config.certificates.iter().filter(|c| selected(&c.id)) {
+        match &cert_cfg.source {
+            CertificateSource::Files {
+                certificate,
+                private_key,
+                private_key_password_file,
+                ocsp_staple_file,
+            } => {
+                let loaded = load_certificate_from_files_with_options(
+                    &cert_cfg.id,
+                    certificate,
+                    private_key,
+                    private_key_password_file.as_deref(),
+                    ocsp_staple_file.as_deref(),
+                    profile,
+                )?;
+                profile.check_key_algorithm(loaded.metadata.key_algorithm)?;
+                emit_cert_diagnostics(&listener.id, listener, &loaded);
+                table.insert(&cert_cfg.server_names, &loaded)?;
+                loaded_entries.push((&cert_cfg.server_names, loaded));
+            }
+            CertificateSource::Acme { provider } => {
+                let prov = config.acme.get(provider).ok_or_else(|| {
+                    Error::ConfigValidation(format!(
+                        "certificate '{}' references unknown ACME provider '{provider}'",
+                        cert_cfg.id
+                    ))
+                })?;
+                let (cert_p, key_p) = acme_cert_paths(&prov.storage_dir, &cert_cfg.id);
+                if cert_p.exists() && key_p.exists() {
+                    match load_certificate_from_files_with_options(
+                        &cert_cfg.id,
+                        &cert_p,
+                        &key_p,
+                        None,
+                        None,
+                        profile,
+                    ) {
+                        Ok(loaded) => {
+                            profile.check_key_algorithm(loaded.metadata.key_algorithm)?;
+                            emit_cert_diagnostics(&listener.id, listener, &loaded);
+                            table.insert(&cert_cfg.server_names, &loaded)?;
+                            loaded_entries.push((&cert_cfg.server_names, loaded));
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                listener_id = %listener.id,
+                                cert_id = %cert_cfg.id,
+                                error = %err,
+                                "persisted ACME cert/key pair is invalid or unpaired; deferring to ACME re-issuance"
+                            );
+                            has_pending_acme_cert = true;
+                        }
+                    }
+                } else {
+                    has_pending_acme_cert = true;
+                }
+            }
+        }
+    }
+
+    // Preserve file-first insertion order without duplicating SNI lists
+    // or in-memory certificate objects to compute the listener identity.
+    let mut cert_refs: Vec<(&[String], &LoadedCertificate)> = loaded_entries
+        .iter()
+        .map(|(names, cert)| (*names, cert))
+        .collect();
+    for (id, names, loaded) in &in_memory.certs {
+        if selected(id) {
+            profile.check_key_algorithm(loaded.metadata.key_algorithm)?;
+            emit_cert_diagnostics(&listener.id, listener, loaded);
+            table.insert(names, loaded)?;
+            cert_refs.push((names, loaded));
+        }
+    }
+
+    if cert_refs.is_empty() && !has_pending_acme_cert {
+        return Err(Error::ConfigValidation(format!(
+            "HTTPS listener '{}' has no certificates loaded",
+            listener.id
+        )));
+    }
+
+    let file_roots;
+    let client_ca_roots = if let Some(cas) = in_memory.listener_client_cas.get(&listener.id) {
+        Some(cas.as_slice())
+    } else if let Some(ca_path) = &listener.client_auth_trust_bundle {
+        file_roots = load_trust_roots_from_pem_file(ca_path)?;
+        Some(file_roots.as_slice())
+    } else {
+        None
+    };
+
+    let mut client_crls = std::borrow::Cow::Borrowed(
+        in_memory
+            .listener_crls
+            .get(&listener.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    );
+    for crl_path in &listener.client_auth_crl_files {
+        client_crls
+            .to_mut()
+            .extend(load_crls_from_pem_file(crl_path)?);
+    }
+
+    let crypto_identity = compute_listener_crypto_identity_with_crls(
+        profile,
+        listener.strict_sni,
+        &cert_refs,
+        client_ca_roots,
+        &client_crls,
+    );
+
+    let resolver = Arc::new(
+        GateAegisCertResolver::new(table)
+            .with_acme_alpn_registry(acme_challenges.tls_alpn_registry()),
+    );
+    let mut alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let uses_tls_alpn01 = config
+        .acme
+        .values()
+        .any(|p| p.challenge == AcmeChallengeType::TlsAlpn01);
+    if uses_tls_alpn01 {
+        alpn.push(ACME_TLS_ALPN_PROTOCOL.to_vec());
+    }
+    let rustls_cfg = if let Some(ca_roots) = client_ca_roots {
+        build_tcp_server_config_with_client_auth_and_crls(
+            profile,
+            Arc::clone(&resolver),
+            ca_roots,
+            &client_crls,
+            alpn,
+        )?
+    } else {
+        build_tcp_server_config(profile, Arc::clone(&resolver), alpn)?
+    };
+
+    let (quic_server_config, quic_token_key) = if listener.enable_http3 {
+        let (qcfg, tkey) = build_quic_server_config_with_crls(
+            profile,
+            Arc::clone(&resolver),
+            client_ca_roots,
+            &client_crls,
+            vec![b"h3".to_vec()],
+            config.limits.h2_max_concurrent_streams,
+            Duration::from_millis(config.limits.idle_timeout_ms),
+            preserved_quic_token_key,
+        )?;
+        (Some(qcfg), Some(tkey))
+    } else {
+        (None, None)
+    };
+
+    let transport_fingerprint = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"gateaegis-listener-transport-v1");
+        h.update([u8::from(uses_tls_alpn01)]);
+        h.update([u8::from(listener.enable_http3)]);
+        h.update([u8::from(listener.quic_require_retry)]);
+        h.update(config.limits.h2_max_concurrent_streams.to_le_bytes());
+        h.update(config.limits.idle_timeout_ms.to_le_bytes());
+        let d = h.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&d);
+        out
+    };
+
+    Ok(LiveListenerTls {
+        acceptor: TlsAcceptor::from(Arc::new(rustls_cfg)),
+        resolver,
+        strict_sni: listener.strict_sni,
+        has_client_auth: client_ca_roots.is_some(),
+        policy_kind: profile.policy,
+        crypto_identity,
+        transport_fingerprint,
+        quic_server_config,
+        quic_token_key,
+        quic_require_retry: listener.quic_require_retry,
+    })
+}
+
+/// Immutable data-plane snapshot swapped atomically via [`ArcSwap`] on every hot reload.
+///
+/// Couples `listener_tls` directly with `route_table`, `upstreams`, `caches`, `static_mounts`,
+/// and limiters inside a single atomic snapshot so a request NEVER observes mixed-generation
+/// TLS resolvers and routing rules.
+#[derive(Clone)]
+pub(crate) struct DataPlaneSnapshot {
+    pub(crate) generation: u64,
+    pub(crate) config: Arc<Config>,
+    pub(crate) listener_tls: Arc<HashMap<String, Arc<LiveListenerTls>>>,
+    pub(crate) trusted_proxies: Arc<Vec<IpNet>>,
+    pub(crate) global_access_list: Arc<CompiledAccessList>,
+    pub(crate) global_access_logger: Option<Arc<AccessLogger>>,
+    pub(crate) route_access_loggers: Arc<HashMap<String, Arc<AccessLogger>>>,
+    pub(crate) route_basic_auth: Arc<HashMap<String, Arc<CompiledBasicAuth>>>,
+    pub(crate) route_jwt_auth: Arc<HashMap<String, Arc<CompiledJwtAuth>>>,
+    pub(crate) traffic_engine: Arc<CompiledTrafficEngine>,
+    pub(crate) mirror_semaphores: Arc<HashMap<String, Arc<Semaphore>>>,
+    pub(crate) route_table: Arc<RouteTable>,
+    pub(crate) upstreams: Arc<HashMap<String, Arc<UpstreamRuntime>>>,
+    pub(crate) fastcgi_upstreams: Arc<HashMap<String, Arc<FastCgiRuntime>>>,
+    cache_scopes: Arc<CacheScopes>,
+    pub(crate) caches: Arc<HashMap<String, (CacheConfig, Arc<HierarchicalCache>)>>,
+    pub(crate) static_mounts: Arc<HashMap<String, Arc<StaticFileMount>>>,
+    pub(crate) rate_limiters: Arc<HashMap<String, (RateLimitConfig, Arc<RateLimiter>)>>,
+    pub(crate) conn_limiters: Arc<HashMap<String, (ConnLimitConfig, Arc<ConnLimiter>)>>,
+}
+
+type PrevUpstreams<'a> = (
+    &'a [UpstreamConfig],
+    &'a HashMap<String, Arc<UpstreamRuntime>>,
+);
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn build_data_plane_snapshot(
+    config: Config,
+    generation: u64,
+    in_memory: &InMemoryTlsOverrides,
+    listener_tls: Arc<HashMap<String, Arc<LiveListenerTls>>>,
+    prev_upstreams: Option<PrevUpstreams<'_>>,
+    prev_caches: Option<&HashMap<String, (CacheConfig, Arc<HierarchicalCache>)>>,
+    prev_rate_limiters: Option<&HashMap<String, (RateLimitConfig, Arc<RateLimiter>)>>,
+    prev_conn_limiters: Option<&HashMap<String, (ConnLimitConfig, Arc<ConnLimiter>)>>,
+) -> Result<DataPlaneSnapshot, Error> {
+    let trusted_proxies = Arc::new(config.parsed_trusted_proxies()?);
+    let global_access_list = Arc::new(CompiledAccessList::compile(&config.server.access_rules)?);
+    let global_access_logger = match &config.server.access_log {
+        Some(cfg) => Some(Arc::new(AccessLogger::from_config(cfg.clone())?)),
+        None => None,
+    };
+    let mut route_access_loggers = HashMap::new();
+    let mut route_basic_auth = HashMap::new();
+    let mut route_jwt_auth = HashMap::new();
+    let mut mirror_semaphores = HashMap::new();
+    for (idx, route) in config.routes.iter().enumerate() {
+        let route_id = route.id.clone().unwrap_or_else(|| format!("route_{idx}"));
+        if let Some(log_cfg) = &route.access_log {
+            route_access_loggers.insert(
+                route_id.clone(),
+                Arc::new(AccessLogger::from_config(log_cfg.clone())?),
+            );
+        }
+        if let Some(basic_cfg) = &route.auth_basic {
+            route_basic_auth.insert(
+                route_id.clone(),
+                Arc::new(CompiledBasicAuth::compile(basic_cfg)?),
+            );
+        }
+        if let Some(jwt_cfg) = &route.auth_jwt {
+            route_jwt_auth.insert(
+                route_id.clone(),
+                Arc::new(CompiledJwtAuth::compile(jwt_cfg)?),
+            );
+        }
+        if let Some(mir) = &route.mirror {
+            mirror_semaphores.insert(route_id, Arc::new(Semaphore::new(mir.max_in_flight.max(1))));
+        }
+    }
+    let traffic_engine = Arc::new(CompiledTrafficEngine::compile(
+        &config.geos,
+        &config.maps,
+        &config.split_clients,
+    )?);
+    let route_table = Arc::new(RouteTable::compile(&config.routes));
+    let upstreams = Arc::new(build_upstream_runtimes(
+        &config,
+        generation,
+        &in_memory.upstream_roots,
+        &in_memory.upstream_identities,
+        prev_upstreams,
+    )?);
+    let fastcgi_upstreams = Arc::new(build_fastcgi_runtimes(&config)?);
+
+    // Open and validate static roots and rate limiters BEFORE constructing any new disk cache so
+    // a rejected hot reload can never touch or mutate a live generation's L2 disk cache (G4).
+    let mut static_mounts = HashMap::new();
+    for (idx, route) in config.routes.iter().enumerate() {
+        if let RouteAction::StaticFiles {
+            root,
+            index,
+            precompressed,
+            dynamic_compression,
+            autoindex,
+            mime_types,
+            default_type,
+        } = &route.action
+        {
+            let route_id = route.id.clone().unwrap_or_else(|| format!("route_{idx}"));
+            let mut merged_mimes = config.server.mime_types.clone();
+            merged_mimes.extend(mime_types.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let mount = Arc::new(StaticFileMount::open(&StaticMountSpec {
+                root: root.clone(),
+                index: index.clone(),
+                precompressed: *precompressed,
+                dynamic_compression: *dynamic_compression,
+                autoindex: *autoindex,
+                mime_types: merged_mimes,
+                default_type: default_type
+                    .clone()
+                    .or_else(|| config.server.default_type.clone()),
+            })?);
+            static_mounts.insert(route_id, mount);
+        }
+    }
+
+    let mut rate_limiters = HashMap::with_capacity(config.rate_limits.len());
+    for (id, rl_cfg) in &config.rate_limits {
+        // Preserve unchanged rate-limiter buckets across hot reloads so reloads never reset
+        // active throttling state (H-9).
+        if let Some(prev) = prev_rate_limiters
+            && let Some((prev_cfg, existing)) = prev.get(id)
+            && prev_cfg == rl_cfg
+        {
+            rate_limiters.insert(id.clone(), (rl_cfg.clone(), Arc::clone(existing)));
+            continue;
+        }
+        rate_limiters.insert(
+            id.clone(),
+            (rl_cfg.clone(), Arc::new(RateLimiter::new(rl_cfg))),
+        );
+    }
+
+    let mut conn_limiters = HashMap::with_capacity(config.conn_limits.len());
+    for (id, cl_cfg) in &config.conn_limits {
+        if let Some(prev) = prev_conn_limiters
+            && let Some((prev_cfg, existing)) = prev.get(id)
+            && prev_cfg == cl_cfg
+        {
+            conn_limiters.insert(id.clone(), (cl_cfg.clone(), Arc::clone(existing)));
+            continue;
+        }
+        conn_limiters.insert(
+            id.clone(),
+            (cl_cfg.clone(), Arc::new(ConnLimiter::new(cl_cfg))),
+        );
+    }
+
+    let live_disk_dirs: HashSet<&std::path::Path> = prev_caches
+        .map(|m| {
+            m.values()
+                .filter_map(|(cfg, _)| cfg.disk_dir.as_deref())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut caches = HashMap::with_capacity(config.caches.len());
+    for (id, cache_cfg) in &config.caches {
+        if let Some(prev) = prev_caches
+            && let Some((prev_cfg, existing)) = prev.get(id)
+            && prev_cfg == cache_cfg
+        {
+            caches.insert(id.clone(), (cache_cfg.clone(), Arc::clone(existing)));
+            continue;
+        }
+        let share_dir = cache_cfg
+            .disk_dir
+            .as_deref()
+            .is_some_and(|d| live_disk_dirs.contains(d));
+        let cache = Arc::new(HierarchicalCache::new_for_reload(
+            HierarchicalCacheSpec {
+                id: id.clone(),
+                memory_max_bytes: cache_cfg.memory_max_bytes,
+                disk_dir: cache_cfg.disk_dir.clone(),
+                disk_max_bytes: cache_cfg.disk_max_bytes,
+                max_object_bytes: cache_cfg.max_object_bytes,
+                collapsed_forwarding: cache_cfg.collapsed_forwarding,
+                max_vary_variants: cache_cfg.max_vary_variants,
+                encrypt_l2_at_rest: cache_cfg.encrypt_l2_at_rest,
+                l2_key_file: cache_cfg.l2_key_file.clone(),
+            },
+            share_dir,
+        )?);
+        caches.insert(id.clone(), (cache_cfg.clone(), cache));
+    }
+
+    let cache_scopes = Arc::new(CacheScopes::compile(&config));
+    Ok(DataPlaneSnapshot {
+        cache_scopes,
+        generation,
+        config: Arc::new(config),
+        listener_tls,
+        trusted_proxies,
+        global_access_list,
+        global_access_logger,
+        route_access_loggers: Arc::new(route_access_loggers),
+        route_basic_auth: Arc::new(route_basic_auth),
+        route_jwt_auth: Arc::new(route_jwt_auth),
+        traffic_engine,
+        mirror_semaphores: Arc::new(mirror_semaphores),
+        route_table,
+        upstreams,
+        fastcgi_upstreams,
+        caches: Arc::new(caches),
+        static_mounts: Arc::new(static_mounts),
+        rate_limiters: Arc::new(rate_limiters),
+        conn_limiters: Arc::new(conn_limiters),
+    })
+}
+
+// Only invariant prefixes live in the snapshot. A rewrite can change the
+// forwarded path and a map can select a different upstream on every request.
+#[derive(Default)]
+struct CacheScopes {
+    proxy: HashMap<String, String>,
+    fastcgi: HashMap<String, String>,
+}
+
+impl CacheScopes {
+    fn compile(config: &Config) -> Self {
+        let mut scopes = Self::default();
+        if config.caches.is_empty() {
+            return scopes;
+        }
+        let mut dynamic = false;
+        let mut proxy_ids = HashSet::new();
+        let mut endpoints = HashMap::new();
+        for (idx, route) in config.routes.iter().enumerate() {
+            match &route.action {
+                RouteAction::Proxy {
+                    upstream,
+                    cache: Some(_),
+                } => {
+                    dynamic |= route.upstream_var.is_some();
+                    proxy_ids.insert(upstream.as_str());
+                }
+                RouteAction::FastCgi {
+                    upstream,
+                    cache: Some(_),
+                    root,
+                    index,
+                    split_path_info,
+                    verify_local_root,
+                } => {
+                    if endpoints.is_empty() {
+                        endpoints.extend(
+                            config
+                                .fastcgi_upstreams
+                                .iter()
+                                .map(|u| (u.id.as_str(), u.endpoint.as_str())),
+                        );
+                    }
+                    let params = FastCgiRouteParams {
+                        root: root.clone(),
+                        index: index.clone(),
+                        split_path_info: *split_path_info,
+                        verify_local_root: *verify_local_root,
+                    };
+                    let fp = compute_fastcgi_cache_fingerprint(
+                        endpoints.get(upstream.as_str()).copied(),
+                        upstream,
+                        &params,
+                    );
+                    let key = route.id.clone().unwrap_or_else(|| format!("route_{idx}"));
+                    scopes
+                        .fastcgi
+                        .insert(key, format!("fastcgi:{upstream}:{fp}:"));
+                }
+                _ => {}
+            }
+        }
+        for up in &config.upstreams {
+            if dynamic || proxy_ids.contains(up.id.as_str()) {
+                scopes.proxy.insert(
+                    up.id.clone(),
+                    format!("{}:{}:", up.id, compute_upstream_cache_fingerprint(up)),
+                );
+            }
+        }
+        scopes
+    }
+}
+
+// Shared by proxy and FastCGI, with and without a handler. Expand the custom
+// key before delegation, but choose the public URI after the handler runs.
+struct RequestCache<'a> {
+    cache: &'a Arc<HierarchicalCache>,
+    rules: &'a RouteCacheRules,
+    scheme: &'a str,
+    prefix: &'a str,
+    authority: String,
+    custom_key: Option<String>,
+}
+
+impl<'a> RequestCache<'a> {
+    fn new(
+        cache: &'a Arc<HierarchicalCache>,
+        rules: &'a RouteCacheRules,
+        prefix: &'a str,
+        vars: &RequestVars<'a>,
+        port: u16,
+    ) -> Self {
+        Self {
+            cache,
+            rules,
+            prefix,
+            scheme: vars.scheme,
+            authority: format_cache_authority(vars.scheme, vars.host, vars.http_host, port),
+            custom_key: rules
+                .key_template
+                .as_deref()
+                .map(|tmpl| expand_request_vars(tmpl, vars)),
+        }
+    }
+
+    async fn serve<F, Fut>(
+        self,
+        meta: &RequestMeta,
+        req: Request<RequestBody>,
+        shutdown: watch::Receiver<bool>,
+        fetch: F,
+    ) -> Response<GateBody>
+    where
+        F: Fn(Request<RequestBody>) -> Fut + Send + Sync,
+        Fut: Future<Output = Response<GateBody>> + Send + 'static,
+    {
+        let changed_path =
+            (req.uri().path() != meta.normalized_path).then(|| req.uri().path().to_owned());
+        let path = changed_path.as_deref().unwrap_or(&meta.normalized_path);
+        let mut scope = String::with_capacity(self.prefix.len() + meta.forwarded_path.len());
+        scope.push_str(self.prefix);
+        scope.push_str(&meta.forwarded_path);
+        self.cache
+            .handle_cached_request_with_rules(
+                &scope,
+                self.scheme,
+                &self.authority,
+                path,
+                self.custom_key,
+                self.rules,
+                req,
+                shutdown,
+                fetch,
+            )
+            .await
+    }
+}
+
+fn compute_upstream_cache_fingerprint(up: &UpstreamConfig) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut h = Sha256::new();
+    h.update(b"gateaegis-upstream-cache-scope-v1:");
+    h.update(up.id.as_bytes());
+    h.update(format!("{:?}", up.scheme).as_bytes());
+    if let Some(sni) = &up.sni_server_name {
+        h.update(sni.as_bytes());
+    }
+    for ep in &up.endpoints {
+        h.update(b"|");
+        h.update(ep.addr.as_bytes());
+    }
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use core::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn compute_fastcgi_cache_fingerprint(
+    endpoint: Option<&str>,
+    upstream_id: &str,
+    params: &FastCgiRouteParams,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut h = Sha256::new();
+    h.update(b"gateaegis-fastcgi-cache-scope-v2:");
+    h.update(upstream_id.as_bytes());
+    if let Some(endpoint) = endpoint {
+        h.update(b"|ep=");
+        h.update(endpoint.as_bytes());
+    }
+    h.update(b"|root=");
+    h.update(params.root.to_string_lossy().as_bytes());
+    if let Some(idx) = &params.index {
+        h.update(b"|idx=");
+        h.update(idx.as_bytes());
+    }
+    h.update(b"|spi=");
+    h.update([u8::from(params.split_path_info)]);
+    h.update(b"|vlr=");
+    h.update([u8::from(params.verify_local_root)]);
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use core::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_upstream_runtimes(
+    config: &Config,
+    generation: u64,
+    in_mem_roots: &HashMap<String, Vec<CertificateDer<'static>>>,
+    in_mem_identities: &HashMap<String, (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+    prev_upstreams: Option<PrevUpstreams<'_>>,
+) -> Result<HashMap<String, Arc<UpstreamRuntime>>, Error> {
+    let mut map = HashMap::with_capacity(config.upstreams.len());
+    // Ordered reloads need no secondary index. Build it at most once
+    // if a cluster moved, so reversing the list cannot cause N² scans.
+    let mut old_by_id = None;
+    for (position, up) in config.upstreams.iter().enumerate() {
+        let allowed_cidrs: Vec<IpNet> = up
+            .allowed_cidrs
+            .iter()
+            .map(|c| IpNet::parse(c).map_err(Error::ConfigValidation))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ssrf = SsrfPolicy {
+            allow_private_ips: up.allow_private_ips,
+            allowed_cidrs,
+        };
+
+        let tls_runtime = match up.scheme {
+            UpstreamScheme::Http => None,
+            UpstreamScheme::Https => {
+                let profile_name = up.tls_profile.as_deref().ok_or_else(|| {
+                    Error::ConfigValidation(format!(
+                        "HTTPS upstream '{}' missing tls_profile",
+                        up.id
+                    ))
+                })?;
+                let profile = config.tls_profiles.get(profile_name).ok_or_else(|| {
+                    Error::ConfigValidation(format!("unknown tls_profile '{profile_name}'"))
+                })?;
+                let sni_str = up.sni_server_name.as_deref().ok_or_else(|| {
+                    Error::ConfigValidation(format!(
+                        "HTTPS upstream '{}' missing sni_server_name",
+                        up.id
+                    ))
+                })?;
+                let sni = parse_sni_server_name(sni_str)?;
+
+                let file_roots;
+                let roots = if let Some(r) = in_mem_roots.get(&up.id) {
+                    r.as_slice()
+                } else if let Some(bundle) = &up.trust_bundle {
+                    file_roots = load_trust_roots_from_pem_file(bundle)?;
+                    file_roots.as_slice()
+                } else {
+                    return Err(Error::ConfigValidation(format!(
+                        "HTTPS upstream '{}' must provide trust_bundle or in-memory trust roots",
+                        up.id
+                    )));
+                };
+
+                let client_id: Option<ClientIdentity> =
+                    if let Some((chain, key)) = in_mem_identities.get(&up.id) {
+                        Some(load_client_identity_from_der(
+                            chain.clone(),
+                            key.clone_key(),
+                            profile,
+                        )?)
+                    } else if let (Some(cert_p), Some(key_p)) =
+                        (&up.client_certificate, &up.client_private_key)
+                    {
+                        Some(load_client_identity_from_files(cert_p, key_p, profile)?)
+                    } else {
+                        None
+                    };
+
+                let alpn = match up.http_version {
+                    UpstreamHttpVersion::H1 => vec![b"http/1.1".to_vec()],
+                    UpstreamHttpVersion::H2 => vec![b"h2".to_vec()],
+                    UpstreamHttpVersion::Auto => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+                };
+                let has_client_cert = client_id.is_some();
+                let (client_cfg, fingerprint) =
+                    build_tcp_client_config(profile, roots, client_id.as_ref(), alpn)?;
+                let client_config = Arc::new(client_cfg);
+                let h1_client_config = if up.http_version == UpstreamHttpVersion::H1 {
+                    Arc::clone(&client_config)
+                } else {
+                    let (h1, _) = build_tcp_client_config(
+                        profile,
+                        roots,
+                        client_id.as_ref(),
+                        vec![b"http/1.1".to_vec()],
+                    )?;
+                    Arc::new(h1)
+                };
+                Some(UpstreamTlsRuntime {
+                    client_config,
+                    h1_client_config,
+                    sni,
+                    authority_str: normalize_sni_for_http_authority(sni_str),
+                    fingerprint,
+                    has_client_cert,
+                })
+            }
+        };
+
+        // Reload continuity (H7): when an upstream's static endpoint/SRV config is unchanged,
+        // carry forward any live dynamic mutations or already-resolved SRV endpoints so hot
+        // reloads never wipe runtime pool state or expose a 0-endpoint `503` window.
+        let prev_entry = prev_upstreams.and_then(|(prev_cfgs, prev_map)| {
+            let prev_rt = prev_map.get(&up.id)?;
+            let prev_cfg = if let Some(prev) = prev_cfgs.get(position).filter(|p| p.id == up.id) {
+                prev
+            } else {
+                let index = old_by_id.get_or_insert_with(|| {
+                    prev_cfgs
+                        .iter()
+                        .map(|cfg| (cfg.id.as_str(), cfg))
+                        .collect::<HashMap<_, _>>()
+                });
+                *index.get(up.id.as_str())?
+            };
+            Some((prev_cfg, prev_rt))
+        });
+
+        let specs: Vec<EndpointSpec> = if let Some((prev_cfg, prev_rt)) = prev_entry
+            && prev_cfg.endpoints == up.endpoints
+            && prev_cfg.srv_service == up.srv_service
+            && prev_cfg.dns_server == up.dns_server
+        {
+            let live = prev_rt.list_endpoint_statuses();
+            if live.is_empty() {
+                up.endpoints
+                    .iter()
+                    .map(|e| EndpointSpec {
+                        address: e.addr.clone(),
+                        weight: e.weight,
+                        backup: e.backup,
+                        down: e.down,
+                        slow_start_ms: e.slow_start_ms,
+                    })
+                    .collect()
+            } else {
+                live.into_iter()
+                    .map(|e| EndpointSpec {
+                        address: e.address,
+                        weight: e.weight,
+                        backup: e.backup,
+                        down: e.down,
+                        slow_start_ms: 0,
+                    })
+                    .collect()
+            }
+        } else {
+            up.endpoints
+                .iter()
+                .map(|e| EndpointSpec {
+                    address: e.addr.clone(),
+                    weight: e.weight,
+                    backup: e.backup,
+                    down: e.down,
+                    slow_start_ms: e.slow_start_ms,
+                })
+                .collect()
+        };
+        let pool = Arc::new(UpstreamPool::new(
+            up.lb_policy,
+            up.consistent_hash_key.clone(),
+            specs,
+            PassiveHealthPolicy {
+                unhealthy_threshold: up.passive_unhealthy_threshold,
+                eject_duration: Duration::from_millis(up.passive_eject_ms),
+                max_ejection_percent: up.max_ejection_percent,
+                fail_closed: up.ejection_fail_closed,
+            },
+        ));
+        let sticky_cookie = match &up.sticky_cookie {
+            Some(sc) => {
+                let preserved_key = prev_entry.and_then(|(prev_cfg, prev_rt)| {
+                    if prev_cfg.sticky_cookie.as_ref() == Some(sc) {
+                        prev_rt
+                            .sticky_cookie
+                            .as_ref()
+                            .map(CompiledStickyCookie::key_bytes)
+                    } else {
+                        None
+                    }
+                });
+                Some(CompiledStickyCookie::compile_with_ephemeral_key(
+                    sc,
+                    preserved_key,
+                )?)
+            }
+            None => None,
+        };
+        let srv_discovery = up
+            .srv_service
+            .as_ref()
+            .zip(up.dns_server)
+            .map(|(svc, dns)| (svc.clone(), dns, Duration::from_secs(up.srv_refresh_secs)));
+
+        let runtime = Arc::new(UpstreamRuntime::new(UpstreamRuntimeSpec {
+            id: up.id.clone(),
+            scheme: up.scheme,
+            http_version: up.http_version,
+            tls: tls_runtime,
+            ssrf,
+            pool,
+            connect_timeout: Duration::from_millis(up.connect_timeout_ms),
+            response_header_timeout: Duration::from_millis(up.response_header_timeout_ms),
+            stream_idle_timeout: Duration::from_millis(up.stream_idle_timeout_ms),
+            max_connections_per_endpoint: up.max_connections_per_endpoint,
+            max_pending_requests: up.max_pending_requests,
+            dns_ttl: Duration::from_millis(up.dns_ttl_ms),
+            retry: up.retry.clone(),
+            health_check: up.health_check.clone(),
+            sticky_cookie,
+            srv_discovery,
+            proxy_protocol: up.proxy_protocol,
+            allowed_spiffe_trust_domains: up.allowed_spiffe_trust_domains.clone(),
+            allowed_spiffe_ids: up.allowed_spiffe_ids.clone(),
+            config_generation: generation,
+        }));
+        map.insert(up.id.clone(), runtime);
+    }
+    Ok(map)
+}
+
+fn build_fastcgi_runtimes(config: &Config) -> Result<HashMap<String, Arc<FastCgiRuntime>>, Error> {
+    let mut map = HashMap::with_capacity(config.fastcgi_upstreams.len());
+    for fcgi in &config.fastcgi_upstreams {
+        let allowed_cidrs: Vec<IpNet> = fcgi
+            .allowed_cidrs
+            .iter()
+            .map(|c| IpNet::parse(c).map_err(Error::ConfigValidation))
+            .collect::<Result<Vec<_>, _>>()?;
+        let runtime = Arc::new(FastCgiRuntime::new(FastCgiRuntimeSpec {
+            id: fcgi.id.clone(),
+            endpoint: FastCgiEndpoint::parse(&fcgi.endpoint)?,
+            ssrf: SsrfPolicy {
+                allow_private_ips: fcgi.allow_private_ips,
+                allowed_cidrs,
+            },
+            connect_timeout: Duration::from_millis(fcgi.connect_timeout_ms),
+            response_timeout: Duration::from_millis(fcgi.response_timeout_ms),
+            max_connections: fcgi.max_connections,
+            keep_conn: fcgi.keep_conn,
+            max_response_header_bytes: fcgi.max_response_header_bytes,
+            max_response_body_bytes: fcgi.max_response_body_bytes,
+        }));
+        map.insert(fcgi.id.clone(), runtime);
+    }
+    Ok(map)
+}
+
+/// Summary returned by an atomic hot reload indicating which listeners preserved their
+/// `ServerConfig`/`Ticketer` and which rotated them.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct ReloadOutcome {
+    /// New active configuration generation number.
+    pub generation: u64,
+    /// HTTPS listener IDs whose cryptographic identity was unchanged (`Ticketer` preserved).
+    pub tls_preserved: Vec<String>,
+    /// HTTPS listener IDs whose `ServerConfig` & `Ticketer` were rebuilt atomically.
+    pub tls_rebuilt: Vec<String>,
+}
+
+/// Shared control-plane coordinator backing both [`ServerHandle::reload_config`] and the isolated
+/// Admin HTTP API (`/reload`, `/cache/purge`, `/healthz`).
+pub struct ReloadController {
+    snapshot: Arc<ArcSwap<DataPlaneSnapshot>>,
+    quic_endpoints: HashMap<String, quinn::Endpoint>,
+    listener_topology: HashMap<String, (SocketAddr, ListenerProtocol, bool)>,
+    in_memory: Arc<InMemoryTlsOverrides>,
+    acme_challenges: Arc<AcmeChallengeStore>,
+    metrics: Arc<ServerMetrics>,
+    telemetry: Arc<ArcSwap<Option<Arc<TelemetryRuntime>>>>,
+    telemetry_shutdown_tx: Mutex<watch::Sender<bool>>,
+    server_shutdown_rx: watch::Receiver<bool>,
+    hc_shutdown_tx: Mutex<watch::Sender<bool>>,
+    reload_lock: tokio::sync::Mutex<()>,
+    disk_reader: Arc<tokio::sync::Mutex<()>>,
+    acme_sync_lock: tokio::sync::Mutex<()>,
+}
+
+impl ReloadController {
+    /// Returns the currently active configuration generation.
+    pub fn current_generation(&self) -> u64 {
+        self.snapshot.load().generation
+    }
+
+    /// Purges matching entries from the named RFC 9111 L1/L2 cache.
+    pub fn purge_cache(
+        &self,
+        cache_id: &str,
+        mode: &PurgeMode,
+        target: &str,
+    ) -> Result<usize, Error> {
+        let snap = self.snapshot.load();
+        let Some((_, cache)) = snap.caches.get(cache_id) else {
+            return Err(Error::ConfigValidation(format!(
+                "unknown cache '{cache_id}'"
+            )));
+        };
+        Ok(cache.purge_entries(mode, target))
+    }
+
+    /// Lists all active upstream clusters and their live endpoint statuses.
+    pub fn list_upstreams(&self) -> Vec<UpstreamSummary> {
+        let snap = self.snapshot.load();
+        let mut out: Vec<UpstreamSummary> = snap
+            .upstreams
+            .iter()
+            .map(|(id, rt)| UpstreamSummary {
+                id: id.clone(),
+                endpoints: rt.list_endpoint_statuses(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// Applies an atomic live upstream mutation (`add`/`remove`/`update`) without reloading.
+    pub fn mutate_upstream(
+        &self,
+        upstream_id: &str,
+        op: UpstreamMutationOp,
+    ) -> Result<UpstreamSummary, Error> {
+        let snap = self.snapshot.load();
+        let Some(rt) = snap.upstreams.get(upstream_id) else {
+            return Err(Error::ConfigValidation(format!(
+                "unknown upstream '{upstream_id}'"
+            )));
+        };
+        let endpoints = rt.mutate_endpoint(op)?;
+        Ok(UpstreamSummary {
+            id: upstream_id.to_string(),
+            endpoints,
+        })
+    }
+
+    /// Atomically validates and publishes `next_config` with zero downtime and `Ticketer`
+    /// preservation/rotation rules (Section 7.4 #2).
+    ///
+    /// Fails closed on any validation, certificate, or topology mismatch without modifying live
+    /// state.
+    pub async fn reload_config(
+        &self,
+        next_config: Config,
+        force_ticket_rotation: bool,
+    ) -> Result<ReloadOutcome, Error> {
+        let guard = self.reload_lock.lock().await;
+        let extra_cert_ids: HashSet<&str> = self
+            .in_memory
+            .certs
+            .iter()
+            .map(|(id, _, _)| id.as_str())
+            .collect();
+        next_config.validate_with_extra_cert_ids(&extra_cert_ids)?;
+
+        self.publish_validated_config(next_config, force_ticket_rotation, guard)
+            .await
+    }
+
+    /// Serialize disk input with other disk reads, including while a cancelled caller's
+    /// blocking read is still running. Only an awaiting caller can publish a result.
+    pub(crate) async fn reload_from_file(
+        &self,
+        path: &std::path::Path,
+        force_ticket_rotation: bool,
+    ) -> Result<ReloadOutcome, Error> {
+        let path = path.to_path_buf();
+        self.reload_with_reader(move || Config::load_file(&path), force_ticket_rotation)
+            .await
+    }
+
+    async fn reload_with_reader(
+        &self,
+        read_validated: impl FnOnce() -> Result<Config, Error> + Send + 'static,
+        force_ticket_rotation: bool,
+    ) -> Result<ReloadOutcome, Error> {
+        // Only the reader permit follows non-interruptible filesystem work.
+        // Cancellation releases the publication lock for in-memory and ACME updates.
+        let reader = Arc::clone(&self.disk_reader).lock_owned().await;
+        let guard = self.reload_lock.lock().await;
+        let next_config = tokio::task::spawn_blocking(move || {
+            let _reader = reader;
+            read_validated()
+        })
+        .await
+        .map_err(|err| Error::ConfigValidation(format!("config reader failed: {err}")))?;
+        // load_file has validated the same disk-only configuration as startup.
+        self.publish_validated_config(next_config?, force_ticket_rotation, guard)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn publish_validated_config(
+        &self,
+        next_config: Config,
+        force_ticket_rotation: bool,
+        _guard: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<ReloadOutcome, Error> {
+        let prev_snap = self.snapshot.load();
+        if next_config.admin != prev_snap.config.admin {
+            return Err(Error::ConfigValidation(
+                "hot reload cannot change [admin] endpoint configuration (restart required)".into(),
+            ));
+        }
+        if next_config.limits.max_connections != prev_snap.config.limits.max_connections
+            || next_config.limits.max_handshakes != prev_snap.config.limits.max_handshakes
+            || next_config.limits.handshake_pool_threads
+                != prev_snap.config.limits.handshake_pool_threads
+            || next_config.server.graceful_shutdown_timeout_ms
+                != prev_snap.config.server.graceful_shutdown_timeout_ms
+        {
+            return Err(Error::ConfigValidation(
+                "hot reload cannot change startup-only limits (max_connections, max_handshakes, handshake_pool_threads, graceful_shutdown_timeout_ms; restart required)".into(),
+            ));
+        }
+        if prev_snap.config.acme.is_empty() && !next_config.acme.is_empty() {
+            return Err(Error::ConfigValidation(
+                "hot reload cannot introduce [acme] providers when ACME was disabled at startup (restart required)".into(),
+            ));
+        }
+
+        // Listener bind topology changes require a restart (cannot rebind sockets in-place).
+        if next_config.listeners.len() != self.listener_topology.len() {
+            return Err(Error::ConfigValidation(
+                "hot reload cannot add or remove listeners (restart required for socket topology changes)".into(),
+            ));
+        }
+        for l in &next_config.listeners {
+            let Some(&(orig_bind, orig_proto, orig_h3)) = self.listener_topology.get(&l.id) else {
+                return Err(Error::ConfigValidation(format!(
+                    "hot reload cannot introduce new listener '{}'",
+                    l.id
+                )));
+            };
+            if l.protocol != orig_proto
+                || l.enable_http3 != orig_h3
+                || (orig_bind.port() != 0 && l.bind != orig_bind)
+                || (orig_bind.port() == 0 && (l.bind.ip() != orig_bind.ip() || l.bind.port() != 0))
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "hot reload cannot change bind address, protocol, or HTTP/3 socket toggle of listener '{}'",
+                    l.id
+                )));
+            }
+        }
+
+        // 1. Pre-build any changed HTTPS / HTTP/3 listener TLS states before mutating anything.
+        let mut tls_preserved = Vec::new();
+        let mut tls_rebuilt = Vec::new();
+        let mut next_listener_tls: HashMap<String, Arc<LiveListenerTls>> =
+            HashMap::with_capacity(prev_snap.listener_tls.len());
+        let mut pending_quic_updates: Vec<(String, quinn::ServerConfig)> = Vec::new();
+
+        for listener in &next_config.listeners {
+            if listener.protocol != ListenerProtocol::Https {
+                continue;
+            }
+            let Some(current) = prev_snap.listener_tls.get(&listener.id) else {
+                continue;
+            };
+            let preserved_token_key = if force_ticket_rotation {
+                None
+            } else {
+                current.quic_token_key.clone()
+            };
+            let candidate = build_listener_tls(
+                &next_config,
+                listener,
+                &self.in_memory,
+                &self.acme_challenges,
+                preserved_token_key,
+            )?;
+            if !force_ticket_rotation
+                && candidate.crypto_identity == current.crypto_identity
+                && candidate.transport_fingerprint == current.transport_fingerprint
+            {
+                // Cryptographic identity & listener transport settings are bit-for-bit identical:
+                // preserve `ServerConfig` & session resumption state!
+                tls_preserved.push(listener.id.clone());
+                next_listener_tls.insert(listener.id.clone(), Arc::clone(current));
+            } else {
+                tls_rebuilt.push(listener.id.clone());
+                if let Some(qcfg) = candidate.quic_server_config.clone() {
+                    pending_quic_updates.push((listener.id.clone(), qcfg));
+                }
+                next_listener_tls.insert(listener.id.clone(), Arc::new(candidate));
+            }
+        }
+
+        // 2. Build next-generation data-plane snapshot coupling TLS + routes + upstreams + caches.
+        let telemetry_changed = next_config.telemetry != prev_snap.config.telemetry;
+        let next_telemetry_cfg = next_config.telemetry.clone();
+        let next_gen = prev_snap.generation.saturating_add(1);
+        let next_snap = build_data_plane_snapshot(
+            next_config,
+            next_gen,
+            &self.in_memory,
+            Arc::new(next_listener_tls),
+            Some((
+                prev_snap.config.upstreams.as_slice(),
+                prev_snap.upstreams.as_ref(),
+            )),
+            Some(prev_snap.caches.as_ref()),
+            Some(prev_snap.rate_limiters.as_ref()),
+            Some(prev_snap.conn_limiters.as_ref()),
+        )?;
+        let next_upstreams = Arc::clone(&next_snap.upstreams);
+
+        // Pre-populate any newly introduced SRV-only upstreams BEFORE publishing the snapshot so
+        // reload never exposes a 0-endpoint `503` window (H7).
+        for up in next_upstreams.values() {
+            if up.srv_discovery.is_some()
+                && up.pool.endpoints().is_empty()
+                && let Err(err) = up.refresh_srv_once().await
+            {
+                tracing::warn!(upstream = %up.id, error = %err, "reload DNS SRV resolution failed; background refresher will retry");
+            }
+        }
+
+        // Pre-build replacement telemetry exporter if `[telemetry]` changed.
+        let next_telemetry = if telemetry_changed {
+            let (t_tx, t_rx) = watch::channel(false);
+            let combined_rx = combine_shutdown_receivers(t_rx, self.server_shutdown_rx.clone());
+            let rt = if next_telemetry_cfg.enabled {
+                Some(Arc::new(TelemetryRuntime::new(
+                    next_telemetry_cfg,
+                    combined_rx,
+                )?))
+            } else {
+                None
+            };
+            Some((t_tx, rt))
+        } else {
+            None
+        };
+
+        // 3. Commit atomically: update QUIC ServerConfigs and publish the single coupled snapshot.
+        for (lid, qcfg) in pending_quic_updates {
+            if let Some(ep) = self.quic_endpoints.get(&lid) {
+                ep.set_server_config(Some(qcfg));
+            }
+        }
+        // A draining generation must not rename or unlink a replacement's
+        // disk files. Unchanged caches are intentionally shared across reloads.
+        for (id, (_, cache)) in prev_snap.caches.iter() {
+            if !next_snap
+                .caches
+                .get(id)
+                .is_some_and(|(_, next)| Arc::ptr_eq(cache, next))
+            {
+                cache.retire_disk(next_snap.caches.get(id).map(|(_, next)| next.as_ref()));
+            }
+        }
+        self.snapshot.store(Arc::new(next_snap));
+        if let Some((new_t_tx, new_t_rt)) = next_telemetry {
+            self.telemetry.store(Arc::new(new_t_rt));
+            if let Ok(mut tx_guard) = self.telemetry_shutdown_tx.lock() {
+                let _ = tx_guard.send(true);
+                *tx_guard = new_t_tx;
+            }
+        }
+
+        // Stop prior generation's active health checkers and start new generation's health checkers.
+        let (new_hc_tx, new_hc_rx) = watch::channel(false);
+        if let Ok(mut tx_guard) = self.hc_shutdown_tx.lock() {
+            let _ = tx_guard.send(true);
+            *tx_guard = new_hc_tx;
+        }
+        spawn_generation_health_checkers(
+            &next_upstreams,
+            &self.metrics,
+            new_hc_rx,
+            self.server_shutdown_rx.clone(),
+        );
+
+        self.metrics.inc_reload_succeeded();
+        Ok(ReloadOutcome {
+            generation: next_gen,
+            tls_preserved,
+            tls_rebuilt,
+        })
+    }
+
+    /// Lightweight listener-only TLS certificate reload used after ACME renewals so warm upstream
+    /// H1/H2 connection pools and health-checker state are NOT torn down (M-2).
+    async fn reload_listener_tls_only(&self) -> Result<usize, Error> {
+        let _guard = self.reload_lock.lock().await;
+        let prev_snap = self.snapshot.load_full();
+        let cfg = &prev_snap.config;
+        let mut swapped = 0usize;
+        let mut updated_tls = Arc::clone(&prev_snap.listener_tls);
+        let mut pending_quic = Vec::new();
+
+        for listener in &cfg.listeners {
+            if listener.protocol != ListenerProtocol::Https {
+                continue;
+            }
+            let Some(current) = prev_snap.listener_tls.get(&listener.id) else {
+                continue;
+            };
+            let candidate = build_listener_tls(
+                cfg,
+                listener,
+                &self.in_memory,
+                &self.acme_challenges,
+                current.quic_token_key.clone(),
+            )?;
+            if candidate.crypto_identity != current.crypto_identity {
+                if let Some(qcfg) = candidate.quic_server_config.clone() {
+                    pending_quic.push((listener.id.clone(), qcfg));
+                }
+                Arc::make_mut(&mut updated_tls).insert(listener.id.clone(), Arc::new(candidate));
+                swapped += 1;
+            }
+        }
+        if swapped > 0 {
+            for (lid, qcfg) in pending_quic {
+                if let Some(ep) = self.quic_endpoints.get(&lid) {
+                    ep.set_server_config(Some(qcfg));
+                }
+            }
+            let mut next_snap = (*prev_snap).clone();
+            next_snap.listener_tls = updated_tls;
+            self.snapshot.store(Arc::new(next_snap));
+        }
+        Ok(swapped)
+    }
+
+    /// Synchronizes all `CertificateSource::Acme` certificates in the active configuration:
+    /// issues any missing, expiring, or SAN-mismatched certificates via RFC 8555 (`http-01` or
+    /// `tls-alpn-01`), persists them atomically, and activates them across live TCP & HTTP/3
+    /// listeners without starving remaining certificates or churning upstream pools (H-4 / M-2).
+    ///
+    /// Returns the number of certificates newly issued or renewed.
+    pub async fn sync_acme_certificates(&self) -> Result<usize, Error> {
+        let _acme_guard = self.acme_sync_lock.lock().await;
+        // Issuance can outlive many reloads. Retain configuration only,
+        // not the previous generation's caches, loggers and upstream pools.
+        let cfg = Arc::clone(&self.snapshot.load().config);
+        let mut renewed_count = 0usize;
+        let mut first_err: Option<Error> = None;
+
+        for cert in &cfg.certificates {
+            let CertificateSource::Acme { provider } = &cert.source else {
+                continue;
+            };
+            let Some(prov_cfg) = cfg.acme.get(provider) else {
+                continue;
+            };
+            if persisted_acme_cert_is_fresh(
+                &prov_cfg.storage_dir,
+                &cert.id,
+                &cert.server_names,
+                prov_cfg.renew_before_days,
+            ) {
+                continue;
+            }
+
+            // Pick the TLS policy spec of the first HTTPS listener referencing this ACME cert.
+            let policy_spec = cfg
+                .listeners
+                .iter()
+                .find(|l| {
+                    l.protocol == ListenerProtocol::Https
+                        && (l.certificates.is_empty() || l.certificates.contains(&cert.id))
+                })
+                .and_then(|l| l.tls_profile.as_deref())
+                .and_then(|pname| cfg.tls_profiles.get(pname))
+                .cloned()
+                .unwrap_or_default();
+
+            let in_mem_roots = self.in_memory.acme_roots.get(provider).cloned();
+            let attempt = async {
+                let mut client = AcmeClient::new(
+                    provider.clone(),
+                    prov_cfg.clone(),
+                    Arc::clone(&self.acme_challenges),
+                    in_mem_roots,
+                )?;
+                let _ = client
+                    .issue_to_disk(&cert.id, &cert.server_names, &policy_spec)
+                    .await?;
+                Ok::<(), Error>(())
+            }
+            .await;
+
+            match attempt {
+                Ok(()) => {
+                    self.metrics.inc_acme_renewal_succeeded();
+                    renewed_count += 1;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        cert_id = %cert.id,
+                        provider = %provider,
+                        error = %err,
+                        "ACME certificate issuance failed; continuing remaining certificates"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        // Always activate any newly issued or previously stranded on-disk certificates before
+        // returning an error from any other failing certificate (H-4).
+        let _ = self.reload_listener_tls_only().await?;
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(renewed_count)
+    }
+}
+
+fn spawn_generation_health_checkers(
+    upstreams: &HashMap<String, Arc<UpstreamRuntime>>,
+    metrics: &Arc<ServerMetrics>,
+    gen_shutdown: watch::Receiver<bool>,
+    srv_shutdown: watch::Receiver<bool>,
+) {
+    // Each observer needs its own cursor, not its own task and channel.
+    // An entirely passive generation does not need a relay at all.
+    let mut active = upstreams
+        .values()
+        .filter(|up| up.health_check.is_some() || up.srv_discovery.is_some())
+        .peekable();
+    if active.peek().is_none() {
+        return;
+    }
+    let shutdown = combine_shutdown_receivers(gen_shutdown, srv_shutdown);
+    for upstream in active {
+        if let Some(hc) = upstream.health_check.clone() {
+            tokio::spawn(Arc::clone(upstream).run_active_health_loop(
+                hc,
+                Arc::clone(metrics),
+                shutdown.clone(),
+            ));
+        }
+        if let Some((_, _, refresh_interval)) = upstream.srv_discovery {
+            tokio::spawn(
+                Arc::clone(upstream).run_srv_discovery_loop(refresh_interval, shutdown.clone()),
+            );
+        }
+    }
+}
+
+/// Owned dedicated Tokio runtime for TLS/PQC handshakes whose [`Drop`] implementation invokes
+/// [`tokio::runtime::Runtime::shutdown_background`] so dropping [`Server`] or [`ServerHandle`]
+/// inside an async context never panics.
+struct HandshakePool {
+    rt: Option<tokio::runtime::Runtime>,
+}
+
+impl HandshakePool {
+    fn handle(&self) -> Option<tokio::runtime::Handle> {
+        self.rt.as_ref().map(|rt| rt.handle().clone())
+    }
+}
+
+impl Drop for HandshakePool {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+/// Guard that aborts an offloaded [`tokio::task::JoinHandle`] if dropped before completion.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn build_handshake_pool(threads: usize) -> Result<Option<HandshakePool>, Error> {
+    if threads == 0 {
+        return Ok(None);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .thread_name("gateaegis-crypto-hs")
+        .enable_all()
+        .build()
+        .map_err(|source| Error::Io {
+            context: "initializing dedicated crypto handshake pool".into(),
+            source,
+        })?;
+    Ok(Some(HandshakePool { rt: Some(rt) }))
+}
+
+fn emit_cert_diagnostics(listener_id: &str, listener: &ListenerConfig, loaded: &LoadedCertificate) {
+    for diag in &loaded.metadata.diagnostics {
+        match diag.severity {
+            DiagnosticSeverity::Warning => {
+                tracing::warn!(
+                    listener_id = %listener_id,
+                    cert_id = %loaded.metadata.id,
+                    code = diag.code,
+                    "{}",
+                    diag.message
+                );
+            }
+            DiagnosticSeverity::Info => {
+                tracing::info!(
+                    listener_id = %listener_id,
+                    cert_id = %loaded.metadata.id,
+                    code = diag.code,
+                    "{}",
+                    diag.message
+                );
+            }
+        }
+    }
+    if listener.enable_http3
+        && let Some(qdiag) =
+            check_quic_flight_diagnostic(listener_id, &loaded.metadata, listener.quic_require_retry)
+    {
+        tracing::warn!(
+            listener_id = %listener_id,
+            cert_id = %loaded.metadata.id,
+            code = qdiag.code,
+            "{}",
+            qdiag.message
+        );
+    }
+}
+
+struct PreparedListener {
+    id: String,
+    bind: SocketAddr,
+    enable_http3: bool,
+    tls_enabled: bool,
+    socket_options: SocketOptionsConfig,
+    unix_bind: Option<PathBuf>,
+    #[cfg(unix)]
+    unix_mode: Option<u32>,
+}
+
+/// Configured GateAegis server ready to bind listeners and serve traffic.
+pub struct Server {
+    config_path: Option<PathBuf>,
+    handler: Option<Arc<dyn ErasedProxyHandler>>,
+    snapshot: Arc<ArcSwap<DataPlaneSnapshot>>,
+    listener_topology: HashMap<String, (SocketAddr, ListenerProtocol, bool)>,
+    in_memory: Arc<InMemoryTlsOverrides>,
+    acme_challenges: Arc<AcmeChallengeStore>,
+    listeners: Vec<PreparedListener>,
+    handshake_pool: Option<HandshakePool>,
+}
+
+/// Summary of an actively bound network listener.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BoundListener {
+    /// Configured listener identifier.
+    pub id: String,
+    /// Actual bound TCP local socket address (resolved ephemeral port if `0` was configured).
+    pub local_addr: SocketAddr,
+    /// Whether TLS termination is active on this listener.
+    pub tls_enabled: bool,
+    /// Actual bound UDP local socket address when Pure-Rust HTTP/3 (QUIC) is enabled.
+    pub quic_local_addr: Option<SocketAddr>,
+}
+
+/// Handle to a running GateAegis server supporting graceful shutdown, atomic reload, cache purge,
+/// and observability.
+pub struct ServerHandle {
+    conn_permits: Arc<Semaphore>,
+    bound: Vec<BoundListener>,
+    bound_admin: Option<BoundAdmin>,
+    controller: Arc<ReloadController>,
+    shutdown_tx: watch::Sender<bool>,
+    force_cancel_tx: watch::Sender<bool>,
+    shutdown_timeout: Duration,
+    metrics: Arc<ServerMetrics>,
+    // Field drop order is significant: abort/drop listener tasks before shutting down the
+    // dedicated crypto handshake pool.
+    tasks: JoinSet<()>,
+    handshake_pool: Option<HandshakePool>,
+}
+
+impl ServerHandle {
+    /// Point-in-time count of occupied downstream admission slots across all
+    /// listeners, including handshakes and keep-alive connections.
+    pub fn active_connections(&self) -> usize {
+        // The configured capacity is immutable across reloads.
+        let limit = self
+            .controller
+            .snapshot
+            .load()
+            .config
+            .limits
+            .max_connections;
+        limit.saturating_sub(self.conn_permits.available_permits())
+    }
+
+    /// Returns the list of actively bound data-plane listeners.
+    pub fn bound_listeners(&self) -> &[BoundListener] {
+        &self.bound
+    }
+
+    /// Returns the bound administrative control-plane endpoint, if `[admin]` was configured.
+    pub fn bound_admin(&self) -> Option<&BoundAdmin> {
+        self.bound_admin.as_ref()
+    }
+
+    /// Returns the shared lock-free [`ServerMetrics`] handle (supports Prometheus rendering).
+    pub fn metrics(&self) -> Arc<ServerMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// Atomically reloads configuration and TLS certificates with zero downtime.
+    #[allow(clippy::too_many_lines)]
+    pub async fn reload_config(
+        &self,
+        next_config: Config,
+        force_ticket_rotation: bool,
+    ) -> Result<ReloadOutcome, Error> {
+        self.controller
+            .reload_config(next_config, force_ticket_rotation)
+            .await
+    }
+
+    /// Read and validate a disk configuration under the server's reload lock.
+    pub async fn reload_from_file(
+        &self,
+        path: &std::path::Path,
+        force_ticket_rotation: bool,
+    ) -> Result<ReloadOutcome, Error> {
+        self.controller
+            .reload_from_file(path, force_ticket_rotation)
+            .await
+    }
+
+    /// Purges matching entries from a named RFC 9111 L1/L2 cache.
+    pub fn purge_cache(
+        &self,
+        cache_id: &str,
+        mode: &PurgeMode,
+        target: &str,
+    ) -> Result<usize, Error> {
+        self.controller.purge_cache(cache_id, mode, target)
+    }
+
+    /// Lists all active upstream clusters and their live endpoint health/weight statuses.
+    pub fn list_upstreams(&self) -> Vec<UpstreamSummary> {
+        self.controller.list_upstreams()
+    }
+
+    /// Applies an atomic live upstream mutation (`add`/`remove`/`update`) without reloading.
+    pub fn mutate_upstream(
+        &self,
+        upstream_id: &str,
+        op: UpstreamMutationOp,
+    ) -> Result<UpstreamSummary, Error> {
+        self.controller.mutate_upstream(upstream_id, op)
+    }
+
+    /// Triggers immediate issuance/renewal of any missing or expiring ACME certificates and
+    /// atomically activates them across live TCP & HTTP/3 listeners.
+    pub async fn sync_acme_certificates(&self) -> Result<usize, Error> {
+        self.controller.sync_acme_certificates().await
+    }
+
+    /// Returns the shared [`AcmeChallengeStore`] (useful for tests and diagnostics).
+    pub fn acme_challenge_store(&self) -> Arc<AcmeChallengeStore> {
+        Arc::clone(&self.controller.acme_challenges)
+    }
+
+    /// Signals all listeners to stop accepting new connections and waits up to
+    /// `graceful_shutdown_timeout_ms` for active requests and streaming body pumps to complete
+    /// intact before forcing cancellation and aborting remaining tasks.
+    pub async fn shutdown_gracefully(mut self) -> Result<(), Error> {
+        let _ = self.shutdown_tx.send(true);
+        let drain = async { while self.tasks.join_next().await.is_some() {} };
+        if tokio::time::timeout(self.shutdown_timeout, drain)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                timeout_ms = self.shutdown_timeout.as_millis(),
+                "graceful shutdown deadline reached; cancelling in-flight body pumps and aborting remaining tasks"
+            );
+            let _ = self.force_cancel_tx.send(true);
+            self.tasks.abort_all();
+            while self.tasks.join_next().await.is_some() {}
+        }
+        drop(self.handshake_pool.take());
+        Ok(())
+    }
+}
+
+impl Server {
+    /// Binds all configured data-plane listeners (and optional isolated Admin API) and spawns
+    /// accept loops on the caller's Tokio runtime.
+    #[allow(clippy::too_many_lines)]
+    pub async fn start(self) -> Result<ServerHandle, Error> {
+        let initial_snap = self.snapshot.load_full();
+        let conn_permits = Arc::new(Semaphore::new(initial_snap.config.limits.max_connections));
+        let handshake_permits = Arc::new(Semaphore::new(initial_snap.config.limits.max_handshakes));
+        let metrics = Arc::new(ServerMetrics::default());
+        let next_request_id = Arc::new(AtomicU64::new(1));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (force_cancel_tx, force_cancel_rx) = watch::channel(false);
+        let (hc_tx, hc_rx) = watch::channel(false);
+        let (telemetry_tx, telemetry_rx) = watch::channel(false);
+        let initial_telemetry = if initial_snap.config.telemetry.enabled {
+            let combined_rx = combine_shutdown_receivers(telemetry_rx, shutdown_rx.clone());
+            Some(Arc::new(TelemetryRuntime::new(
+                initial_snap.config.telemetry.clone(),
+                combined_rx,
+            )?))
+        } else {
+            None
+        };
+        let telemetry = Arc::new(ArcSwap::from_pointee(initial_telemetry));
+        let mut inherited_tcp = take_systemd_tcp_listeners().map_err(|source| Error::Io {
+            context: "adopting systemd socket-activation TCP listeners".into(),
+            source,
+        })?;
+        let mut tasks = JoinSet::new();
+        let mut bound = Vec::with_capacity(self.listeners.len());
+        let mut quic_endpoints = HashMap::new();
+        let handshake_handle = self.handshake_pool.as_ref().and_then(HandshakePool::handle);
+
+        for listener in self.listeners {
+            let tcp = if let Some(adopted) = inherited_tcp.remove(&listener.id) {
+                tracing::info!(
+                    listener_id = %listener.id,
+                    "adopted inherited systemd TCP listener file descriptor"
+                );
+                adopted
+            } else {
+                bind_tcp_listener_with_options(listener.bind, &listener.socket_options).map_err(
+                    |source| Error::Io {
+                        context: format!("binding listener '{}' on {}", listener.id, listener.bind),
+                        source,
+                    },
+                )?
+            };
+            let local_addr = tcp.local_addr().map_err(|source| Error::Io {
+                context: format!("reading local_addr for listener '{}'", listener.id),
+                source,
+            })?;
+
+            let quic_local_addr = if listener.enable_http3
+                && let Some(live_tls) = initial_snap.listener_tls.get(&listener.id)
+                && let Some(qcfg) = live_tls.quic_server_config.clone()
+            {
+                let ep_cfg = build_quic_endpoint_config()?;
+                // Prefer exact same IP:port as TCP listener; if ephemeral port 0 was requested
+                // and UDP port happens to be occupied, fall back to `ip:0`.
+                let udp_socket = match std::net::UdpSocket::bind(local_addr) {
+                    Ok(sock) => sock,
+                    Err(_) if listener.bind.port() == 0 => std::net::UdpSocket::bind(
+                        SocketAddr::new(local_addr.ip(), 0),
+                    )
+                    .map_err(|source| Error::Io {
+                        context: format!(
+                            "binding ephemeral UDP socket for HTTP/3 listener '{}'",
+                            listener.id
+                        ),
+                        source,
+                    })?,
+                    Err(source) => {
+                        return Err(Error::Io {
+                            context: format!(
+                                "binding UDP socket for HTTP/3 listener '{}' on {local_addr}",
+                                listener.id
+                            ),
+                            source,
+                        });
+                    }
+                };
+                let quic_addr = udp_socket.local_addr().map_err(|source| Error::Io {
+                    context: format!(
+                        "reading UDP local_addr for HTTP/3 listener '{}'",
+                        listener.id
+                    ),
+                    source,
+                })?;
+                let endpoint = quinn::Endpoint::new(
+                    ep_cfg,
+                    Some(qcfg),
+                    udp_socket,
+                    Arc::new(quinn::TokioRuntime),
+                )
+                .map_err(|source| Error::Io {
+                    context: format!("starting QUIC endpoint for listener '{}'", listener.id),
+                    source,
+                })?;
+                quic_endpoints.insert(listener.id.clone(), endpoint.clone());
+
+                let h3_ctx = H3ListenerContext {
+                    id: listener.id.clone(),
+                    local_addr: quic_addr,
+                    snapshot: Arc::clone(&self.snapshot),
+                    handler: self.handler.clone(),
+                    metrics: Arc::clone(&metrics),
+                    next_request_id: Arc::clone(&next_request_id),
+                    conn_permits: Arc::clone(&conn_permits),
+                    handshake_permits: Arc::clone(&handshake_permits),
+                    telemetry: Arc::clone(&telemetry),
+                    force_cancel: force_cancel_rx.clone(),
+                };
+                tasks.spawn(run_h3_listener_loop(endpoint, h3_ctx, shutdown_rx.clone()));
+                Some(quic_addr)
+            } else {
+                None
+            };
+
+            bound.push(BoundListener {
+                id: listener.id.clone(),
+                local_addr,
+                tls_enabled: listener.tls_enabled,
+                quic_local_addr,
+            });
+
+            let ctx = ListenerLoopContext {
+                plain: None,
+                listener_slot: 0,
+                id: listener.id.clone(),
+                local_addr,
+                quic_port: quic_local_addr.map(|a| a.port()),
+                snapshot: Arc::clone(&self.snapshot),
+                handler: self.handler.clone(),
+                metrics: Arc::clone(&metrics),
+                next_request_id: Arc::clone(&next_request_id),
+                conn_permits: Arc::clone(&conn_permits),
+                handshake_permits: Arc::clone(&handshake_permits),
+                handshake_handle: handshake_handle.clone(),
+                acme_challenges: Arc::clone(&self.acme_challenges),
+                telemetry: Arc::clone(&telemetry),
+                force_cancel: force_cancel_rx.clone(),
+            };
+            #[cfg(unix)]
+            if let Some(unix_path) = listener.unix_bind {
+                let unix_listener = bind_client_unix_listener(&unix_path, listener.unix_mode)?;
+                let u_ctx = ctx.clone();
+                tasks.spawn(run_unix_listener_loop(
+                    unix_listener,
+                    unix_path,
+                    u_ctx,
+                    shutdown_rx.clone(),
+                ));
+            }
+            #[cfg(not(unix))]
+            if let Some(unix_path) = listener.unix_bind {
+                tracing::warn!(
+                    listener_id = %listener.id,
+                    path = %unix_path.display(),
+                    "unix_bind listener ignored on non-Unix platform"
+                );
+            }
+            tasks.spawn(run_listener_loop(tcp, ctx, shutdown_rx.clone()));
+        }
+
+        // Perform an immediate initial DNS SRV resolve for any SRV-backed upstreams with empty
+        // static endpoint lists so the very first request succeeds without waiting for a tick.
+        for up in initial_snap.upstreams.values() {
+            if up.srv_discovery.is_some()
+                && up.pool.endpoints().is_empty()
+                && let Err(err) = up.refresh_srv_once().await
+            {
+                tracing::warn!(upstream = %up.id, error = %err, "initial DNS SRV resolution failed; background refresher will retry");
+            }
+        }
+
+        spawn_generation_health_checkers(
+            &initial_snap.upstreams,
+            &metrics,
+            hc_rx,
+            shutdown_rx.clone(),
+        );
+
+        let controller = Arc::new(ReloadController {
+            snapshot: Arc::clone(&self.snapshot),
+            quic_endpoints,
+            listener_topology: self.listener_topology,
+            in_memory: self.in_memory,
+            acme_challenges: Arc::clone(&self.acme_challenges),
+            metrics: Arc::clone(&metrics),
+            telemetry: Arc::clone(&telemetry),
+            telemetry_shutdown_tx: Mutex::new(telemetry_tx),
+            server_shutdown_rx: shutdown_rx.clone(),
+            hc_shutdown_tx: Mutex::new(hc_tx),
+            reload_lock: tokio::sync::Mutex::new(()),
+            disk_reader: Arc::new(tokio::sync::Mutex::new(())),
+            acme_sync_lock: tokio::sync::Mutex::new(()),
+        });
+
+        // Spawn immediate + periodic ACME issuance/renewal supervisor with exponential backoff on
+        // failure so fresh deployments issue certificates right after challenge listeners bind (C-1).
+        if !initial_snap.config.acme.is_empty() {
+            let acme_ctrl = Arc::clone(&controller);
+            tasks.spawn(run_acme_renewal_loop(
+                Duration::from_secs(3600),
+                shutdown_rx.clone(),
+                move || {
+                    let ctrl = Arc::clone(&acme_ctrl);
+                    async move {
+                        match ctrl.sync_acme_certificates().await {
+                            Ok(_) => true,
+                            Err(err) => {
+                                tracing::warn!(error = %err, "background ACME issuance/renewal cycle failed; retrying with backoff");
+                                false
+                            }
+                        }
+                    }
+                },
+            ));
+        }
+
+        let bound_admin = if let Some(admin_ep) = &initial_snap.config.admin {
+            Some(
+                start_admin_server(
+                    admin_ep,
+                    Arc::clone(&controller),
+                    Arc::clone(&metrics),
+                    self.config_path,
+                    &mut tasks,
+                    shutdown_rx.clone(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        Ok(ServerHandle {
+            conn_permits,
+            bound,
+            bound_admin,
+            controller,
+            shutdown_tx,
+            force_cancel_tx,
+            shutdown_timeout: Duration::from_millis(
+                initial_snap.config.server.graceful_shutdown_timeout_ms,
+            ),
+            metrics,
+            tasks,
+            handshake_pool: self.handshake_pool,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct ListenerLoopContext {
+    plain: Option<Arc<ConnRuntime>>,
+    listener_slot: usize,
+    id: String,
+    local_addr: SocketAddr,
+    quic_port: Option<u16>,
+    snapshot: Arc<ArcSwap<DataPlaneSnapshot>>,
+    handler: Option<Arc<dyn ErasedProxyHandler>>,
+    metrics: Arc<ServerMetrics>,
+    next_request_id: Arc<AtomicU64>,
+    conn_permits: Arc<Semaphore>,
+    handshake_permits: Arc<Semaphore>,
+    handshake_handle: Option<tokio::runtime::Handle>,
+    acme_challenges: Arc<AcmeChallengeStore>,
+    telemetry: Arc<ArcSwap<Option<Arc<TelemetryRuntime>>>>,
+    force_cancel: watch::Receiver<bool>,
+}
+
+struct AcceptedSetup {
+    tcp_nodelay: bool,
+    idle_timeout: Duration,
+    hs_timeout: Duration,
+    hdr_timeout: Duration,
+    proxy_trust: Option<Arc<Vec<IpNet>>>,
+    ja4_enabled: bool,
+    tls: Option<HandshakeSetup>,
+    runtime: Arc<ConnRuntime>,
+}
+
+struct HandshakeSetup {
+    acceptor: TlsAcceptor,
+    permits: Arc<Semaphore>,
+    handle: Option<tokio::runtime::Handle>,
+}
+
+impl ListenerLoopContext {
+    // Resolve the listener, TLS and trust policy from one snapshot. No
+    // snapshot guard escapes this synchronous call.
+    fn prepare(&mut self) -> Option<AcceptedSetup> {
+        let snap = self.snapshot.load();
+        let listeners = &snap.config.listeners;
+        if listeners
+            .get(self.listener_slot)
+            .is_none_or(|cfg| cfg.id != self.id)
+        {
+            self.listener_slot = listeners.iter().position(|cfg| cfg.id == self.id)?;
+        }
+        let cfg = &listeners[self.listener_slot];
+        let live = snap.listener_tls.get(&self.id);
+        // Plain connections share only listener-stable data and the live
+        // ArcSwap, never per-peer data, the config, or a TLS generation.
+        let runtime = if let (None, Some(plain)) = (live, &self.plain) {
+            Arc::clone(plain)
+        } else {
+            let rt = Arc::new(ConnRuntime {
+                listener_id: self.id.clone(),
+                local_addr: self.local_addr,
+                snapshot: Arc::clone(&self.snapshot),
+                handler: self.handler.clone(),
+                metrics: Arc::clone(&self.metrics),
+                next_request_id: Arc::clone(&self.next_request_id),
+                tls_resolver: live.map(|v| (Arc::clone(&v.resolver), v.strict_sni)),
+                tls_crypto_identity: live.map(|v| v.crypto_identity),
+                tls_policy_kind: live.map(|v| v.policy_kind),
+                quic_port: self.quic_port,
+                acme_challenges: Some(Arc::clone(&self.acme_challenges)),
+                telemetry: Arc::clone(&self.telemetry),
+                force_cancel: self.force_cancel.clone(),
+            });
+            if live.is_none() {
+                self.plain = Some(Arc::clone(&rt));
+            }
+            rt
+        };
+        let limits = &snap.config.limits;
+        Some(AcceptedSetup {
+            tcp_nodelay: cfg.socket_options.tcp_nodelay,
+            idle_timeout: Duration::from_millis(limits.idle_timeout_ms),
+            hs_timeout: Duration::from_millis(limits.tls_handshake_timeout_ms),
+            hdr_timeout: Duration::from_millis(limits.header_read_timeout_ms),
+            proxy_trust: cfg
+                .proxy_protocol
+                .then(|| Arc::clone(&snap.trusted_proxies)),
+            ja4_enabled: cfg.enable_ja4,
+            tls: live.map(|v| HandshakeSetup {
+                acceptor: v.acceptor.clone(),
+                permits: Arc::clone(&self.handshake_permits),
+                handle: self.handshake_handle.clone(),
+            }),
+            runtime,
+        })
+    }
+}
+
+pub(crate) struct ConnRuntime {
+    pub(crate) listener_id: String,
+    pub(crate) local_addr: SocketAddr,
+    pub(crate) snapshot: Arc<ArcSwap<DataPlaneSnapshot>>,
+    pub(crate) handler: Option<Arc<dyn ErasedProxyHandler>>,
+    pub(crate) metrics: Arc<ServerMetrics>,
+    pub(crate) next_request_id: Arc<AtomicU64>,
+    pub(crate) tls_resolver: Option<(Arc<GateAegisCertResolver>, bool)>,
+    pub(crate) tls_crypto_identity: Option<[u8; 32]>,
+    pub(crate) tls_policy_kind: Option<TlsProfileKind>,
+    pub(crate) quic_port: Option<u16>,
+    pub(crate) acme_challenges: Option<Arc<AcmeChallengeStore>>,
+    pub(crate) telemetry: Arc<ArcSwap<Option<Arc<TelemetryRuntime>>>>,
+    pub(crate) force_cancel: watch::Receiver<bool>,
+}
+
+fn combine_shutdown_receivers(
+    mut a: watch::Receiver<bool>,
+    mut b: watch::Receiver<bool>,
+) -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        tokio::select! {
+            () = wait_shutdown(&mut a) => {}
+            () = wait_shutdown(&mut b) => {}
+            () = tx.closed() => return,
+        }
+        let _ = tx.send(true);
+    });
+    rx
+}
+
+pub(crate) async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|&is_shutdown| is_shutdown).await;
+}
+
+async fn run_listener_loop(
+    tcp: TcpListener,
+    mut ctx: ListenerLoopContext,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut conn_tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => {
+                break;
+            }
+            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
+            accept_res = tcp.accept() => {
+                let (stream, peer_addr) = match accept_res {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        tracing::warn!(listener_id = %ctx.id, error = %err, "TCP accept failed; backing off");
+                        tokio::select! {
+                            () = wait_shutdown(&mut shutdown) => break,
+                            () = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                        }
+                    }
+                };
+
+                let Ok(conn_permit) = Arc::clone(&ctx.conn_permits).try_acquire_owned() else {
+                    ctx.metrics.inc_connection_shed();
+                    tracing::warn!(listener_id = %ctx.id, peer = %peer_addr, "connection limit reached; shedding load");
+                    drop(stream);
+                    continue;
+                };
+                ctx.metrics.inc_connection_accepted();
+                let Some(setup)=ctx.prepare() else { continue };
+                let conn_shutdown = shutdown.clone();
+                conn_tasks.spawn(async move {
+                    let _conn_permit = conn_permit;
+                    let _ = stream.set_nodelay(setup.tcp_nodelay);
+                    handle_accepted_stream(stream, peer_addr, setup, conn_shutdown, read_tcp_proxy_header).await;
+                });
+            }
+        }
+    }
+
+    while conn_tasks.join_next().await.is_some() {}
+}
+
+async fn run_tls_handshake<S>(
+    acceptor: TlsAcceptor,
+    stream: S,
+    timeout: Duration,
+    handshake_handle: Option<tokio::runtime::Handle>,
+    hs_permit: OwnedSemaphorePermit,
+) -> Result<Result<TlsStream<S>, std::io::Error>, tokio::time::error::Elapsed>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if let Some(handle) = handshake_handle {
+        let fut = async move {
+            let mut guard = AbortOnDrop(handle.spawn(async move {
+                let _hs_permit = hs_permit;
+                acceptor.accept(stream).await
+            }));
+            match (&mut guard.0).await {
+                Ok(res) => res,
+                Err(_) => Err(std::io::Error::other("crypto handshake task cancelled")),
+            }
+        };
+        tokio::time::timeout(timeout, fut).await
+    } else {
+        let fut = async move {
+            let _hs_permit = hs_permit;
+            acceptor.accept(stream).await
+        };
+        tokio::time::timeout(timeout, fut).await
+    }
+}
+
+/// Pure-safe `AsyncRead` + `AsyncWrite` adapter that replays peeked prefix bytes (e.g. a sniffed
+/// TLS `ClientHello` for JA4 fingerprinting) seamlessly ahead of the underlying stream.
+struct PrefixedIo<T> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: T,
+}
+
+impl<T> PrefixedIo<T> {
+    fn new(inner: T, prefix: Vec<u8>) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for PrefixedIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let remaining = &self.prefix[self.pos..];
+            let to_copy = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..to_copy]);
+            self.pos += to_copy;
+            if self.pos >= self.prefix.len() {
+                self.prefix = Vec::new();
+                self.pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Reads the first TLS Handshake record (bounded to `MAX_JA4_CLIENT_HELLO_BYTES`) for JA4 + PQC
+/// fingerprinting without losing any bytes — the returned buffer is replayed to `TlsAcceptor`.
+async fn sniff_tls_client_hello_for_ja4<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    timeout: Duration,
+) -> Result<(Vec<u8>, Option<ClientHelloFingerprint>), std::io::Error> {
+    tokio::time::timeout(timeout, async {
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).await?;
+        let Some(total_len) = expected_tls_record_len(&header) else {
+            return Ok((header.to_vec(), None));
+        };
+        if total_len > MAX_JA4_CLIENT_HELLO_BYTES {
+            return Ok((header.to_vec(), None));
+        }
+        let mut record = vec![0u8; total_len];
+        record[..5].copy_from_slice(&header);
+        stream.read_exact(&mut record[5..]).await?;
+        let fp = parse_client_hello_ja4(&record);
+        Ok((record, fp))
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "JA4 ClientHello sniff timeout",
+        )
+    })?
+}
+
+#[cfg(unix)]
+fn bind_client_unix_listener(
+    path: &std::path::Path,
+    mode: Option<u32>,
+) -> Result<tokio::net::UnixListener, Error> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(Error::ConfigValidation(format!(
+                    "unix_bind path '{}' already exists and is not a Unix domain socket",
+                    path.display()
+                )));
+            }
+            std::fs::remove_file(path).map_err(|source| Error::Io {
+                context: format!("removing stale Unix listener socket '{}'", path.display()),
+                source,
+            })?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(Error::Io {
+                context: format!("inspecting unix_bind path '{}'", path.display()),
+                source,
+            });
+        }
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|source| Error::Io {
+            context: format!("creating unix_bind parent dir '{}'", parent.display()),
+            source,
+        })?;
+    }
+    let listener = tokio::net::UnixListener::bind(path).map_err(|source| Error::Io {
+        context: format!("binding Unix listener '{}'", path.display()),
+        source,
+    })?;
+    let perms = mode.unwrap_or(0o660);
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(perms)).map_err(|source| {
+        Error::Io {
+            context: format!("setting mode {perms:o} on '{}'", path.display()),
+            source,
+        }
+    })?;
+    Ok(listener)
+}
+
+#[cfg(unix)]
+async fn run_unix_listener_loop(
+    listener: tokio::net::UnixListener,
+    cleanup_path: PathBuf,
+    mut ctx: ListenerLoopContext,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    use std::os::unix::fs::FileTypeExt;
+
+    let mut conn_tasks = JoinSet::new();
+    let synthetic_peer = SocketAddr::from(([127, 0, 0, 1], 0));
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => break,
+            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
+            accept_res = listener.accept() => {
+                let (stream, _)=match accept_res {
+                    Ok(pair)=>pair,
+                    Err(err)=>{
+                        tracing::warn!(listener_id=%ctx.id,error=%err,"Unix accept failed, backing off");
+                        tokio::select! {
+                            () = wait_shutdown(&mut shutdown) => break,
+                            () = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                        }
+                    }
+                };
+                let Ok(conn_permit) = Arc::clone(&ctx.conn_permits).try_acquire_owned() else {
+                    ctx.metrics.inc_connection_shed();
+                    drop(stream);
+                    continue;
+                };
+                ctx.metrics.inc_connection_accepted();
+                let Some(setup)=ctx.prepare() else { continue };
+                let conn_shutdown = shutdown.clone();
+                conn_tasks.spawn(async move {
+                    let _conn_permit = conn_permit;
+
+                    handle_accepted_stream(stream, synthetic_peer, setup, conn_shutdown, crate::proxy_protocol::read_proxy_protocol_header).await;
+                });
+            }
+        }
+    }
+    while conn_tasks.join_next().await.is_some() {}
+    if std::fs::symlink_metadata(&cleanup_path).is_ok_and(|m| m.file_type().is_socket()) {
+        let _ = std::fs::remove_file(cleanup_path);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_accepted_stream<S>(
+    mut stream: S,
+    peer_addr: SocketAddr,
+    setup: AcceptedSetup,
+    mut shutdown: watch::Receiver<bool>,
+    read_header: impl AsyncFnOnce(&mut S) -> Result<ProxyProtocolHeader, ProxyProtocolError>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let AcceptedSetup {
+        idle_timeout,
+        hs_timeout,
+        hdr_timeout,
+        proxy_trust,
+        ja4_enabled,
+        tls,
+        runtime,
+        ..
+    } = setup;
+    // Scan the accept-time trust list on this connection's task, not in
+    // the listener loop. Drop it before reading any untrusted bytes.
+    let mut effective_peer_addr = peer_addr;
+    if let Some(nets) = proxy_trust {
+        if !nets.iter().any(|net| net.contains(peer_addr.ip())) {
+            tracing::warn!(listener_id = %runtime.listener_id, peer = %peer_addr, "rejecting PROXY protocol connection from untrusted peer");
+            return;
+        }
+        drop(nets);
+        let pp_res = tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => return,
+            res = tokio::time::timeout(hdr_timeout, read_header(&mut stream)) => res,
+        };
+        match pp_res {
+            Ok(Ok(hdr)) => {
+                if let Some(src) = hdr.source {
+                    effective_peer_addr = src;
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    listener_id = %runtime.listener_id,
+                    peer = %peer_addr,
+                    error = %err,
+                    "invalid PROXY protocol header; closing connection"
+                );
+                return;
+            }
+            Err(_) => {
+                tracing::debug!(
+                    listener_id = %runtime.listener_id,
+                    peer = %peer_addr,
+                    "timed out waiting for PROXY protocol header"
+                );
+                return;
+            }
+        }
+    }
+
+    if let Some(HandshakeSetup {
+        acceptor,
+        permits: handshake_permits,
+        handle: handshake_handle,
+    }) = tls
+    {
+        let Some((resolver, _)) = &runtime.tls_resolver else {
+            return;
+        };
+        let Ok(hs_permit) = handshake_permits.try_acquire_owned() else {
+            runtime.metrics.inc_handshake_shed();
+            tracing::warn!(
+                listener_id = %runtime.listener_id,
+                peer = %effective_peer_addr,
+                "TLS handshake concurrency limit reached; shedding load"
+            );
+            return;
+        };
+        let hs_started = Instant::now();
+        if ja4_enabled {
+            let (peeked, ja4_fp) = tokio::select! {
+                biased;
+                () = wait_shutdown(&mut shutdown) => return,
+                res = sniff_tls_client_hello_for_ja4(&mut stream, hs_timeout) => {
+                    match res {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            runtime.metrics.inc_handshake_failed();
+                            tracing::debug!(listener_id = %runtime.listener_id, peer = %effective_peer_addr, error = %err, "JA4 ClientHello sniff failed");
+                            return;
+                        }
+                    }
+                }
+            };
+            let prefixed = PrefixedIo::new(stream, peeked);
+            let tls_stream = tokio::select! {
+                biased;
+                () = wait_shutdown(&mut shutdown) => return,
+                res = run_tls_handshake(acceptor, prefixed, hs_timeout, handshake_handle, hs_permit) => {
+                    match res {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(err)) => {
+                            runtime.metrics.inc_handshake_failed();
+                            tracing::debug!(listener_id = %runtime.listener_id, peer = %effective_peer_addr, error = %err, "TLS handshake rejected");
+                            return;
+                        }
+                        Err(_) => {
+                            runtime.metrics.inc_handshake_timed_out();
+                            tracing::debug!(listener_id = %runtime.listener_id, peer = %effective_peer_addr, "TLS handshake timed out");
+                            return;
+                        }
+                    }
+                }
+            };
+            let mut tls_info = NegotiatedTlsInfo::from_server_connection(
+                tls_stream.get_ref().1,
+                Some(resolver.as_ref()),
+            );
+            if let Some(fp) = ja4_fp {
+                tls_info.apply_client_hello_fingerprint(fp);
+            }
+            runtime
+                .metrics
+                .observe_tls_handshake_duration(hs_started.elapsed());
+            runtime.metrics.record_handshake_success(&tls_info);
+            let conn_info = ConnectionInfo {
+                listener_id: runtime.listener_id.clone(),
+                local_addr: runtime.local_addr,
+                peer_addr: effective_peer_addr,
+                tls: Some(tls_info),
+            };
+            let bounded_io = IdleTimeoutIo::new(tls_stream, idle_timeout);
+            serve_http_io(bounded_io, conn_info, runtime, shutdown).await;
+        } else {
+            let tls_stream = tokio::select! {
+                biased;
+                () = wait_shutdown(&mut shutdown) => {
+                    return;
+                }
+                res = run_tls_handshake(acceptor, stream, hs_timeout, handshake_handle, hs_permit) => {
+                    match res {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(err)) => {
+                            runtime.metrics.inc_handshake_failed();
+                            tracing::debug!(listener_id = %runtime.listener_id, peer = %effective_peer_addr, error = %err, "TLS handshake rejected");
+                            return;
+                        }
+                        Err(_) => {
+                            runtime.metrics.inc_handshake_timed_out();
+                            tracing::debug!(listener_id = %runtime.listener_id, peer = %effective_peer_addr, "TLS handshake timed out");
+                            return;
+                        }
+                    }
+                }
+            };
+
+            let tls_info = NegotiatedTlsInfo::from_server_connection(
+                tls_stream.get_ref().1,
+                Some(resolver.as_ref()),
+            );
+            runtime
+                .metrics
+                .observe_tls_handshake_duration(hs_started.elapsed());
+            runtime.metrics.record_handshake_success(&tls_info);
+            let conn_info = ConnectionInfo {
+                listener_id: runtime.listener_id.clone(),
+                local_addr: runtime.local_addr,
+                peer_addr: effective_peer_addr,
+                tls: Some(tls_info),
+            };
+            let bounded_io = IdleTimeoutIo::new(tls_stream, idle_timeout);
+            serve_http_io(bounded_io, conn_info, runtime, shutdown).await;
+        }
+    } else {
+        let conn_info = ConnectionInfo {
+            listener_id: runtime.listener_id.clone(),
+            local_addr: runtime.local_addr,
+            peer_addr: effective_peer_addr,
+            tls: None,
+        };
+        let bounded_io = IdleTimeoutIo::new(stream, idle_timeout);
+        serve_http_io(bounded_io, conn_info, runtime, shutdown).await;
+    }
+}
+
+struct HttpConnection {
+    info: ConnectionInfo,
+    upgraded: AtomicBool,
+}
+
+fn wants_http2(conn_info: &ConnectionInfo) -> Option<bool> {
+    match conn_info.tls.as_ref().and_then(|tls| tls.alpn.as_deref()) {
+        Some("h2") => Some(true),
+        Some("http/1.1") | None => Some(false),
+        // ACME TLS-ALPN-01 validation ends with the handshake.
+        Some("acme-tls/1") => None,
+        Some(other) => {
+            tracing::debug!(alpn = %other, "unsupported negotiated ALPN; closing connection");
+            None
+        }
+    }
+}
+
+async fn serve_http_io<I>(
+    mut io: IdleTimeoutIo<I>,
+    conn_info: ConnectionInfo,
+    runtime: Arc<ConnRuntime>,
+    mut shutdown: watch::Receiver<bool>,
+) where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(use_http2) = wants_http2(&conn_info) else {
+        return;
+    };
+
+    // Clone limits in a narrow scope so retired `DataPlaneSnapshot`s are never pinned across the
+    // full lifetime of long-lived H1 keep-alive / H2 connections.
+    let limits = { runtime.snapshot.load().config.limits.clone() };
+
+    let connection = Arc::new(HttpConnection {
+        info: conn_info,
+        upgraded: AtomicBool::new(false),
+    });
+    if !use_http2 {
+        io.framing = Some((Arc::clone(&connection), framing::Framing::default()));
+    }
+    let io = TokioIo::new(io);
+    let svc_force_cancel = runtime.force_cancel.clone();
+    let svc = service_fn(move |raw_req: Request<hyper::body::Incoming>| {
+        let runtime = Arc::clone(&runtime);
+        let connection = Arc::clone(&connection);
+        let req_force_cancel = svc_force_cancel.clone();
+        async move {
+            let conn_info = &connection.info;
+            let connect = raw_req.method() == Method::CONNECT;
+            let max_body = runtime.snapshot.load().config.limits.max_body_bytes;
+            let (parts, incoming) = raw_req.into_parts();
+            let req = Request::from_parts(parts, RequestBody::from_incoming(incoming, max_body));
+            let mut resp = dispatch_http_request(conn_info, &runtime, req, req_force_cancel).await;
+            if !use_http2
+                && (resp.status() == StatusCode::SWITCHING_PROTOCOLS
+                    || (connect && resp.status().is_success()))
+            {
+                connection.upgraded.store(true, Ordering::Release);
+            }
+            // Advertise HTTP/3 via RFC 7838 `Alt-Svc` on authoritative TCP HTTPS responses when
+            // HTTP/3 is active (never on 1xx, 400, or 421 Misdirected Request, L-2).
+            let status = resp.status();
+            if conn_info.tls.is_some()
+                && !status.is_informational()
+                && status != StatusCode::BAD_REQUEST
+                && status != StatusCode::MISDIRECTED_REQUEST
+                && let Some(port) = runtime.quic_port
+                && !resp.headers().contains_key("alt-svc")
+                && let Ok(val) = HeaderValue::from_str(&format!("h3=\":{port}\"; ma=86400"))
+            {
+                resp.headers_mut()
+                    .insert(http::header::HeaderName::from_static("alt-svc"), val);
+            }
+            runtime.metrics.record_response_status(resp.status());
+            Ok::<_, core::convert::Infallible>(resp)
+        }
+    });
+
+    // Direct Hyper H1 / H2 builders (P0-2): bypass `hyper_util::auto::Builder` so HTTP/1.1
+    // keep-alive connections do not suffer `AutoHttpBuilder`'s 16 KiB write-buffer cap or extra
+    // protocol-sniffing wrapper overhead.
+    if use_http2 {
+        // Intentionally omit automatic HTTP/2 `keep_alive_interval` PING frames so idle HTTP/2
+        // connections cannot self-refresh `IdleTimeoutIo` and hold `max_connections` slots forever.
+        // Enable RFC 8441 Extended CONNECT protocol so HTTP/2 WebSockets work seamlessly.
+        let mut h2 = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+        h2.timer(TokioTimer::new())
+            .enable_connect_protocol()
+            .max_concurrent_streams(limits.h2_max_concurrent_streams)
+            .max_header_list_size(u32::try_from(limits.max_header_bytes).unwrap_or(u32::MAX))
+            .max_frame_size(16_384)
+            .max_send_buf_size(256 * 1024)
+            .max_pending_accept_reset_streams(20)
+            .max_local_error_reset_streams(256)
+            .initial_stream_window_size(256 * 1024)
+            .initial_connection_window_size(1024 * 1024);
+        let conn = h2.serve_connection(io, svc);
+        tokio::pin!(conn);
+        tokio::select! {
+            biased;
+            res = conn.as_mut() => {
+                if let Err(err) = res {
+                    tracing::debug!(error = %err, "HTTP/2 connection closed with error");
+                }
+            }
+            () = wait_shutdown(&mut shutdown) => {
+                conn.as_mut().graceful_shutdown();
+                if let Err(err) = conn.await {
+                    tracing::debug!(error = %err, "HTTP/2 connection closed during graceful drain");
+                }
+            }
+        }
+    } else {
+        let mut h1 = hyper::server::conn::http1::Builder::new();
+        h1.timer(TokioTimer::new())
+            .header_read_timeout(Duration::from_millis(limits.header_read_timeout_ms))
+            .max_buf_size(limits.max_header_bytes.max(65_536));
+        let conn = h1.serve_connection(io, svc).with_upgrades();
+        tokio::pin!(conn);
+        tokio::select! {
+            biased;
+            res = conn.as_mut() => {
+                if let Err(err) = res {
+                    tracing::debug!(error = %err, "HTTP/1.1 connection closed with error");
+                }
+            }
+            () = wait_shutdown(&mut shutdown) => {
+                conn.as_mut().graceful_shutdown();
+                if let Err(err) = conn.await {
+                    tracing::debug!(error = %err, "HTTP/1.1 connection closed during graceful drain");
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn dispatch_http_request(
+    conn_info: &ConnectionInfo,
+    runtime: &ConnRuntime,
+    raw_req: Request<RequestBody>,
+    shutdown: watch::Receiver<bool>,
+) -> Response<GateBody> {
+    let req_started = Instant::now();
+    let req_method = raw_req.method().clone();
+    let req_protocol = match raw_req.version() {
+        http::Version::HTTP_10 => "HTTP/1.0",
+        http::Version::HTTP_2 => "HTTP/2.0",
+        http::Version::HTTP_3 => "HTTP/3.0",
+        _ => "HTTP/1.1",
+    };
+
+    // Load the latest atomically published data-plane snapshot per request so hot reloads take
+    // effect immediately even on long-lived HTTP/2, HTTP/3, and HTTP/1.1 keep-alive connections!
+    let snap = runtime.snapshot.load_full();
+    let max_body_bytes = snap.config.limits.max_body_bytes;
+    let logging_active = snap
+        .global_access_logger
+        .as_ref()
+        .is_some_and(|l| l.is_enabled())
+        || !snap.route_access_loggers.is_empty();
+
+    // 1. Strict RFC 9110/9112 Content-Length / Transfer-Encoding & size limit check.
+    if let Err(rej) = validate_content_length(raw_req.headers(), max_body_bytes) {
+        let resp = simple_text_response(rej.status, rej.reason);
+        return attach_early_error_log(
+            resp,
+            snap.global_access_logger.as_ref(),
+            conn_info,
+            "",
+            &raw_req,
+            req_protocol,
+            req_started,
+        );
+    }
+
+    // 2. Host / :authority validation (RFC 9110 / 9112 / 9113 / 9114).
+    let host = match extract_and_validate_host(&raw_req) {
+        Ok(host) => host,
+        Err(rej) => {
+            let resp = simple_text_response(rej.status, rej.reason);
+            return attach_early_error_log(
+                resp,
+                snap.global_access_logger.as_ref(),
+                conn_info,
+                "",
+                &raw_req,
+                req_protocol,
+                req_started,
+            );
+        }
+    };
+
+    // 3. TLS SNI / Host coalescing enforcement (`421 Misdirected Request`), verified against BOTH
+    //    the connection's handshake-time resolver AND the latest hot-reloaded listener resolver,
+    //    plus mTLS / TLS policy tightening checks so long-lived keep-alive/H2/H3 connections
+    //    cannot bypass newly enabled/rotated client-CA trust roots or tightened PQC policies (H7).
+    if let (Some(tls), Some((resolver, strict_sni))) = (&conn_info.tls, &runtime.tls_resolver) {
+        if let Err(rej) = check_sni_host_coalescing(tls, &host, resolver.as_ref(), *strict_sni) {
+            let resp = simple_text_response(rej.status, rej.reason);
+            return attach_early_error_log(
+                resp,
+                snap.global_access_logger.as_ref(),
+                conn_info,
+                &host,
+                &raw_req,
+                req_protocol,
+                req_started,
+            );
+        }
+        if let Some(current_tls) = snap.listener_tls.get(&conn_info.listener_id) {
+            let trust_or_policy_changed = runtime.tls_crypto_identity.is_some_and(|conn_cid| {
+                current_tls.has_client_auth && current_tls.crypto_identity != conn_cid
+            }) || runtime
+                .tls_policy_kind
+                .is_some_and(|conn_kind| conn_kind != current_tls.policy_kind);
+            if trust_or_policy_changed {
+                let resp = simple_text_response(
+                    StatusCode::MISDIRECTED_REQUEST,
+                    "TLS client authentication or security policy changed; reconnect required",
+                );
+                return attach_early_error_log(
+                    resp,
+                    snap.global_access_logger.as_ref(),
+                    conn_info,
+                    &host,
+                    &raw_req,
+                    req_protocol,
+                    req_started,
+                );
+            }
+            if let Err(rej) = check_sni_host_coalescing(
+                tls,
+                &host,
+                current_tls.resolver.as_ref(),
+                current_tls.strict_sni,
+            ) {
+                let resp = simple_text_response(rej.status, rej.reason);
+                return attach_early_error_log(
+                    resp,
+                    snap.global_access_logger.as_ref(),
+                    conn_info,
+                    &host,
+                    &raw_req,
+                    req_protocol,
+                    req_started,
+                );
+            }
+        }
+    }
+
+    // 4. Canonical URL path validation (reject traversal / %2f / %5c / %00 / // / ..;).
+    let initial_normalized_path = match validate_and_normalize_path(raw_req.uri().path()) {
+        Ok(path) => path,
+        Err(rej) => {
+            let resp = simple_text_response(rej.status, rej.reason);
+            return attach_early_error_log(
+                resp,
+                snap.global_access_logger.as_ref(),
+                conn_info,
+                &host,
+                &raw_req,
+                req_protocol,
+                req_started,
+            );
+        }
+    };
+
+    // Intercept RFC 8555 ACME HTTP-01 challenges (`GET /.well-known/acme-challenge/<token>`) on
+    // plaintext HTTP listeners before HTTPS redirects or application routes run.
+    if conn_info.tls.is_none()
+        && raw_req.method() == Method::GET
+        && let Some(challenges) = &runtime.acme_challenges
+        && let Some(key_auth) = challenges.lookup_http01_for_path(&initial_normalized_path)
+    {
+        return http01_challenge_response(key_auth);
+    }
+
+    let (req_ua, req_referer) = if logging_active {
+        (
+            raw_req
+                .headers()
+                .get(http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string(),
+            raw_req
+                .headers()
+                .get(http::header::REFERER)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string(),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    let orig_request_uri = if logging_active || raw_req.uri().query().is_some() {
+        raw_req.uri().path_and_query().map_or_else(
+            || initial_normalized_path.clone(),
+            |pq| pq.as_str().to_string(),
+        )
+    } else {
+        initial_normalized_path.clone()
+    };
+    let orig_http_host = raw_req
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let (mut parts, body) = raw_req.into_parts();
+    if parts.uri.path() != initial_normalized_path {
+        match rewrite_uri_path(&parts.uri, &initial_normalized_path) {
+            Ok(canonical_uri) => parts.uri = canonical_uri,
+            Err(rej) => {
+                let resp = simple_text_response(rej.status, rej.reason);
+                return attach_access_log_only(
+                    resp,
+                    snap.global_access_logger.as_ref(),
+                    conn_info,
+                    None,
+                    &host,
+                    &req_method,
+                    parts.uri.path(),
+                    &orig_request_uri,
+                    req_protocol,
+                    &req_ua,
+                    &req_referer,
+                    &conn_info.peer_addr.ip().to_string(),
+                    req_started,
+                    None,
+                );
+            }
+        }
+    }
+    let from_trusted_proxy = sanitize_incoming_headers(
+        &mut parts.headers,
+        conn_info.peer_addr.ip(),
+        &snap.trusted_proxies,
+    );
+    let client_ip = extract_rate_limit_client_ip(
+        conn_info.peer_addr.ip(),
+        from_trusted_proxy,
+        &snap.trusted_proxies,
+        &parts.headers,
+    );
+    let scheme_str = if conn_info.tls.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    let has_any_vars_or_logs = logging_active
+        || !snap.global_access_list.is_empty()
+        || !snap.traffic_engine.is_empty()
+        || !snap.config.server.add_headers.is_empty()
+        || !snap.config.server.error_pages.is_empty();
+    let mut remote_addr_str = if has_any_vars_or_logs {
+        client_ip.to_string()
+    } else {
+        String::new()
+    };
+    let http_host_str = orig_http_host.unwrap_or_else(|| host.clone());
+    let tls_protocol = conn_info
+        .tls
+        .as_ref()
+        .and_then(|t| t.protocol_version)
+        .map_or_else(String::new, |v| format!("{v:?}"));
+    let tls_cipher = conn_info
+        .tls
+        .as_ref()
+        .and_then(|t| t.cipher_suite)
+        .map_or_else(String::new, |c| format!("{c:?}"));
+    let tls_kx = conn_info
+        .tls
+        .as_ref()
+        .and_then(|t| t.key_exchange_group)
+        .map_or_else(String::new, |g| format!("{g:?}"));
+    let tls_ja4 = conn_info
+        .tls
+        .as_ref()
+        .and_then(|t| t.ja4.as_deref())
+        .unwrap_or("");
+    let tls_client_spiffe_id = conn_info
+        .tls
+        .as_ref()
+        .and_then(|t| t.peer_spiffe_id.as_deref())
+        .unwrap_or("");
+    let telemetry_rt: Option<Arc<TelemetryRuntime>> =
+        runtime.telemetry.load_full().as_ref().clone();
+    let (trace_ctx, trace_start_ns): (Option<TraceContext>, u64) =
+        if let Some(tel) = telemetry_rt.as_deref().filter(|t| t.is_enabled()) {
+            let tc = tel.start_request_trace(&parts.headers);
+            tc.inject_into_headers(&mut parts.headers);
+            (Some(tc), now_unix_nanos())
+        } else {
+            (None, 0)
+        };
+    let incoming_xff = if has_any_vars_or_logs {
+        parts
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    } else {
+        None
+    };
+
+    // 4b. Global IP/CIDR ACL check (`server.access_rules`).
+    if !snap.global_access_list.is_empty() && !snap.global_access_list.is_allowed(client_ip) {
+        let mut resp = simple_text_response(StatusCode::FORBIDDEN, "access denied");
+        let vars = RequestVars {
+            scheme: scheme_str,
+            host: &host,
+            http_host: &http_host_str,
+            remote_addr: &remote_addr_str,
+            uri: &initial_normalized_path,
+            args: parts.uri.query().unwrap_or(""),
+            request_uri: &orig_request_uri,
+            x_forwarded_for: incoming_xff.as_deref(),
+            tls_protocol: &tls_protocol,
+            tls_cipher: &tls_cipher,
+            tls_kx: &tls_kx,
+            tls_ja4,
+            tls_client_spiffe_id,
+            custom_vars: None,
+            req_headers: Some(&parts.headers),
+        };
+        resp = maybe_apply_error_page(
+            resp,
+            None,
+            &snap,
+            conn_info,
+            runtime,
+            &host,
+            &req_method,
+            &parts.headers,
+            client_ip,
+            &vars,
+            from_trusted_proxy,
+            shutdown.clone(),
+        )
+        .await;
+        apply_response_header_mutations(
+            resp.status(),
+            resp.headers_mut(),
+            &snap.config.server.add_headers,
+            None,
+            &vars,
+        );
+        return attach_access_log_only(
+            resp,
+            snap.global_access_logger.as_ref(),
+            conn_info,
+            None,
+            &host,
+            &req_method,
+            &initial_normalized_path,
+            &orig_request_uri,
+            req_protocol,
+            &req_ua,
+            &req_referer,
+            &remote_addr_str,
+            req_started,
+            None,
+        );
+    }
+
+    // 5. Internal routing + rewrite/try_files dispatch loop (bounded by MAX_INTERNAL_REDIRECTS).
+    let mut current_path = initial_normalized_path;
+    let mut final_args = String::new();
+    let mut body_opt = Some(body);
+    let mut conn_permit: Option<ConnPermit> = None;
+    let mut req_accepted_enc: Option<AcceptedEncodings> = snap
+        .config
+        .server
+        .compression
+        .enabled
+        .then(|| parse_accepted_encodings(&parts.headers));
+    let mut served_by_static_mount = false;
+    let mut final_custom_vars: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut final_req_headers = http::HeaderMap::new();
+    let mut error_page_headers_fallback: Option<http::HeaderMap> = None;
+
+    let (mut resp, response_route) = 'dispatch: {
+        for hop in 0..=MAX_INTERNAL_REDIRECTS {
+            // An ACL or auth rejection can finish a new hop before variables are
+            // evaluated. Never reuse post-auth variables from the previous hop.
+            if hop != 0 {
+                final_req_headers.clear();
+                final_custom_vars.clear();
+            }
+            let path_snapshot = current_path.clone();
+            let matched =
+                snap.route_table
+                    .match_compiled(&conn_info.listener_id, &host, &path_snapshot);
+
+            final_args.clear();
+            final_args.push_str(parts.uri.query().unwrap_or(""));
+
+            if let Some(route) = matched {
+                let m = crate::router::build_matched_route(route, &path_snapshot);
+                if req_accepted_enc.is_none() && m.compression.as_ref().is_some_and(|c| c.enabled) {
+                    req_accepted_enc = Some(parse_accepted_encodings(&parts.headers));
+                }
+                // H2: Strip ALL configured auth output headers BEFORE running auth or capturing
+                // request headers/variables so untrusted client input can NEVER spoof verified
+                // identity headers into `$http_*`, `map`, `upstream_var`, `proxy_set_headers`,
+                // `cache_key`, or `error_page` subrequests.
+                let basic_auth_opt = if snap.route_basic_auth.is_empty() {
+                    None
+                } else {
+                    snap.route_basic_auth.get(m.id)
+                };
+                let jwt_auth_opt = if snap.route_jwt_auth.is_empty() {
+                    None
+                } else {
+                    snap.route_jwt_auth.get(m.id)
+                };
+                strip_route_auth_output_headers(
+                    &mut parts.headers,
+                    basic_auth_opt.map(Arc::as_ref),
+                    jwt_auth_opt.map(Arc::as_ref),
+                    m.auth_request,
+                );
+                if let Some(headers) = &mut error_page_headers_fallback {
+                    // A later hop may reserve an identity header that was still
+                    // ordinary client input when the error snapshot was taken.
+                    strip_route_auth_output_headers(
+                        headers,
+                        basic_auth_opt.map(Arc::as_ref),
+                        jwt_auth_opt.map(Arc::as_ref),
+                        m.auth_request,
+                    );
+                } else if !m.error_pages.is_empty() || !snap.config.server.error_pages.is_empty() {
+                    error_page_headers_fallback = Some(parts.headers.clone());
+                }
+
+                // 5a. Route-level IP ACL (`allow`/`deny`).
+                if !m.access_list.is_empty() && !m.access_list.is_allowed(client_ip) {
+                    break 'dispatch (
+                        simple_text_response(StatusCode::FORBIDDEN, "access denied"),
+                        Some(route),
+                    );
+                }
+
+                // 5b. Route-level HTTP method restriction (`limit_except` / `allowed_methods`).
+                if !m.allowed_methods.is_empty() && !m.allowed_methods.contains(&parts.method) {
+                    let mut r =
+                        simple_text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+                    let allow_list: String = m
+                        .allowed_methods
+                        .iter()
+                        .map(Method::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if let Ok(hv) = HeaderValue::from_str(&allow_list) {
+                        r.headers_mut().insert(http::header::ALLOW, hv);
+                    }
+                    break 'dispatch (r, Some(route));
+                }
+
+                // 5b-0. Route-level hotlink protection (`valid_referers`).
+                if let Some(vr) = m.valid_referers
+                    && let Err(code) = check_valid_referer(vr, &parts.headers, &host)
+                {
+                    break 'dispatch (simple_text_response(code, "invalid referer"), Some(route));
+                }
+
+                // 5b-0b. Route-level SPIFFE X.509-SVID mTLS workload authorization.
+                if !m.allowed_spiffe_trust_domains.is_empty() || !m.allowed_spiffe_ids.is_empty() {
+                    let spiffe_ok = conn_info
+                        .tls
+                        .as_ref()
+                        .and_then(|t| t.peer_spiffe_id.as_deref())
+                        .is_some_and(|sid| {
+                            spiffe_id_matches_policy(
+                                sid,
+                                m.allowed_spiffe_trust_domains,
+                                m.allowed_spiffe_ids,
+                            )
+                        });
+                    if spiffe_ok {
+                        runtime.metrics.inc_spiffe_verified();
+                    } else {
+                        runtime.metrics.inc_spiffe_denied();
+                        break 'dispatch (
+                            simple_text_response(
+                                StatusCode::FORBIDDEN,
+                                "client SPIFFE X.509-SVID identity unauthorized",
+                            ),
+                            Some(route),
+                        );
+                    }
+                }
+
+                let mut route_authenticated = false;
+
+                // 5b-1. Route-level HTTP Basic Auth (`auth_basic`).
+                if let Some(basic_auth) = basic_auth_opt {
+                    if let Err(unauth) = basic_auth.verify_request(&mut parts.headers).await {
+                        runtime.metrics.inc_auth_denied();
+                        break 'dispatch (unauth, Some(route));
+                    }
+                    runtime.metrics.inc_auth_allowed();
+                    route_authenticated = true;
+                }
+
+                // 5b-2. Route-level Pure-Rust JWT / JWKS Auth (`auth_jwt`).
+                if let Some(jwt_auth) = jwt_auth_opt {
+                    let remote_jwks_up = jwt_auth
+                        .jwks_upstream_id()
+                        .and_then(|id| snap.upstreams.get(id));
+                    if let Err(unauth) = jwt_auth
+                        .verify_request(
+                            &mut parts.headers,
+                            remote_jwks_up,
+                            conn_info,
+                            &runtime.metrics,
+                            shutdown.clone(),
+                        )
+                        .await
+                    {
+                        runtime.metrics.inc_auth_denied();
+                        break 'dispatch (unauth, Some(route));
+                    }
+                    runtime.metrics.inc_auth_allowed();
+                    route_authenticated = true;
+                }
+
+                // 5b-3. Route-level External Subrequest Auth (`auth_request`).
+                if let Some(ar_cfg) = m.auth_request {
+                    let ar_res = if let Some(auth_up) = snap.upstreams.get(&ar_cfg.upstream) {
+                        evaluate_auth_request(
+                            ar_cfg,
+                            auth_up,
+                            conn_info,
+                            &mut parts.headers,
+                            &parts.method,
+                            &host,
+                            &orig_request_uri,
+                            from_trusted_proxy,
+                            &runtime.metrics,
+                            shutdown.clone(),
+                        )
+                        .await
+                    } else {
+                        Err(simple_text_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "auth_request upstream not found",
+                        ))
+                    };
+                    if let Err(denied) = ar_res {
+                        runtime.metrics.inc_auth_denied();
+                        break 'dispatch (denied, Some(route));
+                    }
+                    runtime.metrics.inc_auth_allowed();
+                    route_authenticated = true;
+                }
+
+                // H4: Mark authenticated requests so RFC 9111 caching & collapsed forwarding NEVER
+                // share responses across users authenticated via cookies, custom headers, or
+                // `auth_request`.
+                if route_authenticated {
+                    parts.extensions.insert(RouteAuthenticated);
+                }
+
+                // H2: Evaluate request variables & traffic classification (`geo`/`map`/
+                // `split_clients`) AFTER authentication so `$http_<auth_header>` observes ONLY
+                // verified post-auth identity (zero allocations when no rule needs variables).
+                let need_vars = !snap.traffic_engine.is_empty()
+                    || !snap.config.server.add_headers.is_empty()
+                    || !m.add_headers.is_empty()
+                    || !m.add_trailers.is_empty()
+                    || !m.proxy_set_headers.is_empty()
+                    || !m.proxy_redirect.is_empty()
+                    || !m.proxy_cookie_domain.is_empty()
+                    || !m.proxy_cookie_path.is_empty()
+                    || !m.rewrites.is_empty()
+                    || !m.sub_filter.is_empty()
+                    || !m.early_hints.is_empty()
+                    || m.secure_link.is_some()
+                    || m.mirror.as_ref().is_some_and(|mir| mir.uri.is_some())
+                    || m.cache_rules.key_template.is_some()
+                    || matches!(m.action, RouteAction::Redirect { .. });
+                if need_vars && remote_addr_str.is_empty() {
+                    remote_addr_str = client_ip.to_string();
+                }
+                let current_req_uri = if !need_vars {
+                    String::new()
+                } else if final_args.is_empty() {
+                    path_snapshot.clone()
+                } else {
+                    format!("{path_snapshot}?{final_args}")
+                };
+                if need_vars {
+                    final_req_headers.clone_from(&parts.headers);
+                }
+                let base_vars = RequestVars {
+                    scheme: scheme_str,
+                    host: &host,
+                    http_host: &http_host_str,
+                    remote_addr: &remote_addr_str,
+                    uri: &path_snapshot,
+                    args: &final_args,
+                    request_uri: &current_req_uri,
+                    x_forwarded_for: incoming_xff.as_deref(),
+                    tls_protocol: &tls_protocol,
+                    tls_cipher: &tls_cipher,
+                    tls_kx: &tls_kx,
+                    tls_ja4,
+                    tls_client_spiffe_id,
+                    custom_vars: None,
+                    req_headers: Some(&final_req_headers),
+                };
+                if !snap.traffic_engine.is_empty() {
+                    final_custom_vars = snap.traffic_engine.evaluate(client_ip, &base_vars);
+                }
+                let custom_vars = &final_custom_vars;
+                let vars = RequestVars {
+                    custom_vars: (!custom_vars.is_empty()).then_some(custom_vars),
+                    ..base_vars
+                };
+
+                // 5b-4. Route-level Signed Expiring URL Verification (`secure_link`).
+                if let Some(sl_cfg) = m.secure_link
+                    && let Err(denied) = verify_secure_link(sl_cfg, parts.uri.query(), &vars)
+                {
+                    break 'dispatch (denied, Some(route));
+                }
+
+                // 5c. Route-level GCRA rate limit (`429 Too Many Requests`).
+                if let Some(rl_id) = m.rate_limit
+                    && let Some((_, limiter)) = snap.rate_limiters.get(rl_id)
+                {
+                    let decision = limiter.check(client_ip, &parts.headers);
+                    if !decision.allowed {
+                        runtime.metrics.inc_rate_limit_rejected();
+                        break 'dispatch (rate_limit_exceeded_response(decision), Some(route));
+                    }
+                }
+
+                // 5d. Route-level bounded concurrent request limiter (`limit_conn`, RAII permit).
+                if conn_permit.is_none()
+                    && let Some(cl_id) = m.conn_limit
+                    && let Some((_, cl)) = snap.conn_limiters.get(cl_id)
+                {
+                    if let Some(permit) = cl.try_acquire(client_ip, &parts.headers) {
+                        conn_permit = Some(permit);
+                    } else {
+                        break 'dispatch (
+                            simple_text_response(
+                                cl.rejection_status(),
+                                "concurrent connection limit exceeded",
+                            ),
+                            Some(route),
+                        );
+                    }
+                }
+
+                // 5e. Route-level regex URL rewrites (`rewrite ... break|last|redirect|permanent`).
+                let mut forwarded_path = m.forwarded_path.to_string();
+                if !m.rewrites.is_empty() {
+                    match evaluate_rewrites(m.rewrites, &current_path, parts.uri.query(), &vars) {
+                        RewriteOutcome::NoMatch => {}
+                        RewriteOutcome::ExternalRedirect { status, location } => {
+                            let r = build_redirect_response(status, &location);
+                            break 'dispatch (r, Some(route));
+                        }
+                        RewriteOutcome::Last { path, query } => {
+                            if hop >= MAX_INTERNAL_REDIRECTS {
+                                break 'dispatch (
+                                    simple_text_response(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "internal rewrite redirect cycle detected",
+                                    ),
+                                    Some(route),
+                                );
+                            }
+                            let Ok(norm) = validate_and_normalize_path(&path) else {
+                                break 'dispatch (
+                                    simple_text_response(
+                                        StatusCode::BAD_REQUEST,
+                                        "invalid rewritten path",
+                                    ),
+                                    Some(route),
+                                );
+                            };
+                            if let Ok(new_uri) =
+                                rebuild_uri_with_path_and_query(&parts.uri, &norm, query.as_deref())
+                            {
+                                parts.uri = new_uri;
+                            }
+                            current_path = norm;
+                            continue;
+                        }
+                        RewriteOutcome::Break { path, query } => {
+                            let Ok(norm) = validate_and_normalize_path(&path) else {
+                                break 'dispatch (
+                                    simple_text_response(
+                                        StatusCode::BAD_REQUEST,
+                                        "invalid rewritten path",
+                                    ),
+                                    Some(route),
+                                );
+                            };
+                            if let Ok(new_uri) =
+                                rebuild_uri_with_path_and_query(&parts.uri, &norm, query.as_deref())
+                            {
+                                parts.uri = new_uri;
+                            }
+                            current_path = norm.clone();
+                            forwarded_path = norm;
+                        }
+                    }
+                }
+
+                // 5f. Built-in immediate actions (`RedirectHttps`, `Redirect`, `FixedResponse`).
+                match m.action {
+                    RouteAction::RedirectHttps { status } => {
+                        let r = if host.is_empty() {
+                            simple_text_response(
+                                StatusCode::BAD_REQUEST,
+                                "cannot build HTTPS redirect without Host",
+                            )
+                        } else {
+                            let (code, location) = build_https_redirect(
+                                &host,
+                                &current_path,
+                                parts.uri.query(),
+                                *status,
+                            );
+                            build_redirect_response(code, &location)
+                        };
+                        break 'dispatch (r, Some(route));
+                    }
+                    RouteAction::Redirect { status, location } => {
+                        let code = StatusCode::from_u16(*status).unwrap_or(StatusCode::FOUND);
+                        let expanded = expand_request_vars(location, &vars);
+                        let r = build_redirect_response(code, &expanded);
+                        break 'dispatch (r, Some(route));
+                    }
+                    RouteAction::FixedResponse {
+                        status,
+                        body: text,
+                        content_type,
+                    } => {
+                        let is_head = parts.method == Method::HEAD;
+                        let r = if let Some(pre) = m.fixed_response {
+                            let resp_body = if is_head {
+                                GateBody::empty()
+                            } else {
+                                GateBody::full(pre.body.clone())
+                            };
+                            let mut out = Response::new(resp_body);
+                            *out.status_mut() = pre.status;
+                            out.headers_mut()
+                                .insert(http::header::CONTENT_LENGTH, pre.content_length.clone());
+                            if let Some(ct) = &pre.content_type {
+                                out.headers_mut()
+                                    .insert(http::header::CONTENT_TYPE, ct.clone());
+                            }
+                            out
+                        } else {
+                            let code = StatusCode::from_u16(*status).unwrap_or(StatusCode::OK);
+                            let resp_body = if is_head {
+                                GateBody::empty()
+                            } else {
+                                GateBody::full(Bytes::from(text.clone()))
+                            };
+                            let mut out = Response::new(resp_body);
+                            *out.status_mut() = code;
+                            if let Ok(cl) = HeaderValue::from_str(&text.len().to_string()) {
+                                out.headers_mut().insert(http::header::CONTENT_LENGTH, cl);
+                            }
+                            if let Ok(val) = HeaderValue::from_str(content_type) {
+                                out.headers_mut().insert(http::header::CONTENT_TYPE, val);
+                            }
+                            out
+                        };
+                        break 'dispatch (r, Some(route));
+                    }
+                    RouteAction::StaticFiles { .. } => {
+                        let Some(mount) = snap.static_mounts.get(m.id).cloned() else {
+                            break 'dispatch (
+                                simple_text_response(
+                                    StatusCode::NOT_FOUND,
+                                    "static mount not found",
+                                ),
+                                Some(route),
+                            );
+                        };
+
+                        // Evaluate `try_files` (SPA / WordPress fallback) before serving.
+                        let effective_static_path = if m.try_files.is_empty() {
+                            forwarded_path
+                        } else {
+                            match mount
+                                .resolve_try_files(&forwarded_path, parts.uri.query(), m.try_files)
+                                .await
+                            {
+                                TryFilesResolution::ServeStatic(p) => p,
+                                TryFilesResolution::Status(code) => {
+                                    break 'dispatch (
+                                        simple_text_response(code, "try_files status"),
+                                        Some(route),
+                                    );
+                                }
+                                TryFilesResolution::InternalRedirect { path, query } => {
+                                    if hop >= MAX_INTERNAL_REDIRECTS {
+                                        break 'dispatch (
+                                            simple_text_response(
+                                                StatusCode::INTERNAL_SERVER_ERROR,
+                                                "try_files internal redirect cycle detected",
+                                            ),
+                                            Some(route),
+                                        );
+                                    }
+                                    let Ok(norm) = validate_and_normalize_path(&path) else {
+                                        break 'dispatch (
+                                            simple_text_response(
+                                                StatusCode::BAD_REQUEST,
+                                                "invalid try_files fallback path",
+                                            ),
+                                            Some(route),
+                                        );
+                                    };
+                                    if let Ok(new_uri) = rebuild_uri_with_path_and_query(
+                                        &parts.uri,
+                                        &norm,
+                                        query.as_deref(),
+                                    ) {
+                                        parts.uri = new_uri;
+                                    }
+                                    current_path = norm;
+                                    continue;
+                                }
+                            }
+                        };
+
+                        if m.propagate_pqc_headers {
+                            inject_pqc_telemetry_headers(
+                                &mut parts.headers,
+                                conn_info.tls.as_ref(),
+                            );
+                        }
+                        served_by_static_mount = true;
+                        let r = if let Some(handler) = &runtime.handler {
+                            let req = Request::from_parts(
+                                parts,
+                                body_opt.take().unwrap_or_else(|| RequestBody::empty(0)),
+                            );
+                            let meta = RequestMeta {
+                                request_id: runtime.next_request_id.fetch_add(1, Ordering::Relaxed),
+                                host: host.clone(),
+                                normalized_path: current_path.clone(),
+                                forwarded_path: effective_static_path,
+                                matched_route_id: Some(m.id.to_owned()),
+                                from_trusted_proxy,
+                                started_at: req_started,
+                            };
+                            let meta_ref = &meta;
+                            handler
+                                .execute_with_delegate(
+                                    conn_info,
+                                    meta_ref,
+                                    req,
+                                    Box::new(move |req| {
+                                        Box::pin(async move {
+                                            let (p, _) = req.into_parts();
+                                            let serve_path =
+                                                if p.uri.path() == meta_ref.normalized_path {
+                                                    meta_ref.forwarded_path.as_str()
+                                                } else {
+                                                    p.uri.path()
+                                                };
+                                            mount.serve(serve_path, &p.method, &p.headers).await
+                                        })
+                                    }),
+                                )
+                                .await
+                        } else {
+                            let _ = body_opt.take();
+                            mount
+                                .serve(&effective_static_path, &parts.method, &parts.headers)
+                                .await
+                        };
+                        break 'dispatch (r, Some(route));
+                    }
+                    RouteAction::Proxy { upstream, cache } => {
+                        let effective_upstream: &str = m
+                            .upstream_var
+                            .and_then(|vname| custom_vars.get(vname))
+                            .map(String::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(upstream.as_str());
+                        let Some(up) = snap.upstreams.get(effective_upstream).cloned() else {
+                            break 'dispatch (
+                                simple_text_response(
+                                    StatusCode::BAD_GATEWAY,
+                                    "configured upstream not found",
+                                ),
+                                Some(route),
+                            );
+                        };
+                        let cache_ctx = cache.as_deref().and_then(|cid| {
+                            let (_, cache) = snap.caches.get(cid)?;
+                            let prefix = snap.cache_scopes.proxy.get(effective_upstream)?;
+                            Some(RequestCache::new(
+                                cache,
+                                m.cache_rules,
+                                prefix,
+                                &vars,
+                                conn_info.local_addr.port(),
+                            ))
+                        });
+
+                        if m.propagate_pqc_headers {
+                            inject_pqc_telemetry_headers(
+                                &mut parts.headers,
+                                conn_info.tls.as_ref(),
+                            );
+                        }
+                        // P0-3: Opt into upstream `103 Early Hints` callback capture ONLY when
+                        // the route declares `early_hints` or the client speaks HTTP/3.
+                        if !m.early_hints.is_empty() || parts.version == http::Version::HTTP_3 {
+                            parts.extensions.insert(CaptureEarlyHints);
+                        }
+                        // Attach expanded `proxy_set_headers` via request extensions so
+                        // `build_upstream_request` applies them after default Host/XFF synthesis.
+                        if !m.proxy_set_headers.is_empty() {
+                            let mut overrides = Vec::with_capacity(m.proxy_set_headers.len());
+                            for (k, tmpl) in m.proxy_set_headers {
+                                if let Ok(hname) =
+                                    http::header::HeaderName::from_bytes(k.as_bytes())
+                                {
+                                    let expanded = expand_request_vars(tmpl, &vars);
+                                    if expanded.is_empty() {
+                                        overrides.push((hname, None));
+                                    } else if let Ok(hval) = HeaderValue::from_str(&expanded) {
+                                        overrides.push((hname, Some(hval)));
+                                    }
+                                }
+                            }
+                            parts.extensions.insert(ProxyHeaderOverrides(overrides));
+                        }
+
+                        let req_id = runtime.next_request_id.fetch_add(1, Ordering::Relaxed);
+
+                        // Prepare mirror trigger (H8): dispatched ONLY AFTER authorization and
+                        // `ProxyHandler::early_request_filter` approve the request!
+                        let pending_mirror = m.mirror.and_then(|mir| {
+                            if (req_id % 100) < u64::from(mir.sample_percent)
+                                && let Some(mir_up) = snap.upstreams.get(&mir.upstream).cloned()
+                                && let Some(sem) = snap.mirror_semaphores.get(m.id)
+                                && let Ok(permit) = Arc::clone(sem).try_acquire_owned()
+                            {
+                                let mir_path = mir.uri.as_deref().map_or_else(
+                                    || forwarded_path.clone(),
+                                    |u| expand_request_vars(u, &vars),
+                                );
+                                Some((mir_up, permit, mir_path))
+                            } else {
+                                None
+                            }
+                        });
+
+                        let req = Request::from_parts(
+                            parts,
+                            body_opt.take().unwrap_or_else(|| RequestBody::empty(0)),
+                        );
+                        let meta = RequestMeta {
+                            request_id: req_id,
+                            host: host.clone(),
+                            normalized_path: current_path.clone(),
+                            forwarded_path,
+                            matched_route_id: Some(m.id.to_owned()),
+                            from_trusted_proxy,
+                            started_at: req_started,
+                        };
+
+                        let mut r = if let Some(handler) = &runtime.handler {
+                            let metrics = Arc::clone(&runtime.metrics);
+                            let meta_ref = &meta;
+                            let sh_proxy = shutdown.clone();
+                            handler
+                                .execute_with_delegate(
+                                    conn_info,
+                                    meta_ref,
+                                    req,
+                                    Box::new(move |req| {
+                                        Box::pin(async move {
+                                            if let Some((mir_up, permit, mir_path)) = pending_mirror
+                                            {
+                                                spawn_bounded_mirror(
+                                                    mir_up,
+                                                    permit,
+                                                    mir_path,
+                                                    &req,
+                                                    conn_info,
+                                                    meta_ref,
+                                                    &metrics,
+                                                    sh_proxy.clone(),
+                                                );
+                                            }
+                                            if let Some(ctx) = cache_ctx {
+                                                ctx.serve(
+                                                    meta_ref,
+                                                    req,
+                                                    sh_proxy.clone(),
+                                                    move |up_req| {
+                                                        let up = Arc::clone(&up);
+                                                        let conn = conn_info.clone();
+                                                        let m_owned = meta_ref.clone();
+                                                        let metrics = Arc::clone(&metrics);
+                                                        let sh = sh_proxy.clone();
+                                                        async move {
+                                                            up.proxy_request(
+                                                                &conn, &m_owned, up_req, &metrics,
+                                                                sh,
+                                                            )
+                                                            .await
+                                                        }
+                                                    },
+                                                )
+                                                .await
+                                            } else {
+                                                up.proxy_request(
+                                                    conn_info, meta_ref, req, &metrics, sh_proxy,
+                                                )
+                                                .await
+                                            }
+                                        })
+                                    }),
+                                )
+                                .await
+                        } else {
+                            // Zero-boxing fast path when no custom `ProxyHandler` is installed.
+                            if let Some((mir_up, permit, mir_path)) = pending_mirror {
+                                spawn_bounded_mirror(
+                                    mir_up,
+                                    permit,
+                                    mir_path,
+                                    &req,
+                                    conn_info,
+                                    &meta,
+                                    &runtime.metrics,
+                                    shutdown.clone(),
+                                );
+                            }
+                            if let Some(ctx) = cache_ctx {
+                                let meta_ref = &meta;
+                                let metrics = Arc::clone(&runtime.metrics);
+                                let sh_proxy = shutdown.clone();
+                                ctx.serve(meta_ref, req, sh_proxy.clone(), move |up_req| {
+                                    let up = Arc::clone(&up);
+                                    let conn = conn_info.clone();
+                                    let m_owned = meta_ref.clone();
+                                    let metrics = Arc::clone(&metrics);
+                                    let sh = sh_proxy.clone();
+                                    async move {
+                                        up.proxy_request(&conn, &m_owned, up_req, &metrics, sh)
+                                            .await
+                                    }
+                                })
+                                .await
+                            } else {
+                                up.proxy_request(
+                                    conn_info,
+                                    &meta,
+                                    req,
+                                    &runtime.metrics,
+                                    shutdown.clone(),
+                                )
+                                .await
+                            }
+                        };
+
+                        if !m.proxy_hide_headers.is_empty()
+                            || !m.proxy_redirect.is_empty()
+                            || !m.proxy_cookie_domain.is_empty()
+                            || !m.proxy_cookie_path.is_empty()
+                            || !m.proxy_cookie_flags.is_empty()
+                        {
+                            apply_proxy_response_mutations(
+                                r.headers_mut(),
+                                m.proxy_hide_headers,
+                                m.proxy_redirect,
+                                m.proxy_cookie_domain,
+                                m.proxy_cookie_path,
+                                m.proxy_cookie_flags,
+                                &vars,
+                            );
+                        }
+
+                        break 'dispatch (r, Some(route));
+                    }
+                    RouteAction::FastCgi {
+                        upstream,
+                        root,
+                        index,
+                        split_path_info,
+                        verify_local_root,
+                        cache,
+                    } => {
+                        if m.propagate_pqc_headers {
+                            inject_pqc_telemetry_headers(
+                                &mut parts.headers,
+                                conn_info.tls.as_ref(),
+                            );
+                        }
+                        let req = Request::from_parts(
+                            parts,
+                            body_opt.take().unwrap_or_else(|| RequestBody::empty(0)),
+                        );
+                        let meta = RequestMeta {
+                            request_id: runtime.next_request_id.fetch_add(1, Ordering::Relaxed),
+                            host: host.clone(),
+                            normalized_path: current_path.clone(),
+                            forwarded_path,
+                            matched_route_id: Some(m.id.to_owned()),
+                            from_trusted_proxy,
+                            started_at: req_started,
+                        };
+                        let cache_ctx = cache.as_deref().and_then(|cid| {
+                            let (_, cache) = snap.caches.get(cid)?;
+                            let prefix = snap.cache_scopes.fastcgi.get(m.id)?;
+                            Some(RequestCache::new(
+                                cache,
+                                m.cache_rules,
+                                prefix,
+                                &vars,
+                                conn_info.local_addr.port(),
+                            ))
+                        });
+                        let r = if let Some(fcgi) = snap.fastcgi_upstreams.get(upstream).cloned() {
+                            let params = move || FastCgiRouteParams {
+                                root: root.clone(),
+                                index: index.clone(),
+                                split_path_info: *split_path_info,
+                                verify_local_root: *verify_local_root,
+                            };
+                            if let Some(handler) = &runtime.handler {
+                                let metrics = Arc::clone(&runtime.metrics);
+                                let meta_ref = &meta;
+                                let sh_fcgi = shutdown.clone();
+                                handler
+                                    .execute_with_delegate(
+                                        conn_info,
+                                        meta_ref,
+                                        req,
+                                        Box::new(move |req| {
+                                            Box::pin(async move {
+                                                if let Some(ctx) = cache_ctx {
+                                                    ctx.serve(
+                                                        meta_ref,
+                                                        req,
+                                                        sh_fcgi.clone(),
+                                                        move |fcgi_req| {
+                                                            let fcgi = Arc::clone(&fcgi);
+                                                            let conn = conn_info.clone();
+                                                            let m_owned = meta_ref.clone();
+                                                            let p = params();
+                                                            let metrics = Arc::clone(&metrics);
+                                                            let sh = sh_fcgi.clone();
+                                                            async move {
+                                                                fcgi.execute_request(
+                                                                    &conn, &m_owned, &p, fcgi_req,
+                                                                    &metrics, sh,
+                                                                )
+                                                                .await
+                                                            }
+                                                        },
+                                                    )
+                                                    .await
+                                                } else {
+                                                    fcgi.execute_request(
+                                                        conn_info,
+                                                        meta_ref,
+                                                        &params(),
+                                                        req,
+                                                        &metrics,
+                                                        sh_fcgi,
+                                                    )
+                                                    .await
+                                                }
+                                            })
+                                        }),
+                                    )
+                                    .await
+                            } else if let Some(ctx) = cache_ctx {
+                                let meta_ref = &meta;
+                                let metrics = Arc::clone(&runtime.metrics);
+                                let sh_fcgi = shutdown.clone();
+                                ctx.serve(meta_ref, req, sh_fcgi.clone(), move |fcgi_req| {
+                                    let fcgi = Arc::clone(&fcgi);
+                                    let conn = conn_info.clone();
+                                    let m_owned = meta_ref.clone();
+                                    let p = params();
+                                    let metrics = Arc::clone(&metrics);
+                                    let sh = sh_fcgi.clone();
+                                    async move {
+                                        fcgi.execute_request(
+                                            &conn, &m_owned, &p, fcgi_req, &metrics, sh,
+                                        )
+                                        .await
+                                    }
+                                })
+                                .await
+                            } else {
+                                fcgi.execute_request(
+                                    conn_info,
+                                    &meta,
+                                    &params(),
+                                    req,
+                                    &runtime.metrics,
+                                    shutdown.clone(),
+                                )
+                                .await
+                            }
+                        } else {
+                            simple_text_response(
+                                StatusCode::BAD_GATEWAY,
+                                "configured FastCGI upstream not found",
+                            )
+                        };
+                        break 'dispatch (r, Some(route));
+                    }
+                    RouteAction::Default => {
+                        if m.propagate_pqc_headers {
+                            inject_pqc_telemetry_headers(
+                                &mut parts.headers,
+                                conn_info.tls.as_ref(),
+                            );
+                        }
+                        let meta = RequestMeta {
+                            request_id: runtime.next_request_id.fetch_add(1, Ordering::Relaxed),
+                            host: host.clone(),
+                            normalized_path: current_path.clone(),
+                            forwarded_path,
+                            matched_route_id: Some(m.id.to_owned()),
+                            from_trusted_proxy,
+                            started_at: req_started,
+                        };
+                        let r = if let Some(handler) = &runtime.handler {
+                            let req = Request::from_parts(
+                                parts,
+                                body_opt.take().unwrap_or_else(|| RequestBody::empty(0)),
+                            );
+                            handler.execute(conn_info, &meta, req).await
+                        } else {
+                            let _ = body_opt.take();
+                            DefaultHandler::render_direct(conn_info, &meta)
+                        };
+                        break 'dispatch (r, Some(route));
+                    }
+                }
+            }
+            if !snap.config.server.error_pages.is_empty() && error_page_headers_fallback.is_none() {
+                error_page_headers_fallback = Some(parts.headers.clone());
+            }
+            if !snap.traffic_engine.is_empty() || !snap.config.server.add_headers.is_empty() {
+                if remote_addr_str.is_empty() {
+                    remote_addr_str = client_ip.to_string();
+                }
+                final_req_headers.clone_from(&parts.headers);
+                if !snap.traffic_engine.is_empty() {
+                    let base_vars = RequestVars {
+                        scheme: scheme_str,
+                        host: &host,
+                        http_host: &http_host_str,
+                        remote_addr: &remote_addr_str,
+                        uri: &path_snapshot,
+                        args: &final_args,
+                        request_uri: &orig_request_uri,
+                        x_forwarded_for: incoming_xff.as_deref(),
+                        tls_protocol: &tls_protocol,
+                        tls_cipher: &tls_cipher,
+                        tls_kx: &tls_kx,
+                        tls_ja4,
+                        tls_client_spiffe_id,
+                        custom_vars: None,
+                        req_headers: Some(&final_req_headers),
+                    };
+                    final_custom_vars = snap.traffic_engine.evaluate(client_ip, &base_vars);
+                }
+            }
+            let meta = RequestMeta {
+                request_id: runtime.next_request_id.fetch_add(1, Ordering::Relaxed),
+                host: host.clone(),
+                normalized_path: current_path.clone(),
+                forwarded_path: current_path.clone(),
+                matched_route_id: None,
+                from_trusted_proxy,
+                started_at: req_started,
+            };
+            let r = if let Some(handler) = &runtime.handler {
+                let req = Request::from_parts(
+                    parts,
+                    body_opt.take().unwrap_or_else(|| RequestBody::empty(0)),
+                );
+                handler.execute(conn_info, &meta, req).await
+            } else {
+                let _ = body_opt.take();
+                DefaultHandler::render_direct(conn_info, &meta)
+            };
+            break 'dispatch (r, None);
+        }
+
+        (
+            simple_text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal redirect limit exceeded",
+            ),
+            None,
+        )
+    };
+
+    // Only the final route applies to the outgoing response. Borrow its
+    // immutable settings from the same snapshot even across async filters.
+    let final_route_id = response_route.map(|r| r.id.as_str());
+    let route_add_headers = response_route.map_or(&[][..], |r| r.add_headers.as_slice());
+    let route_add_trailers = response_route.map_or(&[][..], |r| r.add_trailers.as_slice());
+    let route_expires = response_route.and_then(|r| r.expires.as_ref());
+    let route_early_hints = response_route.map_or(&[][..], |r| r.early_hints.as_slice());
+    let route_sub_filter = response_route
+        .map(|r| &r.sub_filter)
+        .filter(|s| !s.is_empty());
+    let final_vars = RequestVars {
+        scheme: scheme_str,
+        host: &host,
+        http_host: &http_host_str,
+        remote_addr: &remote_addr_str,
+        uri: &current_path,
+        args: &final_args,
+        request_uri: &orig_request_uri,
+        x_forwarded_for: incoming_xff.as_deref(),
+        tls_protocol: &tls_protocol,
+        tls_cipher: &tls_cipher,
+        tls_kx: &tls_kx,
+        tls_ja4,
+        tls_client_spiffe_id,
+        custom_vars: (!final_custom_vars.is_empty()).then_some(&final_custom_vars),
+        req_headers: Some(&final_req_headers),
+    };
+
+    // 6. Custom `error_page` substitution (route overrides server.error_pages).
+    if resp.status().as_u16() >= 400
+        && (response_route.is_some_and(|r| !r.error_pages.is_empty())
+            || !snap.config.server.error_pages.is_empty())
+    {
+        let status_key = resp.status().as_u16().to_string();
+        let target = response_route
+            .and_then(|r| r.error_pages.get(&status_key))
+            .or_else(|| snap.config.server.error_pages.get(&status_key));
+        if let Some(ep_target) = target {
+            let empty_hdrs = http::HeaderMap::new();
+            let err_hdrs = error_page_headers_fallback.as_ref().unwrap_or(&empty_hdrs);
+            resp = maybe_apply_error_page(
+                resp,
+                Some(ep_target),
+                &snap,
+                conn_info,
+                runtime,
+                &host,
+                &req_method,
+                err_hdrs,
+                client_ip,
+                &final_vars,
+                from_trusted_proxy,
+                shutdown.clone(),
+            )
+            .await;
+        }
+    }
+
+    // 7. Declarative response headers (`add_header`: route overrides server when non-empty) & `expires`.
+    let effective_add_headers: &[AddHeaderConfig] = if route_add_headers.is_empty() {
+        &snap.config.server.add_headers
+    } else {
+        route_add_headers
+    };
+    if !effective_add_headers.is_empty() || route_expires.is_some() {
+        apply_response_header_mutations(
+            resp.status(),
+            resp.headers_mut(),
+            effective_add_headers,
+            route_expires,
+            &final_vars,
+        );
+    }
+
+    // 7a. RFC 8297 `103 Early Hints` Link propagation (wire-level 103 emitted by HTTP/3 + Link
+    //     preload headers attached on 2xx responses across H1/H2/H3).
+    if resp.status().is_success() && !route_early_hints.is_empty() {
+        let mut combined = resp
+            .extensions()
+            .get::<EarlyHintsLinks>()
+            .map(|e| e.0.clone())
+            .unwrap_or_default();
+        for link_tmpl in route_early_hints {
+            let expanded = expand_request_vars(link_tmpl, &final_vars);
+            if let Ok(hv) = HeaderValue::from_str(&expanded) {
+                if !resp
+                    .headers()
+                    .get_all(http::header::LINK)
+                    .iter()
+                    .any(|existing| existing == hv)
+                {
+                    resp.headers_mut().append(http::header::LINK, hv.clone());
+                }
+                if !combined.contains(&hv) {
+                    combined.push(hv);
+                }
+            }
+        }
+        if !combined.is_empty() {
+            resp.extensions_mut().insert(EarlyHintsLinks(combined));
+        }
+    }
+
+    // 7b/c. Reserve space before either transformation collects DATA. Static
+    // mounts perform their own compression directly in a bounded worker.
+    let effective_compression = response_route
+        .and_then(|r| r.compression.as_ref())
+        .unwrap_or(&snap.config.server.compression);
+    if effective_compression.enabled && !served_by_static_mount {
+        resp = transform_with_shutdown(
+            resp,
+            &req_method,
+            req_accepted_enc.unwrap_or_default(),
+            effective_compression,
+            route_sub_filter.map(|filter| (filter, &final_vars)),
+            Duration::from_millis(snap.config.limits.idle_timeout_ms),
+            shutdown,
+        )
+        .await;
+    } else if let Some(filter) = route_sub_filter {
+        resp = maybe_apply_sub_filter(resp, &req_method, filter, &final_vars).await;
+    }
+
+    // 8. Declarative HTTP trailers (`add_trailer`).
+    if !route_add_trailers.is_empty() {
+        let mut trailer_map = http::HeaderMap::new();
+        let mut trailer_names = Vec::new();
+        let default_ok = is_add_header_default_status(resp.status());
+        for rule in route_add_trailers {
+            if !rule.always && !default_ok {
+                continue;
+            }
+            if let Ok(name) = http::header::HeaderName::from_bytes(rule.name.as_bytes()) {
+                let expanded = expand_request_vars(&rule.value, &final_vars);
+                if let Ok(val) = HeaderValue::from_str(&expanded) {
+                    trailer_names.push(name.as_str().to_string());
+                    trailer_map.append(name, val);
+                }
+            }
+        }
+        if !trailer_map.is_empty() {
+            let (mut rp, rb) = resp.into_parts();
+            // RFC 9112 §6.3 / §7.1: HTTP/1.1 trailers require chunked framing (no Content-Length)
+            // and benefit from announcing names in the `Trailer` header.
+            rp.headers.remove(http::header::CONTENT_LENGTH);
+            if let Ok(hv) = HeaderValue::from_str(&trailer_names.join(", ")) {
+                rp.headers.insert(http::header::TRAILER, hv);
+            }
+            resp = Response::from_parts(rp, rb.with_trailers(trailer_map));
+        }
+    }
+
+    // 9. Per-response bandwidth throttling (`limit_rate` + `limit_rate_after`).
+    if let Some(route) = response_route
+        && let Some(rate) = route.limit_rate_bytes_per_sec
+        && rate > 0
+    {
+        let (rp, rb) = resp.into_parts();
+        resp = Response::from_parts(rp, rb.with_rate_limit(rate, route.limit_rate_after_bytes));
+    }
+
+    // 10. Structured `access_log`, latency histogram, cache hit/miss metric, W3C OTLP span
+    //     export, and RAII `ConnPermit` held until body stream finishes.
+    if let Some(xc) = resp.headers().get("x-cache").and_then(|v| v.to_str().ok()) {
+        runtime.metrics.record_cache_status(xc);
+    }
+    runtime
+        .metrics
+        .observe_http_request_duration(req_started.elapsed());
+    let effective_logger = if response_route.is_some_and(|r| r.access_log.is_some()) {
+        final_route_id.and_then(|rid| snap.route_access_loggers.get(rid))
+    } else {
+        snap.global_access_logger.as_ref()
+    };
+
+    let trace_id_for_log = trace_ctx
+        .as_ref()
+        .filter(|_| effective_logger.is_some_and(|l| l.is_enabled()))
+        .map(|tc| tc.trace_id.clone())
+        .unwrap_or_default();
+    if let (Some(tel), Some(tc)) = (telemetry_rt.as_deref(), trace_ctx)
+        && tc.sampled
+    {
+        tel.record_span_with(|| CompletedSpan {
+            trace_id: tc.trace_id,
+            span_id: tc.span_id,
+            parent_span_id: tc.parent_span_id,
+            name: format!("HTTP {}", req_method.as_str()),
+            start_time_unix_nano: trace_start_ns,
+            end_time_unix_nano: now_unix_nanos(),
+            http_method: req_method.as_str().to_string(),
+            http_status_code: resp.status().as_u16(),
+            listener_id: conn_info.listener_id.clone(),
+            route_id: final_route_id.map(str::to_owned),
+            tls_kx: tls_kx.clone(),
+            pqc_kx: conn_info.tls.as_ref().is_some_and(|t| t.is_post_quantum_kx),
+        });
+    }
+
+    attach_access_log_with_trace(
+        resp,
+        effective_logger,
+        conn_info,
+        final_route_id
+            .filter(|_| effective_logger.is_some_and(|l| l.is_enabled()))
+            .map(str::to_owned),
+        &host,
+        &req_method,
+        &current_path,
+        &orig_request_uri,
+        req_protocol,
+        &req_ua,
+        &req_referer,
+        &remote_addr_str,
+        trace_id_for_log,
+        req_started,
+        conn_permit,
+    )
+}
+
+fn build_redirect_response(status: StatusCode, location: &str) -> Response<GateBody> {
+    let Ok(val) = HeaderValue::from_str(location) else {
+        return simple_text_response(StatusCode::BAD_REQUEST, "invalid redirect Location header");
+    };
+    let mut resp = Response::new(GateBody::empty());
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(http::header::LOCATION, val);
+    resp
+}
+
+fn rebuild_uri_with_path_and_query(
+    orig: &http::Uri,
+    new_path: &str,
+    new_query: Option<&str>,
+) -> Result<http::Uri, ()> {
+    let pq = match new_query {
+        Some(q) if !q.is_empty() => format!("{new_path}?{q}"),
+        _ => new_path.to_string(),
+    };
+    let mut builder = http::Uri::builder().path_and_query(pq);
+    if let Some(scheme) = orig.scheme() {
+        builder = builder.scheme(scheme.clone());
+    }
+    if let Some(auth) = orig.authority() {
+        builder = builder.authority(auth.clone());
+    }
+    builder.build().map_err(|_| ())
+}
+
+fn format_cache_authority(scheme: &str, host: &str, http_host: &str, local_port: u16) -> String {
+    let explicit_port = extract_port_from_authority(http_host);
+    let port = explicit_port.unwrap_or(local_port);
+    let is_default = (scheme == "http" && port == 80) || (scheme == "https" && port == 443);
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if is_default {
+        formatted_host
+    } else {
+        format!("{formatted_host}:{port}")
+    }
+}
+
+fn extract_port_from_authority(authority: &str) -> Option<u16> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (_, after) = rest.split_once(']')?;
+        return after.strip_prefix(':')?.parse::<u16>().ok();
+    }
+    let (_, port_str) = authority.rsplit_once(':')?;
+    port_str.parse::<u16>().ok()
+}
+
+/// Strips all configured auth output headers from untrusted incoming request headers BEFORE
+/// authentication runs or any `$http_*` variable is evaluated (H2).
+fn strip_route_auth_output_headers(
+    headers: &mut http::HeaderMap,
+    basic_auth: Option<&CompiledBasicAuth>,
+    jwt_auth: Option<&CompiledJwtAuth>,
+    auth_request: Option<&crate::auth::AuthRequestConfig>,
+) {
+    if let Some(ba) = basic_auth
+        && let Some(hname) = ba.user_header()
+    {
+        headers.remove(hname);
+    }
+    if let Some(ja) = jwt_auth {
+        for hname in ja.forward_claim_headers() {
+            headers.remove(hname);
+        }
+    }
+    if let Some(ar) = auth_request {
+        for name_str in &ar.copy_headers {
+            if let Ok(hname) = http::header::HeaderName::from_bytes(name_str.as_bytes()) {
+                headers.remove(&hname);
+            }
+        }
+    }
+}
+
+/// Dispatches a bounded, credential-stripped fire-and-forget asynchronous mirror subrequest (H8).
+/// Invoked ONLY after authorization and `ProxyHandler::early_request_filter` have approved the
+/// primary request, with a hard 10-second / 1 MiB response drain ceiling so slow/endless mirror
+/// backends cannot exhaust `mirror_semaphores` or pin retired pools.
+#[allow(clippy::too_many_arguments)]
+fn spawn_bounded_mirror(
+    mir_up: Arc<UpstreamRuntime>,
+    permit: OwnedSemaphorePermit,
+    mir_path: String,
+    primary_req: &Request<RequestBody>,
+    conn_info: &ConnectionInfo,
+    meta: &RequestMeta,
+    metrics: &Arc<ServerMetrics>,
+    shutdown: watch::Receiver<bool>,
+) {
+    const MIRROR_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+    const MIRROR_MAX_DRAIN_BYTES: usize = 1024 * 1024;
+
+    let mut mir_req = Request::new(RequestBody::empty(0));
+    *mir_req.method_mut() = primary_req.method().clone();
+    *mir_req.version_mut() = primary_req.version();
+    if let Ok(new_uri) =
+        rebuild_uri_with_path_and_query(primary_req.uri(), &mir_path, primary_req.uri().query())
+    {
+        *mir_req.uri_mut() = new_uri;
+    } else {
+        *mir_req.uri_mut() = primary_req.uri().clone();
+    }
+    let mut mir_hdrs = primary_req.headers().clone();
+    mir_hdrs.remove(http::header::CONTENT_LENGTH);
+    mir_hdrs.remove(http::header::TRANSFER_ENCODING);
+    mir_hdrs.remove(http::header::AUTHORIZATION);
+    mir_hdrs.remove(http::header::COOKIE);
+    mir_hdrs.remove(http::header::PROXY_AUTHORIZATION);
+    *mir_req.headers_mut() = mir_hdrs;
+    if let Some(overrides) = primary_req.extensions().get::<ProxyHeaderOverrides>() {
+        mir_req.extensions_mut().insert(overrides.clone());
+    }
+
+    let mir_conn = conn_info.clone();
+    let mir_meta = RequestMeta {
+        request_id: meta.request_id,
+        host: meta.host.clone(),
+        normalized_path: mir_path.clone(),
+        forwarded_path: mir_path,
+        matched_route_id: meta.matched_route_id.clone(),
+        from_trusted_proxy: meta.from_trusted_proxy,
+        started_at: meta.started_at,
+    };
+    let mir_metrics = Arc::clone(metrics);
+    tokio::spawn(async move {
+        use http_body_util::BodyExt as _;
+        let _permit = permit;
+        let _ = tokio::time::timeout(MIRROR_DRAIN_TIMEOUT, async move {
+            let resp = mir_up
+                .proxy_request(&mir_conn, &mir_meta, mir_req, &mir_metrics, shutdown)
+                .await;
+            let mut body = resp.into_body();
+            let mut drained = 0usize;
+            while let Some(Ok(frame)) = body.frame().await {
+                if let Some(data) = frame.data_ref() {
+                    drained = drained.saturating_add(data.len());
+                    if drained >= MIRROR_MAX_DRAIN_BYTES {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+    });
+}
+
+/// Preserves mandatory RFC 9110 response headers (`WWW-Authenticate`, `Allow`, `Retry-After`) from
+/// `orig_headers` onto a custom error page when the original error status code is retained.
+fn preserve_mandatory_error_headers(
+    orig_headers: &http::HeaderMap,
+    dest_headers: &mut http::HeaderMap,
+) {
+    for hdr in [
+        http::header::WWW_AUTHENTICATE,
+        http::header::ALLOW,
+        http::header::RETRY_AFTER,
+    ] {
+        if !dest_headers.contains_key(&hdr) {
+            for val in orig_headers.get_all(&hdr) {
+                dest_headers.append(hdr.clone(), val.clone());
+            }
+        }
+    }
+}
+
+/// Zero-allocation early error logger: extracts `User-Agent`, `Referer`, and `remote_addr` ONLY
+/// when `global_access_logger` is actually enabled.
+fn attach_early_error_log(
+    resp: Response<GateBody>,
+    logger: Option<&Arc<AccessLogger>>,
+    conn_info: &ConnectionInfo,
+    host: &str,
+    raw_req: &Request<RequestBody>,
+    protocol: &str,
+    started_at: Instant,
+) -> Response<GateBody> {
+    if !logger.is_some_and(|l| l.is_enabled()) {
+        return resp;
+    }
+    let req_uri = raw_req.uri().path_and_query().map_or_else(
+        || raw_req.uri().path().to_string(),
+        |pq| pq.as_str().to_string(),
+    );
+    let ua = raw_req
+        .headers()
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let referer = raw_req
+        .headers()
+        .get(http::header::REFERER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let remote = conn_info.peer_addr.ip().to_string();
+    attach_access_log_only(
+        resp,
+        logger,
+        conn_info,
+        None,
+        host,
+        raw_req.method(),
+        raw_req.uri().path(),
+        &req_uri,
+        protocol,
+        ua,
+        referer,
+        &remote,
+        started_at,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn maybe_apply_error_page(
+    orig_resp: Response<GateBody>,
+    explicit_target: Option<&ErrorPageTarget>,
+    snap: &Arc<DataPlaneSnapshot>,
+    conn_info: &ConnectionInfo,
+    runtime: &ConnRuntime,
+    host: &str,
+    method: &Method,
+    req_headers: &http::HeaderMap,
+    client_ip: std::net::IpAddr,
+    vars: &RequestVars<'_>,
+    from_trusted_proxy: bool,
+    shutdown: watch::Receiver<bool>,
+) -> Response<GateBody> {
+    let orig_status = orig_resp.status();
+    let status_key = orig_status.as_u16().to_string();
+    let target = explicit_target.or_else(|| snap.config.server.error_pages.get(&status_key));
+    let Some(target) = target else {
+        return orig_resp;
+    };
+    let is_head = *method == Method::HEAD;
+
+    match target {
+        ErrorPageTarget::Inline {
+            body,
+            content_type,
+            status_override,
+        } => {
+            let status = status_override
+                .and_then(|c| StatusCode::from_u16(c).ok())
+                .unwrap_or(orig_status);
+            let resp_body = if is_head {
+                GateBody::empty()
+            } else {
+                GateBody::full(Bytes::copy_from_slice(body.as_bytes()))
+            };
+            let mut resp = Response::new(resp_body);
+            *resp.status_mut() = status;
+            if let Ok(cl) = HeaderValue::from_str(&body.len().to_string()) {
+                resp.headers_mut().insert(http::header::CONTENT_LENGTH, cl);
+            }
+            if let Ok(ct) = HeaderValue::from_str(content_type) {
+                resp.headers_mut().insert(http::header::CONTENT_TYPE, ct);
+            }
+            if status == orig_status {
+                preserve_mandatory_error_headers(orig_resp.headers(), resp.headers_mut());
+            }
+            resp
+        }
+        ErrorPageTarget::File {
+            path,
+            content_type,
+            status_override,
+        } => {
+            let path_owned = path.clone();
+            let Ok(Ok(bytes)) =
+                tokio::task::spawn_blocking(move || std::fs::read(&path_owned)).await
+            else {
+                return orig_resp;
+            };
+            let status = status_override
+                .and_then(|c| StatusCode::from_u16(c).ok())
+                .unwrap_or(orig_status);
+            let len = bytes.len();
+            let resp_body = if is_head {
+                GateBody::empty()
+            } else {
+                GateBody::full(Bytes::from(bytes))
+            };
+            let mut resp = Response::new(resp_body);
+            *resp.status_mut() = status;
+            if let Ok(cl) = HeaderValue::from_str(&len.to_string()) {
+                resp.headers_mut().insert(http::header::CONTENT_LENGTH, cl);
+            }
+            if let Ok(ct) = HeaderValue::from_str(content_type) {
+                resp.headers_mut().insert(http::header::CONTENT_TYPE, ct);
+            }
+            if status == orig_status {
+                preserve_mandatory_error_headers(orig_resp.headers(), resp.headers_mut());
+            }
+            resp
+        }
+        ErrorPageTarget::InternalUri {
+            uri,
+            status_override,
+        } => {
+            let Ok(norm) = validate_and_normalize_path(uri) else {
+                return orig_resp;
+            };
+            let Some(m) = snap
+                .route_table
+                .match_request(&conn_info.listener_id, host, &norm)
+            else {
+                return orig_resp;
+            };
+
+            // Security boundary (H1): enforce ALL target route security policies on internal
+            // `error_page` redirects — IP ACL, method restriction, `valid_referers`, `auth_basic`,
+            // `auth_jwt`, `auth_request`, `secure_link`, and `rate_limit` — so a protected target
+            // route can NEVER be accessed via an error-page internal redirect!
+            if !m.access_list.is_empty() && !m.access_list.is_allowed(client_ip) {
+                return simple_text_response(StatusCode::FORBIDDEN, "access denied");
+            }
+            let effective_method = if is_head { Method::HEAD } else { Method::GET };
+            if !m.allowed_methods.is_empty() && !m.allowed_methods.contains(&effective_method) {
+                return simple_text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+            }
+
+            let Ok(parsed_uri) = norm.parse::<http::Uri>() else {
+                return orig_resp;
+            };
+            let mut clean_headers = http::HeaderMap::new();
+            for (name, value) in req_headers {
+                let lower = name.as_str();
+                if matches!(
+                    lower,
+                    "range"
+                        | "if-range"
+                        | "if-none-match"
+                        | "if-modified-since"
+                        | "if-match"
+                        | "if-unmodified-since"
+                        | "content-length"
+                        | "transfer-encoding"
+                ) {
+                    continue;
+                }
+                clean_headers.append(name.clone(), value.clone());
+            }
+
+            if let Some(vr) = m.valid_referers
+                && let Err(code) = check_valid_referer(vr, &clean_headers, host)
+            {
+                return simple_text_response(code, "invalid referer");
+            }
+            if !m.allowed_spiffe_trust_domains.is_empty() || !m.allowed_spiffe_ids.is_empty() {
+                let spiffe_ok = conn_info
+                    .tls
+                    .as_ref()
+                    .and_then(|t| t.peer_spiffe_id.as_deref())
+                    .is_some_and(|sid| {
+                        spiffe_id_matches_policy(
+                            sid,
+                            m.allowed_spiffe_trust_domains,
+                            m.allowed_spiffe_ids,
+                        )
+                    });
+                if !spiffe_ok {
+                    runtime.metrics.inc_spiffe_denied();
+                    return simple_text_response(
+                        StatusCode::FORBIDDEN,
+                        "client SPIFFE X.509-SVID identity unauthorized",
+                    );
+                }
+            }
+
+            let basic_auth_opt = if snap.route_basic_auth.is_empty() {
+                None
+            } else {
+                snap.route_basic_auth.get(m.id)
+            };
+            let jwt_auth_opt = if snap.route_jwt_auth.is_empty() {
+                None
+            } else {
+                snap.route_jwt_auth.get(m.id)
+            };
+            strip_route_auth_output_headers(
+                &mut clean_headers,
+                basic_auth_opt.map(Arc::as_ref),
+                jwt_auth_opt.map(Arc::as_ref),
+                m.auth_request,
+            );
+
+            let mut target_authenticated = false;
+            if let Some(basic_auth) = basic_auth_opt {
+                if let Err(unauth) = basic_auth.verify_request(&mut clean_headers).await {
+                    return unauth;
+                }
+                target_authenticated = true;
+            }
+            if let Some(jwt_auth) = jwt_auth_opt {
+                let remote_jwks_up = jwt_auth
+                    .jwks_upstream_id()
+                    .and_then(|id| snap.upstreams.get(id));
+                if let Err(unauth) = jwt_auth
+                    .verify_request(
+                        &mut clean_headers,
+                        remote_jwks_up,
+                        conn_info,
+                        &runtime.metrics,
+                        shutdown.clone(),
+                    )
+                    .await
+                {
+                    return unauth;
+                }
+                target_authenticated = true;
+            }
+            if let Some(ar_cfg) = m.auth_request {
+                let ar_res = if let Some(auth_up) = snap.upstreams.get(&ar_cfg.upstream) {
+                    evaluate_auth_request(
+                        ar_cfg,
+                        auth_up,
+                        conn_info,
+                        &mut clean_headers,
+                        &effective_method,
+                        host,
+                        &norm,
+                        from_trusted_proxy,
+                        &runtime.metrics,
+                        shutdown.clone(),
+                    )
+                    .await
+                } else {
+                    Err(simple_text_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "auth_request upstream not found",
+                    ))
+                };
+                if let Err(denied) = ar_res {
+                    return denied;
+                }
+                target_authenticated = true;
+            }
+            let target_args = parsed_uri.query().unwrap_or("").to_string();
+            let target_headers = clean_headers.clone();
+            let target_vars = RequestVars {
+                uri: &norm,
+                args: &target_args,
+                request_uri: &norm,
+                req_headers: Some(&target_headers),
+                ..*vars
+            };
+            if let Some(sl_cfg) = m.secure_link
+                && let Err(denied) = verify_secure_link(sl_cfg, parsed_uri.query(), &target_vars)
+            {
+                return denied;
+            }
+            if let Some(rl_id) = m.rate_limit
+                && let Some((_, limiter)) = snap.rate_limiters.get(rl_id)
+            {
+                let decision = limiter.check(client_ip, &clean_headers);
+                if !decision.allowed {
+                    runtime.metrics.inc_rate_limit_rejected();
+                    return rate_limit_exceeded_response(decision);
+                }
+            }
+
+            if m.propagate_pqc_headers {
+                inject_pqc_telemetry_headers(&mut clean_headers, conn_info.tls.as_ref());
+            }
+
+            let mut internal_req = Request::new(RequestBody::empty(0));
+            *internal_req.method_mut() = effective_method;
+            *internal_req.uri_mut() = parsed_uri;
+            *internal_req.headers_mut() = clean_headers;
+            if target_authenticated {
+                internal_req.extensions_mut().insert(RouteAuthenticated);
+            }
+
+            let meta = RequestMeta {
+                request_id: runtime.next_request_id.fetch_add(1, Ordering::Relaxed),
+                host: host.to_string(),
+                normalized_path: norm.clone(),
+                forwarded_path: m.forwarded_path.into_owned(),
+                matched_route_id: Some(m.id.to_string()),
+                from_trusted_proxy,
+                started_at: Instant::now(),
+            };
+            let meta_ref = &meta;
+
+            let mut rendered = match m.action {
+                RouteAction::StaticFiles { .. } => {
+                    let Some(mount) = snap.static_mounts.get(m.id).cloned() else {
+                        return orig_resp;
+                    };
+                    if let Some(handler) = &runtime.handler {
+                        handler
+                            .execute_with_delegate(
+                                conn_info,
+                                meta_ref,
+                                internal_req,
+                                Box::new(move |req| {
+                                    Box::pin(async move {
+                                        let (p, _) = req.into_parts();
+                                        mount
+                                            .serve(
+                                                meta_ref.forwarded_path.as_str(),
+                                                &p.method,
+                                                &p.headers,
+                                            )
+                                            .await
+                                    })
+                                }),
+                            )
+                            .await
+                    } else {
+                        mount
+                            .serve(
+                                meta_ref.forwarded_path.as_str(),
+                                internal_req.method(),
+                                internal_req.headers(),
+                            )
+                            .await
+                    }
+                }
+                RouteAction::FixedResponse {
+                    status,
+                    body,
+                    content_type,
+                } => {
+                    let resp_body = if is_head {
+                        GateBody::empty()
+                    } else {
+                        GateBody::full(Bytes::copy_from_slice(body.as_bytes()))
+                    };
+                    let mut out = Response::new(resp_body);
+                    *out.status_mut() = StatusCode::from_u16(*status).unwrap_or(StatusCode::OK);
+                    if let Ok(cl) = HeaderValue::from_str(&body.len().to_string()) {
+                        out.headers_mut().insert(http::header::CONTENT_LENGTH, cl);
+                    }
+                    if let Ok(ct) = HeaderValue::from_str(content_type) {
+                        out.headers_mut().insert(http::header::CONTENT_TYPE, ct);
+                    }
+                    out
+                }
+                RouteAction::Proxy { upstream, .. } => {
+                    let Some(up) = snap.upstreams.get(upstream).cloned() else {
+                        return orig_resp;
+                    };
+                    if !m.proxy_set_headers.is_empty() {
+                        let mut overrides = Vec::with_capacity(m.proxy_set_headers.len());
+                        for (k, tmpl) in m.proxy_set_headers {
+                            if let Ok(hname) = http::header::HeaderName::from_bytes(k.as_bytes()) {
+                                let expanded = expand_request_vars(tmpl, &target_vars);
+                                if expanded.is_empty() {
+                                    overrides.push((hname, None));
+                                } else if let Ok(hval) = HeaderValue::from_str(&expanded) {
+                                    overrides.push((hname, Some(hval)));
+                                }
+                            }
+                        }
+                        internal_req
+                            .extensions_mut()
+                            .insert(ProxyHeaderOverrides(overrides));
+                    }
+                    let metrics = Arc::clone(&runtime.metrics);
+                    let mut r = if let Some(handler) = &runtime.handler {
+                        handler
+                            .execute_with_delegate(
+                                conn_info,
+                                meta_ref,
+                                internal_req,
+                                Box::new(move |req| {
+                                    Box::pin(async move {
+                                        up.proxy_request(
+                                            conn_info, meta_ref, req, &metrics, shutdown,
+                                        )
+                                        .await
+                                    })
+                                }),
+                            )
+                            .await
+                    } else {
+                        up.proxy_request(conn_info, meta_ref, internal_req, &metrics, shutdown)
+                            .await
+                    };
+                    if !m.proxy_hide_headers.is_empty()
+                        || !m.proxy_redirect.is_empty()
+                        || !m.proxy_cookie_domain.is_empty()
+                        || !m.proxy_cookie_path.is_empty()
+                        || !m.proxy_cookie_flags.is_empty()
+                    {
+                        apply_proxy_response_mutations(
+                            r.headers_mut(),
+                            m.proxy_hide_headers,
+                            m.proxy_redirect,
+                            m.proxy_cookie_domain,
+                            m.proxy_cookie_path,
+                            m.proxy_cookie_flags,
+                            &target_vars,
+                        );
+                    }
+                    r
+                }
+                RouteAction::FastCgi {
+                    upstream,
+                    root,
+                    index,
+                    split_path_info,
+                    verify_local_root,
+                    ..
+                } => {
+                    let Some(fcgi) = snap.fastcgi_upstreams.get(upstream).cloned() else {
+                        return orig_resp;
+                    };
+                    let metrics = Arc::clone(&runtime.metrics);
+                    let params = FastCgiRouteParams {
+                        root: root.clone(),
+                        index: index.clone(),
+                        split_path_info: *split_path_info,
+                        verify_local_root: *verify_local_root,
+                    };
+                    if let Some(handler) = &runtime.handler {
+                        handler
+                            .execute_with_delegate(
+                                conn_info,
+                                meta_ref,
+                                internal_req,
+                                Box::new(move |req| {
+                                    Box::pin(async move {
+                                        fcgi.execute_request(
+                                            conn_info, meta_ref, &params, req, &metrics, shutdown,
+                                        )
+                                        .await
+                                    })
+                                }),
+                            )
+                            .await
+                    } else {
+                        fcgi.execute_request(
+                            conn_info,
+                            meta_ref,
+                            &params,
+                            internal_req,
+                            &metrics,
+                            shutdown,
+                        )
+                        .await
+                    }
+                }
+                RouteAction::Default => {
+                    if let Some(handler) = &runtime.handler {
+                        handler.execute(conn_info, meta_ref, internal_req).await
+                    } else {
+                        DefaultHandler::render_direct(conn_info, meta_ref)
+                    }
+                }
+                _ => return orig_resp,
+            };
+
+            // Preserve security/error rejections (>= 400) returned by the target route's
+            // `ProxyHandler`, auth/ACL check, or backend so a denial is never masked as `200 OK`.
+            if rendered.status().is_success() {
+                let status = status_override
+                    .and_then(|c| StatusCode::from_u16(c).ok())
+                    .unwrap_or(orig_status);
+                *rendered.status_mut() = status;
+                if status == orig_status {
+                    preserve_mandatory_error_headers(orig_resp.headers(), rendered.headers_mut());
+                }
+            }
+            rendered
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_access_log_only(
+    resp: Response<GateBody>,
+    logger: Option<&Arc<AccessLogger>>,
+    conn_info: &ConnectionInfo,
+    route_id: Option<String>,
+    host: &str,
+    method: &Method,
+    uri: &str,
+    request_uri: &str,
+    protocol: &str,
+    user_agent: &str,
+    referer: &str,
+    remote_addr: &str,
+    started_at: Instant,
+    conn_permit: Option<ConnPermit>,
+) -> Response<GateBody> {
+    if conn_permit.is_none() && !logger.is_some_and(|l| l.is_enabled()) {
+        return resp;
+    }
+    attach_access_log_with_trace(
+        resp,
+        logger,
+        conn_info,
+        route_id,
+        host,
+        method,
+        uri,
+        request_uri,
+        protocol,
+        user_agent,
+        referer,
+        remote_addr,
+        String::new(),
+        started_at,
+        conn_permit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_access_log_with_trace(
+    resp: Response<GateBody>,
+    logger: Option<&Arc<AccessLogger>>,
+    conn_info: &ConnectionInfo,
+    route_id: Option<String>,
+    host: &str,
+    method: &Method,
+    uri: &str,
+    request_uri: &str,
+    protocol: &str,
+    user_agent: &str,
+    referer: &str,
+    remote_addr: &str,
+    trace_id: String,
+    started_at: Instant,
+    conn_permit: Option<ConnPermit>,
+) -> Response<GateBody> {
+    let status = resp.status().as_u16();
+    let Some(logger) = logger.filter(|l| l.accepts(status, uri)).cloned() else {
+        // limit_conn covers body transmission even if this response isn't logged.
+        return match conn_permit {
+            Some(permit) => resp.map(|body| body.with_observer(move |_| drop(permit))),
+            None => resp,
+        };
+    };
+    let listener = conn_info.listener_id.clone();
+    let host_owned = host.to_string();
+    let method_owned = method.as_str().to_string();
+    let uri_owned = uri.to_string();
+    let req_uri_owned = request_uri.to_string();
+    let proto_owned = protocol.to_string();
+    let ua_owned = user_agent.to_string();
+    let ref_owned = referer.to_string();
+    let remote_owned = remote_addr.to_string();
+    let tls_protocol = conn_info
+        .tls
+        .as_ref()
+        .and_then(|t| t.protocol_version)
+        .map_or_else(String::new, |v| format!("{v:?}"));
+    let tls_kx = conn_info
+        .tls
+        .as_ref()
+        .and_then(|t| t.key_exchange_group)
+        .map_or_else(String::new, |g| format!("{g:?}"));
+    let tls_cipher = conn_info
+        .tls
+        .as_ref()
+        .and_then(|t| t.cipher_suite)
+        .map_or_else(String::new, |c| format!("{c:?}"));
+    let tls_ja4 = conn_info
+        .tls
+        .as_ref()
+        .and_then(|t| t.ja4.clone())
+        .unwrap_or_default();
+    let spiffe_id = conn_info
+        .tls
+        .as_ref()
+        .and_then(|t| t.peer_spiffe_id.clone())
+        .unwrap_or_default();
+
+    let (parts, body) = resp.into_parts();
+    let observed = body.with_observer(move |bytes_sent| {
+        drop(conn_permit);
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        logger.log_accepted(&AccessLogRecord {
+            timestamp_ms,
+            remote_addr: remote_owned,
+            listener,
+            route_id,
+            host: host_owned,
+            method: method_owned,
+            uri: uri_owned,
+            request_uri: req_uri_owned,
+            protocol: proto_owned,
+            status,
+            body_bytes_sent: bytes_sent,
+            duration_ms: started_at.elapsed().as_secs_f64() * 1000.0,
+            user_agent: ua_owned,
+            referer: ref_owned,
+            tls_protocol,
+            tls_kx,
+            tls_cipher,
+            tls_ja4,
+            spiffe_id,
+            trace_id,
+        });
+    });
+    Response::from_parts(parts, observed)
+}
+
+fn simple_text_response(status: StatusCode, msg: &'static str) -> Response<GateBody> {
+    let mut resp = Response::new(GateBody::full(Bytes::from_static(msg.as_bytes())));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp
+}
+
+/// Pure-safe `AsyncRead` + `AsyncWrite` wrapper enforcing `limits.idle_timeout_ms` across both
+/// HTTP/1.1 keep-alive waits and HTTP/2 idle connections so `max_connections` cannot be exhausted
+/// by stalled peers.
+struct IdleTimeoutIo<T> {
+    inner: T,
+    framing: Option<(Arc<HttpConnection>, framing::Framing)>,
+    timeout: Duration,
+    reset_granularity: Duration,
+    sleep: Pin<Box<Sleep>>,
+}
+
+impl<T> IdleTimeoutIo<T> {
+    fn new(inner: T, timeout: Duration) -> Self {
+        let reset_granularity = (timeout / 4).min(Duration::from_millis(250));
+        Self {
+            inner,
+            timeout,
+            reset_granularity,
+            framing: None,
+            sleep: Box::pin(tokio::time::sleep(timeout)),
+        }
+    }
+
+    fn reset_deadline(&mut self) {
+        let target = TokioInstant::now() + self.timeout;
+        if target.saturating_duration_since(self.sleep.deadline()) >= self.reset_granularity {
+            self.sleep.as_mut().reset(target);
+        }
+    }
+
+    fn poll_idle_expired(&mut self, cx: &mut Context<'_>) -> bool {
+        self.sleep.as_mut().poll(cx).is_ready()
+    }
+
+    fn poll_write_result(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Poll<std::io::Result<usize>>,
+    ) -> Poll<std::io::Result<usize>> {
+        match result {
+            Poll::Ready(Ok(written)) => {
+                if written > 0 {
+                    self.reset_deadline();
+                }
+                Poll::Ready(Ok(written))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => {
+                if self.poll_idle_expired(cx) {
+                    Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "connection write idle timeout exceeded",
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for IdleTimeoutIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before {
+                    if let Some((conn, guard)) = &mut self.framing {
+                        if conn.upgraded.load(Ordering::Acquire) {
+                            self.framing = None;
+                        } else if let Err(err) = guard.check(&buf.filled()[before..]) {
+                            // Never expose a rejected head or any pipelined
+                            // bytes behind it to the HTTP dispatcher.
+                            buf.set_filled(before);
+                            return Poll::Ready(Err(err));
+                        }
+                    }
+                    self.reset_deadline();
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => {
+                if self.poll_idle_expired(cx) {
+                    Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "connection idle timeout exceeded",
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.poll_write_result(cx, result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        if bufs.len() == 1 {
+            return self.poll_write(cx, &bufs[0]);
+        }
+        let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.poll_write_result(cx, result)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod accept_tests {
+    use super::{Config, ServerBuilder};
+    use std::{net::SocketAddr, time::Duration};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn ja4_split_header_and_payload_replay_once_then_release() {
+        for len in [8_u16, 16_379, 16_380] {
+            let mut wire = vec![0x16, 3, 1];
+            wire.extend_from_slice(&len.to_be_bytes());
+            wire.resize(5 + usize::from(len), 0);
+            wire.extend_from_slice(b"tail");
+            let (mut sender, mut reader) = tokio::io::duplex(3);
+            let write = async { sender.write_all(&wire).await.expect("write") };
+            let read = async {
+                let (prefix, fp) =
+                    super::sniff_tls_client_hello_for_ja4(&mut reader, Duration::from_secs(4))
+                        .await
+                        .expect("sniff");
+                assert!(fp.is_none());
+                let count = if len > 16_379 {
+                    5
+                } else {
+                    5 + usize::from(len)
+                };
+                assert_eq!(prefix, wire[..count]);
+                let mut stream = super::PrefixedIo::new(reader, prefix);
+                let mut replay = vec![0; wire.len()];
+                stream
+                    .read_exact(&mut replay[..2])
+                    .await
+                    .expect("first read");
+                stream
+                    .read_exact(&mut replay[2..count])
+                    .await
+                    .expect("rest");
+                assert_eq!(stream.prefix.capacity(), 0);
+                stream.read_exact(&mut replay[count..]).await.expect("tail");
+                assert_eq!(wire, replay);
+            };
+            tokio::join!(write, read);
+        }
+    }
+
+    async fn request(addr: SocketAddr, proxy: bool) -> bool {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut io = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let mut data = Vec::new();
+            if proxy {
+                data.extend_from_slice(b"PROXY TCP4 192.0.2.1 192.0.2.2 8000 80\r\n");
+            }
+            data.extend_from_slice(
+                b"GET / HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n",
+            );
+            if io.write_all(&data).await.is_err() {
+                return false;
+            }
+            let mut reply = Vec::new();
+            let _ = io.read_to_end(&mut reply).await;
+            reply.starts_with(b"HTTP/1.1 200 ") && reply.ends_with(b"\r\n\r\nok")
+        })
+        .await
+        .expect("reply deadline")
+    }
+
+    #[tokio::test]
+    #[allow(clippy::panic)]
+    async fn cancelled_read_releases_publication_but_not_disk_permit() {
+        let text = "[[listeners]]\nid='http'\nbind='127.0.0.1:0'\nprotocol='http'\n";
+        let cfg = Config::from_toml_str(text).expect("config");
+        let handle = ServerBuilder::new(cfg.clone())
+            .build()
+            .expect("build")
+            .start()
+            .await
+            .expect("start");
+        let controller = &handle.controller;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        {
+            let read = controller.reload_with_reader(
+                move || {
+                    let _ = started.send(());
+                    let _ = gate.recv_timeout(Duration::from_secs(5));
+                    Config::from_toml_str(text)
+                },
+                false,
+            );
+            tokio::select! {
+                result = read => panic!("unexpected completion: {result:?}"),
+                result = ready => result.expect("reading"),
+            }
+        }
+        assert!(controller.disk_reader.try_lock().is_err());
+        assert!(controller.reload_lock.try_lock().is_ok());
+        assert_eq!(
+            handle
+                .reload_config(cfg, false)
+                .await
+                .expect("memory update")
+                .generation,
+            2
+        );
+        release.send(()).expect("finish");
+        drop(
+            tokio::time::timeout(Duration::from_secs(2), controller.disk_reader.lock())
+                .await
+                .expect("unlocked"),
+        );
+        assert_eq!(controller.current_generation(), 2);
+        handle.shutdown_gracefully().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn disk_reloads_serialize_before_read_and_retain_last_good_state() {
+        let text = "[[listeners]]\nid='http'\nbind='127.0.0.1:0'\nprotocol='http'\n";
+        let cfg = Config::from_toml_str(text).expect("config");
+        let handle = ServerBuilder::new(cfg)
+            .build()
+            .expect("build")
+            .start()
+            .await
+            .expect("start");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("ga-reload-{}-{stamp}.toml", std::process::id()));
+        let controller = &handle.controller;
+        let held = controller.reload_lock.lock().await;
+        // A missing file must not even be opened before admission.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(30),
+                handle.reload_from_file(&path, false)
+            )
+            .await
+            .is_err()
+        );
+        std::fs::write(&path, text).expect("write");
+        drop(held);
+        let (a, b) = tokio::join!(
+            handle.reload_from_file(&path, false),
+            handle.reload_from_file(&path, false)
+        );
+        let mut generations = [a.expect("first").generation, b.expect("second").generation];
+        generations.sort_unstable();
+        assert_eq!(generations, [2, 3]);
+        for invalid in ["include=['missing.toml']\n", "[limits]\nmax_handshakes=0\n"] {
+            std::fs::write(&path, format!("{invalid}{text}")).expect("write invalid");
+            assert!(handle.reload_from_file(&path, false).await.is_err());
+            assert_eq!(controller.current_generation(), 3);
+        }
+        std::fs::remove_file(path).expect("remove");
+        handle.shutdown_gracefully().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn reordered_upstreams_preserve_only_unchanged_live_endpoints() {
+        let mut cfg = Config::from_toml_str(
+            r#"
+[[listeners]]
+id="http"
+bind="127.0.0.1:0"
+protocol="http"
+[[routes]]
+listener="http"
+path_exact="/"
+host="*"
+action={type="fixed_response",status=200,body="ok"}
+[[upstreams]]
+id="one"
+endpoints=[{addr="192.0.2.1:80"}]
+[[upstreams]]
+id="two"
+endpoints=[{addr="192.0.2.2:80"}]
+[[upstreams]]
+id="three"
+endpoints=[{addr="192.0.2.3:80"}]
+"#,
+        )
+        .expect("config");
+        let handle = ServerBuilder::new(cfg.clone())
+            .build()
+            .expect("build")
+            .start()
+            .await
+            .expect("start");
+        for (id, addr) in [("one", "192.0.2.1:80"), ("three", "192.0.2.3:80")] {
+            handle
+                .mutate_upstream(
+                    id,
+                    super::UpstreamMutationOp::Update {
+                        address: addr.into(),
+                        weight: Some(17),
+                        backup: None,
+                        down: None,
+                    },
+                )
+                .expect("weight");
+        }
+        cfg.upstreams.reverse();
+        cfg.upstreams[1].id = "new".into();
+        cfg.upstreams[2].endpoints[0].addr = "192.0.2.4:80".into();
+        handle.reload_config(cfg, false).await.expect("reload");
+        let live = handle.list_upstreams();
+        assert_eq!(
+            live.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(),
+            ["new", "one", "three"]
+        );
+        assert_eq!(live[1].endpoints[0].address, "192.0.2.4:80");
+        assert_eq!(live[1].endpoints[0].weight, 1);
+        assert_eq!(live[2].endpoints[0].weight, 17);
+        handle.shutdown_gracefully().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn reordered_listeners_keep_identity_and_pick_up_changed_trust() {
+        let mut cfg = Config::from_toml_str(
+            r#"
+[server]
+trusted_proxies=["127.0.0.1/32"]
+[[listeners]]
+id="a"
+bind="127.0.0.1:0"
+protocol="http"
+[[listeners]]
+id="b"
+bind="127.0.0.1:0"
+protocol="http"
+[[routes]]
+listener="a"
+path_exact="/"
+host="*"
+action={type="fixed_response",status=200,body="ok"}
+[[routes]]
+listener="b"
+path_exact="/"
+host="*"
+action={type="fixed_response",status=200,body="ok"}
+"#,
+        )
+        .expect("config");
+        let handle = ServerBuilder::new(cfg.clone())
+            .build()
+            .expect("build")
+            .start()
+            .await
+            .expect("start");
+        let a = handle
+            .bound_listeners()
+            .iter()
+            .find(|l| l.id == "a")
+            .expect("a")
+            .local_addr;
+        let b = handle
+            .bound_listeners()
+            .iter()
+            .find(|l| l.id == "b")
+            .expect("b")
+            .local_addr;
+        assert!(request(a, false).await);
+        assert!(request(b, false).await);
+        cfg.listeners[0].proxy_protocol = true;
+        cfg.listeners.swap(0, 1);
+        handle
+            .reload_config(cfg.clone(), false)
+            .await
+            .expect("reorder");
+        assert!(request(b, false).await);
+        assert!(request(a, true).await);
+        assert!(!request(a, false).await);
+        cfg.server.trusted_proxies = vec!["192.0.2.1/32".into()];
+        handle.reload_config(cfg, false).await.expect("trust");
+        assert!(!request(a, true).await);
+        assert!(request(b, false).await);
+        handle.shutdown_gracefully().await.expect("shutdown");
+    }
+}
+
+#[cfg(test)]
+mod idle_timeout_tests {
+    use std::io::{ErrorKind, IoSlice, Result};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncWrite, AsyncWriteExt};
+    use tokio::time::Instant;
+
+    use super::IdleTimeoutIo;
+
+    #[derive(Default)]
+    struct VectoredSink {
+        written: Vec<u8>,
+        stalled: bool,
+        max_write: Option<usize>,
+    }
+
+    impl AsyncWrite for VectoredSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<Result<usize>> {
+            Poll::Ready(Err(std::io::Error::other("expected a vectored write")))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<Result<usize>> {
+            if self.stalled {
+                return Poll::Pending;
+            }
+
+            let before = self.written.len();
+            let mut remaining = self.max_write.unwrap_or(usize::MAX);
+            for buf in bufs {
+                let n = buf.len().min(remaining);
+                self.written.extend_from_slice(&buf[..n]);
+                remaining -= n;
+            }
+            Poll::Ready(Ok(self.written.len() - before))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_bridge_drops_unused_inputs_and_relays_either_source() -> Result<()> {
+        use tokio::sync::watch;
+        for mode in 0..3 {
+            let (a, rx_a) = watch::channel(false);
+            let (b, rx_b) = watch::channel(false);
+            let mut combined = super::combine_shutdown_receivers(rx_a, rx_b);
+            if mode != 0 {
+                let mut observers = vec![combined.clone(); 32];
+                if mode == 1 {
+                    a.send_replace(true);
+                } else {
+                    b.send_replace(true);
+                }
+                tokio::time::timeout(Duration::from_secs(2), super::wait_shutdown(&mut combined))
+                    .await?;
+                assert!(*combined.borrow());
+                for rx in &mut observers {
+                    tokio::time::timeout(Duration::from_secs(2), super::wait_shutdown(rx)).await?;
+                    assert!(*rx.borrow());
+                }
+            }
+            drop(combined);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                a.closed().await;
+                b.closed().await;
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prefix_replay_preserves_vectored_writes() -> Result<()> {
+        let mut io = super::PrefixedIo::new(VectoredSink::default(), vec![1, 2, 3]);
+        assert!(io.is_write_vectored());
+        let bufs = [IoSlice::new(b"ab"), IoSlice::new(b"cd")];
+        io.inner.stalled = true;
+        std::future::poll_fn(|cx| {
+            assert!(
+                Pin::new(&mut io)
+                    .poll_write_vectored(cx, &bufs)
+                    .is_pending()
+            );
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(io.inner.written, b"");
+        io.inner.stalled = false;
+        io.inner.max_write = Some(3);
+        assert_eq!(io.write_vectored(&bufs).await?, 3);
+        assert_eq!(io.write_vectored(&[IoSlice::new(b"d")]).await?, 1);
+        assert_eq!(io.inner.written, b"abcd");
+        assert_eq!(io.prefix, [1, 2, 3]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vectored_write_forwards_buffers_and_keeps_idle_timeout() -> Result<()> {
+        let mut io = IdleTimeoutIo::new(VectoredSink::default(), Duration::from_secs(1));
+        assert!(io.is_write_vectored());
+        let now = Instant::now();
+        io.sleep.as_mut().reset(now);
+        let bufs = [IoSlice::new(b"ab"), IoSlice::new(b"cd")];
+
+        assert_eq!(io.write_vectored(&bufs).await?, 4);
+        assert_eq!(io.inner.written, b"abcd");
+        let deadline = io.sleep.deadline();
+        assert!(deadline > now);
+
+        assert_eq!(io.write_vectored(&[]).await?, 0);
+        assert_eq!(io.sleep.deadline(), deadline);
+
+        io.inner.stalled = true;
+        io.sleep.as_mut().reset(Instant::now());
+        let result = io.write_vectored(&bufs).await;
+        assert!(matches!(result, Err(err) if err.kind() == ErrorKind::TimedOut));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod access_observer_tests {
+    use super::*;
+    use crate::access_log::AccessLogConfig;
+    use crate::rate_limit::RateLimitKey;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn permit_survives_skipped_log_until_eof_or_cancellation() {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8080));
+        let conn = ConnectionInfo {
+            listener_id: "test".into(),
+            local_addr: addr,
+            peer_addr: addr,
+            tls: None,
+        };
+        let limiter = Arc::new(ConnLimiter::new(&ConnLimitConfig {
+            max_concurrent: 1,
+            key: RateLimitKey::ClientIp,
+            max_entries: 64,
+            status: 503,
+        }));
+        let acquire = || limiter.try_acquire(addr.ip(), &http::HeaderMap::new());
+        for enabled in [false, true] {
+            let logger = Arc::new(
+                AccessLogger::from_config(AccessLogConfig {
+                    enabled,
+                    min_status: Some(400),
+                    ..Default::default()
+                })
+                .expect("logger"),
+            );
+            for finish in [false, true] {
+                let resp = attach_access_log_only(
+                    Response::new(GateBody::full("OK")),
+                    Some(&logger),
+                    &conn,
+                    None,
+                    "test",
+                    &Method::GET,
+                    "/",
+                    "/",
+                    "HTTP/1.1",
+                    "",
+                    "",
+                    "",
+                    Instant::now(),
+                    Some(acquire().expect("permit")),
+                );
+                assert!(acquire().is_none());
+                let mut body = resp.into_body();
+                if finish {
+                    assert!(body.frame().await.expect("data").is_ok());
+                    assert!(body.frame().await.is_none());
+                    assert!(acquire().is_some());
+                }
+                drop(body);
+                assert!(acquire().is_some());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cache_scope_tests {
+    use super::*;
+
+    #[test]
+    fn cache_prefixes_match_legacy_format_and_follow_generation() -> Result<(), crate::Error> {
+        let mut cfg = Config::from_toml_str(
+            r#"
+[[listeners]]
+id="web"
+bind="127.0.0.1:0"
+protocol="http"
+[[upstreams]]
+id="blue"
+allowed_cidrs=["127.0.0.1/32"]
+endpoints=[{addr="127.0.0.1:8080"}]
+[[upstreams]]
+id="green"
+allowed_cidrs=["127.0.0.1/32"]
+endpoints=[{addr="127.0.0.1:8081"}]
+[[fastcgi_upstreams]]
+id="php"
+endpoint="tcp:127.0.0.1:9000"
+allow_private_ips=true
+[caches.pages]
+memory_max_bytes=1048576
+max_object_bytes=65536
+[[routes]]
+listener="web"
+path_exact="/app"
+host="*"
+action={type="proxy",upstream="blue",cache="pages"}
+[[routes]]
+listener="web"
+path_exact="/index.php"
+host="*"
+action={type="fast_cgi",upstream="php",root="/srv/app",index="index.php",cache="pages"}
+"#,
+        )?;
+        let original = CacheScopes::compile(&cfg);
+        assert_eq!(original.proxy.len(), 1);
+        assert_eq!(original.proxy["blue"], "blue:1aa21ee3d5f7f842:");
+        assert_eq!(original.fastcgi["route_1"], "fastcgi:php:3925824678983c1c:");
+        cfg.routes[0].upstream_var = Some("target".into());
+        let mut other = cfg.routes[1].clone();
+        other.id = Some("blog".into());
+        if let RouteAction::FastCgi { root, .. } = &mut other.action {
+            *root = "/srv/blog".into();
+        }
+        cfg.routes.push(other);
+        let dynamic = CacheScopes::compile(&cfg);
+        assert_eq!(dynamic.proxy.len(), 2);
+        assert_ne!(dynamic.proxy["green"], dynamic.proxy["blue"]);
+        assert_ne!(dynamic.fastcgi["blog"], dynamic.fastcgi["route_1"]);
+        cfg.upstreams[0].endpoints[0].addr = "127.0.0.1:8082".into();
+        cfg.fastcgi_upstreams[0].endpoint = "tcp:127.0.0.1:9001".into();
+        let refreshed = CacheScopes::compile(&cfg);
+        assert_ne!(dynamic.proxy["blue"], refreshed.proxy["blue"]);
+        assert_eq!(dynamic.proxy["green"], refreshed.proxy["green"]);
+        assert_ne!(dynamic.fastcgi["blog"], refreshed.fastcgi["blog"]);
+        for route in &mut cfg.routes {
+            match &mut route.action {
+                RouteAction::Proxy { cache, .. } | RouteAction::FastCgi { cache, .. } => {
+                    *cache = None;
+                }
+                _ => {}
+            }
+        }
+        let disabled = CacheScopes::compile(&cfg);
+        assert!(disabled.fastcgi.is_empty() && disabled.proxy.is_empty());
+        Ok(())
+    }
+}

@@ -1,0 +1,30 @@
+# 変更履歴（Changelog）
+
+[English](CHANGELOG.md) | **日本語**
+
+**GateAegis** における主な変更を本ファイルに記録します。
+
+## [0.1.0-alpha.0] - 2026-12-27（Early Public Preview）
+
+4 クレート構成の Pure-Rust ワークスペース（`gateaegis-tls`, `gateaegis-platform`, `gateaegis-core`, `gateaegis`）および隔離ベンチマーク群（`benches/`, `benches/oss-comparison/`）による初回公開プレビューです。
+
+### 追加機能
+- **Pure-Rust Policy B TLS・PQC・アイデンティティ（`gateaegis-tls`）**:
+  - crates.io 公開版の `quantaegis-rustls 0.1.0-alpha.2` を統合し、`Compatible`（エッジでのハイブリッド PQ 鍵交換＋オプトインの安全な ECDHE+AEAD TLS 1.2＋オプトイン Pure-Rust RSA `2048..=4096` 署名）、`HybridRequired`、`PqcStrict`（`ML-KEM` + `ML-DSA-65/87` mTLS）に対応。
+  - マルチホスト SNI 証明書テーブル（`SniCertTable`, `GateAegisCertResolver`）、同一ホストのデュアル／マルチアルゴリズム証明書、OCSP ステープリング（`ocsp_staple_file`）、受信 mTLS CRL 失効確認（`client_auth_crl_files`）、RFC 8018 PBES2 暗号化秘密鍵（`private_key_password_file`）、SPIFFE/SPIRE ML-DSA-65/87 X.509-SVID 検証、非破壊 JA4 + PQC ClientHello フィンガープリント、リーフ SPKI ペア署名起動前検証、IW10・QUIC 増幅フライト診断、RFC 8737 `tls-alpn-01` 単独 ALPN 隔離を実装。
+  - 100% Pure-Rust QUIC 暗号ブリッジ（`quinn-proto` + `aes-gcm` + HMAC-SHA256 + RFC 9001 Retry Integrity Tag + ディスパッチ前 `verify_quic_connection_policy`）を実装し、ネイティブ Linux/Windows/macOS 環境で `ring` / `aws-lc-rs` 依存ゼロを達成。
+- **Library-First プログラマブルコア（`gateaegis-core`）**:
+  - プロセスグローバルな変更を行わない Pingora 型の `ProxyHandler` トレイト（`new_ctx`, `early_request_filter`, `handle_request`, `response_filter`, `logging`）と実行可能な埋め込みサンプル（`examples/programmable_proxy.rs`）。
+  - HTTP/1.1、HTTP/2（Rapid Reset 制限、ホットリロードをまたぐ `421` SNI/`:authority` コアレッシング、グレースフル `GOAWAY` ドレイン）、Pure-Rust HTTP/3（QUIC）、HAProxy PROXY protocol v1/v2（信頼ピア制限付き受信＆送信）、クライアント Unix Domain Socket リスナー、低層 TCP ソケットチューニング（`SO_REUSEPORT`, `backlog`, `TCP_KEEPALIVE`, `IPV6_V6ONLY`）。
+  - 4 種のロードバランサー（`WeightedRr`, `P2cLeastRequests`, `PeakEwma`, `ConsistentHash`）＋`backup`/`down`/`slow_start`、HMAC-SHA256 Sticky Cookie、UDP DNS SRV 検出、Admin API によるライブ上流変更、並行 Active ヘルスチェック、vectored write 委譲付きの世代管理有界 H1/H2 接続プール、絶対試行／gRPC デッドライン、リトライ予算、SSRF／DNS リバインディング防御、WebSocket（RFC 6455 & 8441）、SSE、gRPC トレーラー、適応先読み付き Pure-Rust FastCGI v1（PHP-FPM）。
+  - RFC 9111 W-TinyLFU L1（メモリ）＋L2（ディスク、起動毎の一時鍵または永続 `l2_key_file` による明示 AAD 付き ChaCha20-Poly1305 AEAD 暗号化対応）階層型 HTTP＆FastCGI キャッシュ。非共有安全な Collapsed Forwarding、`Vary`/`Accept-Encoding` 正規化、`304` マージ、`GET` 限定 `Range`（`206`）、`cache_rules`、および完全一致／プレフィックス／タグ Purge を実装。
+  - 宣言的な Nginx 互換 Web 運用機能: `path_exact`, `^~`, 有界線形時間正規表現ルーティング, `alias`, `try_files`, `rewrite`, `redirect`, `add_header`/`add_trailer`/`expires`, `proxy_*`, カスタム `error_page`, IP ACL, `limit_conn`/`limit_rate`, `geo`/`map`/`split_clients`/`valid_referers`/`mirror`/`103 Early Hints`, Pure-Rust 認証（`auth_basic`, `auth_jwt` + JWKS, `auth_request`, `secure_link`）, 有界キュー付き Pure-Rust 動的圧縮（`ruzstd` による `zstd`, `br`, `gzip`）＋`sub_filter`, `cap-std` による TOCTOU 耐性静的ファイル配信（HTML/JSON `autoindex`, カスタム MIME, マルチパート Range）。
+  - 有界メモリ GCRA レート制限（IPv6 `/64`、非リセット溢れバケット、ロックポイズン時 Fail-Closed）および設定読込の累計上限（既定 64 MiB・4,096 ファイル）。
+  - Pure-Rust RFC 8555 ACME（`http-01`, `tls-alpn-01`, `dns-01` ワイルドカード）。ES256 JWS、証明書＋鍵ペア整合検証、アトミック保存を実装。
+  - 構造化アクセスログ（既定同期出力＋明示選択の有界 `async_file` シンク）、ロックフリー Prometheus ヒストグラム／3 分類 KX／上流健全性ゲージ、Pure-Rust W3C TraceContext＋OTLP/HTTP JSON スパン送信。
+  - `ArcSwap` によるアトミック無停止リロード（`POST /reload` & Unix `SIGHUP`）、systemd ソケットアクティベーション（`LISTEN_PID`/`LISTEN_FDS`/`LISTEN_FDNAMES`）、分離型クロスプラットフォーム Admin IPC（`LoopbackToken`, Unix `0600` UDS, Windows ローカル限定 Named Pipe）＋型付き `AdminClient`。
+- **スタンドアロン CLI（`gateaegis`）**:
+  - サブコマンド: `run`, `check [--syntax-only]`, `migrate nginx [--strict]`, `reload [--force-ticket-rotation]`, `status [--raw-metrics]`, `upstream`, `cache purge`, `version`。
+  - Linux/glibc 向け任意のアイドル時ページ回収機能（`--features idle-trim`）。
+- **検証・ベンチマーク・サプライチェーン**:
+  - 単体・結合・スマグリング／デシンク・H2/H3 パリティ・認証・キャッシュ・FastCGI・ACME・エッジ TLS/PQC・上流接続プールの包括的テストスイート、隔離 Pure-Rust ベンチマーク（`benches/`）および Docker ベースの多スイート OSS 比較ハーネス（`benches/oss-comparison/`）、脅威モデル、Quickstart／Production TOML サンプル、ネイティブターゲット向け `deny.toml`、SHA 固定 GitHub Actions CI、および 4 クレート独立 `cargo package` ビルド検証。

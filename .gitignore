@@ -1,0 +1,46 @@
+# Rust build artifacts
+/target/
+/benches/target/
+/tests/interop/target/
+**/*.rs.bk
+
+# Lockfile policy:
+# Cargo.lock is committed so builds and SBOMs are reproducible.
+
+# Benchmarks, profiling, and coverage
+*.profraw
+*.profdata
+lcov.info
+tarpaulin-report.*
+/target/criterion/
+
+# Fuzzing artifacts and local corpora
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/target/
+
+# External test vectors / temporary fixtures
+/.cache/
+
+# Local runtime artifacts / logs / certs / admin tokens
+*.log
+*.pid
+*.token
+.gateaegis-*.token
+*.pem.local
+*.key.local
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Internal / private documentation (never published)
+/docs_inside/
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini

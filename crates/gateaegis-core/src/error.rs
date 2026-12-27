@@ -1,0 +1,53 @@
+//! Structured, secret-free error types for `gateaegis-core`.
+
+use core::fmt;
+
+/// Error returned by `gateaegis-core` configuration, validation, and runtime operations.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// Failed to read a configuration file or bind a network listener.
+    Io {
+        /// Context describing the failing operation.
+        context: String,
+        /// Underlying OS I/O error.
+        source: std::io::Error,
+    },
+    /// TOML syntax or schema deserialization error.
+    ConfigParse(String),
+    /// Semantic or cross-reference configuration validation error.
+    ConfigValidation(String),
+    /// TLS policy, certificate loading, or preflight error.
+    Tls(gateaegis_tls::Error),
+    /// Cross-platform OS/admin boundary error.
+    Platform(gateaegis_platform::PlatformError),
+    /// Administrative control-plane client or protocol error.
+    Admin(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { context, source } => write!(f, "I/O error ({context}): {source}"),
+            Self::ConfigParse(msg) => write!(f, "configuration parse error: {msg}"),
+            Self::ConfigValidation(msg) => write!(f, "configuration validation error: {msg}"),
+            Self::Tls(err) => write!(f, "TLS error: {err}"),
+            Self::Platform(err) => write!(f, "platform error: {err}"),
+            Self::Admin(msg) => write!(f, "admin error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<gateaegis_tls::Error> for Error {
+    fn from(err: gateaegis_tls::Error) -> Self {
+        Self::Tls(err)
+    }
+}
+
+impl From<gateaegis_platform::PlatformError> for Error {
+    fn from(err: gateaegis_platform::PlatformError) -> Self {
+        Self::Platform(err)
+    }
+}

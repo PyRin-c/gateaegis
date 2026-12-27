@@ -1,0 +1,70 @@
+# cargo-deny v2 supply-chain policy for `gateaegis` (inherited from `quantaegis-rustls` Policy B).
+#
+# Run locally or in CI:
+#   cargo deny check
+
+[graph]
+# Supported native server targets (Linux / Windows / macOS).
+# Note: `quinn-proto 0.11` declares `ring` exclusively under `cfg(wasm32-unknown-unknown)`,
+# which is not a supported server target for GateAegis.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+all-features = true
+no-default-features = false
+
+[advisories]
+yanked = "deny"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+# Standard builds use Pure-Rust `quantaegis-rustls` (Policy B) and forbid native C TLS/crypto
+# backends, SHA-1, and accidental `hazmat` propagation via Cargo feature unification.
+# Isolated comparison benchmarks (e.g., Strategy A or Nginx/Pingora comparisons) must live in
+# separate, excluded manifests outside the standard dependency graph.
+deny = [
+    { crate = "openssl", reason = "Standard GateAegis builds forbid OpenSSL native linkage" },
+    { crate = "openssl-sys", reason = "Standard GateAegis builds forbid OpenSSL native linkage" },
+    { crate = "boring", reason = "Standard GateAegis builds forbid BoringSSL native linkage" },
+    { crate = "boring-sys", reason = "Standard GateAegis builds forbid BoringSSL native linkage" },
+    { crate = "ring", reason = "Standard GateAegis builds forbid ring as a dependency" },
+    { crate = "aws-lc-rs", reason = "Standard GateAegis builds forbid AWS-LC in standard builds" },
+    { crate = "aws-lc-sys", reason = "Standard GateAegis builds forbid AWS-LC in standard builds" },
+    { crate = "aws-lc-fips-sys", reason = "Standard GateAegis builds forbid AWS-LC in standard builds" },
+    { crate = "zstd-sys", reason = "Standard GateAegis builds forbid native C zstd compression linkage" },
+    { crate = "libz-sys", reason = "Standard GateAegis builds forbid native C zlib linkage (use flate2 rust_backend)" },
+    { crate = "quantaegis-hybrid", reason = "Enables quantaegis-ml-kem/hazmat via feature unification; isolate if ever evaluated" },
+    { crate = "quantaegis-sdk", reason = "Enables quantaegis-ml-kem/hazmat via feature unification; isolate if ever evaluated" },
+    { crate = "sha1", reason = "SHA-1 is forbidden across TLS 1.3 and WebPKI verification paths" },
+    { crate = "num-bigint-dig", reason = "Forbid legacy non-constant-time rsa 0.9 bigint backend" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

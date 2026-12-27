@@ -1,0 +1,7 @@
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends h2o lighttpd trafficserver \
+    && mkdir -p /run/trafficserver \
+    && chown trafficserver:trafficserver /run/trafficserver \
+    && sed -i -e 's/^CONFIG proxy.config.http.cache.http INT 1$/CONFIG proxy.config.http.cache.http INT 0/' \
+       -e 's/^CONFIG proxy.config.log.logging_enabled INT 3$/CONFIG proxy.config.log.logging_enabled INT 0/' /etc/trafficserver/records.config \
+    && rm -rf /var/lib/apt/lists/*

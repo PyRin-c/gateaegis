@@ -1,0 +1,53 @@
+# GateAegis Self-Contained Local Quickstart Configuration
+#
+# Ready to validate and run immediately on a fresh clone (zero external PEMs or dirs required):
+#   cargo run -p gateaegis -- check --config examples/gateaegis.quickstart.toml
+#   cargo run --release -p gateaegis -- run --config examples/gateaegis.quickstart.toml
+#
+# In another terminal:
+#   curl http://127.0.0.1:8080/healthz
+#   cargo run -p gateaegis -- status --config examples/gateaegis.quickstart.toml
+
+[server]
+graceful_shutdown_timeout_ms = 10000
+
+[admin]
+type = "loopback_token"
+bind = "127.0.0.1:19099"
+token_file = ".gateaegis-quickstart-admin.token"
+
+[limits]
+max_connections = 1024
+max_handshakes = 128
+
+[[listeners]]
+id = "http_local"
+bind = "127.0.0.1:8080"
+protocol = "http"
+
+[rate_limits.local_demo]
+requests_per_second = 50
+burst = 100
+max_entries = 4096
+[rate_limits.local_demo.key]
+type = "client_ip"
+
+[[routes]]
+id = "healthz"
+listener = "http_local"
+host = "*"
+path_exact = "/healthz"
+[routes.action]
+type = "fixed_response"
+status = 200
+body = "ok\n"
+content_type = "text/plain; charset=utf-8"
+
+[[routes]]
+id = "default_info"
+listener = "http_local"
+host = "*"
+path_prefix = "/"
+rate_limit = "local_demo"
+[routes.action]
+type = "default"

@@ -1,0 +1,9 @@
+ARG GO_IMAGE=golang:alpine
+FROM ${GO_IMAGE} AS build
+WORKDIR /build
+COPY origin.go .
+RUN CGO_ENABLED=0 go build -o /origin origin.go
+
+FROM debian:trixie-slim
+COPY --from=build /origin /usr/local/bin/origin
+ENTRYPOINT ["/usr/local/bin/origin"]

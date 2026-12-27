@@ -1,0 +1,756 @@
+//! Opaque, streaming-ready HTTP request and response body types for GateAegis.
+//!
+//! Uses [`UnsyncBoxBody`] (`Send + 'static` without unnecessary `Sync` bounds) so streaming
+//! reverse proxies, cache teeing, FastCGI, and custom `ProxyHandler` async streams compose cleanly
+//! without wrapper mutexes while enforcing `limits.max_body_bytes` on streamed payloads.
+
+use core::fmt;
+use core::pin::Pin;
+use core::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::HeaderMap;
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
+use tokio::time::{Instant, Sleep};
+
+/// Error produced while reading a [`RequestBody`] or streaming a [`GateBody`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum BodyError {
+    /// Incoming stream exceeded the configured `limits.max_body_bytes` cap.
+    BodyTooLarge {
+        /// Configured byte limit.
+        limit: usize,
+    },
+    /// Underlying HTTP transport error.
+    Transport(String),
+    /// Application or upstream streaming error.
+    Stream(String),
+}
+
+impl fmt::Display for BodyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BodyTooLarge { limit } => {
+                write!(f, "request body exceeded configured limit of {limit} bytes")
+            }
+            Self::Transport(msg) => write!(f, "HTTP body transport error: {msg}"),
+            Self::Stream(msg) => write!(f, "HTTP body stream error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for BodyError {}
+
+enum RequestBodyInner {
+    Empty,
+    Rejected,
+    Full(Option<Bytes>),
+    Incoming {
+        inner: hyper::body::Incoming,
+        remaining: usize,
+    },
+    Boxed(UnsyncBoxBody<Bytes, BodyError>),
+}
+
+/// Opaque, size-bounded incoming HTTP request body.
+///
+/// Enforces `limits.max_body_bytes` directly on `hyper::body::Incoming` without heap boxing on
+/// the common HTTP/1.1 & HTTP/2 request path.
+pub struct RequestBody {
+    inner: RequestBodyInner,
+    limit: usize,
+}
+
+impl fmt::Debug for RequestBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestBody")
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RequestBody {
+    /// Wraps a `hyper::body::Incoming` stream with a hard byte limit (zero heap allocation).
+    pub fn from_incoming(incoming: hyper::body::Incoming, max_bytes: usize) -> Self {
+        if incoming.is_end_stream() {
+            return Self {
+                inner: RequestBodyInner::Empty,
+                limit: max_bytes,
+            };
+        }
+        Self {
+            inner: RequestBodyInner::Incoming {
+                inner: incoming,
+                remaining: max_bytes,
+            },
+            limit: max_bytes,
+        }
+    }
+
+    /// Creates an empty request body (zero heap allocation).
+    pub const fn empty(max_bytes: usize) -> Self {
+        Self {
+            inner: RequestBodyInner::Empty,
+            limit: max_bytes,
+        }
+    }
+
+    /// Creates a bounded in-memory request body (useful for tests and embedded callers).
+    pub fn from_bytes(bytes: impl Into<Bytes>, max_bytes: usize) -> Self {
+        let b = bytes.into();
+        if b.is_empty() {
+            return Self::empty(max_bytes);
+        }
+        if b.len() > max_bytes {
+            // The only DATA frame already exceeds the cap. Preserve the
+            // deferred error without retaining the owner's backing allocation.
+            return Self {
+                inner: RequestBodyInner::Rejected,
+                limit: max_bytes,
+            };
+        }
+        Self {
+            inner: RequestBodyInner::Full(Some(b)),
+            limit: max_bytes,
+        }
+    }
+
+    /// Wraps any streaming [`Body`] (such as an HTTP/3 request stream) with a hard `max_bytes`
+    /// limit.
+    pub fn from_body<B>(body: B, max_bytes: usize) -> Self
+    where
+        B: Body<Data = Bytes, Error = BodyError> + Send + 'static,
+    {
+        let limited = Limited::new(body, max_bytes);
+        let mapped = limited.map_err(move |err| {
+            if err.downcast_ref::<LengthLimitError>().is_some() {
+                BodyError::BodyTooLarge { limit: max_bytes }
+            } else if let Ok(body_err) = err.downcast::<BodyError>() {
+                *body_err
+            } else {
+                BodyError::Transport("HTTP request stream error".into())
+            }
+        });
+        Self {
+            inner: RequestBodyInner::Boxed(mapped.boxed_unsync()),
+            limit: max_bytes,
+        }
+    }
+
+    /// Returns the configured byte limit enforced on this stream.
+    pub const fn max_bytes(&self) -> usize {
+        self.limit
+    }
+
+    /// Returns `true` if the underlying stream is statically known to have no remaining data.
+    pub fn is_known_empty(&self) -> bool {
+        self.is_end_stream()
+    }
+
+    /// Collects the bounded body completely into contiguous [`Bytes`].
+    ///
+    /// Fails closed with [`BodyError::BodyTooLarge`] if the stream exceeds [`Self::max_bytes`].
+    pub async fn collect_bytes(self) -> Result<Bytes, BodyError> {
+        match self.inner {
+            RequestBodyInner::Empty => Ok(Bytes::new()),
+            RequestBodyInner::Rejected => Err(BodyError::BodyTooLarge { limit: self.limit }),
+            RequestBodyInner::Full(opt) => Ok(opt.unwrap_or_default()),
+            _ => {
+                let collected = BodyExt::collect(self).await?;
+                Ok(collected.to_bytes())
+            }
+        }
+    }
+}
+
+impl Body for RequestBody {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let limit = self.limit;
+        match &mut self.inner {
+            RequestBodyInner::Empty => Poll::Ready(None),
+            RequestBodyInner::Rejected => {
+                self.inner = RequestBodyInner::Empty;
+                Poll::Ready(Some(Err(BodyError::BodyTooLarge { limit: self.limit })))
+            }
+            RequestBodyInner::Full(opt) => match opt.take() {
+                Some(b) if !b.is_empty() => Poll::Ready(Some(Ok(Frame::data(b)))),
+                _ => Poll::Ready(None),
+            },
+            RequestBodyInner::Incoming { inner, remaining } => match Pin::new(inner).poll_frame(cx)
+            {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Ready(Some(Err(err))) => {
+                    Poll::Ready(Some(Err(BodyError::Transport(err.to_string()))))
+                }
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref() {
+                        if let Some(next_rem) = remaining.checked_sub(data.len()) {
+                            *remaining = next_rem;
+                        } else {
+                            *remaining = 0;
+                            return Poll::Ready(Some(Err(BodyError::BodyTooLarge { limit })));
+                        }
+                    }
+                    Poll::Ready(Some(Ok(frame)))
+                }
+            },
+            RequestBodyInner::Boxed(b) => Pin::new(b).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match &self.inner {
+            RequestBodyInner::Empty => true,
+            RequestBodyInner::Rejected => false,
+            RequestBodyInner::Full(opt) => opt.as_ref().is_none_or(Bytes::is_empty),
+            RequestBodyInner::Incoming { inner, .. } => inner.is_end_stream(),
+            RequestBodyInner::Boxed(b) => b.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match &self.inner {
+            RequestBodyInner::Empty => SizeHint::with_exact(0),
+            RequestBodyInner::Rejected => SizeHint::with_exact(self.limit as u64),
+            RequestBodyInner::Full(opt) => {
+                SizeHint::with_exact(opt.as_ref().map_or(0, |b| b.len() as u64))
+            }
+            RequestBodyInner::Incoming { inner, remaining } => {
+                capped_hint(inner.size_hint(), *remaining)
+            }
+            RequestBodyInner::Boxed(b) => b.size_hint(),
+        }
+    }
+}
+
+// Match Limited: clamping only the upper bound can put it below
+// the lower bound when the advertised length exceeds the budget.
+fn capped_hint(mut hint: SizeHint, remaining: usize) -> SizeHint {
+    let cap = remaining as u64;
+    if hint.lower() >= cap {
+        hint.set_exact(cap);
+    } else if hint.upper().is_none_or(|n| n > cap) {
+        hint.set_upper(cap);
+    }
+    hint
+}
+
+enum GateBodyInner {
+    Empty,
+    Full(Option<Bytes>),
+    Boxed(UnsyncBoxBody<Bytes, BodyError>),
+}
+
+/// Opaque, streaming-capable HTTP response body returned by [`crate::ProxyHandler`].
+pub struct GateBody {
+    inner: GateBodyInner,
+}
+
+impl fmt::Debug for GateBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GateBody").finish_non_exhaustive()
+    }
+}
+
+impl GateBody {
+    /// Creates an empty response body (zero heap allocation).
+    pub const fn empty() -> Self {
+        Self {
+            inner: GateBodyInner::Empty,
+        }
+    }
+
+    pub(crate) fn is_prebuffered(&self) -> bool {
+        matches!(self.inner, GateBodyInner::Full(_) | GateBodyInner::Empty)
+    }
+
+    /// Creates a single-chunk in-memory response body (zero heap allocation).
+    pub fn full(bytes: impl Into<Bytes>) -> Self {
+        let b = bytes.into();
+        if b.is_empty() {
+            Self::empty()
+        } else {
+            Self {
+                inner: GateBodyInner::Full(Some(b)),
+            }
+        }
+    }
+
+    /// Creates a response body from any `Send + 'static` [`Body`] implementation.
+    pub fn from_body<B>(body: B) -> Self
+    where
+        B: Body<Data = Bytes, Error = BodyError> + Send + 'static,
+    {
+        Self {
+            inner: GateBodyInner::Boxed(body.boxed_unsync()),
+        }
+    }
+
+    /// Appends HTTP trailers after the final data frame completes (`add_trailer` support).
+    #[must_use]
+    pub fn with_trailers(self, trailers: HeaderMap) -> Self {
+        if trailers.is_empty() {
+            return self;
+        }
+        Self::from_body(TrailerBody {
+            inner: self,
+            trailers: Some(trailers),
+        })
+    }
+
+    /// Enforces a per-response byte rate limit (`limit_rate` + `limit_rate_after`).
+    #[must_use]
+    pub fn with_rate_limit(self, bytes_per_sec: u64, after_bytes: u64) -> Self {
+        if bytes_per_sec == 0 {
+            return self;
+        }
+        Self::from_body(ThrottledBody {
+            inner: self,
+            bytes_per_sec,
+            after_bytes,
+            sent_bytes: 0,
+            throttle_start: None,
+            sleep: None,
+        })
+    }
+
+    /// Attaches an observation callback invoked once when the body completes (or is dropped) with
+    /// the total number of body bytes sent, plus holds an optional RAII guard (e.g. `ConnPermit`)
+    /// until streaming finishes.
+    #[must_use]
+    pub fn with_observer<F>(self, on_done: F) -> Self
+    where
+        F: FnOnce(u64) + Send + 'static,
+    {
+        Self::from_body(ObservedBody {
+            inner: self,
+            bytes_sent: 0,
+            on_done: Some(Box::new(on_done)),
+        })
+    }
+}
+
+struct TrailerBody {
+    inner: GateBody,
+    trailers: Option<HeaderMap>,
+}
+
+impl Body for TrailerBody {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(existing) = frame.trailers_ref()
+                    && let Some(extra) = self.trailers.take()
+                {
+                    let mut merged = existing.clone();
+                    for (k, v) in &extra {
+                        merged.append(k.clone(), v.clone());
+                    }
+                    return Poll::Ready(Some(Ok(Frame::trailers(merged))));
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                self.trailers = None;
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                if let Some(extra) = self.trailers.take() {
+                    Poll::Ready(Some(Ok(Frame::trailers(extra))))
+                } else {
+                    Poll::Ready(None)
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.trailers.is_none() && self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        if self.trailers.is_some() {
+            // Omit exact upper bound so HTTP/1.1 servers select chunked framing and transmit
+            // the trailing headers instead of auto-synthesizing Content-Length.
+            let mut hint = SizeHint::new();
+            hint.set_lower(self.inner.size_hint().lower());
+            hint
+        } else {
+            self.inner.size_hint()
+        }
+    }
+}
+
+struct ThrottledBody {
+    inner: GateBody,
+    bytes_per_sec: u64,
+    after_bytes: u64,
+    sent_bytes: u64,
+    throttle_start: Option<Instant>,
+    sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl Body for ThrottledBody {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if let Some(sleep) = self.sleep.as_mut() {
+            match sleep.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => {
+                    self.sleep = None;
+                }
+            }
+        }
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    self.sent_bytes = self.sent_bytes.saturating_add(data.len() as u64);
+                    if self.sent_bytes > self.after_bytes {
+                        let start = *self.throttle_start.get_or_insert_with(Instant::now);
+                        let throttled_bytes = self.sent_bytes.saturating_sub(self.after_bytes);
+                        let target_ms = throttled_bytes
+                            .saturating_mul(1000)
+                            .saturating_div(self.bytes_per_sec.max(1));
+                        let target_time = start + Duration::from_millis(target_ms);
+                        let now = Instant::now();
+                        if target_time > now {
+                            self.sleep = Some(Box::pin(tokio::time::sleep_until(target_time)));
+                        }
+                    }
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(other) => Poll::Ready(other),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.sleep.is_none() && self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+struct ObservedBody {
+    inner: GateBody,
+    bytes_sent: u64,
+    on_done: Option<Box<dyn FnOnce(u64) + Send>>,
+}
+
+impl Drop for ObservedBody {
+    fn drop(&mut self) {
+        if let Some(cb) = self.on_done.take() {
+            cb(self.bytes_sent);
+        }
+    }
+}
+
+impl Body for ObservedBody {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    self.bytes_sent = self.bytes_sent.saturating_add(data.len() as u64);
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                if let Some(cb) = self.on_done.take() {
+                    cb(self.bytes_sent);
+                }
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                if let Some(cb) = self.on_done.take() {
+                    cb(self.bytes_sent);
+                }
+                Poll::Ready(None)
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Body for GateBody {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match &mut self.inner {
+            GateBodyInner::Empty => Poll::Ready(None),
+            GateBodyInner::Full(opt) => match opt.take() {
+                Some(b) if !b.is_empty() => Poll::Ready(Some(Ok(Frame::data(b)))),
+                _ => Poll::Ready(None),
+            },
+            GateBodyInner::Boxed(b) => Pin::new(b).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match &self.inner {
+            GateBodyInner::Empty => true,
+            GateBodyInner::Full(opt) => opt.as_ref().is_none_or(Bytes::is_empty),
+            GateBodyInner::Boxed(b) => b.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match &self.inner {
+            GateBodyInner::Empty => SizeHint::with_exact(0),
+            GateBodyInner::Full(opt) => {
+                SizeHint::with_exact(opt.as_ref().map_or(0, |b| b.len() as u64))
+            }
+            GateBodyInner::Boxed(b) => b.size_hint(),
+        }
+    }
+}
+
+// One slot is permanently reserved by forward() for a terminal error. A
+// producer must acquire a data slot *before* pulling its next record/frame.
+const CACHE_READ_AHEAD: usize = 2;
+type FrameResult = Result<Frame<Bytes>, BodyError>;
+
+pub(crate) struct ResponsePipe {
+    tx: tokio::sync::mpsc::Sender<FrameResult>,
+}
+
+struct QueuedBody {
+    rx: tokio::sync::mpsc::Receiver<FrameResult>,
+}
+
+impl ResponsePipe {
+    pub(crate) fn channel() -> (Self, GateBody) {
+        Self::with_read_ahead(CACHE_READ_AHEAD)
+    }
+
+    pub(crate) fn with_read_ahead(frames: usize) -> (Self, GateBody) {
+        let (tx, rx) = tokio::sync::mpsc::channel(frames + 1);
+        (Self { tx }, GateBody::from_body(QueuedBody { rx }))
+    }
+
+    pub(crate) fn available(&self) -> usize {
+        self.tx.capacity()
+    }
+
+    /// Wait until at most `previous` data frames remain. The sole producer
+    /// holds one terminal permit throughout `forward()`. Drop the surplus
+    /// permits before reading, keeping just the slot for the next frame.
+    pub(crate) async fn reserve_after(
+        &self,
+        previous: usize,
+    ) -> Result<tokio::sync::mpsc::Permit<'_, FrameResult>, BodyError> {
+        let needed = (self.tx.max_capacity() - 1).saturating_sub(previous).max(1);
+        if self.tx.capacity() >= needed {
+            return self.reserve().await;
+        }
+        self.tx
+            .reserve_many(needed)
+            .await
+            .ok()
+            .and_then(|mut permits| permits.next())
+            .ok_or_else(|| BodyError::Transport("downstream disconnected".into()))
+    }
+
+    pub(crate) async fn reserve(
+        &self,
+    ) -> Result<tokio::sync::mpsc::Permit<'_, FrameResult>, BodyError> {
+        self.tx
+            .reserve()
+            .await
+            .map_err(|_| BodyError::Transport("downstream disconnected".into()))
+    }
+
+    /// Drives a single producer, including all capacity and I/O waits.
+    /// Only a clean upstream EOF permits pooling or cache publication.
+    pub(crate) async fn forward(
+        &self,
+        shutdown: &mut tokio::sync::watch::Receiver<bool>,
+        transfer: impl Future<Output = Result<(), BodyError>>,
+    ) -> bool {
+        let Ok(terminal) = self.tx.reserve().await else {
+            return false;
+        };
+        let result = tokio::select! {
+            biased;
+            () = self.tx.closed() => return false,
+            _ = shutdown.wait_for(|&stop| stop) => Err(BodyError::Transport("forced shutdown".into())),
+            result = transfer => result,
+        };
+        match result {
+            Ok(()) => true,
+            Err(err) => {
+                // Sending the error must never block on a full data queue.
+                terminal.send(Err(err));
+                false
+            }
+        }
+    }
+}
+
+impl Body for QueuedBody {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<FrameResult>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn incoming_budget_handles_oversize_and_trailers_over_http1() {
+        use hyper_util::rt::TokioIo;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (fixed, extra) in [(false, false), (false, true), (true, true)] {
+            let (mut peer, server) = tokio::io::duplex(4096);
+            let service = hyper::service::service_fn(
+                move |req: http::Request<hyper::body::Incoming>| async move {
+                    let mut body = RequestBody::from_incoming(req.into_body(), 4);
+                    assert_eq!(body.size_hint().upper(), Some(4));
+                    if fixed {
+                        assert_eq!(body.size_hint().exact(), Some(4));
+                    } else {
+                        for (chunk, left) in [("ab", 2), ("cd", 0)] {
+                            let f = body.frame().await.expect("chunk").expect("valid data");
+                            assert_eq!(f.into_data().expect("data"), chunk);
+                            assert_eq!(body.size_hint().upper(), Some(left));
+                        }
+                    }
+                    let f = body.frame().await.expect("last frame");
+                    if extra {
+                        assert!(matches!(f, Err(BodyError::BodyTooLarge { limit: 4 })));
+                    } else {
+                        assert_eq!(
+                            f.expect("frame").into_trailers().expect("trailers")["x-end"],
+                            "ok"
+                        );
+                        assert!(body.frame().await.is_none());
+                    }
+                    assert_eq!(body.size_hint().exact(), Some(0));
+                    Ok::<_, std::convert::Infallible>(http::Response::new(
+                        http_body_util::Full::new(Bytes::new()),
+                    ))
+                },
+            );
+            let driver = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(server), service);
+            let client = async {
+                let tail = if fixed {
+                    "Content-Length: 5\r\n\r\nabcde"
+                } else if extra {
+                    "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n1\r\ne\r\n0\r\n\r\n"
+                } else {
+                    "Transfer-Encoding: chunked\r\nTrailer: x-end\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\nx-end: ok\r\n\r\n"
+                };
+                peer.write_all(
+                    format!("POST / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n{tail}")
+                        .as_bytes(),
+                )
+                .await
+                .expect("write request");
+                let mut reply = Vec::new();
+                peer.read_to_end(&mut reply).await.expect("reply");
+                assert!(reply.starts_with(b"HTTP/1.1 200"));
+            };
+            let (done, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(driver, client)
+            })
+            .await
+            .expect("HTTP/1 completed");
+            done.expect("driver");
+        }
+    }
+
+    #[tokio::test]
+    async fn request_body_enforces_hard_byte_cap() {
+        let ok_body = RequestBody::from_bytes(Bytes::from_static(b"hello"), 8);
+        assert_eq!(
+            ok_body.collect_bytes().await.expect("within limit"),
+            Bytes::from_static(b"hello")
+        );
+
+        let too_big = RequestBody::from_bytes(Bytes::from_static(b"0123456789"), 5);
+        assert!(matches!(
+            too_big.collect_bytes().await,
+            Err(BodyError::BodyTooLarge { limit: 5 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn oversized_bytes_release_the_owner_before_the_first_poll() {
+        for limit in [0, 4096] {
+            let buf = Bytes::from(vec![5; 65536]);
+            let mut body = RequestBody::from_bytes(buf.slice(..=limit), limit);
+            assert!(buf.is_unique());
+            assert!(!body.is_known_empty());
+            assert_eq!(body.size_hint().exact(), Some(limit as u64));
+            assert!(
+                matches!(body.frame().await, Some(Err(BodyError::BodyTooLarge { limit: n })) if n == limit)
+            );
+            assert!(body.is_known_empty());
+            assert_eq!(body.size_hint().exact(), Some(0));
+            assert!(body.frame().await.is_none());
+        }
+    }
+
+    #[test]
+    fn incoming_hint_never_exceeds_the_remaining_budget() {
+        for (n, cap) in [(0, 4), (3, 3), (10, 3), (u64::MAX, 0)] {
+            assert_eq!(
+                capped_hint(SizeHint::with_exact(n), cap).exact(),
+                Some(n.min(cap as u64))
+            );
+        }
+        let mut unknown = SizeHint::new();
+        unknown.set_lower(1);
+        let bounded = capped_hint(unknown, 8);
+        assert_eq!((bounded.lower(), bounded.upper()), (1, Some(8)));
+    }
+}

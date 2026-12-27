@@ -1,0 +1,30 @@
+# GateAegis コントリビューションガイド
+
+[English](CONTRIBUTING.md) | **日本語**
+
+GateAegis にご関心をお寄せいただきありがとうございます。本リポジトリは現在 **Stage 2（`v0.1.0-alpha.0` Early Public Preview）** です。
+
+## QuantAegis エコシステムとの整合方針
+
+GateAegis は [`quantaegis`](https://github.com/PyRin-c/quantaegis) および [`quantaegis-rustls`](https://github.com/PyRin-c/quantaegis-rustls) と共通のエンジニアリング・サプライチェーン基準を採用しています：
+
+- **Rust Edition & MSRV**: Edition `2024`、MSRV `1.88`。
+- **ライセンス**: Apache-2.0。
+- **安全性リント**: データプレーン・プロトコル・TLS・キャッシュ・設定・CLI の全クレートで `#![forbid(unsafe_code)]` を強制し（OS 固有のやむを得ない FFI のみ `gateaegis-platform` に `#![deny(unsafe_code)]` で隔離）、Clippy の `all` / `pedantic` および `unwrap_used` / `expect_used` / `panic` の `deny` を適用しています。
+- **サプライチェーン**: 標準ビルドは [`deny.toml`](deny.toml) に対する `cargo deny check` を通過し、禁止されたネイティブ C の TLS／暗号バックエンドや `hazmat` feature を引き込まないことが必須です。
+
+## セキュリティおよび信頼境界の変更
+
+プロトコル解析、TLS ポリシー既定値、キャッシュ隔離、認証、または管理コントロールプレーンの信頼境界に変更を加える場合は、[docs/threat-model/threat_model.md](docs/threat-model/threat_model.md)（および [threat_model_ja.md](docs/threat-model/threat_model_ja.md)）を更新し、正常系・異常系（否定系）双方の回帰テストを追加してください。
+
+## 標準検証コマンド
+
+```sh
+cargo fmt --all -- --check
+cargo fmt --manifest-path benches/Cargo.toml -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --manifest-path benches/Cargo.toml --all-targets --locked -- -D warnings
+cargo test --workspace --all-targets --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+cargo deny check --locked
+```

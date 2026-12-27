@@ -1,0 +1,64 @@
+[package]
+name = "gateaegis-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Library-first programmable Rust web server, reverse proxy, load balancer, and HTTP cache core for GateAegis."
+
+[features]
+idle-trim = []
+
+[dependencies]
+arc-swap.workspace = true
+brotli.workspace = true
+bytes.workspace = true
+cap-std.workspace = true
+chacha20poly1305.workspace = true
+ed25519-dalek.workspace = true
+flate2.workspace = true
+gateaegis-platform.workspace = true
+gateaegis-tls.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+memchr.workspace = true
+p256.workspace = true
+p384.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+regex.workspace = true
+rsa.workspace = true
+rustls-pki-types.workspace = true
+ruzstd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+memmap2.workspace = true
+
+[dev-dependencies]
+ed25519-dalek = { version = "3", default-features = false }
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+quantaegis-ml-dsa = { version = "0.3.0", default-features = false, features = ["std"] }
+quantaegis-rustls.workspace = true
+rcgen = { version = "0.14", default-features = false }
+rsa = { version = "0.10", default-features = false, features = ["encoding", "pkcs1v15"] }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+
+[lints]
+workspace = true
