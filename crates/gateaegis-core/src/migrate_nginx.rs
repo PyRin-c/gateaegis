@@ -33,9 +33,11 @@ use crate::config::{
 };
 use crate::lb::{ConsistentHashKey, LbPolicyKind};
 use crate::proxy::{RetryPolicyConfig, UpstreamHttpVersion, UpstreamScheme};
+use crate::proxy_protocol::ProxyProtocolVersion;
 use crate::rate_limit::{RateLimitConfig, RateLimitKey};
 use crate::ssrf::is_globally_routable_ip;
 use crate::static_files::AutoIndexFormat;
+use crate::stream::{StreamListenerConfig, StreamProtocol, StreamUpstreamConfig};
 use crate::traffic::{
     GeoConfig, GeoEntry, MapConfig, MapEntry, MirrorConfig, SplitClientBucket, SplitClientsConfig,
     ValidReferersConfig,
@@ -339,6 +341,10 @@ struct NginxConverter {
     split_clients: BTreeMap<String, SplitClientsConfig>,
     global_access_log: Option<AccessLogConfig>,
     routes: Vec<RouteConfig>,
+    stream_upstreams: Vec<StreamUpstreamConfig>,
+    stream_upstream_names: HashMap<String, usize>,
+    stream_listeners: Vec<StreamListenerConfig>,
+    stream_listener_counter: usize,
     diagnostics: Vec<MigrationDiagnostic>,
     inline_upstream_counter: usize,
     cert_counter: usize,
@@ -369,6 +375,11 @@ impl NginxConverter {
                 "http" => {
                     if let Some(block) = &stmt.block {
                         self.convert_http_block(block);
+                    }
+                }
+                "stream" => {
+                    if let Some(block) = &stmt.block {
+                        self.convert_stream_block(block);
                     }
                 }
                 "server" | "upstream" | "proxy_cache_path" | "limit_req_zone"
@@ -645,6 +656,8 @@ impl NginxConverter {
             passive_eject_ms: 10_000,
             max_ejection_percent: 100,
             ejection_fail_closed: false,
+            circuit_breaker: None,
+            outlier_detection: None,
             dns_ttl_ms: 2_000,
             srv_service: None,
             dns_server: None,
@@ -2146,6 +2159,7 @@ impl NginxConverter {
                 valid_referers: loc_valid_referers,
                 mirror: loc_mirror,
                 upstream_var: None,
+                wasm_plugins: Vec::new(),
                 access_log: loc_access_log,
                 action,
             },
@@ -2257,6 +2271,8 @@ impl NginxConverter {
             passive_eject_ms: 10_000,
             max_ejection_percent: 100,
             ejection_fail_closed: false,
+            circuit_breaker: None,
+            outlier_detection: None,
             dns_ttl_ms: 2_000,
             srv_service: None,
             dns_server: None,
@@ -2369,6 +2385,372 @@ impl NginxConverter {
         allowed_cidrs
     }
 
+    fn convert_stream_block(&mut self, stmts: &[Statement]) {
+        // Pass 1: stream upstreams.
+        for stmt in stmts {
+            if stmt.name == "upstream" {
+                self.convert_stream_upstream(stmt);
+            }
+        }
+        // Pass 2: stream server blocks.
+        for stmt in stmts {
+            match stmt.name.as_str() {
+                "upstream" => {}
+                "server" => {
+                    if let Some(block) = &stmt.block {
+                        self.convert_stream_server_block(block, stmt.line);
+                    }
+                }
+                other => {
+                    self.diag(
+                        stmt.line,
+                        MigrationSeverity::ManualActionRequired,
+                        other,
+                        format!(
+                            "unsupported Nginx stream directive '{other}' requires manual review"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn convert_stream_upstream(&mut self, stmt: &Statement) {
+        let Some(name) = stmt.args.first().cloned() else {
+            self.diag(
+                stmt.line,
+                MigrationSeverity::Warning,
+                "upstream",
+                "stream `upstream` block missing name; skipped",
+            );
+            return;
+        };
+        let Some(block) = &stmt.block else {
+            return;
+        };
+        let mut lb_policy = LbPolicyKind::WeightedRr;
+        let mut endpoints = Vec::new();
+        for item in block {
+            match item.name.as_str() {
+                "least_conn" => lb_policy = LbPolicyKind::P2cLeastRequests,
+                "least_time" => lb_policy = LbPolicyKind::PeakEwma,
+                "hash" => lb_policy = LbPolicyKind::ConsistentHash,
+                "server" => {
+                    let Some(addr) = item.args.first().cloned() else {
+                        continue;
+                    };
+                    let mut weight = 1u32;
+                    let mut backup = false;
+                    let mut down = false;
+                    for flag in item.args.iter().skip(1) {
+                        if let Some(w) = flag.strip_prefix("weight=")
+                            && let Ok(parsed) = w.parse::<u32>()
+                            && parsed >= 1
+                        {
+                            weight = parsed;
+                        } else if flag == "backup" {
+                            backup = true;
+                        } else if flag == "down" {
+                            down = true;
+                        }
+                    }
+                    endpoints.push(UpstreamEndpointConfig {
+                        addr,
+                        weight,
+                        backup,
+                        down,
+                        slow_start_ms: 0,
+                    });
+                }
+                other => {
+                    self.diag(
+                        item.line,
+                        MigrationSeverity::Warning,
+                        other,
+                        format!(
+                            "stream upstream '{name}' directive '{other}' is not mapped automatically"
+                        ),
+                    );
+                }
+            }
+        }
+        if endpoints.is_empty() {
+            self.diag(
+                stmt.line,
+                MigrationSeverity::Warning,
+                "upstream",
+                format!("stream upstream '{name}' had no `server` entries; skipped"),
+            );
+            return;
+        }
+        let ep_strs: Vec<&str> = endpoints.iter().map(|e| e.addr.as_str()).collect();
+        let allowed_cidrs = self.collect_ssrf_allowlist_for_endpoints(
+            stmt.line,
+            "stream.upstream",
+            &name,
+            &ep_strs,
+        );
+        let idx = self.stream_upstreams.len();
+        self.stream_upstreams.push(StreamUpstreamConfig {
+            id: name.clone(),
+            lb_policy,
+            allow_private_ips: false,
+            allowed_cidrs,
+            connect_timeout_ms: 2_000,
+            idle_timeout_ms: 60_000,
+            proxy_protocol: None,
+            passive_unhealthy_threshold: 3,
+            passive_eject_ms: 10_000,
+            endpoints,
+        });
+        self.stream_upstream_names.insert(name, idx);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn convert_stream_server_block(&mut self, stmts: &[Statement], server_line: usize) {
+        let mut listens: Vec<(SocketAddr, StreamProtocol, bool, bool, SocketOptionsConfig)> =
+            Vec::new();
+        let mut proxy_pass: Option<(String, usize)> = None;
+        let mut ssl_preread = false;
+        let mut outbound_pp = false;
+        let mut ssl_cert: Option<PathBuf> = None;
+        let mut ssl_key: Option<PathBuf> = None;
+        let mut access_rules: Vec<IpAccessRule> = Vec::new();
+        let mut connect_timeout_ms: Option<u64> = None;
+        let mut idle_timeout_ms: Option<u64> = None;
+
+        for stmt in stmts {
+            match stmt.name.as_str() {
+                "listen" => {
+                    let is_udp = stmt.args.iter().skip(1).any(|f| f == "udp");
+                    let is_ssl = stmt.args.iter().skip(1).any(|f| f == "ssl");
+                    let is_pp = stmt.args.iter().skip(1).any(|f| f == "proxy_protocol");
+                    if let Some(parsed) = parse_nginx_listen(&stmt.args) {
+                        let proto = if is_udp {
+                            StreamProtocol::Udp
+                        } else {
+                            StreamProtocol::Tcp
+                        };
+                        listens.push((parsed.addr, proto, is_ssl, is_pp, parsed.socket_options));
+                    } else {
+                        self.diag(
+                            stmt.line,
+                            MigrationSeverity::ManualActionRequired,
+                            "listen",
+                            format!(
+                                "unrecognized stream `listen` directive: {}",
+                                stmt.args.join(" ")
+                            ),
+                        );
+                    }
+                }
+                "proxy_pass" => {
+                    if let Some(target) = stmt.args.first() {
+                        proxy_pass = Some((target.clone(), stmt.line));
+                    }
+                }
+                "ssl_preread" => {
+                    if stmt
+                        .args
+                        .first()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("on"))
+                    {
+                        ssl_preread = true;
+                    }
+                }
+                "proxy_protocol" => {
+                    if stmt
+                        .args
+                        .first()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("on"))
+                    {
+                        outbound_pp = true;
+                    }
+                }
+                "ssl_certificate" => {
+                    if let Some(p) = stmt.args.first() {
+                        ssl_cert = Some(PathBuf::from(p));
+                    }
+                }
+                "ssl_certificate_key" => {
+                    if let Some(p) = stmt.args.first() {
+                        ssl_key = Some(PathBuf::from(p));
+                    }
+                }
+                "allow" => {
+                    if let Some(v) = stmt.args.first() {
+                        access_rules.push(IpAccessRule {
+                            action: AccessAction::Allow,
+                            cidr: v.clone(),
+                        });
+                    }
+                }
+                "deny" => {
+                    if let Some(v) = stmt.args.first() {
+                        access_rules.push(IpAccessRule {
+                            action: AccessAction::Deny,
+                            cidr: v.clone(),
+                        });
+                    }
+                }
+                "proxy_connect_timeout" => {
+                    if let Some(raw) = stmt.args.first()
+                        && let Some(ms) = parse_nginx_duration_ms(raw)
+                        && ms > 0
+                    {
+                        connect_timeout_ms = Some(ms);
+                    }
+                }
+                "proxy_timeout" => {
+                    if let Some(raw) = stmt.args.first()
+                        && let Some(ms) = parse_nginx_duration_ms(raw)
+                        && ms > 0
+                    {
+                        idle_timeout_ms = Some(ms);
+                    }
+                }
+                other => {
+                    self.diag(
+                        stmt.line,
+                        MigrationSeverity::Warning,
+                        other,
+                        format!("stream server directive '{other}' is not mapped automatically"),
+                    );
+                }
+            }
+        }
+
+        if listens.is_empty() {
+            self.diag(
+                server_line,
+                MigrationSeverity::Warning,
+                "server",
+                "stream `server` block has no `listen` directive; skipped",
+            );
+            return;
+        }
+
+        let upstream_id = if let Some((target, pp_line)) = proxy_pass {
+            if let Some(&idx) = self.stream_upstream_names.get(&target) {
+                if let Some(ms) = connect_timeout_ms {
+                    self.stream_upstreams[idx].connect_timeout_ms = ms;
+                }
+                if outbound_pp {
+                    self.stream_upstreams[idx].proxy_protocol = Some(ProxyProtocolVersion::V2);
+                }
+                Some(target)
+            } else if target.contains('$') {
+                self.diag(
+                    pp_line,
+                    MigrationSeverity::ManualActionRequired,
+                    "proxy_pass",
+                    format!(
+                        "dynamic stream `proxy_pass {target}` uses Nginx variables; configure `[[stream_listeners.routes]]` with `sni`/`alpn` rules in gateaegis.toml"
+                    ),
+                );
+                None
+            } else {
+                self.inline_upstream_counter += 1;
+                let id = format!("stream_inline_{}", self.inline_upstream_counter);
+                let allowed_cidrs = self.collect_ssrf_allowlist_for_endpoints(
+                    pp_line,
+                    "stream.proxy_pass",
+                    &id,
+                    &[target.as_str()],
+                );
+                let idx = self.stream_upstreams.len();
+                self.stream_upstreams.push(StreamUpstreamConfig {
+                    id: id.clone(),
+                    lb_policy: LbPolicyKind::WeightedRr,
+                    allow_private_ips: false,
+                    allowed_cidrs,
+                    connect_timeout_ms: connect_timeout_ms.unwrap_or(2_000),
+                    idle_timeout_ms: idle_timeout_ms.unwrap_or(60_000),
+                    proxy_protocol: outbound_pp.then_some(ProxyProtocolVersion::V2),
+                    passive_unhealthy_threshold: 3,
+                    passive_eject_ms: 10_000,
+                    endpoints: vec![UpstreamEndpointConfig {
+                        addr: target,
+                        weight: 1,
+                        backup: false,
+                        down: false,
+                        slow_start_ms: 0,
+                    }],
+                });
+                self.stream_upstream_names.insert(id.clone(), idx);
+                Some(id)
+            }
+        } else {
+            self.diag(
+                server_line,
+                MigrationSeverity::ManualActionRequired,
+                "server",
+                "stream `server` block has no `proxy_pass` target",
+            );
+            None
+        };
+
+        let mut cert_ids = Vec::new();
+        let mut tls_profile_name = None;
+        if listens.iter().any(|(_, _, is_ssl, _, _)| *is_ssl) {
+            let prof_name = "default_stream_tls".to_string();
+            self.tls_profiles
+                .entry(prof_name.clone())
+                .or_insert_with(|| TlsPolicySpec {
+                    policy: TlsProfileKind::Compatible,
+                    min_version: MinTlsVersion::Tls13,
+                    ..TlsPolicySpec::default()
+                });
+            tls_profile_name = Some(prof_name);
+            if let (Some(cert), Some(key)) = (ssl_cert, ssl_key) {
+                self.cert_counter += 1;
+                let cid = format!("stream_cert_{}", self.cert_counter);
+                self.certificates.push(CertificateConfig {
+                    id: cid.clone(),
+                    server_names: vec!["localhost".into()],
+                    source: CertificateSource::Files {
+                        certificate: cert,
+                        private_key: key,
+                        private_key_password_file: None,
+                        ocsp_staple_file: None,
+                    },
+                });
+                cert_ids.push(cid);
+            }
+        }
+
+        for (addr, proto, is_ssl, is_pp, socket_options) in listens {
+            self.stream_listener_counter += 1;
+            let lid = format!(
+                "stream_{}_{}",
+                match proto {
+                    StreamProtocol::Tcp => "tcp",
+                    StreamProtocol::Udp => "udp",
+                },
+                self.stream_listener_counter
+            );
+            self.stream_listeners.push(StreamListenerConfig {
+                id: lid,
+                bind: addr,
+                protocol: proto,
+                upstream: upstream_id.clone(),
+                tls_profile: if is_ssl && proto == StreamProtocol::Tcp {
+                    tls_profile_name.clone()
+                } else {
+                    None
+                },
+                strict_sni: false,
+                certificates: if is_ssl { cert_ids.clone() } else { Vec::new() },
+                ssl_preread: ssl_preread && proto == StreamProtocol::Tcp && !is_ssl,
+                proxy_protocol: is_pp && proto == StreamProtocol::Tcp,
+                access_rules: access_rules.clone(),
+                idle_timeout_ms,
+                socket_options,
+                ..StreamListenerConfig::default()
+            });
+        }
+    }
+
     fn finish(self) -> (Config, Vec<MigrationDiagnostic>) {
         (
             Config {
@@ -2388,6 +2770,8 @@ impl NginxConverter {
                 geos: self.geos,
                 split_clients: self.split_clients,
                 routes: self.routes,
+                stream_upstreams: self.stream_upstreams,
+                stream_listeners: self.stream_listeners,
                 ..Config::default()
             },
             self.diagnostics,

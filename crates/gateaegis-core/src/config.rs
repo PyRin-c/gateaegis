@@ -31,16 +31,18 @@ use crate::cache::RouteCacheRules;
 use crate::compression::{CompressionConfig, SubFilterConfig};
 use crate::fastcgi::{FastCgiEndpoint, validate_safe_fs_segment};
 use crate::http_sec::IpNet;
-use crate::lb::{ConsistentHashKey, LbPolicyKind};
+use crate::lb::{CircuitBreakerConfig, ConsistentHashKey, LbPolicyKind, OutlierDetectionConfig};
 use crate::proxy::{HealthCheckConfig, RetryPolicyConfig, UpstreamHttpVersion, UpstreamScheme};
 use crate::proxy_protocol::ProxyProtocolVersion;
 use crate::rate_limit::{RateLimitConfig, RateLimitKey};
 use crate::static_files::{AutoIndexFormat, StaticFileMount, StaticMountSpec};
+use crate::stream::{StreamListenerConfig, StreamUpstreamConfig, validate_stream_config};
 use crate::telemetry::TelemetryConfig;
 use crate::traffic::{
     CompiledStickyCookie, CompiledTrafficEngine, GeoConfig, MapConfig, MirrorConfig,
     SplitClientsConfig, StickyCookieConfig, ValidReferersConfig,
 };
+use crate::wasm_plugin::{WasmPluginConfig, validate_wasm_plugin_config};
 
 /// Top-level GateAegis configuration document.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -98,9 +100,18 @@ pub struct Config {
     /// Named deterministic hash-based A/B & canary split tables (`[split_clients.<var_name>]`).
     #[serde(default)]
     pub split_clients: BTreeMap<String, SplitClientsConfig>,
+    /// Named Pure-Rust sandboxed WASM plugins (`[wasm_plugins.<id>]`).
+    #[serde(default)]
+    pub wasm_plugins: BTreeMap<String, WasmPluginConfig>,
     /// Declarative routing rules.
     #[serde(default)]
     pub routes: Vec<RouteConfig>,
+    /// Declarative L4 TCP/UDP stream upstream clusters (`[[stream_upstreams]]`).
+    #[serde(default)]
+    pub stream_upstreams: Vec<StreamUpstreamConfig>,
+    /// Declarative L4 TCP/UDP stream listeners (`[[stream_listeners]]`).
+    #[serde(default)]
+    pub stream_listeners: Vec<StreamListenerConfig>,
 }
 
 /// Global server lifecycle settings.
@@ -540,6 +551,12 @@ pub struct UpstreamConfig {
     /// endpoints are currently passively ejected (default `false`).
     #[serde(default)]
     pub ejection_fail_closed: bool,
+    /// Optional cluster-wide circuit breaker (`Closed` / `Open` / `HalfOpen` + concurrency cap).
+    #[serde(default)]
+    pub circuit_breaker: Option<CircuitBreakerConfig>,
+    /// Optional per-endpoint statistical outlier detection (rolling error rate & relative latency).
+    #[serde(default)]
+    pub outlier_detection: Option<OutlierDetectionConfig>,
     /// Validated outbound DNS cache TTL in milliseconds (default `2000`; Nginx `resolver` TTL).
     #[serde(default = "default_dns_ttl_ms")]
     pub dns_ttl_ms: u64,
@@ -599,6 +616,8 @@ impl Default for UpstreamConfig {
             passive_eject_ms: default_passive_eject_ms(),
             max_ejection_percent: default_max_ejection_percent(),
             ejection_fail_closed: false,
+            circuit_breaker: None,
+            outlier_detection: None,
             dns_ttl_ms: default_dns_ttl_ms(),
             srv_service: None,
             dns_server: None,
@@ -786,6 +805,10 @@ pub struct RouteConfig {
     /// `RouteAction::Proxy.upstream` for canary / A-B routing.
     #[serde(default)]
     pub upstream_var: Option<String>,
+    /// Ordered sandboxed WASM plugin identifiers (`[wasm_plugins.<id>]`) executed on matching
+    /// requests and responses after core security, ACL, Auth, and Rate-Limit checks.
+    #[serde(default)]
+    pub wasm_plugins: Vec<String>,
     /// Optional per-route access log override (set `enabled = false` for Nginx `access_log off`).
     #[serde(default)]
     pub access_log: Option<AccessLogConfig>,
@@ -932,7 +955,13 @@ struct ConfigFragment {
     #[serde(default)]
     split_clients: BTreeMap<String, SplitClientsConfig>,
     #[serde(default)]
+    wasm_plugins: BTreeMap<String, WasmPluginConfig>,
+    #[serde(default)]
     routes: Vec<RouteConfig>,
+    #[serde(default)]
+    stream_upstreams: Vec<StreamUpstreamConfig>,
+    #[serde(default)]
+    stream_listeners: Vec<StreamListenerConfig>,
 }
 
 const MAX_INCLUDE_DEPTH: usize = 16;
@@ -1174,11 +1203,19 @@ impl Config {
             "split_clients",
             file_path,
         )?;
+        merge_entries(
+            &mut self.wasm_plugins,
+            frag.wasm_plugins,
+            "wasm_plugin",
+            file_path,
+        )?;
         self.listeners.extend(frag.listeners);
         self.certificates.extend(frag.certificates);
         self.upstreams.extend(frag.upstreams);
         self.fastcgi_upstreams.extend(frag.fastcgi_upstreams);
         self.routes.extend(frag.routes);
+        self.stream_upstreams.extend(frag.stream_upstreams);
+        self.stream_listeners.extend(frag.stream_listeners);
 
         let frag_dir = file_path
             .parent()
@@ -1201,7 +1238,7 @@ impl Config {
 
     /// Performs semantic validation without touching certificate files on disk.
     pub fn validate(&self) -> Result<(), Error> {
-        self.validate_with_extra_cert_ids(&HashSet::new())
+        self.validate_with_in_memory(&HashSet::new(), &HashSet::new())
     }
 
     /// Performs semantic validation while permitting listeners to reference programmatic in-memory
@@ -1210,6 +1247,16 @@ impl Config {
     pub fn validate_with_extra_cert_ids(
         &self,
         extra_cert_ids: &HashSet<&str>,
+    ) -> Result<(), Error> {
+        self.validate_with_in_memory(extra_cert_ids, &HashSet::new())
+    }
+
+    /// Performs semantic validation while permitting programmatic in-memory certificate IDs and
+    /// in-memory WASM plugin module IDs registered on [`crate::server::ServerBuilder`].
+    pub fn validate_with_in_memory(
+        &self,
+        extra_cert_ids: &HashSet<&str>,
+        extra_wasm_ids: &HashSet<&str>,
     ) -> Result<(), Error> {
         if let Some(admin) = &self.admin {
             admin.validate()?;
@@ -1227,8 +1274,20 @@ impl Config {
         let upstream_ids = self.validate_upstreams()?;
         let fastcgi_ids = self.validate_fastcgi_upstreams()?;
         self.validate_caches_and_rate_limits()?;
+        for (pid, pcfg) in &self.wasm_plugins {
+            validate_wasm_plugin_config(pid, pcfg, extra_wasm_ids.contains(pid.as_str()))?;
+        }
         let _ = CompiledTrafficEngine::compile(&self.geos, &self.maps, &self.split_clients)?;
         self.validate_routes(&listener_ids, &upstream_ids, &fastcgi_ids)?;
+        let tls_profile_names: HashSet<&str> =
+            self.tls_profiles.keys().map(String::as_str).collect();
+        validate_stream_config(
+            &self.stream_upstreams,
+            &self.stream_listeners,
+            &tls_profile_names,
+            &cert_ids,
+            &listener_ids,
+        )?;
 
         Ok(())
     }
@@ -1525,9 +1584,9 @@ impl Config {
 
     #[allow(clippy::too_many_lines)]
     fn validate_listeners(&self, cert_ids: &HashSet<&str>) -> Result<HashSet<&str>, Error> {
-        if self.listeners.is_empty() {
+        if self.listeners.is_empty() && self.stream_listeners.is_empty() {
             return Err(Error::ConfigValidation(
-                "at least one listener must be configured".into(),
+                "at least one listener or stream_listener must be configured".into(),
             ));
         }
 
@@ -1738,6 +1797,50 @@ impl Config {
                     "upstream '{}' max_ejection_percent must be <= 100",
                     up.id
                 )));
+            }
+            if let Some(cb) = &up.circuit_breaker {
+                if matches!(cb.max_concurrent_requests, Some(0)) {
+                    return Err(Error::ConfigValidation(format!(
+                        "upstream '{}' circuit_breaker.max_concurrent_requests must be >= 1",
+                        up.id
+                    )));
+                }
+                if !(1..=100).contains(&cb.error_rate_threshold_percent) {
+                    return Err(Error::ConfigValidation(format!(
+                        "upstream '{}' circuit_breaker.error_rate_threshold_percent must be in 1..=100",
+                        up.id
+                    )));
+                }
+                if cb.min_requests == 0
+                    || cb.window_ms < 100
+                    || cb.open_duration_ms < 100
+                    || cb.half_open_max_probes == 0
+                {
+                    return Err(Error::ConfigValidation(format!(
+                        "upstream '{}' circuit_breaker requires min_requests >= 1, half_open_max_probes >= 1, and window_ms/open_duration_ms >= 100",
+                        up.id
+                    )));
+                }
+            }
+            if let Some(od) = &up.outlier_detection {
+                if od.window_ms < 100 || od.min_requests == 0 || od.eject_duration_ms < 100 {
+                    return Err(Error::ConfigValidation(format!(
+                        "upstream '{}' outlier_detection requires min_requests >= 1 and window_ms/eject_duration_ms >= 100",
+                        up.id
+                    )));
+                }
+                if od.error_rate_threshold_percent > 100 {
+                    return Err(Error::ConfigValidation(format!(
+                        "upstream '{}' outlier_detection.error_rate_threshold_percent must be <= 100",
+                        up.id
+                    )));
+                }
+                if od.latency_multiplier_tenths > 0 && od.latency_multiplier_tenths < 10 {
+                    return Err(Error::ConfigValidation(format!(
+                        "upstream '{}' outlier_detection.latency_multiplier_tenths must be 0 (disabled) or >= 10 (1.0x)",
+                        up.id
+                    )));
+                }
             }
             if up.client_certificate.is_some() != up.client_private_key.is_some() {
                 return Err(Error::ConfigValidation(format!(
@@ -1980,6 +2083,13 @@ impl Config {
                 }
             }
             let _ = CompiledAccessList::compile(&route.access_rules)?;
+            for pid in &route.wasm_plugins {
+                if !self.wasm_plugins.contains_key(pid) {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] references unknown wasm_plugin '{pid}'"
+                    )));
+                }
+            }
             for m in &route.allowed_methods {
                 if m.trim().is_empty() || http::Method::from_bytes(m.trim().as_bytes()).is_err() {
                     return Err(Error::ConfigValidation(format!(

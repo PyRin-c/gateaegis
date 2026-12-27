@@ -8,6 +8,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -18,6 +19,42 @@ use crate::body::{GateBody, RequestBody};
 
 /// Boxed `Send` future returned by programmable handler hooks.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Dynamic upstream routing override returned by [`ProxyHandler::upstream_peer`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UpstreamPeerOverride {
+    /// Optional replacement upstream cluster identifier (must exist in `[[upstreams]]`).
+    pub upstream: Option<String>,
+    /// Optional preferred endpoint `ip:port` / `hostname:port` to pin within the target cluster.
+    pub preferred_endpoint: Option<String>,
+}
+
+/// Programmatic cache policy decision returned by [`ProxyHandler::cache_policy`].
+///
+/// Never weakens RFC 9111 security invariants (`Cache-Control: private` / `no-store`, `Set-Cookie`,
+/// and `Vary: *` responses are never stored regardless of `OverrideTtlSecs`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CachePolicyDecision {
+    /// Follow declarative route and RFC 9111 origin cache rules (default).
+    #[default]
+    Default,
+    /// Skip cache lookup and storage for this request (`X-Cache: BYPASS`).
+    Bypass,
+    /// Allow reading fresh cached responses, but never store the fetched origin response.
+    NoStore,
+    /// Override default cache freshness lifetime for `200 OK` responses to the given seconds
+    /// (still strictly respecting origin `private` / `no-store` / `Set-Cookie` / `Vary: *`).
+    OverrideTtlSecs(u64),
+}
+
+/// Information describing a failed upstream proxy attempt passed to [`ProxyHandler::fail_to_proxy`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProxyFailureInfo {
+    /// Target upstream cluster identifier that failed.
+    pub upstream: String,
+    /// Synthesized proxy error status code (`502`, `503`, or `504`).
+    pub status: StatusCode,
+}
 
 /// Immutable per-connection context shared across multiplexed HTTP/2 or keep-alive requests.
 #[derive(Clone, Debug)]
@@ -89,6 +126,67 @@ pub trait ProxyHandler: Send + Sync + 'static {
         req: Request<RequestBody>,
     ) -> BoxFuture<'a, Response<GateBody>>;
 
+    /// Runs before upstream selection on `RouteAction::Proxy` routes, allowing dynamic upstream
+    /// cluster or endpoint selection per request.
+    fn upstream_peer<'a>(
+        &'a self,
+        _conn: &'a ConnectionInfo,
+        _meta: &'a RequestMeta,
+        _ctx: &'a mut Self::Ctx,
+        _req: &'a Request<RequestBody>,
+        _default_upstream: &'a str,
+    ) -> BoxFuture<'a, Option<UpstreamPeerOverride>> {
+        Box::pin(async { None })
+    }
+
+    /// Runs immediately before forwarding a request to an upstream backend (and only on cache
+    /// misses for cached routes), allowing mutation of outbound upstream headers or URI.
+    fn upstream_request_filter<'a>(
+        &'a self,
+        _conn: &'a ConnectionInfo,
+        _meta: &'a RequestMeta,
+        _ctx: &'a mut Self::Ctx,
+        _req: &'a mut Request<RequestBody>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Computes an optional custom primary cache key for cached `RouteAction::Proxy` routes
+    /// (still namespaced beneath `{scheme}://{authority}` to preserve origin isolation).
+    fn cache_key<'a>(
+        &'a self,
+        _conn: &'a ConnectionInfo,
+        _meta: &'a RequestMeta,
+        _ctx: &'a mut Self::Ctx,
+        _req: &'a Request<RequestBody>,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+
+    /// Controls per-request cache behavior (`Default`, `Bypass`, `NoStore`, or `OverrideTtlSecs`)
+    /// on cached `RouteAction::Proxy` routes.
+    fn cache_policy<'a>(
+        &'a self,
+        _conn: &'a ConnectionInfo,
+        _meta: &'a RequestMeta,
+        _ctx: &'a mut Self::Ctx,
+        _req: &'a Request<RequestBody>,
+    ) -> BoxFuture<'a, CachePolicyDecision> {
+        Box::pin(async { CachePolicyDecision::Default })
+    }
+
+    /// Invoked when upstream proxying fails (`502`/`503`/`504`), allowing custom observability or
+    /// returning a synthesized failover `Response<GateBody>`.
+    fn fail_to_proxy<'a>(
+        &'a self,
+        _conn: &'a ConnectionInfo,
+        _meta: &'a RequestMeta,
+        _ctx: &'a mut Self::Ctx,
+        _failure: &'a ProxyFailureInfo,
+    ) -> BoxFuture<'a, Option<Response<GateBody>>> {
+        Box::pin(async { None })
+    }
+
     /// Runs immediately before the response is transmitted downstream.
     fn response_filter<'a>(
         &'a self,
@@ -113,6 +211,30 @@ pub trait ProxyHandler: Send + Sync + 'static {
     }
 }
 
+/// Callback invoking [`ProxyHandler::upstream_request_filter`] inside upstream fetch closures.
+pub(crate) type UpstreamRequestFilterFn = Arc<
+    dyn Fn(Request<RequestBody>) -> Pin<Box<dyn Future<Output = Request<RequestBody>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Inputs gathered from programmable hooks for a `RouteAction::Proxy` execution.
+pub(crate) struct ProxyPipelineDecisions {
+    pub(crate) peer_override: Option<UpstreamPeerOverride>,
+    pub(crate) custom_cache_key: Option<String>,
+    pub(crate) cache_policy: CachePolicyDecision,
+    pub(crate) upstream_request_filter: UpstreamRequestFilterFn,
+}
+
+/// Outcome returned by the core proxy runner to [`ErasedProxyHandler::execute_proxy_pipeline`].
+pub(crate) enum ProxyPipelineResult {
+    Response(Response<GateBody>),
+    Failed {
+        info: ProxyFailureInfo,
+        fallback: Response<GateBody>,
+    },
+}
+
 /// Object-safe internal dispatch trait erasing [`ProxyHandler::Ctx`].
 pub(crate) trait ErasedProxyHandler: Send + Sync + 'static {
     fn execute<'a>(
@@ -131,9 +253,31 @@ pub(crate) trait ErasedProxyHandler: Send + Sync + 'static {
             dyn FnOnce(Request<RequestBody>) -> BoxFuture<'a, Response<GateBody>> + Send + 'a,
         >,
     ) -> BoxFuture<'a, Response<GateBody>>;
+
+    fn execute_proxy_pipeline<'a>(
+        &'a self,
+        conn: &'a ConnectionInfo,
+        meta: &'a RequestMeta,
+        default_upstream: &'a str,
+        req: Request<RequestBody>,
+        delegate: Box<
+            dyn FnOnce(
+                    Request<RequestBody>,
+                    ProxyPipelineDecisions,
+                ) -> BoxFuture<'a, ProxyPipelineResult>
+                + Send
+                + 'a,
+        >,
+    ) -> BoxFuture<'a, Response<GateBody>>;
 }
 
-pub(crate) struct HandlerAdapter<H: ProxyHandler>(pub H);
+pub(crate) struct HandlerAdapter<H: ProxyHandler>(pub Arc<H>);
+
+impl<H: ProxyHandler> HandlerAdapter<H> {
+    pub(crate) fn new(handler: H) -> Self {
+        Self(Arc::new(handler))
+    }
+}
 
 impl<H: ProxyHandler> ErasedProxyHandler for HandlerAdapter<H> {
     fn execute<'a>(
@@ -189,6 +333,92 @@ impl<H: ProxyHandler> ErasedProxyHandler for HandlerAdapter<H> {
             let status = resp.status();
             let elapsed = meta.started_at.elapsed();
             self.0.logging(conn, meta, &ctx, status, elapsed).await;
+            resp
+        })
+    }
+
+    fn execute_proxy_pipeline<'a>(
+        &'a self,
+        conn: &'a ConnectionInfo,
+        meta: &'a RequestMeta,
+        default_upstream: &'a str,
+        mut req: Request<RequestBody>,
+        delegate: Box<
+            dyn FnOnce(
+                    Request<RequestBody>,
+                    ProxyPipelineDecisions,
+                ) -> BoxFuture<'a, ProxyPipelineResult>
+                + Send
+                + 'a,
+        >,
+    ) -> BoxFuture<'a, Response<GateBody>> {
+        Box::pin(async move {
+            let ctx = Arc::new(tokio::sync::Mutex::new(self.0.new_ctx()));
+            let early = {
+                let mut guard = ctx.lock().await;
+                self.0
+                    .early_request_filter(conn, meta, &mut *guard, &mut req)
+                    .await
+            };
+            let mut resp = if let Some(early_resp) = early {
+                early_resp
+            } else {
+                let (peer_override, custom_cache_key, cache_policy) = {
+                    let mut guard = ctx.lock().await;
+                    let peer = self
+                        .0
+                        .upstream_peer(conn, meta, &mut *guard, &req, default_upstream)
+                        .await;
+                    let ckey = self.0.cache_key(conn, meta, &mut *guard, &req).await;
+                    let cpol = self.0.cache_policy(conn, meta, &mut *guard, &req).await;
+                    (peer, ckey, cpol)
+                };
+                let h_filter = Arc::clone(&self.0);
+                let ctx_filter = Arc::clone(&ctx);
+                let conn_owned = conn.clone();
+                let meta_owned = meta.clone();
+                let upstream_request_filter: UpstreamRequestFilterFn =
+                    Arc::new(move |mut up_req| {
+                        let h = Arc::clone(&h_filter);
+                        let c = Arc::clone(&ctx_filter);
+                        let ci = conn_owned.clone();
+                        let mi = meta_owned.clone();
+                        Box::pin(async move {
+                            let mut guard = c.lock().await;
+                            h.upstream_request_filter(&ci, &mi, &mut *guard, &mut up_req)
+                                .await;
+                            up_req
+                        })
+                    });
+                let decisions = ProxyPipelineDecisions {
+                    peer_override,
+                    custom_cache_key,
+                    cache_policy,
+                    upstream_request_filter,
+                };
+                match delegate(req, decisions).await {
+                    ProxyPipelineResult::Response(r) => r,
+                    ProxyPipelineResult::Failed { info, fallback } => {
+                        let mut guard = ctx.lock().await;
+                        self.0
+                            .fail_to_proxy(conn, meta, &mut *guard, &info)
+                            .await
+                            .unwrap_or(fallback)
+                    }
+                }
+            };
+            {
+                let mut guard = ctx.lock().await;
+                self.0
+                    .response_filter(conn, meta, &mut *guard, &mut resp)
+                    .await;
+            }
+            let status = resp.status();
+            let elapsed = meta.started_at.elapsed();
+            {
+                let guard = ctx.lock().await;
+                self.0.logging(conn, meta, &*guard, status, elapsed).await;
+            }
             resp
         })
     }
@@ -334,7 +564,7 @@ mod tests {
         use std::sync::Arc;
         use std::task::{Context, Waker};
         let (conn, meta) = fixture();
-        let handler = HandlerAdapter(Early);
+        let handler = HandlerAdapter::new(Early);
         let mut cx = Context::from_waker(Waker::noop());
         for delegated in [false, true] {
             let guard = Arc::new(());

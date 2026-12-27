@@ -1340,6 +1340,8 @@ async fn audit_hardening_drain_reload_cache_retry_head_range_and_resumption() {
             passive_eject_ms: 5_000,
             max_ejection_percent: 100,
             ejection_fail_closed: false,
+            circuit_breaker: None,
+            outlier_detection: None,
             dns_ttl_ms: 2_000,
             srv_service: None,
             dns_server: None,

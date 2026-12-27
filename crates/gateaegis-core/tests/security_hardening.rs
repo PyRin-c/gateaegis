@@ -558,6 +558,8 @@ async fn cache_isolates_scheme_and_port_caps_swr_body_and_preserves_revalidation
             passive_eject_ms: 10_000,
             max_ejection_percent: 100,
             ejection_fail_closed: false,
+            circuit_breaker: None,
+            outlier_detection: None,
             dns_ttl_ms: 2_000,
             srv_service: None,
             dns_server: None,

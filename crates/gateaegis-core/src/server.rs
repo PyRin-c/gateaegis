@@ -62,7 +62,8 @@ use crate::admin::{BoundAdmin, start_admin_server};
 use crate::auth::{CompiledBasicAuth, CompiledJwtAuth, evaluate_auth_request, verify_secure_link};
 use crate::body::{GateBody, RequestBody};
 use crate::cache::{
-    HierarchicalCache, HierarchicalCacheSpec, PurgeMode, RouteAuthenticated, RouteCacheRules,
+    CacheStorage, HierarchicalCache, HierarchicalCacheSpec, PurgeMode, RouteAuthenticated,
+    RouteCacheRules,
 };
 use crate::compression::{
     AcceptedEncodings, maybe_apply_sub_filter, parse_accepted_encodings, transform_with_shutdown,
@@ -74,7 +75,8 @@ use crate::config::{
 use crate::fastcgi::{FastCgiEndpoint, FastCgiRouteParams, FastCgiRuntime, FastCgiRuntimeSpec};
 use crate::h3_server::{H3ListenerContext, run_h3_listener_loop};
 use crate::handler::{
-    ConnectionInfo, DefaultHandler, ErasedProxyHandler, HandlerAdapter, ProxyHandler, RequestMeta,
+    CachePolicyDecision, ConnectionInfo, DefaultHandler, ErasedProxyHandler, HandlerAdapter,
+    ProxyFailureInfo, ProxyHandler, ProxyPipelineResult, RequestMeta,
 };
 use crate::http_sec::{
     IpNet, check_sni_host_coalescing, extract_and_validate_host, inject_pqc_telemetry_headers,
@@ -82,12 +84,13 @@ use crate::http_sec::{
     validate_content_length,
 };
 use crate::lb::{
-    EndpointSpec, PassiveHealthPolicy, UpstreamMutationOp, UpstreamPool, UpstreamSummary,
+    CircuitBreaker, EndpointSpec, LoadBalancer, PassiveHealthPolicy, UpstreamMutationOp,
+    UpstreamPool, UpstreamSummary,
 };
 use crate::metrics::ServerMetrics;
 use crate::proxy::{
-    CaptureEarlyHints, EarlyHintsLinks, ProxyHeaderOverrides, UpstreamHttpVersion, UpstreamRuntime,
-    UpstreamRuntimeSpec, UpstreamScheme, UpstreamTlsRuntime,
+    CaptureEarlyHints, EarlyHintsLinks, PreferredEndpointOverride, ProxyHeaderOverrides,
+    UpstreamHttpVersion, UpstreamRuntime, UpstreamRuntimeSpec, UpstreamScheme, UpstreamTlsRuntime,
 };
 use crate::proxy_protocol::{ProxyProtocolError, ProxyProtocolHeader, read_tcp_proxy_header};
 use crate::rate_limit::{
@@ -96,8 +99,13 @@ use crate::rate_limit::{
 use crate::router::{RouteTable, build_https_redirect};
 use crate::ssrf::SsrfPolicy;
 use crate::static_files::{StaticFileMount, StaticMountSpec, TryFilesResolution};
+use crate::stream::{
+    BoundStreamListener, StreamDataPlane, StreamListenerConfig, StreamListenerContext,
+    StreamProtocol, run_tcp_stream_listener, run_udp_stream_listener,
+};
 use crate::telemetry::{CompletedSpan, TelemetryRuntime, TraceContext, now_unix_nanos};
 use crate::traffic::{CompiledStickyCookie, CompiledTrafficEngine, check_valid_referer};
+use crate::wasm_plugin::{WasmPluginOutcome, WasmPluginRuntime};
 
 /// In-memory TLS override bundle retained across reloads for programmatic library callers.
 struct InMemoryTlsOverrides {
@@ -108,6 +116,9 @@ struct InMemoryTlsOverrides {
     upstream_identities: HashMap<String, (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
     acme_roots: HashMap<String, Vec<CertificateDer<'static>>>,
     dns01_providers: HashMap<String, Arc<dyn Dns01Provider>>,
+    custom_lbs: HashMap<String, Arc<dyn LoadBalancer>>,
+    custom_caches: HashMap<String, Arc<dyn CacheStorage>>,
+    wasm_modules: HashMap<String, Vec<u8>>,
 }
 
 /// Builder for assembling a [`Server`] with explicit dependencies and zero global side effects.
@@ -133,6 +144,9 @@ impl ServerBuilder {
                 upstream_identities: HashMap::new(),
                 acme_roots: HashMap::new(),
                 dns01_providers: HashMap::new(),
+                custom_lbs: HashMap::new(),
+                custom_caches: HashMap::new(),
+                wasm_modules: HashMap::new(),
             },
         }
     }
@@ -188,7 +202,47 @@ impl ServerBuilder {
     /// Replaces the default request handler with a custom [`ProxyHandler`].
     #[must_use]
     pub fn with_handler<H: ProxyHandler>(mut self, handler: H) -> Self {
-        self.handler = Some(Arc::new(HandlerAdapter(handler)));
+        self.handler = Some(Arc::new(HandlerAdapter::new(handler)));
+        self
+    }
+
+    /// Injects a custom [`LoadBalancer`] implementation for the named upstream cluster
+    /// (`[[upstreams]]`), preserved across atomic hot reloads.
+    #[must_use]
+    pub fn with_load_balancer(
+        mut self,
+        upstream_id: impl Into<String>,
+        lb: Arc<dyn LoadBalancer>,
+    ) -> Self {
+        self.in_memory.custom_lbs.insert(upstream_id.into(), lb);
+        self
+    }
+
+    /// Injects a custom [`CacheStorage`] backend for the named cache (`[caches.<id>]`),
+    /// preserved across atomic hot reloads.
+    #[must_use]
+    pub fn with_cache_storage(
+        mut self,
+        cache_id: impl Into<String>,
+        storage: Arc<dyn CacheStorage>,
+    ) -> Self {
+        self.in_memory
+            .custom_caches
+            .insert(cache_id.into(), storage);
+        self
+    }
+
+    /// Registers an in-memory `.wasm` module binary for `[wasm_plugins.<plugin_id>]`,
+    /// preserved across atomic hot reloads.
+    #[must_use]
+    pub fn with_in_memory_wasm_module(
+        mut self,
+        plugin_id: impl Into<String>,
+        wasm_bytes: Vec<u8>,
+    ) -> Self {
+        self.in_memory
+            .wasm_modules
+            .insert(plugin_id.into(), wasm_bytes);
         self
     }
 
@@ -253,7 +307,14 @@ impl ServerBuilder {
             .iter()
             .map(|(id, _, _)| id.as_str())
             .collect();
-        self.config.validate_with_extra_cert_ids(&extra_cert_ids)?;
+        let extra_wasm_ids: HashSet<&str> = self
+            .in_memory
+            .wasm_modules
+            .keys()
+            .map(String::as_str)
+            .collect();
+        self.config
+            .validate_with_in_memory(&extra_cert_ids, &extra_wasm_ids)?;
         let in_memory = Arc::new(self.in_memory);
         let acme_challenges = Arc::new(AcmeChallengeStore::new());
         for (prov_id, provider) in &in_memory.dns01_providers {
@@ -295,6 +356,21 @@ impl ServerBuilder {
             });
         }
 
+        let mut prepared_stream_listeners = Vec::with_capacity(self.config.stream_listeners.len());
+        let mut stream_topology = HashMap::with_capacity(self.config.stream_listeners.len());
+        for sl in &self.config.stream_listeners {
+            stream_topology.insert(sl.id.clone(), (sl.bind, sl.protocol));
+            prepared_stream_listeners.push(PreparedStreamListener {
+                id: sl.id.clone(),
+                bind: sl.bind,
+                protocol: sl.protocol,
+                tls_enabled: sl.tls_profile.is_some(),
+                ssl_preread: sl.ssl_preread,
+                socket_options: sl.socket_options.clone(),
+            });
+        }
+        let stream_plane = build_stream_data_plane(&self.config, &in_memory, &acme_challenges)?;
+
         let snapshot = build_data_plane_snapshot(
             self.config,
             1,
@@ -311,10 +387,13 @@ impl ServerBuilder {
             config_path: self.config_path,
             handler: self.handler,
             snapshot: Arc::new(ArcSwap::from_pointee(snapshot)),
+            stream_plane: Arc::new(ArcSwap::from_pointee(stream_plane)),
             listener_topology,
+            stream_topology,
             in_memory,
             acme_challenges,
             listeners: prepared_listeners,
+            stream_listeners: prepared_stream_listeners,
             handshake_pool,
         })
     }
@@ -540,6 +619,148 @@ fn build_listener_tls(
     })
 }
 
+#[allow(clippy::too_many_lines)]
+fn build_stream_listener_tls(
+    config: &Config,
+    listener: &StreamListenerConfig,
+    in_memory: &InMemoryTlsOverrides,
+    acme_challenges: &Arc<AcmeChallengeStore>,
+) -> Result<TlsAcceptor, Error> {
+    let profile_name = listener.tls_profile.as_deref().ok_or_else(|| {
+        Error::ConfigValidation(format!(
+            "TLS stream listener '{}' missing tls_profile",
+            listener.id
+        ))
+    })?;
+    let profile = config
+        .tls_profiles
+        .get(profile_name)
+        .ok_or_else(|| Error::ConfigValidation(format!("unknown tls_profile '{profile_name}'")))?;
+
+    let mut table = SniCertTable::new(listener.strict_sni);
+    let mut loaded_count = 0usize;
+    let selected =
+        |id: &String| listener.certificates.is_empty() || listener.certificates.contains(id);
+    for cert_cfg in config.certificates.iter().filter(|c| selected(&c.id)) {
+        match &cert_cfg.source {
+            CertificateSource::Files {
+                certificate,
+                private_key,
+                private_key_password_file,
+                ocsp_staple_file,
+            } => {
+                let loaded = load_certificate_from_files_with_options(
+                    &cert_cfg.id,
+                    certificate,
+                    private_key,
+                    private_key_password_file.as_deref(),
+                    ocsp_staple_file.as_deref(),
+                    profile,
+                )?;
+                profile.check_key_algorithm(loaded.metadata.key_algorithm)?;
+                table.insert(&cert_cfg.server_names, &loaded)?;
+                loaded_count += 1;
+            }
+            CertificateSource::Acme { provider } => {
+                let prov = config.acme.get(provider).ok_or_else(|| {
+                    Error::ConfigValidation(format!(
+                        "certificate '{}' references unknown ACME provider '{provider}'",
+                        cert_cfg.id
+                    ))
+                })?;
+                let (cert_p, key_p) = acme_cert_paths(&prov.storage_dir, &cert_cfg.id);
+                if cert_p.exists() && key_p.exists() {
+                    let loaded = load_certificate_from_files_with_options(
+                        &cert_cfg.id,
+                        &cert_p,
+                        &key_p,
+                        None,
+                        None,
+                        profile,
+                    )?;
+                    profile.check_key_algorithm(loaded.metadata.key_algorithm)?;
+                    table.insert(&cert_cfg.server_names, &loaded)?;
+                    loaded_count += 1;
+                }
+            }
+        }
+    }
+    for (id, names, loaded) in &in_memory.certs {
+        if selected(id) {
+            profile.check_key_algorithm(loaded.metadata.key_algorithm)?;
+            table.insert(names, loaded)?;
+            loaded_count += 1;
+        }
+    }
+    if loaded_count == 0 {
+        return Err(Error::ConfigValidation(format!(
+            "TLS stream listener '{}' has no certificates loaded",
+            listener.id
+        )));
+    }
+
+    let file_roots;
+    let client_ca_roots = if let Some(cas) = in_memory.listener_client_cas.get(&listener.id) {
+        Some(cas.as_slice())
+    } else if let Some(ca_path) = &listener.client_auth_trust_bundle {
+        file_roots = load_trust_roots_from_pem_file(ca_path)?;
+        Some(file_roots.as_slice())
+    } else {
+        None
+    };
+
+    let mut client_crls = std::borrow::Cow::Borrowed(
+        in_memory
+            .listener_crls
+            .get(&listener.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    );
+    for crl_path in &listener.client_auth_crl_files {
+        client_crls
+            .to_mut()
+            .extend(load_crls_from_pem_file(crl_path)?);
+    }
+
+    let resolver = Arc::new(
+        GateAegisCertResolver::new(table)
+            .with_acme_alpn_registry(acme_challenges.tls_alpn_registry()),
+    );
+    let rustls_cfg = if let Some(ca_roots) = client_ca_roots {
+        build_tcp_server_config_with_client_auth_and_crls(
+            profile,
+            Arc::clone(&resolver),
+            ca_roots,
+            &client_crls,
+            Vec::new(),
+        )?
+    } else {
+        build_tcp_server_config(profile, Arc::clone(&resolver), Vec::new())?
+    };
+    Ok(TlsAcceptor::from(Arc::new(rustls_cfg)))
+}
+
+fn build_stream_data_plane(
+    config: &Config,
+    in_memory: &InMemoryTlsOverrides,
+    acme_challenges: &Arc<AcmeChallengeStore>,
+) -> Result<StreamDataPlane, Error> {
+    let mut listener_tls = HashMap::new();
+    for sl in &config.stream_listeners {
+        if sl.tls_profile.is_some() {
+            let acceptor = build_stream_listener_tls(config, sl, in_memory, acme_challenges)?;
+            listener_tls.insert(sl.id.clone(), acceptor);
+        }
+    }
+    let trusted_proxies = config.parsed_trusted_proxies()?;
+    StreamDataPlane::build(
+        &config.stream_upstreams,
+        &config.stream_listeners,
+        &listener_tls,
+        trusted_proxies,
+    )
+}
+
 /// Immutable data-plane snapshot swapped atomically via [`ArcSwap`] on every hot reload.
 ///
 /// Couples `listener_tls` directly with `route_table`, `upstreams`, `caches`, `static_mounts`,
@@ -566,6 +787,7 @@ pub(crate) struct DataPlaneSnapshot {
     pub(crate) static_mounts: Arc<HashMap<String, Arc<StaticFileMount>>>,
     pub(crate) rate_limiters: Arc<HashMap<String, (RateLimitConfig, Arc<RateLimiter>)>>,
     pub(crate) conn_limiters: Arc<HashMap<String, (ConnLimitConfig, Arc<ConnLimiter>)>>,
+    pub(crate) wasm_plugins: Arc<HashMap<String, Arc<WasmPluginRuntime>>>,
 }
 
 type PrevUpstreams<'a> = (
@@ -629,6 +851,7 @@ fn build_data_plane_snapshot(
         generation,
         &in_memory.upstream_roots,
         &in_memory.upstream_identities,
+        &in_memory.custom_lbs,
         prev_upstreams,
     )?);
     let fastcgi_upstreams = Arc::new(build_fastcgi_runtimes(&config)?);
@@ -718,7 +941,7 @@ fn build_data_plane_snapshot(
             .disk_dir
             .as_deref()
             .is_some_and(|d| live_disk_dirs.contains(d));
-        let cache = Arc::new(HierarchicalCache::new_for_reload(
+        let mut cache_obj = HierarchicalCache::new_for_reload(
             HierarchicalCacheSpec {
                 id: id.clone(),
                 memory_max_bytes: cache_cfg.memory_max_bytes,
@@ -731,8 +954,19 @@ fn build_data_plane_snapshot(
                 l2_key_file: cache_cfg.l2_key_file.clone(),
             },
             share_dir,
-        )?);
+        )?;
+        if let Some(ext) = in_memory.custom_caches.get(id) {
+            cache_obj = cache_obj.with_external_storage(Arc::clone(ext));
+        }
+        let cache = Arc::new(cache_obj);
         caches.insert(id.clone(), (cache_cfg.clone(), cache));
+    }
+
+    let mut wasm_plugins = HashMap::with_capacity(config.wasm_plugins.len());
+    for (pid, pcfg) in &config.wasm_plugins {
+        let in_mem = in_memory.wasm_modules.get(pid).map(Vec::as_slice);
+        let runtime = WasmPluginRuntime::load(pid.clone(), pcfg, in_mem)?;
+        wasm_plugins.insert(pid.clone(), Arc::new(runtime));
     }
 
     let cache_scopes = Arc::new(CacheScopes::compile(&config));
@@ -756,6 +990,7 @@ fn build_data_plane_snapshot(
         static_mounts: Arc::new(static_mounts),
         rate_limiters: Arc::new(rate_limiters),
         conn_limiters: Arc::new(conn_limiters),
+        wasm_plugins: Arc::new(wasm_plugins),
     })
 }
 
@@ -959,6 +1194,7 @@ fn build_upstream_runtimes(
     generation: u64,
     in_mem_roots: &HashMap<String, Vec<CertificateDer<'static>>>,
     in_mem_identities: &HashMap<String, (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+    custom_lbs: &HashMap<String, Arc<dyn LoadBalancer>>,
     prev_upstreams: Option<PrevUpstreams<'_>>,
 ) -> Result<HashMap<String, Arc<UpstreamRuntime>>, Error> {
     let mut map = HashMap::with_capacity(config.upstreams.len());
@@ -1123,6 +1359,7 @@ fn build_upstream_runtimes(
                 eject_duration: Duration::from_millis(up.passive_eject_ms),
                 max_ejection_percent: up.max_ejection_percent,
                 fail_closed: up.ejection_fail_closed,
+                outlier_detection: up.outlier_detection,
             },
         ));
         let sticky_cookie = match &up.sticky_cookie {
@@ -1150,6 +1387,10 @@ fn build_upstream_runtimes(
             .zip(up.dns_server)
             .map(|(svc, dns)| (svc.clone(), dns, Duration::from_secs(up.srv_refresh_secs)));
 
+        let circuit_breaker = up
+            .circuit_breaker
+            .as_ref()
+            .map(|cb| Arc::new(CircuitBreaker::new(cb.clone())));
         let runtime = Arc::new(UpstreamRuntime::new(UpstreamRuntimeSpec {
             id: up.id.clone(),
             scheme: up.scheme,
@@ -1170,6 +1411,8 @@ fn build_upstream_runtimes(
             proxy_protocol: up.proxy_protocol,
             allowed_spiffe_trust_domains: up.allowed_spiffe_trust_domains.clone(),
             allowed_spiffe_ids: up.allowed_spiffe_ids.clone(),
+            circuit_breaker,
+            custom_lb: custom_lbs.get(&up.id).cloned(),
             config_generation: generation,
         }));
         map.insert(up.id.clone(), runtime);
@@ -1220,8 +1463,10 @@ pub struct ReloadOutcome {
 /// Admin HTTP API (`/reload`, `/cache/purge`, `/healthz`).
 pub struct ReloadController {
     snapshot: Arc<ArcSwap<DataPlaneSnapshot>>,
+    stream_plane: Arc<ArcSwap<StreamDataPlane>>,
     quic_endpoints: HashMap<String, quinn::Endpoint>,
     listener_topology: HashMap<String, (SocketAddr, ListenerProtocol, bool)>,
+    stream_topology: HashMap<String, (SocketAddr, StreamProtocol)>,
     in_memory: Arc<InMemoryTlsOverrides>,
     acme_challenges: Arc<AcmeChallengeStore>,
     metrics: Arc<ServerMetrics>,
@@ -1262,9 +1507,14 @@ impl ReloadController {
         let mut out: Vec<UpstreamSummary> = snap
             .upstreams
             .iter()
-            .map(|(id, rt)| UpstreamSummary {
-                id: id.clone(),
-                endpoints: rt.list_endpoint_statuses(),
+            .map(|(id, rt)| {
+                let cb = rt.circuit_breaker_status();
+                UpstreamSummary {
+                    id: id.clone(),
+                    endpoints: rt.list_endpoint_statuses(),
+                    circuit_breaker_state: cb.map(|(s, _)| s),
+                    circuit_breaker_trips: cb.map_or(0, |(_, t)| t),
+                }
             })
             .collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1284,9 +1534,12 @@ impl ReloadController {
             )));
         };
         let endpoints = rt.mutate_endpoint(op)?;
+        let cb = rt.circuit_breaker_status();
         Ok(UpstreamSummary {
             id: upstream_id.to_string(),
             endpoints,
+            circuit_breaker_state: cb.map(|(s, _)| s),
+            circuit_breaker_trips: cb.map_or(0, |(_, t)| t),
         })
     }
 
@@ -1307,7 +1560,13 @@ impl ReloadController {
             .iter()
             .map(|(id, _, _)| id.as_str())
             .collect();
-        next_config.validate_with_extra_cert_ids(&extra_cert_ids)?;
+        let extra_wasm_ids: HashSet<&str> = self
+            .in_memory
+            .wasm_modules
+            .keys()
+            .map(String::as_str)
+            .collect();
+        next_config.validate_with_in_memory(&extra_cert_ids, &extra_wasm_ids)?;
 
         self.publish_validated_config(next_config, force_ticket_rotation, guard)
             .await
@@ -1399,6 +1658,33 @@ impl ReloadController {
                 )));
             }
         }
+
+        // Stream listener socket topology changes also require a restart.
+        if next_config.stream_listeners.len() != self.stream_topology.len() {
+            return Err(Error::ConfigValidation(
+                "hot reload cannot add or remove stream_listeners (restart required for socket topology changes)".into(),
+            ));
+        }
+        for sl in &next_config.stream_listeners {
+            let Some(&(orig_bind, orig_proto)) = self.stream_topology.get(&sl.id) else {
+                return Err(Error::ConfigValidation(format!(
+                    "hot reload cannot introduce new stream_listener '{}'",
+                    sl.id
+                )));
+            };
+            if sl.protocol != orig_proto
+                || (orig_bind.port() != 0 && sl.bind != orig_bind)
+                || (orig_bind.port() == 0
+                    && (sl.bind.ip() != orig_bind.ip() || sl.bind.port() != 0))
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "hot reload cannot change bind address or protocol of stream_listener '{}'",
+                    sl.id
+                )));
+            }
+        }
+        let next_stream_plane =
+            build_stream_data_plane(&next_config, &self.in_memory, &self.acme_challenges)?;
 
         // 1. Pre-build any changed HTTPS / HTTP/3 listener TLS states before mutating anything.
         let mut tls_preserved = Vec::new();
@@ -1507,6 +1793,7 @@ impl ReloadController {
                 cache.retire_disk(next_snap.caches.get(id).map(|(_, next)| next.as_ref()));
             }
         }
+        self.stream_plane.store(Arc::new(next_stream_plane));
         self.snapshot.store(Arc::new(next_snap));
         if let Some((new_t_tx, new_t_rt)) = next_telemetry {
             self.telemetry.store(Arc::new(new_t_rt));
@@ -1578,6 +1865,15 @@ impl ReloadController {
             let mut next_snap = (*prev_snap).clone();
             next_snap.listener_tls = updated_tls;
             self.snapshot.store(Arc::new(next_snap));
+        }
+        if cfg
+            .stream_listeners
+            .iter()
+            .any(|sl| sl.tls_profile.is_some())
+            && let Ok(next_stream_plane) =
+                build_stream_data_plane(cfg, &self.in_memory, &self.acme_challenges)
+        {
+            self.stream_plane.store(Arc::new(next_stream_plane));
         }
         Ok(swapped)
     }
@@ -1796,15 +2092,27 @@ struct PreparedListener {
     unix_mode: Option<u32>,
 }
 
+struct PreparedStreamListener {
+    id: String,
+    bind: SocketAddr,
+    protocol: StreamProtocol,
+    tls_enabled: bool,
+    ssl_preread: bool,
+    socket_options: SocketOptionsConfig,
+}
+
 /// Configured GateAegis server ready to bind listeners and serve traffic.
 pub struct Server {
     config_path: Option<PathBuf>,
     handler: Option<Arc<dyn ErasedProxyHandler>>,
     snapshot: Arc<ArcSwap<DataPlaneSnapshot>>,
+    stream_plane: Arc<ArcSwap<StreamDataPlane>>,
     listener_topology: HashMap<String, (SocketAddr, ListenerProtocol, bool)>,
+    stream_topology: HashMap<String, (SocketAddr, StreamProtocol)>,
     in_memory: Arc<InMemoryTlsOverrides>,
     acme_challenges: Arc<AcmeChallengeStore>,
     listeners: Vec<PreparedListener>,
+    stream_listeners: Vec<PreparedStreamListener>,
     handshake_pool: Option<HandshakePool>,
 }
 
@@ -1826,6 +2134,7 @@ pub struct BoundListener {
 pub struct ServerHandle {
     conn_permits: Arc<Semaphore>,
     bound: Vec<BoundListener>,
+    bound_streams: Vec<BoundStreamListener>,
     bound_admin: Option<BoundAdmin>,
     controller: Arc<ReloadController>,
     shutdown_tx: watch::Sender<bool>,
@@ -1856,6 +2165,11 @@ impl ServerHandle {
     /// Returns the list of actively bound data-plane listeners.
     pub fn bound_listeners(&self) -> &[BoundListener] {
         &self.bound
+    }
+
+    /// Returns the list of actively bound L4 TCP/UDP stream proxy listeners.
+    pub fn bound_stream_listeners(&self) -> &[BoundStreamListener] {
+        &self.bound_streams
     }
 
     /// Returns the bound administrative control-plane endpoint, if `[admin]` was configured.
@@ -2114,6 +2428,80 @@ impl Server {
             tasks.spawn(run_listener_loop(tcp, ctx, shutdown_rx.clone()));
         }
 
+        let mut bound_streams = Vec::with_capacity(self.stream_listeners.len());
+        let stream_hs_timeout =
+            Duration::from_millis(initial_snap.config.limits.tls_handshake_timeout_ms);
+        for sl in self.stream_listeners {
+            match sl.protocol {
+                StreamProtocol::Tcp => {
+                    let tcp = bind_tcp_listener_with_options(sl.bind, &sl.socket_options).map_err(
+                        |source| Error::Io {
+                            context: format!(
+                                "binding TCP stream listener '{}' on {}",
+                                sl.id, sl.bind
+                            ),
+                            source,
+                        },
+                    )?;
+                    let local_addr = tcp.local_addr().map_err(|source| Error::Io {
+                        context: format!("reading local_addr for stream listener '{}'", sl.id),
+                        source,
+                    })?;
+                    bound_streams.push(BoundStreamListener {
+                        id: sl.id.clone(),
+                        local_addr,
+                        protocol: StreamProtocol::Tcp,
+                        tls_enabled: sl.tls_enabled,
+                        ssl_preread: sl.ssl_preread,
+                    });
+                    let sctx = StreamListenerContext {
+                        id: sl.id,
+                        local_addr,
+                        plane: Arc::clone(&self.stream_plane),
+                        metrics: Arc::clone(&metrics),
+                        conn_permits: Arc::clone(&conn_permits),
+                        handshake_permits: Arc::clone(&handshake_permits),
+                        tls_handshake_timeout: stream_hs_timeout,
+                        force_cancel: force_cancel_rx.clone(),
+                    };
+                    tasks.spawn(run_tcp_stream_listener(tcp, sctx, shutdown_rx.clone()));
+                }
+                StreamProtocol::Udp => {
+                    let udp = tokio::net::UdpSocket::bind(sl.bind)
+                        .await
+                        .map_err(|source| Error::Io {
+                            context: format!(
+                                "binding UDP stream listener '{}' on {}",
+                                sl.id, sl.bind
+                            ),
+                            source,
+                        })?;
+                    let local_addr = udp.local_addr().map_err(|source| Error::Io {
+                        context: format!("reading local_addr for UDP stream listener '{}'", sl.id),
+                        source,
+                    })?;
+                    bound_streams.push(BoundStreamListener {
+                        id: sl.id.clone(),
+                        local_addr,
+                        protocol: StreamProtocol::Udp,
+                        tls_enabled: false,
+                        ssl_preread: false,
+                    });
+                    let sctx = StreamListenerContext {
+                        id: sl.id,
+                        local_addr,
+                        plane: Arc::clone(&self.stream_plane),
+                        metrics: Arc::clone(&metrics),
+                        conn_permits: Arc::clone(&conn_permits),
+                        handshake_permits: Arc::clone(&handshake_permits),
+                        tls_handshake_timeout: stream_hs_timeout,
+                        force_cancel: force_cancel_rx.clone(),
+                    };
+                    tasks.spawn(run_udp_stream_listener(udp, sctx, shutdown_rx.clone()));
+                }
+            }
+        }
+
         // Perform an immediate initial DNS SRV resolve for any SRV-backed upstreams with empty
         // static endpoint lists so the very first request succeeds without waiting for a tick.
         for up in initial_snap.upstreams.values() {
@@ -2134,8 +2522,10 @@ impl Server {
 
         let controller = Arc::new(ReloadController {
             snapshot: Arc::clone(&self.snapshot),
+            stream_plane: Arc::clone(&self.stream_plane),
             quic_endpoints,
             listener_topology: self.listener_topology,
+            stream_topology: self.stream_topology,
             in_memory: self.in_memory,
             acme_challenges: Arc::clone(&self.acme_challenges),
             metrics: Arc::clone(&metrics),
@@ -2189,6 +2579,7 @@ impl Server {
         Ok(ServerHandle {
             conn_permits,
             bound,
+            bound_streams,
             bound_admin,
             controller,
             shutdown_tx,
@@ -3612,6 +4003,45 @@ pub(crate) async fn dispatch_http_request(
                     }
                 }
 
+                // 5e-2. Sandboxed Pure-Rust WASM plugins (`on_request`), running strictly AFTER
+                // core TLS/421, path normalization, ACL, Auth, Rate-Limit, and Rewrite gates.
+                if !m.wasm_plugins.is_empty() {
+                    for pid in m.wasm_plugins {
+                        let Some(plugin) = snap.wasm_plugins.get(pid) else {
+                            continue;
+                        };
+                        runtime.metrics.inc_wasm_invocation();
+                        match plugin.invoke_on_request(
+                            parts.method.as_str(),
+                            &current_path,
+                            &mut parts.headers,
+                        ) {
+                            Ok(WasmPluginOutcome::Continue) => {}
+                            Ok(WasmPluginOutcome::ShortCircuit(resp)) => {
+                                runtime.metrics.inc_wasm_short_circuit();
+                                break 'dispatch (resp, Some(route));
+                            }
+                            Err(err) => {
+                                runtime.metrics.inc_wasm_trap();
+                                tracing::warn!(
+                                    plugin = %plugin.id(),
+                                    error = ?err,
+                                    "WASM plugin on_request trapped or saturated"
+                                );
+                                if !plugin.fail_open() {
+                                    break 'dispatch (
+                                        simple_text_response(
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            "wasm plugin execution failed",
+                                        ),
+                                        Some(route),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // 5f. Built-in immediate actions (`RedirectHttps`, `Redirect`, `FixedResponse`).
                 match m.action {
                     RouteAction::RedirectHttps { status } => {
@@ -3880,12 +4310,28 @@ pub(crate) async fn dispatch_http_request(
                             let metrics = Arc::clone(&runtime.metrics);
                             let meta_ref = &meta;
                             let sh_proxy = shutdown.clone();
+                            let snap_for_hook = Arc::clone(&snap);
+                            let cache_id_opt = cache.clone();
+                            let cache_rules_ref = m.cache_rules;
+                            let scheme_owned = vars.scheme.to_owned();
+                            let authority_owned = format_cache_authority(
+                                vars.scheme,
+                                vars.host,
+                                vars.http_host,
+                                conn_info.local_addr.port(),
+                            );
+                            let default_custom_key = cache_rules_ref
+                                .key_template
+                                .as_deref()
+                                .map(|tmpl| expand_request_vars(tmpl, &vars));
+                            let default_up_id = effective_upstream.to_owned();
                             handler
-                                .execute_with_delegate(
+                                .execute_proxy_pipeline(
                                     conn_info,
                                     meta_ref,
+                                    effective_upstream,
                                     req,
-                                    Box::new(move |req| {
+                                    Box::new(move |mut req, decisions| {
                                         Box::pin(async move {
                                             if let Some((mir_up, permit, mir_path)) = pending_mirror
                                             {
@@ -3900,32 +4346,158 @@ pub(crate) async fn dispatch_http_request(
                                                     sh_proxy.clone(),
                                                 );
                                             }
-                                            if let Some(ctx) = cache_ctx {
-                                                ctx.serve(
-                                                    meta_ref,
-                                                    req,
-                                                    sh_proxy.clone(),
-                                                    move |up_req| {
-                                                        let up = Arc::clone(&up);
-                                                        let conn = conn_info.clone();
-                                                        let m_owned = meta_ref.clone();
-                                                        let metrics = Arc::clone(&metrics);
-                                                        let sh = sh_proxy.clone();
-                                                        async move {
-                                                            up.proxy_request(
-                                                                &conn, &m_owned, up_req, &metrics,
-                                                                sh,
-                                                            )
-                                                            .await
-                                                        }
+                                            let chosen_up_id = decisions
+                                                .peer_override
+                                                .as_ref()
+                                                .and_then(|o| o.upstream.as_deref())
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or(default_up_id.as_str())
+                                                .to_owned();
+                                            let Some(chosen_up) =
+                                                snap_for_hook.upstreams.get(&chosen_up_id).cloned()
+                                            else {
+                                                let fallback = simple_text_response(
+                                                    StatusCode::BAD_GATEWAY,
+                                                    "configured upstream not found",
+                                                );
+                                                return ProxyPipelineResult::Failed {
+                                                    info: ProxyFailureInfo {
+                                                        upstream: chosen_up_id,
+                                                        status: StatusCode::BAD_GATEWAY,
                                                     },
-                                                )
-                                                .await
+                                                    fallback,
+                                                };
+                                            };
+                                            if let Some(pref_ep) = decisions
+                                                .peer_override
+                                                .as_ref()
+                                                .and_then(|o| o.preferred_endpoint.as_ref())
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                req.extensions_mut().insert(
+                                                    PreferredEndpointOverride(pref_ep.clone()),
+                                                );
+                                            }
+                                            if decisions.cache_policy
+                                                != CachePolicyDecision::Default
+                                            {
+                                                req.extensions_mut().insert(decisions.cache_policy);
+                                            }
+                                            let up_filter = decisions.upstream_request_filter;
+                                            let hook_cache =
+                                                cache_id_opt.as_deref().and_then(|cid| {
+                                                    let (_, cache_arc) =
+                                                        snap_for_hook.caches.get(cid)?;
+                                                    let prefix = snap_for_hook
+                                                        .cache_scopes
+                                                        .proxy
+                                                        .get(&chosen_up_id)
+                                                        .map_or(
+                                                            chosen_up_id.as_str(),
+                                                            String::as_str,
+                                                        );
+                                                    Some((Arc::clone(cache_arc), prefix.to_owned()))
+                                                });
+
+                                            if let Some((cache_arc, prefix)) = hook_cache {
+                                                let fail_slot: Arc<Mutex<Option<StatusCode>>> =
+                                                    Arc::new(Mutex::new(None));
+                                                let fail_slot_cb = Arc::clone(&fail_slot);
+                                                let effective_custom_key = decisions
+                                                    .custom_cache_key
+                                                    .or(default_custom_key);
+                                                let changed_path = (req.uri().path()
+                                                    != meta_ref.normalized_path)
+                                                    .then(|| req.uri().path().to_owned());
+                                                let path = changed_path
+                                                    .as_deref()
+                                                    .unwrap_or(&meta_ref.normalized_path);
+                                                let mut scope = if effective_custom_key.is_some() {
+                                                    prefix
+                                                } else {
+                                                    let mut s = String::with_capacity(
+                                                        prefix.len()
+                                                            + meta_ref.forwarded_path.len(),
+                                                    );
+                                                    s.push_str(&prefix);
+                                                    s.push_str(&meta_ref.forwarded_path);
+                                                    s
+                                                };
+                                                let _ = &mut scope;
+                                                let resp = cache_arc
+                                                    .handle_cached_request_with_rules(
+                                                        &scope,
+                                                        &scheme_owned,
+                                                        &authority_owned,
+                                                        path,
+                                                        effective_custom_key,
+                                                        cache_rules_ref,
+                                                        req,
+                                                        sh_proxy.clone(),
+                                                        move |up_req| {
+                                                            let up = Arc::clone(&chosen_up);
+                                                            let filter = Arc::clone(&up_filter);
+                                                            let conn = conn_info.clone();
+                                                            let m_owned = meta_ref.clone();
+                                                            let metrics = Arc::clone(&metrics);
+                                                            let sh = sh_proxy.clone();
+                                                            let fslot = Arc::clone(&fail_slot_cb);
+                                                            async move {
+                                                                let up_req = filter(up_req).await;
+                                                                match up
+                                                                    .proxy_request_or_fail(
+                                                                        &conn, &m_owned, up_req,
+                                                                        &metrics, sh,
+                                                                    )
+                                                                    .await
+                                                                {
+                                                                    Ok(resp) => resp,
+                                                                    Err((st, fallback)) => {
+                                                                        if let Ok(mut g) =
+                                                                            fslot.lock()
+                                                                        {
+                                                                            *g = Some(st);
+                                                                        }
+                                                                        fallback
+                                                                    }
+                                                                }
+                                                            }
+                                                        },
+                                                    )
+                                                    .await;
+                                                if let Ok(mut g) = fail_slot.lock()
+                                                    && let Some(st) = g.take()
+                                                    && resp.status() == st
+                                                {
+                                                    return ProxyPipelineResult::Failed {
+                                                        info: ProxyFailureInfo {
+                                                            upstream: chosen_up_id,
+                                                            status: st,
+                                                        },
+                                                        fallback: resp,
+                                                    };
+                                                }
+                                                ProxyPipelineResult::Response(resp)
                                             } else {
-                                                up.proxy_request(
-                                                    conn_info, meta_ref, req, &metrics, sh_proxy,
-                                                )
-                                                .await
+                                                let up_req = up_filter(req).await;
+                                                match chosen_up
+                                                    .proxy_request_or_fail(
+                                                        conn_info, meta_ref, up_req, &metrics,
+                                                        sh_proxy,
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(resp) => ProxyPipelineResult::Response(resp),
+                                                    Err((status, fallback)) => {
+                                                        ProxyPipelineResult::Failed {
+                                                            info: ProxyFailureInfo {
+                                                                upstream: chosen_up_id,
+                                                                status,
+                                                            },
+                                                            fallback,
+                                                        }
+                                                    }
+                                                }
                                             }
                                         })
                                     }),
@@ -4240,6 +4812,40 @@ pub(crate) async fn dispatch_http_request(
         custom_vars: (!final_custom_vars.is_empty()).then_some(&final_custom_vars),
         req_headers: Some(&final_req_headers),
     };
+
+    // 5g. Sandboxed Pure-Rust WASM plugins (`on_response` header mutation).
+    if let Some(route_ref) = response_route
+        && !route_ref.wasm_plugins.is_empty()
+    {
+        for pid in &route_ref.wasm_plugins {
+            let Some(plugin) = snap.wasm_plugins.get(pid) else {
+                continue;
+            };
+            runtime.metrics.inc_wasm_invocation();
+            let status = resp.status();
+            if let Err(err) = plugin.invoke_on_response(
+                req_method.as_str(),
+                &current_path,
+                &final_req_headers,
+                status,
+                resp.headers_mut(),
+            ) {
+                runtime.metrics.inc_wasm_trap();
+                tracing::warn!(
+                    plugin = %plugin.id(),
+                    error = ?err,
+                    "WASM plugin on_response trapped or saturated"
+                );
+                if !plugin.fail_open() {
+                    resp = simple_text_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "wasm plugin execution failed",
+                    );
+                    break;
+                }
+            }
+        }
+    }
 
     // 6. Custom `error_page` substitution (route overrides server.error_pages).
     if resp.status().as_u16() >= 400

@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 
 use crate::Error;
 use crate::body::{GateBody, RequestBody, ResponsePipe};
+use crate::handler::CachePolicyDecision;
 use crate::proxy::{ProxyHeaderOverrides, copy_end_to_end_headers};
 
 const L2_MAGIC_PLAIN: &[u8; 4] = b"GAP2";
@@ -563,6 +564,8 @@ struct L1Inner {
     current_bytes: usize,
     l2_index: L2Index,
     l2_bytes: u64,
+    /// Secondary key index for external [`CacheStorage`] backends (`primary_key -> Vec<secondary_key>`).
+    external_variants: HashMap<String, Vec<String>>,
 }
 
 impl L1Inner {
@@ -638,6 +641,8 @@ pub struct HierarchicalCache {
     /// Per-instance random hex prefix isolating encrypted L2 filenames across overlapping reload
     /// generations sharing `disk_dir`.
     instance_tag: String,
+    /// Optional library-injected [`CacheStorage`] backend (e.g. Redis / distributed cache).
+    external_storage: Option<Arc<dyn CacheStorage>>,
     // Commit lock before state. Only publish/unlink and invalidation take
     // this lock. Reads and L1 hits never wait on filesystem work under state.
     disk_commit: Mutex<()>,
@@ -789,6 +794,7 @@ impl HierarchicalCache {
             max_vary_variants: spec.max_vary_variants.clamp(1, 32),
             l2_cipher,
             instance_tag,
+            external_storage: None,
             disk_commit: Mutex::new(()),
             state: Mutex::new(L1Inner {
                 buckets: HashMap::new(),
@@ -802,12 +808,22 @@ impl HierarchicalCache {
                 current_bytes: 0,
                 l2_index,
                 l2_bytes,
+                external_variants: HashMap::new(),
             }),
             inflight: Mutex::new(HashMap::new()),
             swr_inflight: Mutex::new(HashSet::new()),
             seq: AtomicU64::new(init_seq),
             purge_epoch: AtomicU64::new(1),
         })
+    }
+
+    /// Attaches a custom [`CacheStorage`] backend (injected via
+    /// [`crate::ServerBuilder::with_cache_storage`]) consulted on L1 misses and mirrored on puts
+    /// and purges.
+    #[must_use]
+    pub fn with_external_storage(mut self, storage: Arc<dyn CacheStorage>) -> Self {
+        self.external_storage = Some(storage);
+        self
     }
 
     fn l2_file_stem(&self, hash: &str) -> String {
@@ -897,9 +913,28 @@ impl HierarchicalCache {
             return resp;
         }
 
+        let hook_policy = req
+            .extensions()
+            .get::<CachePolicyDecision>()
+            .copied()
+            .unwrap_or(CachePolicyDecision::Default);
+        let effective_rules: std::borrow::Cow<'_, RouteCacheRules> =
+            if let CachePolicyDecision::OverrideTtlSecs(ttl) = hook_policy {
+                let mut r = rules.clone();
+                r.valid_statuses.insert("200".to_string(), ttl);
+                std::borrow::Cow::Owned(r)
+            } else {
+                std::borrow::Cow::Borrowed(rules)
+            };
+        let rules = effective_rules.as_ref();
+
         let req_cc = parse_cache_control(req.headers());
-        let bypass_lookup = rules.should_bypass(req.headers());
-        let disable_store = rules.should_not_store(req.headers());
+        let bypass_lookup =
+            hook_policy == CachePolicyDecision::Bypass || rules.should_bypass(req.headers());
+        let disable_store = matches!(
+            hook_policy,
+            CachePolicyDecision::Bypass | CachePolicyDecision::NoStore
+        ) || rules.should_not_store(req.headers());
         if req_cc.no_store || (bypass_lookup && disable_store) {
             let mut resp = fetch_upstream(req).await;
             insert_x_cache(&mut resp, "BYPASS");
@@ -1481,7 +1516,7 @@ impl HierarchicalCache {
         primary_key: &str,
         req_headers: &HeaderMap,
     ) -> Option<Arc<CachedEntry>> {
-        let candidates: Vec<_> = {
+        let (candidates, ext_secondary_keys): (Vec<_>, Vec<String>) = {
             let mut guard = self.state.lock().ok()?;
             if let Some(variants) = guard.buckets.get(primary_key) {
                 for (sk, (_, entry)) in variants {
@@ -1493,18 +1528,57 @@ impl HierarchicalCache {
                     }
                 }
             }
-            self.disk_dir.as_ref()?;
-            guard
-                .l2_index
-                .variants(primary_key)
-                .filter(|(key, names)| {
-                    key.1 >= guard.first_readable_seq
-                        && names.upstream() == upstream_id
-                        && !guard.l2_index.failed_unlinks.contains(key)
-                })
-                .map(|(key, names)| (key, names.clone()))
-                .collect()
+            let ext_keys = if self.external_storage.is_some() {
+                guard
+                    .external_variants
+                    .get(primary_key)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let disk_cands = if self.disk_dir.is_some() {
+                guard
+                    .l2_index
+                    .variants(primary_key)
+                    .filter(|(key, names)| {
+                        key.1 >= guard.first_readable_seq
+                            && names.upstream() == upstream_id
+                            && !guard.l2_index.failed_unlinks.contains(key)
+                    })
+                    .map(|(key, names)| (key, names.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (disk_cands, ext_keys)
         };
+        if let Some(ext) = &self.external_storage {
+            let default_sk = build_secondary_key(upstream_id, &[], req_headers);
+            let mut to_check = ext_secondary_keys;
+            if !to_check.iter().any(|s| s == &default_sk) {
+                to_check.insert(0, default_sk);
+            }
+            for sk in to_check {
+                if let Some(entry) = ext.get(primary_key, &sk)
+                    && entry.primary_key == primary_key
+                    && entry.upstream_id == upstream_id
+                    && secondary_matches(&entry, req_headers)
+                {
+                    if let Ok(mut guard) = self.state.lock() {
+                        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                        self.put_l1_only(
+                            &mut guard,
+                            primary_key,
+                            &entry.secondary_key,
+                            Arc::clone(&entry),
+                            seq,
+                        );
+                    }
+                    return Some(entry);
+                }
+            }
+        }
         for (key, names) in candidates {
             let cache = Arc::clone(self);
             let read = tokio::task::spawn_blocking(move || {
@@ -1593,6 +1667,23 @@ impl HierarchicalCache {
         entry: Arc<CachedEntry>,
         expected_epoch: u64,
     ) {
+        if let Some(ext) = &self.external_storage
+            && self.purge_epoch.load(Ordering::Acquire) == expected_epoch
+        {
+            ext.put(&primary_key, &secondary_key, Arc::clone(&entry));
+            if let Ok(mut guard) = self.state.lock() {
+                let list = guard
+                    .external_variants
+                    .entry(primary_key.clone())
+                    .or_default();
+                if !list.iter().any(|s| s == &secondary_key) {
+                    if list.len() >= self.max_vary_variants {
+                        list.remove(0);
+                    }
+                    list.push(secondary_key.clone());
+                }
+            }
+        }
         let Some(ticket) = self.store_l1(&primary_key, &secondary_key, &entry, expected_epoch)
         else {
             return;
@@ -2112,6 +2203,26 @@ impl CacheStorage for HierarchicalCache {
             for (key, item) in to_unlink {
                 if !self.unlink_disk(dir, key, item) {
                     purged = purged.saturating_sub(1);
+                }
+            }
+        }
+        if let Some(ext) = &self.external_storage {
+            purged = purged.max(ext.purge(mode, target));
+            if let Ok(mut guard) = self.state.lock() {
+                match mode {
+                    PurgeMode::Exact => {
+                        guard
+                            .external_variants
+                            .retain(|pk, _| !primary_key_matches_exact(pk, target));
+                    }
+                    PurgeMode::Prefix => {
+                        guard
+                            .external_variants
+                            .retain(|pk, _| !primary_key_matches_prefix(pk, target));
+                    }
+                    PurgeMode::Tag => {
+                        guard.external_variants.clear();
+                    }
                 }
             }
         }

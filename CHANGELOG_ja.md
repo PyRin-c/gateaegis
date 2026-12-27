@@ -4,6 +4,21 @@
 
 **GateAegis** における主な変更を本ファイルに記録します。
 
+## [Unreleased]
+
+### 追加機能
+- **L4 TCP/UDP ストリームプロキシ（`gateaegis-core::stream`, `gateaegis-tls::parse_client_hello_preread`）**:
+  - 宣言的な `[[stream_upstreams]]` / `[[stream_listeners]]` を追加し、平文 TCP 転送、L4 TLS 1.3 終端（`Compatible` / `HybridRequired` / `PqcStrict`＋mTLS/CRL）、非破壊 TLS `ClientHello` SNI（完全一致・ワイルドカード）＆ALPN パススルー（`ssl_preread` による生バイト再送）、および有界 NAT セッションテーブル・アイドル回収を備えた UDP データグラム転送を実装。
+  - L4 IP/CIDR ACL、リスナー毎・IP 毎の同時接続上限、信頼ピア制限付き受信＆送信 HAProxy PROXY protocol v1/v2、SSRF 検証、構造化 JSON ストリームログ、Prometheus カウンター、ルート／ACL／TLS のアトミックホットリロード、および `gateaegis migrate nginx` の `stream {}` ブロック変換に対応。
+- **高度なレジリエンス機能（`gateaegis-core::lb`, `proxy`, `metrics`）**:
+  - クラスタ単位サーキットブレーカー（`Closed` / `Open` / `HalfOpen`、スライディング窓エラー率トリップ、即時 `503` 遮断、クラスタ同時実行上限、Prometheus ゲージおよび Admin `GET /upstreams` 露出）。
+  - エンドポイント単位の統計的外れ値検出（スライディング窓エラー率およびピア中央値比レイテンシ外れ値による自動除外、`max_ejection_percent` 上限厳守）。
+- **Pingora 級 `ProxyHandler` ライフサイクルフック & カスタム実装注入（`gateaegis-core::handler`, `server`, `lb`, `cache`）**:
+  - `ProxyHandler` に既定実装付きで `upstream_peer`, `upstream_request_filter`, `cache_key`, `cache_policy`, `fail_to_proxy` を追加（RFC 9111 の `private`/`Set-Cookie` 非共有不変条件を維持）。
+  - ホットリロードをまたいで保持されるカスタム `LoadBalancer` / `CacheStorage` 注入 API（`ServerBuilder::with_load_balancer`＋`SelectedEndpoint::new_external`, `ServerBuilder::with_cache_storage`）を追加。
+- **Pure-Rust サンドボックス WASM プラグイン（`gateaegis-core::wasm_plugin`）**:
+  - 100% Pure-Rust インタプリタ `wasmi` ベースの `[wasm_plugins.<id>]` リクエスト／レスポンスプラグイン（`#![forbid(unsafe_code)]`、JIT/W^X メモリゼロ、ネイティブ C 依存ゼロ）を実装。決定的命令燃料制限、`ResourceLimiter` 線形メモリ・テーブル上限、同時実行数上限、最小権限ケイパビリティ（`read_request`, `mutate_request_headers`, `mutate_response_headers`, `short_circuit_response`）、フレーミングヘッダー保護、Fail-Closed／Fail-Open 制御、Prometheus メトリクス、およびホットリロードに対応。
+
 ## [0.1.0-alpha.0] - 2026-12-27（Early Public Preview）
 
 4 クレート構成の Pure-Rust ワークスペース（`gateaegis-tls`, `gateaegis-platform`, `gateaegis-core`, `gateaegis`）および隔離ベンチマーク群（`benches/`, `benches/oss-comparison/`）による初回公開プレビューです。

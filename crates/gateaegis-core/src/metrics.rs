@@ -112,6 +112,7 @@ pub struct ServerMetrics {
     upstream_requests: AtomicU64,
     upstream_retries: AtomicU64,
     upstream_errors: AtomicU64,
+    upstream_circuit_breaker_rejected: AtomicU64,
     upstream_pqc_mtls_connections: AtomicU64,
     fastcgi_requests: AtomicU64,
     websocket_upgrades: AtomicU64,
@@ -128,6 +129,15 @@ pub struct ServerMetrics {
     auth_denied: AtomicU64,
     spiffe_verified: AtomicU64,
     spiffe_denied: AtomicU64,
+    stream_tcp_connections: AtomicU64,
+    stream_udp_sessions: AtomicU64,
+    stream_bytes_in: AtomicU64,
+    stream_bytes_out: AtomicU64,
+    stream_acl_denied: AtomicU64,
+    stream_preread_routed: AtomicU64,
+    wasm_invocations: AtomicU64,
+    wasm_traps: AtomicU64,
+    wasm_short_circuits: AtomicU64,
     http_request_duration: LatencyHistogram,
     upstream_request_duration: LatencyHistogram,
     tls_handshake_duration: LatencyHistogram,
@@ -186,6 +196,8 @@ pub struct MetricsSnapshot {
     pub upstream_retries: u64,
     /// Total upstream transport/timeout/pool errors.
     pub upstream_errors: u64,
+    /// Total upstream requests fast-rejected by a cluster circuit breaker (`503`).
+    pub upstream_circuit_breaker_rejected: u64,
     /// Established upstream connections with PQ/hybrid KX + pure ML-DSA peer cert + client mTLS.
     pub upstream_pqc_mtls_connections: u64,
     /// Total FastCGI (PHP-FPM) requests executed.
@@ -218,6 +230,24 @@ pub struct MetricsSnapshot {
     pub spiffe_verified: u64,
     /// Total requests denied by SPIFFE trust-domain/ID policy.
     pub spiffe_denied: u64,
+    /// Total accepted L4 TCP stream proxy connections.
+    pub stream_tcp_connections: u64,
+    /// Total created L4 UDP NAT stream proxy sessions.
+    pub stream_udp_sessions: u64,
+    /// Total L4 stream bytes forwarded from clients to upstreams.
+    pub stream_bytes_in: u64,
+    /// Total L4 stream bytes forwarded from upstreams to clients.
+    pub stream_bytes_out: u64,
+    /// Total L4 stream connections/datagrams denied by ACL or untrusted PROXY protocol.
+    pub stream_acl_denied: u64,
+    /// Total L4 TCP connections matched by `ssl_preread` SNI/ALPN passthrough rules.
+    pub stream_preread_routed: u64,
+    /// Total sandboxed WASM plugin hook invocations (`on_request` + `on_response`).
+    pub wasm_invocations: u64,
+    /// Total sandboxed WASM plugin traps (fuel exhaustion, OOM, unreachable, saturation).
+    pub wasm_traps: u64,
+    /// Total HTTP requests short-circuited by a sandboxed WASM plugin.
+    pub wasm_short_circuits: u64,
     /// Total observations recorded in the HTTP request latency histogram.
     pub http_latency_count: u64,
 }
@@ -388,6 +418,12 @@ impl ServerMetrics {
         self.upstream_errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records an upstream request fast-rejected by a cluster circuit breaker.
+    pub fn inc_upstream_circuit_breaker_rejected(&self) {
+        self.upstream_circuit_breaker_rejected
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Records an established upstream Pure-PQC mutual TLS connection.
     pub fn inc_upstream_pqc_mtls_connection(&self) {
         self.upstream_pqc_mtls_connections
@@ -429,6 +465,57 @@ impl ServerMetrics {
         self.acme_renewals_succeeded.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records a completed L4 TLS handshake (without HTTP/JA4 detail).
+    pub fn inc_handshake_succeeded(&self) {
+        self.handshakes_succeeded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records an accepted L4 TCP stream proxy connection.
+    pub fn inc_stream_tcp_connections(&self) {
+        self.stream_tcp_connections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a created L4 UDP stream NAT session.
+    pub fn inc_stream_udp_sessions(&self) {
+        self.stream_udp_sessions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Adds L4 stream forwarded byte counts (client->upstream and upstream->client).
+    pub fn add_stream_bytes(&self, bytes_in: u64, bytes_out: u64) {
+        if bytes_in > 0 {
+            self.stream_bytes_in.fetch_add(bytes_in, Ordering::Relaxed);
+        }
+        if bytes_out > 0 {
+            self.stream_bytes_out
+                .fetch_add(bytes_out, Ordering::Relaxed);
+        }
+    }
+
+    /// Records an L4 stream ACL or untrusted PROXY protocol denial.
+    pub fn inc_stream_acl_denied(&self) {
+        self.stream_acl_denied.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records an L4 TCP stream routed via `ssl_preread` SNI/ALPN matching.
+    pub fn inc_stream_preread_routed(&self) {
+        self.stream_preread_routed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a sandboxed WASM plugin hook invocation.
+    pub fn inc_wasm_invocation(&self) {
+        self.wasm_invocations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a sandboxed WASM plugin trap or saturation event.
+    pub fn inc_wasm_trap(&self) {
+        self.wasm_traps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records an HTTP request short-circuited by a sandboxed WASM plugin.
+    pub fn inc_wasm_short_circuit(&self) {
+        self.wasm_short_circuits.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Returns a consistent-enough relaxed point-in-time [`MetricsSnapshot`].
     pub fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
@@ -457,6 +544,9 @@ impl ServerMetrics {
             upstream_requests: self.upstream_requests.load(Ordering::Relaxed),
             upstream_retries: self.upstream_retries.load(Ordering::Relaxed),
             upstream_errors: self.upstream_errors.load(Ordering::Relaxed),
+            upstream_circuit_breaker_rejected: self
+                .upstream_circuit_breaker_rejected
+                .load(Ordering::Relaxed),
             upstream_pqc_mtls_connections: self
                 .upstream_pqc_mtls_connections
                 .load(Ordering::Relaxed),
@@ -475,6 +565,15 @@ impl ServerMetrics {
             auth_denied: self.auth_denied.load(Ordering::Relaxed),
             spiffe_verified: self.spiffe_verified.load(Ordering::Relaxed),
             spiffe_denied: self.spiffe_denied.load(Ordering::Relaxed),
+            stream_tcp_connections: self.stream_tcp_connections.load(Ordering::Relaxed),
+            stream_udp_sessions: self.stream_udp_sessions.load(Ordering::Relaxed),
+            stream_bytes_in: self.stream_bytes_in.load(Ordering::Relaxed),
+            stream_bytes_out: self.stream_bytes_out.load(Ordering::Relaxed),
+            stream_acl_denied: self.stream_acl_denied.load(Ordering::Relaxed),
+            stream_preread_routed: self.stream_preread_routed.load(Ordering::Relaxed),
+            wasm_invocations: self.wasm_invocations.load(Ordering::Relaxed),
+            wasm_traps: self.wasm_traps.load(Ordering::Relaxed),
+            wasm_short_circuits: self.wasm_short_circuits.load(Ordering::Relaxed),
             http_latency_count: self.http_request_duration.count(),
         }
     }
@@ -489,7 +588,7 @@ impl ServerMetrics {
     #[allow(clippy::too_many_lines)]
     pub fn render_prometheus_with_upstreams(&self, upstreams: &[UpstreamSummary]) -> String {
         let s = self.snapshot();
-        let mut out = String::with_capacity(8192);
+        let mut out = String::with_capacity(12_288);
         let _ = writeln!(out, "# TYPE gateaegis_connections_accepted_total counter");
         let _ = writeln!(
             out,
@@ -669,6 +768,15 @@ impl ServerMetrics {
         let _ = writeln!(out, "gateaegis_upstream_errors_total {}", s.upstream_errors);
         let _ = writeln!(
             out,
+            "# TYPE gateaegis_upstream_circuit_breaker_rejected_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "gateaegis_upstream_circuit_breaker_rejected_total {}",
+            s.upstream_circuit_breaker_rejected
+        );
+        let _ = writeln!(
+            out,
             "# TYPE gateaegis_upstream_pqc_mtls_connections_total counter"
         );
         let _ = writeln!(
@@ -717,6 +825,54 @@ impl ServerMetrics {
             "gateaegis_acme_renewals_succeeded_total {}",
             s.acme_renewals_succeeded
         );
+        let _ = writeln!(out, "# TYPE gateaegis_stream_connections_total counter");
+        let _ = writeln!(
+            out,
+            "gateaegis_stream_connections_total{{protocol=\"tcp\"}} {}",
+            s.stream_tcp_connections
+        );
+        let _ = writeln!(
+            out,
+            "gateaegis_stream_connections_total{{protocol=\"udp\"}} {}",
+            s.stream_udp_sessions
+        );
+        let _ = writeln!(out, "# TYPE gateaegis_stream_bytes_total counter");
+        let _ = writeln!(
+            out,
+            "gateaegis_stream_bytes_total{{direction=\"in\"}} {}",
+            s.stream_bytes_in
+        );
+        let _ = writeln!(
+            out,
+            "gateaegis_stream_bytes_total{{direction=\"out\"}} {}",
+            s.stream_bytes_out
+        );
+        let _ = writeln!(out, "# TYPE gateaegis_stream_acl_denied_total counter");
+        let _ = writeln!(
+            out,
+            "gateaegis_stream_acl_denied_total {}",
+            s.stream_acl_denied
+        );
+        let _ = writeln!(out, "# TYPE gateaegis_stream_preread_routed_total counter");
+        let _ = writeln!(
+            out,
+            "gateaegis_stream_preread_routed_total {}",
+            s.stream_preread_routed
+        );
+        let _ = writeln!(out, "# TYPE gateaegis_wasm_invocations_total counter");
+        let _ = writeln!(
+            out,
+            "gateaegis_wasm_invocations_total {}",
+            s.wasm_invocations
+        );
+        let _ = writeln!(out, "# TYPE gateaegis_wasm_traps_total counter");
+        let _ = writeln!(out, "gateaegis_wasm_traps_total {}", s.wasm_traps);
+        let _ = writeln!(out, "# TYPE gateaegis_wasm_short_circuits_total counter");
+        let _ = writeln!(
+            out,
+            "gateaegis_wasm_short_circuits_total {}",
+            s.wasm_short_circuits
+        );
 
         self.http_request_duration
             .render(&mut out, "gateaegis_http_request_duration_seconds");
@@ -750,6 +906,17 @@ impl ServerMetrics {
                     out,
                     "gateaegis_upstream_endpoints{{upstream=\"{cluster}\",state=\"ejected\"}} {ejected}"
                 );
+                if let Some(cb_state) = up.circuit_breaker_state {
+                    let state_val = match cb_state {
+                        crate::lb::CircuitBreakerState::Closed => 0,
+                        crate::lb::CircuitBreakerState::HalfOpen => 1,
+                        crate::lb::CircuitBreakerState::Open => 2,
+                    };
+                    let _ = writeln!(
+                        out,
+                        "gateaegis_upstream_circuit_breaker_state{{upstream=\"{cluster}\"}} {state_val}"
+                    );
+                }
             }
         }
         out
@@ -776,6 +943,6 @@ mod tests {
         assert_eq!(sanitize_prom_label("a日/\n\"\\b"), "a_____b");
         let text = ServerMetrics::default().render_prometheus();
         assert!(text.len() > 4096);
-        assert!(text.len() <= 8192);
+        assert!(text.len() <= 12_288);
     }
 }

@@ -231,6 +231,85 @@ pub fn parse_client_hello_ja4(record_buf: &[u8]) -> Option<ClientHelloFingerprin
     })
 }
 
+/// Parsed secret-free SNI and ALPN metadata extracted from a TLS `ClientHello` for L4 passthrough
+/// routing (`ssl_preread`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ClientHelloPreread {
+    /// Lowercase SNI hostname advertised by the client, if present.
+    pub sni: Option<String>,
+    /// Ordered ALPN protocol tokens advertised by the client (bounded to 16 entries).
+    pub alpn_protocols: Vec<String>,
+}
+
+/// Parses a raw TLS record buffer beginning with a `ClientHello` handshake record and extracts
+/// its SNI and full ALPN protocol list for non-destructive L4 passthrough routing (`ssl_preread`).
+/// Returns `None` if the buffer is incomplete or not a valid TLS `ClientHello`.
+pub fn parse_client_hello_preread(record_buf: &[u8]) -> Option<ClientHelloPreread> {
+    if record_buf.len() < 5 || record_buf[0] != 0x16 {
+        return None;
+    }
+    let rec_len = usize::from(u16::from_be_bytes([record_buf[3], record_buf[4]]));
+    if record_buf.len() < 5 + rec_len {
+        return None;
+    }
+    let hs = &record_buf[5..5 + rec_len];
+    if hs.len() < 4 || hs[0] != 0x01 {
+        return None;
+    }
+    let hs_len = (usize::from(hs[1]) << 16) | (usize::from(hs[2]) << 8) | usize::from(hs[3]);
+    let body = hs.get(4..4 + hs_len)?;
+
+    let mut pos = 0usize;
+    // client_version (2B) + random (32B)
+    pos = pos.checked_add(34)?;
+    if pos > body.len() {
+        return None;
+    }
+    // session_id
+    let sid_len = usize::from(*body.get(pos)?);
+    pos = pos.checked_add(1 + sid_len)?;
+    // cipher_suites
+    let cs_len = usize::from(read_u16(body, &mut pos)?);
+    if (cs_len & 1) != 0 || pos.checked_add(cs_len)? > body.len() {
+        return None;
+    }
+    pos += cs_len;
+    // compression_methods
+    let comp_len = usize::from(*body.get(pos)?);
+    pos = pos.checked_add(1 + comp_len)?;
+    if pos > body.len() {
+        return None;
+    }
+
+    let mut out = ClientHelloPreread::default();
+    if pos + 2 <= body.len() {
+        let total_exts_len = usize::from(read_u16(body, &mut pos)?);
+        let exts_end = pos.checked_add(total_exts_len)?;
+        if exts_end > body.len() {
+            return None;
+        }
+        while pos + 4 <= exts_end {
+            let ext_type = read_u16(body, &mut pos)?;
+            let item_len = usize::from(read_u16(body, &mut pos)?);
+            let ext_data = body.get(pos..pos.checked_add(item_len)?)?;
+            pos += item_len;
+
+            match ext_type {
+                0x0000 => {
+                    if let Some(name) = parse_sni_extension(ext_data) {
+                        out.sni = Some(name);
+                    }
+                }
+                0x0010 => {
+                    parse_alpn_extension(ext_data, &mut out.alpn_protocols);
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Returns the expected total byte length of the first TLS record if `buf` has at least 5 bytes
 /// and starts with TLS Handshake (`0x16`).
 pub fn expected_tls_record_len(buf: &[u8]) -> Option<usize> {
@@ -265,6 +344,36 @@ const fn is_pqc_named_group(group: u16) -> bool {
             | 0x0202 // MLKEM1024
             | 0x6399 // X25519Kyber768Draft00
     )
+}
+
+fn parse_alpn_extension(ext_data: &[u8], out: &mut Vec<String>) {
+    const MAX_ALPN_PROTOCOLS: usize = 16;
+    if ext_data.len() < 3 {
+        return;
+    }
+    let list_len = usize::from(u16::from_be_bytes([ext_data[0], ext_data[1]]));
+    if 2 + list_len > ext_data.len() {
+        return;
+    }
+    let mut pos = 2usize;
+    let end = 2 + list_len;
+    while pos < end && out.len() < MAX_ALPN_PROTOCOLS {
+        let proto_len = usize::from(ext_data[pos]);
+        pos += 1;
+        if proto_len == 0 {
+            return;
+        }
+        let Some(proto_end) = pos.checked_add(proto_len) else {
+            return;
+        };
+        if proto_end > end {
+            return;
+        }
+        if let Ok(proto) = core::str::from_utf8(&ext_data[pos..proto_end]) {
+            out.push(proto.to_string());
+        }
+        pos = proto_end;
+    }
 }
 
 fn parse_sni_extension(ext_data: &[u8]) -> Option<String> {
@@ -420,6 +529,12 @@ mod tests {
         assert!(fp.client_offered_pqc_kx);
         assert!(fp.client_offered_mldsa);
         assert_eq!(fp.sni.as_deref(), Some("demo.test"));
+        let preread = parse_client_hello_preread(&rec).expect("parse preread");
+        assert_eq!(preread.sni.as_deref(), Some("demo.test"));
+        assert_eq!(preread.alpn_protocols, vec!["h2"]);
+        for end in 0..rec.len() {
+            assert!(parse_client_hello_preread(&rec[..end]).is_none());
+        }
     }
 
     #[test]

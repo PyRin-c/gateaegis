@@ -249,6 +249,7 @@ fn lb_max_ejection_percent_and_fail_closed_behavior() {
             eject_duration: Duration::from_secs(60),
             max_ejection_percent: 50,
             fail_closed: false,
+            outlier_detection: None,
         },
     );
     let key = LbSelectionKey {
@@ -294,6 +295,7 @@ fn lb_max_ejection_percent_and_fail_closed_behavior() {
             eject_duration: Duration::from_secs(60),
             max_ejection_percent: 100,
             fail_closed: true,
+            outlier_detection: None,
         },
     );
     for _ in 0..2 {
@@ -456,6 +458,8 @@ async fn route_cache_rules_and_fastcgi_cache_end_to_end() {
             passive_eject_ms: 5_000,
             max_ejection_percent: 100,
             ejection_fail_closed: false,
+            circuit_breaker: None,
+            outlier_detection: None,
             dns_ttl_ms: 2_000,
             srv_service: None,
             dns_server: None,
@@ -735,6 +739,8 @@ async fn grpc_unified_deadline_aborts_slow_streaming_body() {
             passive_eject_ms: 5_000,
             max_ejection_percent: 100,
             ejection_fail_closed: false,
+            circuit_breaker: None,
+            outlier_detection: None,
             dns_ttl_ms: 2_000,
             srv_service: None,
             dns_server: None,

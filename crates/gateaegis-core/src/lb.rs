@@ -99,6 +99,350 @@ pub struct UpstreamEndpointStatus {
     pub passively_ejected: bool,
     /// Current in-flight request count.
     pub in_flight: usize,
+    /// Cumulative number of statistical outlier ejections on this endpoint.
+    #[serde(default)]
+    pub outlier_ejections: u64,
+}
+
+/// Circuit breaker operational state for an upstream cluster.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CircuitBreakerState {
+    /// Normal operation; requests are admitted and error rates are monitored.
+    #[default]
+    Closed,
+    /// Tripped; requests are rejected fast with `503 Service Unavailable`.
+    Open,
+    /// Cooldown elapsed; a bounded number of probe requests are admitted to test recovery.
+    HalfOpen,
+}
+
+/// Reason a request was fast-rejected by a cluster [`CircuitBreaker`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CircuitBreakerRejectReason {
+    /// Cluster circuit breaker is currently `Open` (or `HalfOpen` probe slots are full).
+    Open,
+    /// Cluster-wide `max_concurrent_requests` cap was reached.
+    ConcurrencyCap,
+}
+
+/// Cluster-wide circuit breaker configuration (`[upstreams.circuit_breaker]`).
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CircuitBreakerConfig {
+    /// Optional cluster-wide concurrent in-flight request cap (rejects fast with `503`).
+    #[serde(default)]
+    pub max_concurrent_requests: Option<usize>,
+    /// Failure rate percentage (`1..=100`, default `50`) within `window_ms` that trips the
+    /// circuit breaker to `Open`.
+    #[serde(default = "default_cb_error_rate_percent")]
+    pub error_rate_threshold_percent: u8,
+    /// Minimum completed requests in `window_ms` before error-rate tripping can occur (default `20`).
+    #[serde(default = "default_cb_min_requests")]
+    pub min_requests: u32,
+    /// Sliding observation window duration in milliseconds (default `10000`).
+    #[serde(default = "default_cb_window_ms")]
+    pub window_ms: u64,
+    /// Duration in milliseconds the circuit remains `Open` before entering `HalfOpen` (default `15000`).
+    #[serde(default = "default_cb_open_duration_ms")]
+    pub open_duration_ms: u64,
+    /// Number of successful probes in `HalfOpen` required to close the circuit (and max concurrent
+    /// probes in `HalfOpen`; default `3`).
+    #[serde(default = "default_cb_half_open_probes")]
+    pub half_open_max_probes: u32,
+}
+
+impl Default for CircuitBreakerConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_requests: None,
+            error_rate_threshold_percent: default_cb_error_rate_percent(),
+            min_requests: default_cb_min_requests(),
+            window_ms: default_cb_window_ms(),
+            open_duration_ms: default_cb_open_duration_ms(),
+            half_open_max_probes: default_cb_half_open_probes(),
+        }
+    }
+}
+
+const fn default_cb_error_rate_percent() -> u8 {
+    50
+}
+const fn default_cb_min_requests() -> u32 {
+    20
+}
+const fn default_cb_window_ms() -> u64 {
+    10_000
+}
+const fn default_cb_open_duration_ms() -> u64 {
+    15_000
+}
+const fn default_cb_half_open_probes() -> u32 {
+    3
+}
+
+/// Statistical outlier detection configuration (`[upstreams.outlier_detection]`).
+///
+/// Ejects individual degraded endpoints based on rolling error rate and/or elevated mean latency
+/// relative to healthy peers, strictly bounded by `max_ejection_percent`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutlierDetectionConfig {
+    /// Per-endpoint sliding observation window in milliseconds (default `10000`).
+    #[serde(default = "default_outlier_window_ms")]
+    pub window_ms: u64,
+    /// Minimum completed requests on an endpoint in the current window before evaluating
+    /// statistical ejection (default `10`).
+    #[serde(default = "default_outlier_min_requests")]
+    pub min_requests: u32,
+    /// Rolling error rate percentage (`0..=100`, default `50`; `0` disables error-rate ejection).
+    #[serde(default = "default_outlier_error_rate_percent")]
+    pub error_rate_threshold_percent: u8,
+    /// Latency outlier multiplier in tenths of the cluster median mean latency (e.g. `25` = `2.5x`,
+    /// `30` = `3.0x`; `0` disables latency-outlier ejection, default `0`). Requires at least 2
+    /// endpoints with `min_requests` samples in the current window.
+    #[serde(default)]
+    pub latency_multiplier_tenths: u32,
+    /// Minimum absolute endpoint mean latency in milliseconds before latency-outlier ejection can
+    /// fire (default `50`).
+    #[serde(default = "default_outlier_min_latency_ms")]
+    pub min_latency_ms: u64,
+    /// Cooldown duration in milliseconds for statistically ejected endpoints (default `15000`).
+    #[serde(default = "default_outlier_eject_ms")]
+    pub eject_duration_ms: u64,
+}
+
+impl Default for OutlierDetectionConfig {
+    fn default() -> Self {
+        Self {
+            window_ms: default_outlier_window_ms(),
+            min_requests: default_outlier_min_requests(),
+            error_rate_threshold_percent: default_outlier_error_rate_percent(),
+            latency_multiplier_tenths: 0,
+            min_latency_ms: default_outlier_min_latency_ms(),
+            eject_duration_ms: default_outlier_eject_ms(),
+        }
+    }
+}
+
+const fn default_outlier_window_ms() -> u64 {
+    10_000
+}
+const fn default_outlier_min_requests() -> u32 {
+    10
+}
+const fn default_outlier_error_rate_percent() -> u8 {
+    50
+}
+const fn default_outlier_min_latency_ms() -> u64 {
+    50
+}
+const fn default_outlier_eject_ms() -> u64 {
+    15_000
+}
+
+struct CircuitBreakerInner {
+    state: CircuitBreakerState,
+    window_start_ms: u64,
+    window_total: u32,
+    window_errors: u32,
+    opened_until_ms: u64,
+    half_open_in_flight: u32,
+    half_open_successes: u32,
+    trips: u64,
+}
+
+/// Cluster-wide lock-light circuit breaker protecting upstream clusters from cascading failures.
+pub struct CircuitBreaker {
+    cfg: CircuitBreakerConfig,
+    epoch: Instant,
+    in_flight: AtomicUsize,
+    inner: Mutex<CircuitBreakerInner>,
+}
+
+/// RAII permit acquired from [`CircuitBreaker::try_acquire`].
+pub struct CircuitPermit {
+    breaker: Arc<CircuitBreaker>,
+    is_half_open_probe: bool,
+    recorded: bool,
+}
+
+impl CircuitBreaker {
+    /// Creates a new [`CircuitBreaker`] in the `Closed` state.
+    pub fn new(cfg: CircuitBreakerConfig) -> Self {
+        Self {
+            cfg,
+            epoch: Instant::now(),
+            in_flight: AtomicUsize::new(0),
+            inner: Mutex::new(CircuitBreakerInner {
+                state: CircuitBreakerState::Closed,
+                window_start_ms: 0,
+                window_total: 0,
+                window_errors: 0,
+                opened_until_ms: 0,
+                half_open_in_flight: 0,
+                half_open_successes: 0,
+                trips: 0,
+            }),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Returns the current circuit breaker state (`Closed`, `Open`, or `HalfOpen`) and cumulative
+    /// trip count.
+    pub fn status(&self) -> (CircuitBreakerState, u64) {
+        let now_ms = self.now_ms();
+        let Ok(mut inner) = self.inner.lock() else {
+            return (CircuitBreakerState::Closed, 0);
+        };
+        if inner.state == CircuitBreakerState::Open && now_ms >= inner.opened_until_ms {
+            inner.state = CircuitBreakerState::HalfOpen;
+            inner.half_open_in_flight = 0;
+            inner.half_open_successes = 0;
+        }
+        (inner.state, inner.trips)
+    }
+
+    /// Attempts to admit one request through the cluster circuit breaker.
+    pub fn try_acquire(self: &Arc<Self>) -> Result<CircuitPermit, CircuitBreakerRejectReason> {
+        // 1. Check cluster-wide concurrency cap atomically.
+        if let Some(max_conc) = self.cfg.max_concurrent_requests {
+            let prev = self.in_flight.fetch_add(1, Ordering::AcqRel);
+            if prev >= max_conc {
+                self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                return Err(CircuitBreakerRejectReason::ConcurrencyCap);
+            }
+        } else {
+            self.in_flight.fetch_add(1, Ordering::AcqRel);
+        }
+
+        // 2. Check Closed / Open / HalfOpen state machine.
+        let now_ms = self.now_ms();
+        let Ok(mut inner) = self.inner.lock() else {
+            return Ok(CircuitPermit {
+                breaker: Arc::clone(self),
+                is_half_open_probe: false,
+                recorded: false,
+            });
+        };
+
+        if inner.state == CircuitBreakerState::Open {
+            if now_ms < inner.opened_until_ms {
+                drop(inner);
+                self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                return Err(CircuitBreakerRejectReason::Open);
+            }
+            inner.state = CircuitBreakerState::HalfOpen;
+            inner.half_open_in_flight = 0;
+            inner.half_open_successes = 0;
+        }
+
+        if inner.state == CircuitBreakerState::HalfOpen {
+            let max_probes = self.cfg.half_open_max_probes.max(1);
+            if inner.half_open_in_flight >= max_probes {
+                drop(inner);
+                self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                return Err(CircuitBreakerRejectReason::Open);
+            }
+            inner.half_open_in_flight = inner.half_open_in_flight.saturating_add(1);
+            return Ok(CircuitPermit {
+                breaker: Arc::clone(self),
+                is_half_open_probe: true,
+                recorded: false,
+            });
+        }
+
+        Ok(CircuitPermit {
+            breaker: Arc::clone(self),
+            is_half_open_probe: false,
+            recorded: false,
+        })
+    }
+
+    fn record_outcome(&self, succeeded: bool, is_half_open_probe: bool) {
+        let now_ms = self.now_ms();
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+
+        if is_half_open_probe {
+            inner.half_open_in_flight = inner.half_open_in_flight.saturating_sub(1);
+            if inner.state != CircuitBreakerState::HalfOpen {
+                return;
+            }
+            if succeeded {
+                inner.half_open_successes = inner.half_open_successes.saturating_add(1);
+                if inner.half_open_successes >= self.cfg.half_open_max_probes.max(1) {
+                    inner.state = CircuitBreakerState::Closed;
+                    inner.window_start_ms = now_ms;
+                    inner.window_total = 0;
+                    inner.window_errors = 0;
+                    inner.half_open_successes = 0;
+                    inner.half_open_in_flight = 0;
+                }
+            } else {
+                inner.state = CircuitBreakerState::Open;
+                inner.opened_until_ms = now_ms.saturating_add(self.cfg.open_duration_ms.max(1));
+                inner.half_open_successes = 0;
+                inner.half_open_in_flight = 0;
+                inner.trips = inner.trips.saturating_add(1);
+            }
+            return;
+        }
+
+        if inner.state != CircuitBreakerState::Closed {
+            return;
+        }
+
+        if now_ms.saturating_sub(inner.window_start_ms) >= self.cfg.window_ms.max(1) {
+            inner.window_start_ms = now_ms;
+            inner.window_total = 0;
+            inner.window_errors = 0;
+        }
+        inner.window_total = inner.window_total.saturating_add(1);
+        if !succeeded {
+            inner.window_errors = inner.window_errors.saturating_add(1);
+        }
+
+        if inner.window_total >= self.cfg.min_requests.max(1) {
+            let errs_scaled = u64::from(inner.window_errors).saturating_mul(100);
+            let thresh_scaled = u64::from(inner.window_total).saturating_mul(u64::from(
+                self.cfg.error_rate_threshold_percent.clamp(1, 100),
+            ));
+            if errs_scaled >= thresh_scaled {
+                inner.state = CircuitBreakerState::Open;
+                inner.opened_until_ms = now_ms.saturating_add(self.cfg.open_duration_ms.max(1));
+                inner.trips = inner.trips.saturating_add(1);
+            }
+        }
+    }
+}
+
+impl CircuitPermit {
+    /// Records whether the upstream request succeeded (`!5xx` & no transport error).
+    pub fn record_outcome(&mut self, succeeded: bool) {
+        if self.recorded {
+            return;
+        }
+        self.recorded = true;
+        self.breaker
+            .record_outcome(succeeded, self.is_half_open_probe);
+    }
+}
+
+impl Drop for CircuitPermit {
+    fn drop(&mut self) {
+        if self.is_half_open_probe
+            && !self.recorded
+            && let Ok(mut inner) = self.breaker.inner.lock()
+        {
+            inner.half_open_in_flight = inner.half_open_in_flight.saturating_sub(1);
+        }
+        self.breaker.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Live status snapshot of an upstream cluster returned by `GET /upstreams`.
@@ -108,6 +452,12 @@ pub struct UpstreamSummary {
     pub id: String,
     /// Current endpoints and live health/weight states.
     pub endpoints: Vec<UpstreamEndpointStatus>,
+    /// Current cluster circuit breaker state, if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_breaker_state: Option<CircuitBreakerState>,
+    /// Cumulative number of times the cluster circuit breaker has tripped to `Open`.
+    #[serde(default)]
+    pub circuit_breaker_trips: u64,
 }
 
 /// Live upstream pool mutation accepted by the Admin API (`POST /upstreams/mutate`).
@@ -169,6 +519,9 @@ pub struct PassiveHealthPolicy {
     /// When `true`, return `None` (`503 Service Unavailable`) instead of failing open if every
     /// active-healthy endpoint is currently passively ejected.
     pub fail_closed: bool,
+    /// Optional statistical outlier detection (sliding-window error-rate & latency-outlier
+    /// ejection, bounded by `max_ejection_percent`).
+    pub outlier_detection: Option<OutlierDetectionConfig>,
 }
 
 impl Default for PassiveHealthPolicy {
@@ -178,6 +531,7 @@ impl Default for PassiveHealthPolicy {
             eject_duration: Duration::from_secs(10),
             max_ejection_percent: 100,
             fail_closed: false,
+            outlier_detection: None,
         }
     }
 }
@@ -208,6 +562,47 @@ pub struct SelectedEndpoint {
     pub address: String,
     /// RAII concurrency & telemetry guard.
     pub guard: InFlightGuard,
+}
+
+impl SelectedEndpoint {
+    /// Constructs a [`SelectedEndpoint`] for custom [`LoadBalancer`] implementations registered
+    /// via [`crate::ServerBuilder::with_load_balancer`].
+    pub fn new_external(index: usize, address: impl Into<String>) -> Self {
+        let addr = address.into();
+        let state = Arc::new(EndpointState::new(
+            EndpointSpec {
+                address: addr.clone(),
+                weight: 1,
+                ..EndpointSpec::default()
+            },
+            0,
+        ));
+        state.in_flight.fetch_add(1, Ordering::AcqRel);
+        Self {
+            index,
+            address: addr,
+            guard: InFlightGuard {
+                state,
+                pool_endpoints: Arc::new(Vec::new()),
+                ejection_lock: Arc::new(Mutex::new(())),
+                track_ewma: false,
+                epoch: Instant::now(),
+                passive: PassiveHealthPolicy {
+                    unhealthy_threshold: 0,
+                    ..PassiveHealthPolicy::default()
+                },
+                recorded: false,
+                half_open_probe: false,
+            },
+        }
+    }
+
+    pub(crate) fn into_target(self) -> SelectedTarget {
+        SelectedTarget {
+            index: self.index,
+            guard: self.guard,
+        }
+    }
 }
 
 /// Internal selection borrows its address from the state already held by the guard.
@@ -251,6 +646,16 @@ pub struct EndpointState {
     ewma_nanos: AtomicU64,
     /// Timestamp (nanos since pool epoch) of the most recent EWMA update.
     ewma_stamp_nanos: AtomicU64,
+    /// Rolling statistical outlier window start timestamp (ms since pool epoch).
+    outlier_window_start_ms: AtomicU64,
+    /// Completed requests in current statistical outlier window.
+    outlier_window_requests: AtomicU32,
+    /// Failed requests in current statistical outlier window.
+    outlier_window_errors: AtomicU32,
+    /// Sum of observed latencies in microseconds within current statistical outlier window.
+    outlier_window_latency_us: AtomicU64,
+    /// Cumulative statistical outlier ejections on this endpoint.
+    outlier_ejections: AtomicU64,
 }
 
 impl EndpointState {
@@ -271,6 +676,11 @@ impl EndpointState {
             in_flight: AtomicUsize::new(0),
             ewma_nanos: AtomicU64::new(1_000_000), // 1ms initial baseline
             ewma_stamp_nanos: AtomicU64::new(0),
+            outlier_window_start_ms: AtomicU64::new(now_ms),
+            outlier_window_requests: AtomicU32::new(0),
+            outlier_window_errors: AtomicU32::new(0),
+            outlier_window_latency_us: AtomicU64::new(0),
+            outlier_ejections: AtomicU64::new(0),
         }
     }
 
@@ -421,6 +831,133 @@ impl EndpointState {
         until > 0 && now_ms < until
     }
 
+    /// Returns cumulative statistical outlier ejections on this endpoint.
+    pub fn outlier_ejections(&self) -> u64 {
+        self.outlier_ejections.load(Ordering::Relaxed)
+    }
+
+    fn can_eject_more(
+        &self,
+        now_ms: u64,
+        max_ejection_percent: u8,
+        pool_endpoints: &[Arc<Self>],
+    ) -> bool {
+        let total = pool_endpoints.len();
+        if total == 0 || max_ejection_percent == 0 {
+            return false;
+        }
+        let max_allowed = (total * usize::from(max_ejection_percent.min(100))) / 100;
+        if max_allowed == 0 {
+            return false;
+        }
+        let currently_ejected = pool_endpoints
+            .iter()
+            .filter(|ep| !std::ptr::eq(ep.as_ref(), self) && ep.is_passively_ejected(now_ms))
+            .count();
+        currently_ejected < max_allowed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_statistical_outlier(
+        &self,
+        elapsed: Duration,
+        ok: bool,
+        now_ms: u64,
+        cfg: OutlierDetectionConfig,
+        max_ejection_percent: u8,
+        pool_endpoints: &[Arc<Self>],
+        ejection_lock: &Mutex<()>,
+    ) {
+        let window_start = self.outlier_window_start_ms.load(Ordering::Acquire);
+        if now_ms.saturating_sub(window_start) >= cfg.window_ms.max(1)
+            && self
+                .outlier_window_start_ms
+                .compare_exchange(window_start, now_ms, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.outlier_window_requests.store(0, Ordering::Release);
+            self.outlier_window_errors.store(0, Ordering::Release);
+            self.outlier_window_latency_us.store(0, Ordering::Release);
+        }
+
+        let reqs = self.outlier_window_requests.fetch_add(1, Ordering::AcqRel) + 1;
+        let errs = if ok {
+            self.outlier_window_errors.load(Ordering::Acquire)
+        } else {
+            self.outlier_window_errors.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let lat_sum = self
+            .outlier_window_latency_us
+            .fetch_add(elapsed_us, Ordering::AcqRel)
+            .saturating_add(elapsed_us);
+
+        let min_reqs = cfg.min_requests.max(1);
+        if reqs < min_reqs {
+            return;
+        }
+
+        let mut should_eject = false;
+
+        // 1. Sliding-window error-rate outlier check.
+        if cfg.error_rate_threshold_percent > 0 {
+            let err_scaled = u64::from(errs).saturating_mul(100);
+            let thresh_scaled = u64::from(reqs)
+                .saturating_mul(u64::from(cfg.error_rate_threshold_percent.min(100)));
+            if err_scaled >= thresh_scaled {
+                should_eject = true;
+            }
+        }
+
+        // 2. Relative latency outlier check against peer median mean latency.
+        if !should_eject && cfg.latency_multiplier_tenths >= 10 {
+            let my_mean_us = lat_sum / u64::from(reqs);
+            let min_lat_us = cfg.min_latency_ms.saturating_mul(1_000);
+            if my_mean_us >= min_lat_us {
+                let mut peer_means: Vec<u64> = Vec::with_capacity(pool_endpoints.len());
+                for ep in pool_endpoints {
+                    let ep_start = ep.outlier_window_start_ms.load(Ordering::Acquire);
+                    if now_ms.saturating_sub(ep_start) >= cfg.window_ms.max(1) {
+                        continue;
+                    }
+                    let ep_reqs = ep.outlier_window_requests.load(Ordering::Acquire);
+                    if ep_reqs >= min_reqs {
+                        let ep_lat = ep.outlier_window_latency_us.load(Ordering::Acquire);
+                        peer_means.push(ep_lat / u64::from(ep_reqs));
+                    }
+                }
+                if peer_means.len() >= 2 {
+                    peer_means.sort_unstable();
+                    let median_us = peer_means[peer_means.len() / 2].max(1);
+                    let lhs = u128::from(my_mean_us).saturating_mul(10);
+                    let rhs = u128::from(median_us)
+                        .saturating_mul(u128::from(cfg.latency_multiplier_tenths));
+                    if lhs >= rhs {
+                        should_eject = true;
+                    }
+                }
+            }
+        }
+
+        if should_eject {
+            let _guard = ejection_lock.lock().ok();
+            if self.can_eject_more(now_ms, max_ejection_percent, pool_endpoints) {
+                let until = now_ms.saturating_add(cfg.eject_duration_ms.max(100));
+                let prev = self.ejected_until_ms.load(Ordering::Acquire);
+                if until > prev {
+                    self.ejected_until_ms.store(until, Ordering::Release);
+                    self.outlier_ejections.fetch_add(1, Ordering::Relaxed);
+                }
+                // Reset window so recovery probes start with a clean statistical slate.
+                self.outlier_window_start_ms
+                    .store(now_ms, Ordering::Release);
+                self.outlier_window_requests.store(0, Ordering::Release);
+                self.outlier_window_errors.store(0, Ordering::Release);
+                self.outlier_window_latency_us.store(0, Ordering::Release);
+            }
+        }
+    }
+
     fn record_passive_outcome(
         &self,
         ok: bool,
@@ -518,8 +1055,10 @@ impl InFlightGuard {
             };
             self.state.update_ewma(rtt_ns, now_nanos);
         }
-        // Fast path: healthy success on a non-ejected endpoint skips `Instant::elapsed()` & mutexes!
+        // Fast path: healthy success on a non-ejected endpoint skips `Instant::elapsed()` & mutexes
+        // when statistical outlier detection is not configured!
         if succeeded
+            && self.passive.outlier_detection.is_none()
             && !self.half_open_probe
             && self.state.passive_failures.load(Ordering::Relaxed) == 0
             && self.state.ejected_until_ms.load(Ordering::Relaxed) == 0
@@ -529,18 +1068,31 @@ impl InFlightGuard {
         let now_ms = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
         // Serialize passive ejection cap checks so concurrent failures cannot exceed
         // `max_ejection_percent` (H19).
-        let _eject_guard = if succeeded {
-            None
-        } else {
-            self.ejection_lock.lock().ok()
-        };
-        self.state.record_passive_outcome(
-            succeeded,
-            now_ms,
-            self.passive,
-            self.half_open_probe,
-            &self.pool_endpoints,
-        );
+        {
+            let _eject_guard = if succeeded {
+                None
+            } else {
+                self.ejection_lock.lock().ok()
+            };
+            self.state.record_passive_outcome(
+                succeeded,
+                now_ms,
+                self.passive,
+                self.half_open_probe,
+                &self.pool_endpoints,
+            );
+        }
+        if let Some(outlier_cfg) = self.passive.outlier_detection {
+            self.state.record_statistical_outlier(
+                elapsed,
+                succeeded,
+                now_ms,
+                outlier_cfg,
+                self.passive.max_ejection_percent,
+                &self.pool_endpoints,
+                &self.ejection_lock,
+            );
+        }
         self.half_open_probe = false;
     }
 }
@@ -654,6 +1206,7 @@ impl UpstreamPool {
                 active_healthy: ep.is_active_healthy(),
                 passively_ejected: ep.is_passively_ejected(now_ms),
                 in_flight: ep.in_flight(),
+                outlier_ejections: ep.outlier_ejections(),
             })
             .collect()
     }

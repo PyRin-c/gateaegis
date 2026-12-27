@@ -589,6 +589,8 @@ async fn headers_trailers_expires_proxy_mutations_error_pages_acl_limits_and_acc
             passive_eject_ms: 5_000,
             max_ejection_percent: 100,
             ejection_fail_closed: false,
+            circuit_breaker: None,
+            outlier_detection: None,
             dns_ttl_ms: 2_000,
             srv_service: None,
             dns_server: None,

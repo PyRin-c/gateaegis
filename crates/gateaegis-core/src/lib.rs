@@ -30,8 +30,10 @@ pub mod router;
 pub mod server;
 pub mod ssrf;
 pub mod static_files;
+pub mod stream;
 pub mod telemetry;
 pub mod traffic;
+pub mod wasm_plugin;
 
 pub use access_log::{
     AccessLogConfig, AccessLogFormat, AccessLogRecord, AccessLogSink, AccessLogger,
@@ -58,10 +60,15 @@ pub use compression::{CompressionAlgo, CompressionConfig, SubFilterConfig, SubFi
 pub use config::Config;
 pub use error::Error;
 pub use fastcgi::{FastCgiEndpoint, FastCgiRouteParams, FastCgiRuntime};
-pub use handler::{ConnectionInfo, DefaultHandler, ProxyHandler, RequestMeta};
+pub use handler::{
+    CachePolicyDecision, ConnectionInfo, DefaultHandler, ProxyFailureInfo, ProxyHandler,
+    RequestMeta, UpstreamPeerOverride,
+};
 pub use lb::{
-    ConsistentHashKey, EndpointSpec, LbPolicyKind, LoadBalancer, UpstreamEndpointStatus,
-    UpstreamMutationOp, UpstreamPool, UpstreamSummary,
+    CircuitBreaker, CircuitBreakerConfig, CircuitBreakerRejectReason, CircuitBreakerState,
+    ConsistentHashKey, EndpointSpec, LbPolicyKind, LbSelectionKey, LoadBalancer,
+    OutlierDetectionConfig, SelectedEndpoint, UpstreamEndpointStatus, UpstreamMutationOp,
+    UpstreamPool, UpstreamSummary,
 };
 pub use metrics::{LatencyHistogram, MetricsSnapshot, ServerMetrics};
 pub use migrate_nginx::{
@@ -77,8 +84,15 @@ pub use router::{MatchedRoute, RouteTable};
 pub use server::{BoundListener, ReloadOutcome, Server, ServerBuilder, ServerHandle};
 pub use ssrf::SsrfPolicy;
 pub use static_files::{AutoIndexFormat, StaticFileMount, StaticMountSpec};
+pub use stream::{
+    BoundStreamListener, StreamListenerConfig, StreamLogConfig, StreamLogRecord, StreamLogSink,
+    StreamProtocol, StreamRouteRule, StreamUpstreamConfig,
+};
 pub use telemetry::{CompletedSpan, TelemetryConfig, TraceContext};
 pub use traffic::{
     GeoConfig, GeoEntry, MapConfig, MapEntry, MirrorConfig, SplitClientBucket, SplitClientsConfig,
     SrvRecord, StickyCookieConfig, ValidReferersConfig, resolve_dns_srv,
+};
+pub use wasm_plugin::{
+    WasmCapability, WasmPluginConfig, WasmPluginError, WasmPluginOutcome, WasmPluginRuntime,
 };

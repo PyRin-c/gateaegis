@@ -58,6 +58,7 @@ tokio-util = "0.7.20"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+wasmi = { version = "2.0", default-features = false, features = ["std", "validate"] }
 zeroize = "1"
 
 gateaegis-tls = { version = "0.1.0-alpha.0", path = "crates/gateaegis-tls" }

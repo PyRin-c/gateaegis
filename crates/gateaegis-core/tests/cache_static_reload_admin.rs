@@ -316,6 +316,8 @@ async fn rfc9111_l1_l2_cache_collapsed_forwarding_revalidation_range_and_admin_p
             passive_eject_ms: 5_000,
             max_ejection_percent: 100,
             ejection_fail_closed: false,
+            circuit_breaker: None,
+            outlier_detection: None,
             dns_ttl_ms: 2_000,
             srv_service: None,
             dns_server: None,

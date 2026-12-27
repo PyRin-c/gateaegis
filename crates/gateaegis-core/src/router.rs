@@ -200,6 +200,7 @@ pub(crate) struct CompiledRoute {
     valid_referers: Option<ValidReferersConfig>,
     mirror: Option<MirrorConfig>,
     upstream_var: Option<String>,
+    pub(crate) wasm_plugins: Vec<String>,
     pub(crate) access_log: Option<AccessLogConfig>,
     action: RouteAction,
     fixed_response: Option<PrecompiledFixedResponse>,
@@ -325,6 +326,8 @@ pub struct MatchedRoute<'a> {
     pub mirror: Option<&'a MirrorConfig>,
     /// Optional custom variable overriding `RouteAction::Proxy.upstream`.
     pub upstream_var: Option<&'a str>,
+    /// Ordered sandboxed WASM plugin IDs attached to this route.
+    pub wasm_plugins: &'a [String],
     /// Optional per-route access log override.
     pub access_log: Option<&'a AccessLogConfig>,
     /// Action configured for this route.
@@ -427,6 +430,7 @@ impl RouteTable {
                     .upstream_var
                     .as_deref()
                     .map(|v| v.trim().strip_prefix('$').unwrap_or(v.trim()).to_string()),
+                wasm_plugins: cfg.wasm_plugins.clone(),
                 access_log: cfg.access_log.clone(),
                 action: cfg.action.clone(),
                 fixed_response,
@@ -569,6 +573,7 @@ pub(crate) fn build_matched_route<'a>(
         valid_referers: route.valid_referers.as_ref(),
         mirror: route.mirror.as_ref(),
         upstream_var: route.upstream_var.as_deref(),
+        wasm_plugins: &route.wasm_plugins,
         access_log: route.access_log.as_ref(),
         action: &route.action,
         fixed_response: route.fixed_response.as_ref(),

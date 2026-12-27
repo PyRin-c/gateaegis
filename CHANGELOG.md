@@ -4,6 +4,21 @@
 
 All notable changes to **GateAegis** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **L4 TCP & UDP Stream Proxy (`gateaegis-core::stream`, `gateaegis-tls::parse_client_hello_preread`)**:
+  - Declarative `[[stream_upstreams]]` and `[[stream_listeners]]` supporting plain TCP forwarding, L4 TLS 1.3 termination (`Compatible` / `HybridRequired` / `PqcStrict` + mTLS/CRL), non-destructive TLS `ClientHello` SNI (exact & wildcard) & ALPN passthrough (`ssl_preread` with verbatim byte replay), and UDP datagram forwarding with a memory-bounded NAT session table and idle reaper.
+  - L4 IP/CIDR ACLs, per-listener & per-IP concurrency caps, inbound (trusted-proxy gated) and outbound HAProxy PROXY protocol v1/v2, SSRF validation, structured JSON stream session logging, Prometheus stream counters, atomic hot reload of stream routes/ACLs/TLS, and `gateaegis migrate nginx` conversion for Nginx `stream {}` blocks.
+- **Advanced Resilience (`gateaegis-core::lb`, `proxy`, `metrics`)**:
+  - Cluster-wide Circuit Breaker (`Closed` / `Open` / `HalfOpen`, sliding-window error-rate trip, fast `503` rejection, cluster concurrency cap, Prometheus gauge & Admin `GET /upstreams` visibility).
+  - Per-endpoint Statistical Outlier Detection (sliding-window error-rate and relative peer-median latency-outlier ejection bounded by `max_ejection_percent`).
+- **Full Pingora-Class `ProxyHandler` Hooks & Custom Component Injection (`gateaegis-core::handler`, `server`, `lb`, `cache`)**:
+  - Added defaulted `upstream_peer`, `upstream_request_filter`, `cache_key`, `cache_policy`, and `fail_to_proxy` lifecycle hooks on `ProxyHandler` (preserving RFC 9111 non-cacheable security invariants).
+  - Added `ServerBuilder::with_load_balancer` (with `SelectedEndpoint::new_external`) and `ServerBuilder::with_cache_storage` preserving injected `LoadBalancer` and `CacheStorage` implementations across hot reloads.
+- **Pure-Rust Sandboxed WASM Plugins (`gateaegis-core::wasm_plugin`)**:
+  - 100% Pure-Rust `wasmi` interpreter-based `[wasm_plugins.<id>]` request/response plugin runtime (`#![forbid(unsafe_code)]`, zero JIT / W^X pages, zero C dependencies) with deterministic fuel metering, `ResourceLimiter` linear-memory & table caps, bounded concurrent invocations, explicit least-privilege capabilities (`read_request`, `mutate_request_headers`, `mutate_response_headers`, `short_circuit_response`), framing-header protection, fail-closed/fail-open error handling, Prometheus telemetry, and hot reload.
+
 ## [0.1.0-alpha.0] - 2026-12-27 (Early Public Preview)
 
 Initial public preview across the 4-crate Pure-Rust workspace (`gateaegis-tls`, `gateaegis-platform`, `gateaegis-core`, `gateaegis`) plus isolated `benches/` and `benches/oss-comparison/` benchmark suites.

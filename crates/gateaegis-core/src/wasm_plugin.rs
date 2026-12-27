@@ -1,0 +1,668 @@
+//! Pure-Rust sandboxed WebAssembly (WASM) request/response plugin engine backed by `wasmi`
+//! (`#![forbid(unsafe_code)]`, zero JIT / W^X pages, zero C dependencies).
+//!
+//! # Security Guarantees
+//! - **Fuel metering**: Every invocation receives an explicit `max_fuel` instruction budget;
+//!   infinite loops or runaway computations trap deterministically without starving worker threads.
+//! - **Memory & table capping**: Every `Store` installs a `wasmi::ResourceLimiter` enforcing
+//!   `max_memory_bytes`, single linear memory, and bounded tables so memory bombs trap cleanly.
+//! - **Capability-based least privilege**: Host functions are fail-closed unless explicitly
+//!   granted in `allowed_capabilities` (`read_request`, `mutate_request_headers`,
+//!   `mutate_response_headers`, `short_circuit_response`).
+//! - **Non-bypassable core security**: Plugins execute *after* TLS/SNI-421, path normalization,
+//!   header sanitization, ACL, Auth, and GCRA rate limits, and are forbidden from mutating
+//!   framing/smuggling headers (`host`, `content-length`, `transfer-encoding`, `connection`,
+//!   `upgrade`, `te`).
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use http::header::{HeaderName, HeaderValue};
+use http::{HeaderMap, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+use wasmi::{
+    Caller, Config as WasmiConfig, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
+};
+
+use crate::Error;
+use crate::body::GateBody;
+
+/// Maximum `.wasm` module binary size loaded from disk (16 MiB).
+pub const MAX_WASM_MODULE_BYTES: usize = 16 * 1024 * 1024;
+/// Default fuel budget per invocation.
+const DEFAULT_MAX_FUEL: u64 = 100_000;
+/// Maximum configurable fuel budget per invocation.
+pub const MAX_WASM_FUEL: u64 = 100_000_000;
+/// Default linear memory cap per plugin invocation (4 MiB).
+const DEFAULT_MAX_MEMORY_BYTES: usize = 4 * 1024 * 1024;
+/// Minimum configurable linear memory cap (64 KiB = 1 WASM page).
+pub const MIN_WASM_MEMORY_BYTES: usize = 64 * 1024;
+/// Maximum configurable linear memory cap (64 MiB).
+pub const MAX_WASM_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+/// Default concurrent invocation cap per plugin.
+const DEFAULT_MAX_CONCURRENT_INVOCATIONS: usize = 64;
+/// Maximum short-circuit response body size returned by a WASM plugin (64 KiB).
+const MAX_SHORT_CIRCUIT_BODY_BYTES: usize = 64 * 1024;
+/// Maximum single header name/value bytes accepted from guest memory.
+const MAX_PLUGIN_HEADER_NAME_BYTES: usize = 128;
+const MAX_PLUGIN_HEADER_VALUE_BYTES: usize = 4096;
+/// Maximum total header mutations permitted per plugin invocation.
+const MAX_HEADER_MUTATIONS_PER_CALL: usize = 32;
+
+const fn default_max_fuel() -> u64 {
+    DEFAULT_MAX_FUEL
+}
+const fn default_max_memory_bytes() -> usize {
+    DEFAULT_MAX_MEMORY_BYTES
+}
+const fn default_max_concurrent_invocations() -> usize {
+    DEFAULT_MAX_CONCURRENT_INVOCATIONS
+}
+
+/// Fine-grained host capabilities granted to a sandboxed WASM plugin (default: none / fail-closed).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WasmCapability {
+    /// Read request method, normalized path, and incoming request headers.
+    ReadRequest,
+    /// Add, overwrite, or remove non-framing request headers before route execution.
+    MutateRequestHeaders,
+    /// Add, overwrite, or remove non-framing response headers after route execution.
+    MutateResponseHeaders,
+    /// Short-circuit the HTTP request with a custom status code and UTF-8/binary response body.
+    ShortCircuitResponse,
+}
+
+/// Declarative sandboxed WASM plugin configuration (`[wasm_plugins.<id>]`).
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WasmPluginConfig {
+    /// Path to the `.wasm` module binary on disk (may be empty when registered via
+    /// [`crate::ServerBuilder::with_in_memory_wasm_module`]).
+    #[serde(default)]
+    pub module_path: Option<PathBuf>,
+    /// Maximum `wasmi` instruction fuel per request/response invocation (default `100_000`).
+    #[serde(default = "default_max_fuel")]
+    pub max_fuel: u64,
+    /// Maximum WASM linear memory in bytes per invocation (default 4 MiB; range 64 KiB..=64 MiB).
+    #[serde(default = "default_max_memory_bytes")]
+    pub max_memory_bytes: usize,
+    /// Maximum concurrent invocations permitted for this plugin (default `64`).
+    #[serde(default = "default_max_concurrent_invocations")]
+    pub max_concurrent_invocations: usize,
+    /// Explicit host API capabilities granted to this plugin (empty = deny all host APIs).
+    #[serde(default)]
+    pub allowed_capabilities: Vec<WasmCapability>,
+    /// When `true`, continue request processing if the plugin traps, runs out of fuel, or hits
+    /// concurrency saturation; when `false` (default, fail-closed), return `500 Internal Server Error`.
+    #[serde(default)]
+    pub fail_open: bool,
+}
+
+impl Default for WasmPluginConfig {
+    fn default() -> Self {
+        Self {
+            module_path: None,
+            max_fuel: default_max_fuel(),
+            max_memory_bytes: default_max_memory_bytes(),
+            max_concurrent_invocations: default_max_concurrent_invocations(),
+            allowed_capabilities: Vec::new(),
+            fail_open: false,
+        }
+    }
+}
+
+/// Error returned when executing a sandboxed WASM plugin invocation fails.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WasmPluginError {
+    /// Plugin reached `max_concurrent_invocations` saturation.
+    Saturated,
+    /// Plugin trapped during instantiation or execution (e.g. fuel exhaustion, OOM, unreachable).
+    Trap(String),
+}
+
+/// Outcome of executing a plugin's `on_request` hook.
+#[derive(Debug)]
+pub enum WasmPluginOutcome {
+    /// Continue normal request processing (request headers may have been mutated if permitted).
+    Continue,
+    /// Terminate request immediately with the plugin's synthesized response.
+    ShortCircuit(Response<GateBody>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HookPhase {
+    Request,
+    Response,
+}
+
+struct PluginHostState {
+    limits: StoreLimits,
+    caps: HashSet<WasmCapability>,
+    phase: HookPhase,
+    method: String,
+    path: String,
+    req_headers: HeaderMap,
+    resp_headers: HeaderMap,
+    mutations: usize,
+    short_circuit: Option<(StatusCode, Bytes)>,
+}
+
+/// Validates a `[wasm_plugins.<id>]` configuration block.
+pub(crate) fn validate_wasm_plugin_config(
+    id: &str,
+    cfg: &WasmPluginConfig,
+    has_in_memory_module: bool,
+) -> Result<(), Error> {
+    if id.trim().is_empty() {
+        return Err(Error::ConfigValidation(
+            "wasm_plugin id must not be empty".into(),
+        ));
+    }
+    if cfg.module_path.is_none() && !has_in_memory_module {
+        return Err(Error::ConfigValidation(format!(
+            "wasm_plugin '{id}' must specify `module_path` or be registered via ServerBuilder::with_in_memory_wasm_module"
+        )));
+    }
+    if cfg.max_fuel == 0 || cfg.max_fuel > MAX_WASM_FUEL {
+        return Err(Error::ConfigValidation(format!(
+            "wasm_plugin '{id}' max_fuel must be within 1..={MAX_WASM_FUEL}"
+        )));
+    }
+    if !(MIN_WASM_MEMORY_BYTES..=MAX_WASM_MEMORY_BYTES).contains(&cfg.max_memory_bytes) {
+        return Err(Error::ConfigValidation(format!(
+            "wasm_plugin '{id}' max_memory_bytes must be within {MIN_WASM_MEMORY_BYTES}..={MAX_WASM_MEMORY_BYTES}"
+        )));
+    }
+    if !(1..=4096).contains(&cfg.max_concurrent_invocations) {
+        return Err(Error::ConfigValidation(format!(
+            "wasm_plugin '{id}' max_concurrent_invocations must be within 1..=4096"
+        )));
+    }
+    Ok(())
+}
+
+/// Compiled, immutable Pure-Rust WASM plugin runtime shared safely across worker tasks.
+pub struct WasmPluginRuntime {
+    id: String,
+    engine: Engine,
+    module: Module,
+    linker: Linker<PluginHostState>,
+    caps: HashSet<WasmCapability>,
+    max_fuel: u64,
+    max_memory_bytes: usize,
+    fail_open: bool,
+    concurrency: Arc<Semaphore>,
+}
+
+impl WasmPluginRuntime {
+    /// Compiles and validates a `.wasm` module binary from bytes under `cfg`.
+    pub fn from_bytes(
+        id: String,
+        cfg: &WasmPluginConfig,
+        wasm_bytes: &[u8],
+    ) -> Result<Self, Error> {
+        if wasm_bytes.len() > MAX_WASM_MODULE_BYTES {
+            return Err(Error::ConfigValidation(format!(
+                "wasm_plugin '{id}' module exceeds maximum size ({MAX_WASM_MODULE_BYTES} bytes)"
+            )));
+        }
+        let mut wcfg = WasmiConfig::default();
+        wcfg.consume_fuel(true);
+        let engine = Engine::new(&wcfg);
+        let module = Module::new(&engine, wasm_bytes).map_err(|err| {
+            Error::ConfigValidation(format!(
+                "wasm_plugin '{id}' failed to compile/validate: {err}"
+            ))
+        })?;
+        let linker = build_host_linker(&engine)?;
+        let caps: HashSet<WasmCapability> = cfg.allowed_capabilities.iter().copied().collect();
+        Ok(Self {
+            id,
+            engine,
+            module,
+            linker,
+            caps,
+            max_fuel: cfg.max_fuel,
+            max_memory_bytes: cfg.max_memory_bytes,
+            fail_open: cfg.fail_open,
+            concurrency: Arc::new(Semaphore::new(cfg.max_concurrent_invocations.max(1))),
+        })
+    }
+
+    /// Loads, compiles, and validates a `.wasm` module binary from disk (or optional in-memory bytes).
+    pub fn load(
+        id: String,
+        cfg: &WasmPluginConfig,
+        in_memory_bytes: Option<&[u8]>,
+    ) -> Result<Self, Error> {
+        if let Some(bytes) = in_memory_bytes {
+            return Self::from_bytes(id, cfg, bytes);
+        }
+        let Some(path) = &cfg.module_path else {
+            return Err(Error::ConfigValidation(format!(
+                "wasm_plugin '{id}' has neither `module_path` nor in-memory module bytes"
+            )));
+        };
+        let meta = std::fs::metadata(path).map_err(|source| Error::Io {
+            context: format!("stat wasm_plugin '{id}' module '{}'", path.display()),
+            source,
+        })?;
+        if meta.len() > MAX_WASM_MODULE_BYTES as u64 {
+            return Err(Error::ConfigValidation(format!(
+                "wasm_plugin '{id}' module '{}' exceeds {MAX_WASM_MODULE_BYTES} bytes",
+                path.display()
+            )));
+        }
+        let bytes = std::fs::read(path).map_err(|source| Error::Io {
+            context: format!("reading wasm_plugin '{id}' module '{}'", path.display()),
+            source,
+        })?;
+        Self::from_bytes(id, cfg, &bytes)
+    }
+
+    /// Returns the plugin identifier.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns whether this plugin is configured to fail open on traps/saturation.
+    pub const fn fail_open(&self) -> bool {
+        self.fail_open
+    }
+
+    fn new_store(&self, state: PluginHostState) -> Result<Store<PluginHostState>, WasmPluginError> {
+        let mut store = Store::new(&self.engine, state);
+        store.limiter(|s| &mut s.limits);
+        store
+            .set_fuel(self.max_fuel)
+            .map_err(|e| WasmPluginError::Trap(e.to_string()))?;
+        Ok(store)
+    }
+
+    fn build_limits(&self) -> StoreLimits {
+        StoreLimitsBuilder::new()
+            .memory_size(self.max_memory_bytes)
+            .tables(4)
+            .table_elements(1024)
+            .instances(1)
+            .memories(1)
+            .build()
+    }
+
+    /// Invokes the plugin's optional `on_request() -> i32` export with fuel & memory caps.
+    pub fn invoke_on_request(
+        &self,
+        method: &str,
+        normalized_path: &str,
+        req_headers: &mut HeaderMap,
+    ) -> Result<WasmPluginOutcome, WasmPluginError> {
+        let Ok(_permit) = self.concurrency.try_acquire() else {
+            return Err(WasmPluginError::Saturated);
+        };
+        let state = PluginHostState {
+            limits: self.build_limits(),
+            caps: self.caps.clone(),
+            phase: HookPhase::Request,
+            method: method.to_owned(),
+            path: normalized_path.to_owned(),
+            req_headers: req_headers.clone(),
+            resp_headers: HeaderMap::new(),
+            mutations: 0,
+            short_circuit: None,
+        };
+        let mut store = self.new_store(state)?;
+        let instance = self
+            .linker
+            .instantiate_and_start(&mut store, &self.module)
+            .map_err(|e| WasmPluginError::Trap(e.to_string()))?;
+
+        if let Ok(func) = instance.get_typed_func::<(), i32>(&store, "on_request") {
+            let _code = func
+                .call(&mut store, ())
+                .map_err(|e| WasmPluginError::Trap(e.to_string()))?;
+        }
+
+        let final_state = store.into_data();
+        if let Some((status, body)) = final_state.short_circuit {
+            let mut resp = Response::new(GateBody::full(body));
+            *resp.status_mut() = status;
+            for (k, v) in &final_state.resp_headers {
+                resp.headers_mut().append(k.clone(), v.clone());
+            }
+            return Ok(WasmPluginOutcome::ShortCircuit(resp));
+        }
+
+        if self.caps.contains(&WasmCapability::MutateRequestHeaders) {
+            *req_headers = final_state.req_headers;
+        }
+        Ok(WasmPluginOutcome::Continue)
+    }
+
+    /// Invokes the plugin's optional `on_response(status: i32) -> i32` export with fuel & memory caps.
+    pub fn invoke_on_response(
+        &self,
+        method: &str,
+        normalized_path: &str,
+        req_headers: &HeaderMap,
+        status: StatusCode,
+        resp_headers: &mut HeaderMap,
+    ) -> Result<(), WasmPluginError> {
+        let Ok(_permit) = self.concurrency.try_acquire() else {
+            return Err(WasmPluginError::Saturated);
+        };
+        let state = PluginHostState {
+            limits: self.build_limits(),
+            caps: self.caps.clone(),
+            phase: HookPhase::Response,
+            method: method.to_owned(),
+            path: normalized_path.to_owned(),
+            req_headers: req_headers.clone(),
+            resp_headers: resp_headers.clone(),
+            mutations: 0,
+            short_circuit: None,
+        };
+        let mut store = self.new_store(state)?;
+        let instance = self
+            .linker
+            .instantiate_and_start(&mut store, &self.module)
+            .map_err(|e| WasmPluginError::Trap(e.to_string()))?;
+
+        if let Ok(func) = instance.get_typed_func::<i32, i32>(&store, "on_response") {
+            let _code = func
+                .call(&mut store, i32::from(status.as_u16()))
+                .map_err(|e| WasmPluginError::Trap(e.to_string()))?;
+        }
+
+        let final_state = store.into_data();
+        if self.caps.contains(&WasmCapability::MutateResponseHeaders) {
+            *resp_headers = final_state.resp_headers;
+        }
+        Ok(())
+    }
+}
+
+fn is_forbidden_plugin_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "upgrade"
+            | "te"
+            | "proxy-connection"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+    )
+}
+
+fn read_guest_bytes(
+    caller: &mut Caller<'_, PluginHostState>,
+    ptr: i32,
+    len: i32,
+    max_len: usize,
+) -> Option<Vec<u8>> {
+    let offset = usize::try_from(ptr).ok()?;
+    let size = usize::try_from(len).ok()?;
+    if size > max_len {
+        return None;
+    }
+    let mem = caller.get_export("memory")?.into_memory()?;
+    let mut out = vec![0u8; size];
+    mem.read(&*caller, offset, &mut out).ok()?;
+    Some(out)
+}
+
+fn write_guest_bytes(
+    caller: &mut Caller<'_, PluginHostState>,
+    ptr: i32,
+    cap: i32,
+    src: &[u8],
+) -> i32 {
+    let Ok(offset) = usize::try_from(ptr) else {
+        return -1;
+    };
+    let Ok(capacity) = usize::try_from(cap) else {
+        return -1;
+    };
+    let Some(mem) = caller
+        .get_export("memory")
+        .and_then(wasmi::Extern::into_memory)
+    else {
+        return -1;
+    };
+    let to_write = src.len().min(capacity);
+    if mem.write(&mut *caller, offset, &src[..to_write]).is_err() {
+        return -1;
+    }
+    i32::try_from(to_write).unwrap_or(-1)
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_host_linker(engine: &Engine) -> Result<Linker<PluginHostState>, Error> {
+    let mut linker = Linker::<PluginHostState>::new(engine);
+    let map_err = |e: wasmi::errors::LinkerError| {
+        Error::ConfigValidation(format!("initializing WASM host linker failed: {e}"))
+    };
+
+    linker
+        .func_wrap(
+            "env",
+            "get_request_path",
+            |mut caller: Caller<'_, PluginHostState>, ptr: i32, cap: i32| -> i32 {
+                if !caller.data().caps.contains(&WasmCapability::ReadRequest) {
+                    return -1;
+                }
+                let bytes = caller.data().path.as_bytes().to_vec();
+                write_guest_bytes(&mut caller, ptr, cap, &bytes)
+            },
+        )
+        .map_err(map_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "get_request_method",
+            |mut caller: Caller<'_, PluginHostState>, ptr: i32, cap: i32| -> i32 {
+                if !caller.data().caps.contains(&WasmCapability::ReadRequest) {
+                    return -1;
+                }
+                let bytes = caller.data().method.as_bytes().to_vec();
+                write_guest_bytes(&mut caller, ptr, cap, &bytes)
+            },
+        )
+        .map_err(map_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "get_request_header",
+            |mut caller: Caller<'_, PluginHostState>,
+             name_ptr: i32,
+             name_len: i32,
+             val_ptr: i32,
+             val_cap: i32|
+             -> i32 {
+                if !caller.data().caps.contains(&WasmCapability::ReadRequest) {
+                    return -1;
+                }
+                let Some(name_bytes) = read_guest_bytes(
+                    &mut caller,
+                    name_ptr,
+                    name_len,
+                    MAX_PLUGIN_HEADER_NAME_BYTES,
+                ) else {
+                    return -1;
+                };
+                let Ok(hname) = HeaderName::from_bytes(&name_bytes) else {
+                    return -1;
+                };
+                let Some(val) = caller
+                    .data()
+                    .req_headers
+                    .get(&hname)
+                    .map(|v| v.as_bytes().to_vec())
+                else {
+                    return 0;
+                };
+                write_guest_bytes(&mut caller, val_ptr, val_cap, &val)
+            },
+        )
+        .map_err(map_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "set_request_header",
+            |mut caller: Caller<'_, PluginHostState>,
+             name_ptr: i32,
+             name_len: i32,
+             val_ptr: i32,
+             val_len: i32|
+             -> i32 {
+                if caller.data().phase != HookPhase::Request
+                    || !caller
+                        .data()
+                        .caps
+                        .contains(&WasmCapability::MutateRequestHeaders)
+                {
+                    return -1;
+                }
+                if caller.data().mutations >= MAX_HEADER_MUTATIONS_PER_CALL {
+                    return -1;
+                }
+                let Some(name_bytes) = read_guest_bytes(
+                    &mut caller,
+                    name_ptr,
+                    name_len,
+                    MAX_PLUGIN_HEADER_NAME_BYTES,
+                ) else {
+                    return -1;
+                };
+                let Ok(hname) = HeaderName::from_bytes(&name_bytes) else {
+                    return -1;
+                };
+                if is_forbidden_plugin_header(&hname) {
+                    return -1;
+                }
+                let Some(val_bytes) =
+                    read_guest_bytes(&mut caller, val_ptr, val_len, MAX_PLUGIN_HEADER_VALUE_BYTES)
+                else {
+                    return -1;
+                };
+                let data = caller.data_mut();
+                data.mutations += 1;
+                if val_bytes.is_empty() {
+                    data.req_headers.remove(&hname);
+                    return 0;
+                }
+                let Ok(hval) = HeaderValue::from_bytes(&val_bytes) else {
+                    return -1;
+                };
+                data.req_headers.insert(hname, hval);
+                0
+            },
+        )
+        .map_err(map_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "set_response_header",
+            |mut caller: Caller<'_, PluginHostState>,
+             name_ptr: i32,
+             name_len: i32,
+             val_ptr: i32,
+             val_len: i32|
+             -> i32 {
+                if !caller
+                    .data()
+                    .caps
+                    .contains(&WasmCapability::MutateResponseHeaders)
+                {
+                    return -1;
+                }
+                if caller.data().mutations >= MAX_HEADER_MUTATIONS_PER_CALL {
+                    return -1;
+                }
+                let Some(name_bytes) = read_guest_bytes(
+                    &mut caller,
+                    name_ptr,
+                    name_len,
+                    MAX_PLUGIN_HEADER_NAME_BYTES,
+                ) else {
+                    return -1;
+                };
+                let Ok(hname) = HeaderName::from_bytes(&name_bytes) else {
+                    return -1;
+                };
+                if is_forbidden_plugin_header(&hname) {
+                    return -1;
+                }
+                let Some(val_bytes) =
+                    read_guest_bytes(&mut caller, val_ptr, val_len, MAX_PLUGIN_HEADER_VALUE_BYTES)
+                else {
+                    return -1;
+                };
+                let data = caller.data_mut();
+                data.mutations += 1;
+                if val_bytes.is_empty() {
+                    data.resp_headers.remove(&hname);
+                    return 0;
+                }
+                let Ok(hval) = HeaderValue::from_bytes(&val_bytes) else {
+                    return -1;
+                };
+                data.resp_headers.insert(hname, hval);
+                0
+            },
+        )
+        .map_err(map_err)?;
+
+    linker
+        .func_wrap(
+            "env",
+            "short_circuit",
+            |mut caller: Caller<'_, PluginHostState>,
+             status: i32,
+             body_ptr: i32,
+             body_len: i32|
+             -> i32 {
+                if caller.data().phase != HookPhase::Request
+                    || !caller
+                        .data()
+                        .caps
+                        .contains(&WasmCapability::ShortCircuitResponse)
+                {
+                    return -1;
+                }
+                let Ok(code_u16) = u16::try_from(status) else {
+                    return -1;
+                };
+                if !(200..=599).contains(&code_u16) {
+                    return -1;
+                }
+                let Ok(sc) = StatusCode::from_u16(code_u16) else {
+                    return -1;
+                };
+                let Some(body) = read_guest_bytes(
+                    &mut caller,
+                    body_ptr,
+                    body_len,
+                    MAX_SHORT_CIRCUIT_BODY_BYTES,
+                ) else {
+                    return -1;
+                };
+                caller.data_mut().short_circuit = Some((sc, Bytes::from(body)));
+                0
+            },
+        )
+        .map_err(map_err)?;
+
+    Ok(linker)
+}

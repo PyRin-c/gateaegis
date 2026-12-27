@@ -36,13 +36,17 @@ use crate::Error;
 use crate::body::{BodyError, GateBody, RequestBody};
 use crate::handler::{ConnectionInfo, RequestMeta};
 use crate::lb::{
-    EndpointSpec, InFlightGuard, LbSelectionKey, SelectedTarget, UpstreamEndpointStatus,
-    UpstreamMutationOp, UpstreamPool,
+    CircuitBreaker, CircuitBreakerState, EndpointSpec, InFlightGuard, LbSelectionKey, LoadBalancer,
+    SelectedEndpoint, SelectedTarget, UpstreamEndpointStatus, UpstreamMutationOp, UpstreamPool,
 };
 use crate::metrics::ServerMetrics;
 use crate::proxy_protocol::{ProxyProtocolVersion, encode_proxy_protocol_header};
 use crate::ssrf::{SsrfPolicy, ValidatedDnsCache};
 use crate::traffic::{CompiledStickyCookie, attach_sticky_cookie_if_needed, resolve_dns_srv};
+
+/// Per-request preferred endpoint override attached by [`crate::ProxyHandler::upstream_peer`].
+#[derive(Clone, Debug)]
+pub(crate) struct PreferredEndpointOverride(pub String);
 
 /// Per-request `proxy_set_header` overrides attached via `Request::extensions` so declarative
 /// route rules take precedence over default `Host` / `X-Forwarded-*` synthesis.
@@ -572,6 +576,10 @@ pub struct UpstreamRuntime {
     pub allowed_spiffe_trust_domains: Vec<String>,
     /// Optional exact SPIFFE workload IDs authorized on the upstream server X.509-SVID.
     pub allowed_spiffe_ids: Vec<String>,
+    /// Optional cluster-wide circuit breaker protecting this upstream from cascading overload.
+    pub circuit_breaker: Option<Arc<CircuitBreaker>>,
+    /// Optional library-injected custom [`LoadBalancer`] overriding [`Self::pool`] selection.
+    pub custom_lb: Option<Arc<dyn LoadBalancer>>,
     max_connections_per_endpoint: usize,
     max_pending_requests: usize,
     dns_cache: ValidatedDnsCache,
@@ -627,6 +635,10 @@ pub struct UpstreamRuntimeSpec {
     pub allowed_spiffe_trust_domains: Vec<String>,
     /// Optional exact SPIFFE workload IDs authorized on the upstream server X.509-SVID.
     pub allowed_spiffe_ids: Vec<String>,
+    /// Optional cluster-wide circuit breaker protecting this upstream cluster.
+    pub circuit_breaker: Option<Arc<CircuitBreaker>>,
+    /// Optional custom [`LoadBalancer`] implementation registered via [`crate::ServerBuilder::with_load_balancer`].
+    pub custom_lb: Option<Arc<dyn LoadBalancer>>,
     /// Configuration generation ID.
     pub config_generation: u64,
 }
@@ -665,6 +677,8 @@ impl UpstreamRuntime {
             proxy_protocol: spec.proxy_protocol,
             allowed_spiffe_trust_domains: spec.allowed_spiffe_trust_domains,
             allowed_spiffe_ids: spec.allowed_spiffe_ids,
+            circuit_breaker: spec.circuit_breaker,
+            custom_lb: spec.custom_lb,
             max_connections_per_endpoint: spec.max_connections_per_endpoint,
             max_pending_requests: spec.max_pending_requests,
             dns_cache: ValidatedDnsCache::new(spec.dns_ttl.max(Duration::from_millis(100))),
@@ -771,6 +785,11 @@ impl UpstreamRuntime {
     /// Returns live endpoint statuses for this upstream cluster.
     pub fn list_endpoint_statuses(&self) -> Vec<UpstreamEndpointStatus> {
         self.pool.list_endpoint_statuses()
+    }
+
+    /// Returns the cluster circuit breaker state and cumulative trip count, if configured.
+    pub fn circuit_breaker_status(&self) -> Option<(CircuitBreakerState, u64)> {
+        self.circuit_breaker.as_ref().map(|cb| cb.status())
     }
 
     /// Applies an atomic live upstream mutation (`add`, `remove`, `update`) without reloading.
@@ -1038,6 +1057,28 @@ impl UpstreamRuntime {
             .await
     }
 
+    /// Proxies an incoming HTTP/1.1, HTTP/2, SSE, gRPC, or WebSocket request, returning
+    /// `Err((status, fallback_response))` when upstream dialing/availability fails so callers
+    /// (such as [`crate::ProxyHandler::fail_to_proxy`]) can inspect or replace the error response.
+    pub async fn proxy_request_or_fail(
+        self: &Arc<Self>,
+        conn_info: &ConnectionInfo,
+        meta: &RequestMeta,
+        req: Request<RequestBody>,
+        metrics: &ServerMetrics,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Response<GateBody>, (StatusCode, Response<GateBody>)> {
+        let is_grpc = is_grpc_request(req.headers());
+        self.proxy_request_inner(conn_info, meta, req, metrics, shutdown, false)
+            .await
+            .map_err(|status| {
+                (
+                    status,
+                    proxy_error_response(status, "upstream request failed", is_grpc),
+                )
+            })
+    }
+
     /// Proxies an incoming HTTP/1.1, HTTP/2, SSE, gRPC, or WebSocket request to a healthy upstream
     /// endpoint with retries, SSRF defense, hop-by-hop sanitization, and PQC mTLS support.
     pub async fn proxy_request(
@@ -1048,14 +1089,31 @@ impl UpstreamRuntime {
         metrics: &ServerMetrics,
         shutdown: watch::Receiver<bool>,
     ) -> Response<GateBody> {
-        let is_grpc = is_grpc_request(req.headers());
         match self
-            .proxy_request_inner(conn_info, meta, req, metrics, shutdown, false)
+            .proxy_request_or_fail(conn_info, meta, req, metrics, shutdown)
             .await
         {
-            Ok(resp) => resp,
-            Err(status) => proxy_error_response(status, "upstream request failed", is_grpc),
+            Ok(resp) | Err((_, resp)) => resp,
         }
+    }
+
+    fn select_upstream_target(
+        &self,
+        preferred_addr: Option<&str>,
+        key: &LbSelectionKey<'_>,
+        excluded: &[usize],
+    ) -> Option<SelectedTarget> {
+        if let Some(pref) = preferred_addr
+            && let Some(found) = self.pool.select_target(Some(pref), key, excluded)
+        {
+            return Some(found);
+        }
+        if let Some(custom) = &self.custom_lb {
+            return custom
+                .select(key, excluded)
+                .map(SelectedEndpoint::into_target);
+        }
+        self.pool.select_target(preferred_addr, key, excluded)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1069,6 +1127,47 @@ impl UpstreamRuntime {
         internal_http_subrequest: bool,
     ) -> Result<Response<GateBody>, StatusCode> {
         metrics.inc_upstream_request();
+        let mut cb_permit = if let Some(cb) = &self.circuit_breaker {
+            if let Ok(permit) = cb.try_acquire() {
+                Some(permit)
+            } else {
+                metrics.inc_upstream_circuit_breaker_rejected();
+                metrics.inc_upstream_error();
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        } else {
+            None
+        };
+        let res = self
+            .proxy_request_admitted(
+                conn_info,
+                meta,
+                req,
+                metrics,
+                shutdown,
+                internal_http_subrequest,
+            )
+            .await;
+        if let Some(permit) = cb_permit.as_mut() {
+            let ok = match &res {
+                Ok(resp) => resp.status().as_u16() < 500,
+                Err(_) => false,
+            };
+            permit.record_outcome(ok);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn proxy_request_admitted(
+        self: &Arc<Self>,
+        conn_info: &ConnectionInfo,
+        meta: &RequestMeta,
+        req: Request<RequestBody>,
+        metrics: &ServerMetrics,
+        shutdown: watch::Receiver<bool>,
+        internal_http_subrequest: bool,
+    ) -> Result<Response<GateBody>, StatusCode> {
         if self.retry.max_retries > 0 {
             self.retry_budget.record_request();
         }
@@ -1107,11 +1206,12 @@ impl UpstreamRuntime {
             None => Instant::now() + base_total_timeout,
         };
 
-        let client_ip_str = if self.pool.policy() == crate::lb::LbPolicyKind::ConsistentHash
-            && matches!(
-                self.pool.consistent_hash_key(),
-                crate::lb::ConsistentHashKey::ClientIp
-            ) {
+        let client_ip_str = if self.custom_lb.is_some()
+            || (self.pool.policy() == crate::lb::LbPolicyKind::ConsistentHash
+                && matches!(
+                    self.pool.consistent_hash_key(),
+                    crate::lb::ConsistentHashKey::ClientIp
+                )) {
             conn_info.peer_addr.ip().to_string()
         } else {
             String::new()
@@ -1121,12 +1221,19 @@ impl UpstreamRuntime {
         let can_retry_method = is_idempotent_method(req.method());
         let (parts, body) = req.into_parts();
         let header_hash_val = self.extract_consistent_hash_header(&parts.headers);
-        let pinned_addr = if let Some(sc) = &self.sticky_cookie {
-            let eps = self.pool.endpoints();
-            sc.match_verified_endpoint(&parts.headers, eps.iter().map(|e| e.address.as_str()))
-        } else {
-            None
-        };
+        let pinned_addr = parts
+            .extensions
+            .get::<PreferredEndpointOverride>()
+            .map(|p| p.0.clone())
+            .or_else(|| {
+                self.sticky_cookie.as_ref().and_then(|sc| {
+                    let eps = self.pool.endpoints();
+                    sc.match_verified_endpoint(
+                        &parts.headers,
+                        eps.iter().map(|e| e.address.as_str()),
+                    )
+                })
+            });
         let effective_is_https = conn_info.tls.is_some()
             || (meta.from_trusted_proxy
                 && parts
@@ -1170,7 +1277,8 @@ impl UpstreamRuntime {
                 } else {
                     further_exclusions.as_slice()
                 };
-                let Some(selected_next) = self.pool.select_target(None, &sel_key, excluded) else {
+                let Some(selected_next) = self.select_upstream_target(None, &sel_key, excluded)
+                else {
                     if let Some(resp) = last_retryable_resp.take() {
                         return Ok(resp);
                     }
@@ -1265,9 +1373,8 @@ impl UpstreamRuntime {
                 continue;
             }
 
-            let Some(mut selected) = self
-                .pool
-                .select_target(pinned_addr.as_deref(), &sel_key, &[])
+            let Some(mut selected) =
+                self.select_upstream_target(pinned_addr.as_deref(), &sel_key, &[])
             else {
                 metrics.inc_upstream_error();
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -3792,6 +3899,8 @@ mod tests {
             proxy_protocol: None,
             allowed_spiffe_trust_domains: Vec::new(),
             allowed_spiffe_ids: Vec::new(),
+            circuit_breaker: None,
+            custom_lb: None,
             config_generation: 1,
         }))
     }

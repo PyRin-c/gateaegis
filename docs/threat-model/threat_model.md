@@ -88,7 +88,15 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 | Unauthorized Reload / Cache Purge | Exposing `/reload` or `/cache/purge` on public listeners or world-writable IPC | Strictly isolated `AdminTransport`: Unix `0600` UDS (staged in private `0700` dir before atomic rename, refusing to unlink non-sockets), Windows local-only Named Pipe (`reject_remote_clients(true)`), or `LoopbackToken` (loopback-only TCP + CSPRNG 256-bit bearer token verified in constant time; written atomically with `0600` on Unix and inheriting parent directory NTFS ACLs on Windows — place inside an owner-only directory or prefer `windows_named_pipe` on multi-user Windows hosts). |
 | Broken Reload Taking Down Traffic | Invalid config/cert, L2 wipe, or key mismatch during live reload | Full preflight validation (TOML parse, semantics, restart-only limit guards, leaf SPKI + dummy sign verification, upstream/static build BEFORE cache creation) before atomic `ArcSwap` publish; failure leaves active generation & L2 disk files untouched. Listener TLS session state & QUIC Retry token key preserved when cryptographic & transport identity are unchanged, rotated immediately when changed or forced. |
 
-### Boundary 6: Build & Dependency Supply Chain
+### Boundary 6: Sandboxed WASM Plugins → Host Data Plane
+
+| Threat | Attack Vector | GateAegis Mitigation |
+|---|---|---|
+| CPU Starvation / Infinite Loops | Malicious or buggy plugin spinning in an infinite loop | Pure-Rust `wasmi` interpreter with mandatory per-invocation fuel metering (`max_fuel`, bounded `1..=100_000_000`), trapping deterministically without starving Tokio workers. |
+| Linear Memory / OOM Exhaustion | Plugin issuing unbounded `memory.grow` or spawning excessive concurrent stores | Per-store `wasmi::ResourceLimiter` enforcing `max_memory_bytes` (64 KiB..=64 MiB), single memory, bounded tables, plus per-plugin `max_concurrent_invocations` semaphore. |
+| Privilege Escalation & Smuggling | Unauthorized header rewriting, short-circuiting, or bypassing TLS/ACL/Auth gates | Fail-closed capability allowlist (`allowed_capabilities` defaults empty); framing/smuggling headers (`host`, `content-length`, `transfer-encoding`, `connection`, `upgrade`, `te`) unconditionally blocked; plugins execute strictly *after* TLS/421, path normalization, ACL, Auth, and Rate-Limit gates. |
+
+### Boundary 7: Build & Dependency Supply Chain
 
 | Threat | Attack Vector | GateAegis Mitigation |
 |---|---|---|
@@ -99,7 +107,7 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 ## 3. Explicit Non-Goals & Accepted Residual Risks (Pre-Audit)
 
 - **No Independent Third-Party Audit Yet**: Cryptographic primitives (`QuantAegis`, `quantaegis-rustls`) and GateAegis protocol code have undergone internal adversarial reviews and conformance testing, but have **not yet** completed an external third-party cryptographic audit. Regulated production environments requiring formal external certification should wait for `v1.0.0` (Stage 4 Audited).
-- **No Unbounded Dynamic Scripting in Data Plane**: Lua/`njs` execution is excluded from the data plane; extensibility is provided via type-safe compiled Rust (`ProxyHandler`).
+- **No Unbounded Dynamic Scripting in Data Plane**: Unbounded Lua/`njs` execution and native JIT engines are excluded from the data plane; extensibility is provided via type-safe compiled Rust (`ProxyHandler`) and fuel-/memory-/capability-bounded Pure-Rust interpreter WASM plugins (`wasmi`).
 - **Side-Channel Hardening Beyond Rust Compiler Guarantees**: While `QuantAegis` and `quantaegis-rustls` use constant-time algorithms where applicable and avoid secret-dependent branches, compiler-level microarchitectural side channels (e.g., Spectre/Meltdown or LLVM codegen regressions) require continuous hardware-level validation and formal audit.
 - **OS Kernel / Volumetric L3/L4 DDoS**: GateAegis mitigates L7 Slowloris, H2 Rapid Reset, PQC handshake storms, and QUIC amplification, but volumetric network-layer floods still require upstream network/BGP/XDP filtering.
 
