@@ -18,6 +18,7 @@ use gateaegis_core::config_inspect::{
 };
 use gateaegis_core::lb::UpstreamMutationOp;
 use gateaegis_core::migrate_nginx::{MigrationDiagnostic, MigrationSeverity, migrate_nginx_conf};
+use gateaegis_core::pqc_ops::{build_pqc_report, render_human};
 use gateaegis_core::server::ServerBuilder;
 use gateaegis_platform::AdminEndpoint;
 use gateaegis_tls::DiagnosticSeverity;
@@ -96,6 +97,11 @@ enum Commands {
         #[command(subcommand)]
         action: UpstreamAction,
     },
+    /// Inventory TLS/PQC posture and produce a secret-free migration or compliance report.
+    Tls {
+        #[command(subcommand)]
+        action: TlsAction,
+    },
     /// Convert existing reverse-proxy configurations into `gateaegis.toml` with full diagnostics.
     Migrate {
         #[command(subcommand)]
@@ -113,6 +119,31 @@ enum Commands {
     },
     /// Print build, version, and Pure-Rust PQC provider information.
     Version,
+}
+
+#[derive(Debug, Subcommand)]
+enum TlsAction {
+    /// Summarize whether configured TLS paths are ready for a PQC migration.
+    Readiness(TlsReportArgs),
+    /// List profiles, certificates, listeners, and HTTPS upstream trust boundaries.
+    Inventory(TlsReportArgs),
+    /// Produce ordered actions for moving compatible/classical paths to PQC policies.
+    MigrationPlan(TlsReportArgs),
+    /// Produce a machine-readable policy and operational compliance report.
+    ComplianceReport(TlsReportArgs),
+}
+
+#[derive(Clone, Debug, clap::Args)]
+struct TlsReportArgs {
+    /// Path to `gateaegis.toml`.
+    #[arg(short, long)]
+    config: PathBuf,
+    /// Query the isolated Admin API for bounded live PQC negotiation counters.
+    #[arg(long)]
+    live: bool,
+    /// Emit stable JSON for CI or audit archives.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -389,6 +420,7 @@ async fn main() -> ExitCode {
                 .await
             }
         },
+        Commands::Tls { action } => run_tls_report(action).await,
         Commands::Migrate { source } => match source {
             MigrateSource::Nginx {
                 input,
@@ -441,6 +473,72 @@ async fn main() -> ExitCode {
         },
         Commands::Run { config } => run_server(&config).await,
     }
+}
+
+async fn run_tls_report(action: TlsAction) -> ExitCode {
+    let (args, mode) = match action {
+        TlsAction::Readiness(args) => (args, "readiness"),
+        TlsAction::Inventory(args) => (args, "inventory"),
+        TlsAction::MigrationPlan(args) => (args, "migration_plan"),
+        TlsAction::ComplianceReport(args) => (args, "compliance_report"),
+    };
+    let cfg = match Config::load_file(&args.config) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("tls {mode} FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let metrics = if args.live {
+        match build_admin_client_from_loaded_config(&cfg) {
+            Ok(client) => match client.metrics().await {
+                Ok(metrics) => Some(metrics),
+                Err(err) => {
+                    eprintln!("tls {mode} WARNING (live metrics unavailable): {err}");
+                    None
+                }
+            },
+            Err(err) => {
+                eprintln!("tls {mode} WARNING (admin endpoint unavailable): {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let report = match build_pqc_report(&cfg, mode, metrics.as_deref()) {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("tls {mode} FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if args.json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(json) => println!("{json}"),
+            Err(err) => {
+                eprintln!("tls {mode} FAILED (JSON): {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        print!("{}", render_human(&report));
+    }
+    if mode != "inventory"
+        && (report.status == "not_ready"
+            || (args.live && (!report.live.available || report.live.truncated)))
+    {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn build_admin_client_from_loaded_config(config: &Config) -> Result<AdminClient, String> {
+    let admin_ep = config.admin.clone().ok_or_else(|| {
+        String::from("configuration does not define an [admin] control-plane endpoint")
+    })?;
+    AdminClient::new(admin_ep).map_err(|err| err.to_string())
 }
 
 fn build_admin_client_from_config(path: &Path) -> Result<AdminClient, String> {

@@ -26,6 +26,7 @@ pub mod http_sec;
 pub mod lb;
 pub mod metrics;
 pub mod migrate_nginx;
+pub mod pqc_ops;
 pub mod proxy;
 pub mod proxy_protocol;
 pub mod rate_limit;
@@ -90,6 +91,10 @@ pub use lb::{
 pub use metrics::{LatencyHistogram, MetricsSnapshot, ServerMetrics};
 pub use migrate_nginx::{
     MigrationDiagnostic, MigrationSeverity, NginxMigrationReport, migrate_nginx_conf,
+};
+pub use pqc_ops::{
+    PqcCertificateInventory, PqcListenerInventory, PqcLiveMetrics, PqcOpsReport,
+    PqcProfileInventory, PqcUpstreamInventory, build_pqc_report, parse_live_metrics, render_human,
 };
 pub use proxy::{
     EarlyHintsLinks, HealthCheckConfig, RetryPolicyConfig, UpstreamHttpVersion, UpstreamRuntime,
