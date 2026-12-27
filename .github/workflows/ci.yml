@@ -41,8 +41,26 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy --manifest-path benches/Cargo.toml --all-targets --locked -- -D warnings
 
-      - name: Run full workspace test suite
-        run: cargo test --workspace --all-targets --locked
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Run workspace tests and Policy B with security evidence
+        id: evidence
+        env:
+          PYTHONUTF8: "1"
+        run: >-
+          python scripts/security_evidence.py
+          --report target/security-evidence-${{ runner.os }}.json
+
+      - name: Upload security evidence report
+        if: ${{ !cancelled() && steps.evidence.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: security-evidence-${{ runner.os }}
+          path: target/security-evidence-${{ runner.os }}.json
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Verify rustdoc (-D warnings)
         env:
@@ -58,18 +76,12 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo package --workspace --locked
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-
       - name: Verify Policy B on the native host
         run: python scripts/policy_b_check.py
 
-      - name: Test Policy B and check every supported target
+      - name: Test evidence, release and Policy B scripts
         if: runner.os == 'Linux'
-        run: |
-          python scripts/test_policy_b_check.py
-          python scripts/policy_b_check.py --all-targets
+        run: python -m unittest discover -s scripts -p "test_*.py"
 
   msrv:
     name: MSRV Check (Rust 1.88.0)
