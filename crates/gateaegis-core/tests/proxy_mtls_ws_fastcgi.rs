@@ -462,6 +462,7 @@ async fn edge_compatible_to_backend_pqc_strict_mtls_and_ssrf_defense() {
                 max_connections_per_endpoint: 16,
                 max_pending_requests: 32,
                 retry: RetryPolicyConfig::default(),
+                adaptive: gateaegis_core::adaptive::AdaptiveTrafficConfig::default(),
                 // Active health check directly over HTTPS + HTTP/2 PqcStrict mTLS (regression for C-1).
                 health_check: Some(HealthCheckConfig {
                     path: "/healthz".to_string(),
@@ -514,6 +515,7 @@ async fn edge_compatible_to_backend_pqc_strict_mtls_and_ssrf_defense() {
                     max_retries: 0,
                     ..RetryPolicyConfig::default()
                 },
+                adaptive: gateaegis_core::adaptive::AdaptiveTrafficConfig::default(),
                 health_check: None,
                 passive_unhealthy_threshold: 3,
                 passive_eject_ms: 5_000,
@@ -756,6 +758,7 @@ async fn lb_retry_failover_and_active_health_check() {
                 backoff_base_ms: 10,
                 total_timeout_ms: 4_000,
             },
+            adaptive: gateaegis_core::adaptive::AdaptiveTrafficConfig::default(),
             health_check: Some(HealthCheckConfig {
                 path: "/healthz".to_string(),
                 interval_ms: 100,
@@ -977,6 +980,7 @@ async fn sse_streaming_and_grpc_trailers_end_to_end() {
             max_connections_per_endpoint: 8,
             max_pending_requests: 16,
             retry: RetryPolicyConfig::default(),
+            adaptive: gateaegis_core::adaptive::AdaptiveTrafficConfig::default(),
             health_check: None,
             passive_unhealthy_threshold: 3,
             passive_eject_ms: 5_000,
@@ -1217,6 +1221,7 @@ async fn websocket_h1_upgrade_and_h2_extended_connect_tunnels() {
                 max_connections_per_endpoint: 8,
                 max_pending_requests: 16,
                 retry: RetryPolicyConfig::default(),
+                adaptive: gateaegis_core::adaptive::AdaptiveTrafficConfig::default(),
                 health_check: None,
                 passive_unhealthy_threshold: 3,
                 passive_eject_ms: 5_000,
@@ -1259,6 +1264,7 @@ async fn websocket_h1_upgrade_and_h2_extended_connect_tunnels() {
                 max_connections_per_endpoint: 8,
                 max_pending_requests: 16,
                 retry: RetryPolicyConfig::default(),
+                adaptive: gateaegis_core::adaptive::AdaptiveTrafficConfig::default(),
                 health_check: None,
                 passive_unhealthy_threshold: 3,
                 passive_eject_ms: 5_000,

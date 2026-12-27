@@ -9,6 +9,7 @@
 pub mod access_log;
 pub mod acl;
 pub mod acme;
+pub mod adaptive;
 pub mod admin;
 pub mod auth;
 pub mod body;
@@ -48,6 +49,10 @@ pub use acl::{
 pub use acme::{
     AcmeChallengeStore, AcmeChallengeType, AcmeClient, AcmeKeyType, AcmeProviderConfig,
     Dns01Provider, dns01_txt_record,
+};
+pub use adaptive::{
+    AdaptiveController, AdaptiveMode, AdaptivePermit, AdaptiveRejectReason, AdaptiveStatus,
+    AdaptiveTrafficConfig,
 };
 pub use admin::{AdminClient, AdminHealthz, BoundAdmin};
 pub use auth::{

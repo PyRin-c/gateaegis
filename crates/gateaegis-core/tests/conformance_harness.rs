@@ -1335,6 +1335,7 @@ async fn audit_hardening_drain_reload_cache_retry_head_range_and_resumption() {
                 backoff_base_ms: 5,
                 total_timeout_ms: 5_000,
             },
+            adaptive: gateaegis_core::adaptive::AdaptiveTrafficConfig::default(),
             health_check: None,
             passive_unhealthy_threshold: 10,
             passive_eject_ms: 5_000,

@@ -311,6 +311,7 @@ async fn rfc9111_l1_l2_cache_collapsed_forwarding_revalidation_range_and_admin_p
             max_connections_per_endpoint: 16,
             max_pending_requests: 32,
             retry: RetryPolicyConfig::default(),
+            adaptive: gateaegis_core::adaptive::AdaptiveTrafficConfig::default(),
             health_check: None,
             passive_unhealthy_threshold: 3,
             passive_eject_ms: 5_000,

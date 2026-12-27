@@ -109,6 +109,7 @@ fn make_http_upstream(id: &str, addr: SocketAddr) -> UpstreamConfig {
             max_retries: 0,
             ..RetryPolicyConfig::default()
         },
+        adaptive: gateaegis_core::adaptive::AdaptiveTrafficConfig::default(),
         health_check: None,
         passive_unhealthy_threshold: 0,
         passive_eject_ms: 5_000,
