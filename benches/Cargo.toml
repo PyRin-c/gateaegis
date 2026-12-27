@@ -18,8 +18,8 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["client", "http1", "http2", "server", "tokio"] }
-quantaegis-ml-dsa = { version = "0.3.0", default-features = false, features = ["std"] }
-quantaegis-rustls = { version = "0.1.0-alpha.2", features = ["rsa-signing", "tls12"] }
+quantaegis-ml-dsa = { version = "0.3.1", default-features = false, features = ["std"] }
+quantaegis-rustls = { version = "0.1.0-alpha.3", features = ["rsa-signing", "tls12"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "bloom"] }
 rcgen = { version = "0.14", default-features = false }
 rustls-pki-types = { version = "1", default-features = false, features = ["std"] }

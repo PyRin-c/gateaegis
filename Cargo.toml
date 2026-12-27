@@ -39,7 +39,7 @@ memchr = "2"
 memmap2 = "0.9.12"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
-quantaegis-rustls = { version = "0.1.0-alpha.2", features = ["rsa-signing", "tls12"] }
+quantaegis-rustls = { version = "0.1.0-alpha.3", features = ["rsa-signing", "tls12"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "bloom"] }
 quinn-proto = { version = "0.11", default-features = false, features = ["bloom"] }
 rcgen = { version = "0.14", default-features = false }

@@ -26,6 +26,10 @@
   - Pure-Rust Policy B TLS 1.3 上で `fixed_response` と `reverse_proxy` の両経路を検証する外部 `h2spec`（v2.6.0、通常および `-S` 厳格 RFC モード）自動ハーネスを整備し、GitHub Actions CI へ組み込み。
   - HTTP/1.1・HTTPS TLS 1.3・L1/L2 キャッシュ＆ライブパージ・L4 TCP/UDP ストリーム・ライブホットリロードを同時負荷し、エラー 0 件および RSS／FD 増加上限を検証する多プロトコルソークハーネスを追加。
 
+### 変更
+- **暗号スタック更新（`quantaegis-rustls 0.1.0-alpha.3` ＆ QuantAegis `0.3.1`）**:
+  - `quantaegis-rustls` を `0.1.0-alpha.2` から `0.1.0-alpha.3` へ、QuantAegis 耐量子暗号プリミティブ群（`quantaegis-core`, `quantaegis-ml-dsa`, `quantaegis-ml-kem`, `quantaegis-sha3`）を `0.3.0` から `0.3.1` へ更新し、バッファコピー・メモリ確保・スタック使用量の削減と FIPS ハッシュ／SHAKE 中間状態のゼロ化強化を取り込み。
+
 ### 修正
 - **TLS 1.3 耐量子ハンドシェイクバースト時の HTTP/2 テールレイテンシ改善（`gateaegis-core::server`）**:
   - インライン TLS ハンドシェイクを `tokio_rustls::LazyConfigAcceptor` で 3 段階に分離し、非同期 `ClientHello` 受信は `max_handshakes` の上限内で追加の直列化を掛けず、同期インメモリ PQC 暗号演算のみを Tokio ワーカー数上限で協調イールド制御（リスナー accept バーストイールド併用）することで、Docker 1-vCPU 環境の HTTPS HTTP/2 `h2_4k_2000` p99 テールレイテンシを `4.34 ms` から `1.09 ms`（`-74.9%`）へ短縮し、コールドハンドシェイク性能も劣化させない構成を実現。

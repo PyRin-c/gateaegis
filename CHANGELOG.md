@@ -26,6 +26,10 @@ All notable changes to **GateAegis** are documented in this file.
   - Added automated external `h2spec` (v2.6.0, standard and `-S` strict RFC mode over Pure-Rust Policy B TLS 1.3) covering both `fixed_response` and `reverse_proxy` routes and wired into GitHub Actions CI.
   - Added a multi-protocol stability soak harness exercising concurrent HTTP/1.1, HTTPS TLS 1.3, L1/L2 caching + live purge, L4 TCP/UDP streams, and live hot reloads with zero-error and RSS/FD-bound assertions.
 
+### Changed
+- **Cryptographic Stack Upgrade (`quantaegis-rustls 0.1.0-alpha.3` & QuantAegis `0.3.1`)**:
+  - Upgraded `quantaegis-rustls` from `0.1.0-alpha.2` to `0.1.0-alpha.3` and QuantAegis PQC primitives (`quantaegis-core`, `quantaegis-ml-dsa`, `quantaegis-ml-kem`, `quantaegis-sha3`) from `0.3.0` to `0.3.1`, bringing reduced buffer copies/allocations/stack usage and zeroized FIPS hash/SHAKE intermediate hardening.
+
 ### Fixed
 - **HTTP/2 Tail Latency Under TLS 1.3 PQC Handshake Bursts (`gateaegis-core::server`)**:
   - Split inline TLS handshakes with `tokio_rustls::LazyConfigAcceptor` so concurrent `ClientHello` reads run within `max_handshakes` without extra crypto serialization while the synchronous in-memory PQC crypto step is paced to runtime worker count with cooperative yielding (plus listener accept-burst yielding), reducing Docker 1-vCPU HTTPS HTTP/2 `h2_4k_2000` p99 tail latency under VU ramp bursts from `4.34 ms` to `1.09 ms` (`-74.9%`) without regressing cold handshake throughput.

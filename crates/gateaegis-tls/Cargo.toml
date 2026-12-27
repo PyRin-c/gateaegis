@@ -25,7 +25,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 ed25519-dalek = { version = "3", default-features = false }
-quantaegis-ml-dsa = { version = "0.3.0", default-features = false, features = ["std"] }
+quantaegis-ml-dsa = { version = "0.3.1", default-features = false, features = ["std"] }
 rcgen = { version = "0.14", default-features = false }
 rsa = { version = "0.10", default-features = false, features = ["encoding", "pkcs1v15"] }
 
