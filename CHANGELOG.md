@@ -6,7 +6,11 @@ All notable changes to **GateAegis** are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.1] - 2026-12-28
+
 ### Added
+- **Multi-Target Prebuilt GitHub Releases (`.github/workflows/release.yml`)**:
+  - Automated SHA-pinned release workflow building and smoke-testing standalone `gateaegis` binaries for `x86_64`/`aarch64` Linux (`gnu` and static `musl`), `aarch64`/`x86_64` macOS, and `x86_64` Windows with Policy B supply-chain verification and `SHA256SUMS.txt`.
 - **L4 TCP & UDP Stream Proxy (`gateaegis-core::stream`, `gateaegis-tls::parse_client_hello_preread`)**:
   - Declarative `[[stream_upstreams]]` and `[[stream_listeners]]` supporting plain TCP forwarding, L4 TLS 1.3 termination (`Compatible` / `HybridRequired` / `PqcStrict` + mTLS/CRL), non-destructive TLS `ClientHello` SNI (exact & wildcard) & ALPN passthrough (`ssl_preread` with verbatim byte replay), and UDP datagram forwarding with a memory-bounded NAT session table and idle reaper.
   - L4 IP/CIDR ACLs, per-listener & per-IP concurrency caps, inbound (trusted-proxy gated) and outbound HAProxy PROXY protocol v1/v2, SSRF validation, structured JSON stream session logging, Prometheus stream counters, atomic hot reload of stream routes/ACLs/TLS, and `gateaegis migrate nginx` conversion for Nginx `stream {}` blocks.

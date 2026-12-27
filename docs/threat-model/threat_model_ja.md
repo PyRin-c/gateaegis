@@ -2,7 +2,7 @@
 
 [English](threat_model.md) | **日本語**
 
-> **成熟度ステータス**: Stage 2（`v0.1.0-alpha.0` Early Public Preview）。コアプロトコル・TLS/PQC・L4 ストリームプロキシ・サーキットブレーカー・統計的外れ値検出・Pure-Rust サンドボックス WASM プラグイン・キャッシュ・認証・動的圧縮・可観測性・内部適合性・外部 `h2spec` 厳格適合性・10 ターゲット隔離 `cargo-fuzz` スイート・多プロトコル長期安定性ソーク試験を実装しています。マルチホスト Linux 比較ベンチマーク、および `QuantAegis`・`quantaegis-rustls`・`GateAegis` に対する独立した第三者暗号・セキュリティ監査は `v1.0.0` に向けて計画しています。成熟度定義の詳細は [SECURITY_ja.md](../../SECURITY_ja.md)（[English](../../SECURITY.md)）を参照してください。
+> **成熟度ステータス**: Stage 2（`v0.1.0-alpha.1` Early Public Preview）。コアプロトコル・TLS/PQC・L4 ストリームプロキシ・uWSGI/SCGI/Memcached ゲートウェイ・サーキットブレーカー・統計的外れ値検出・Pure-Rust サンドボックス WASM プラグイン・キャッシュ・認証・動的圧縮・可観測性・内部適合性・外部 `h2spec` 厳格適合性・11 ターゲット隔離 `cargo-fuzz` スイート・多プロトコル長期安定性ソーク試験を実装しています。マルチホスト Linux 比較ベンチマーク、および `QuantAegis`・`quantaegis-rustls`・`GateAegis` に対する独立した第三者暗号・セキュリティ監査は `v1.0.0` に向けて計画しています。成熟度定義の詳細は [SECURITY_ja.md](../../SECURITY_ja.md)（[English](../../SECURITY.md)）を参照してください。
 
 ---
 

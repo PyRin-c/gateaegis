@@ -4,7 +4,7 @@
 
 **GateAegis** is a high-performance, memory-safe, 100% Pure-Rust web server, reverse proxy, load balancer, and hierarchical HTTP cache server—built as a modern alternative to Nginx with Cloudflare Pingora-class programmable Rust extensibility, powered by the [QuantAegis](https://github.com/PyRin-c/quantaegis) and [`quantaegis-rustls`](https://github.com/PyRin-c/quantaegis-rustls) post-quantum cryptography stack.
 
-> **Current Status: Early Public Preview (`v0.1.0-alpha.0`, Stage 2)**
+> **Current Status: Early Public Preview (`v0.1.0-alpha.1`, Stage 2)**
 >
 > GateAegis implements HTTP/1.1, HTTP/2, Pure-Rust HTTP/3 (QUIC), L4 TCP/UDP stream proxying (TLS termination & `ssl_preread` SNI/ALPN passthrough), TLS 1.3 with hybrid/strict post-quantum cryptography, declarative Nginx-style routing and migration (including `stream {}`), cluster circuit breaking and statistical outlier detection, full Pingora-class programmable Rust hooks plus custom `LoadBalancer`/`CacheStorage` injection, Pure-Rust fuel-metered sandboxed WASM plugins (`wasmi`), W-TinyLFU L1 + optional encrypted L2 HTTP/FastCGI caching, Pure-Rust edge auth and dynamic `zstd`/`br`/`gzip` compression, traffic control, PROXY protocol v1/v2, client UDS & OS socket tuning, atomic reload + systemd FD activation, lock-free Prometheus histograms/gauges, and Pure-Rust W3C TraceContext + OTLP/HTTP JSON tracing. **Independent third-party security and cryptographic audits have not yet been completed.** See [SECURITY.md](SECURITY.md) and the [Threat Model](docs/threat-model/threat_model.md) for maturity definitions and security invariants.
 
@@ -32,7 +32,11 @@
 
 ## Quickstart
 
-### Standalone CLI
+### Prebuilt Binaries
+
+Prebuilt release archives (`x86_64`/`aarch64` Linux `gnu` & static `musl`, Apple Silicon & Intel macOS, and Windows `x86_64`) with `SHA256SUMS.txt` are published on the [GitHub Releases](https://github.com/PyRin-c/gateaegis/releases) page.
+
+### Standalone CLI (From Source)
 
 ```bash
 # 1. Validate & run the self-contained local quickstart immediately on a fresh clone

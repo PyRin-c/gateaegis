@@ -2,7 +2,7 @@
 
 **English** | [日本語](CONTRIBUTING_ja.md)
 
-Thank you for your interest in GateAegis. This repository is currently at **Stage 2 (`v0.1.0-alpha.0` Early Public Preview)**.
+Thank you for your interest in GateAegis. This repository is currently at **Stage 2 (`v0.1.0-alpha.1` Early Public Preview)**.
 
 ## Alignment with the QuantAegis Ecosystem
 

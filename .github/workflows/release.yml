@@ -1,0 +1,347 @@
+name: Release (Prebuilt Multi-Target Binaries & GitHub Release)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and package all target binaries without creating a GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci-gate:
+    name: CI Quality Gate
+    uses: ./.github/workflows/ci.yml
+
+  verify-tag:
+    name: Verify Workspace Version & Tag Alignment
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify Cargo.toml workspace version matches v* tag
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(python3 -c '
+          import tomllib
+          data = tomllib.load(open("Cargo.toml", "rb"))
+          v = data["workspace"]["package"]["version"]
+          deps = data["workspace"]["dependencies"]
+          for crate in ("gateaegis-tls", "gateaegis-platform", "gateaegis-core"):
+              dv = deps[crate]["version"]
+              assert dv == v, f"{crate} version {dv} != workspace version {v}"
+          print(v)
+          ')"
+          echo "version=$CARGO_VER" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            echo "Tag version: $TAG_VER | Cargo.toml version: $CARGO_VER"
+            if [ "$TAG_VER" != "$CARGO_VER" ]; then
+              echo "ERROR: tag v$TAG_VER does not match Cargo.toml workspace version $CARGO_VER" >&2
+              exit 1
+            fi
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=v${CARGO_VER}" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-binaries:
+    name: Build Binary (${{ matrix.target }})
+    needs: [verify-tag]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            smoke: true
+            musl: false
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            smoke: true
+            musl: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            smoke: true
+            musl: false
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            smoke: true
+            musl: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            smoke: true
+            musl: false
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            smoke: false
+            musl: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            smoke: true
+            musl: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Policy B Pure-Rust Supply-Chain Tree Audit (${{ matrix.target }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          TREE="$(cargo tree --locked -p gateaegis --target "${{ matrix.target }}" -e features)"
+          if echo "$TREE" | grep -E 'openssl|aws-lc|boring|zstd-sys|libz-sys|num-bigint-dig|sha1|quantaegis-.*hazmat|rsa.*hazmat|\bring\b'; then
+            echo "ERROR: Policy B supply-chain violation detected for ${{ matrix.target }}!" >&2
+            exit 1
+          fi
+          echo "Policy B Pure-Rust supply-chain audit PASSED for ${{ matrix.target }}."
+
+      - name: Build release binary (${{ matrix.target }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}" -p gateaegis
+
+      - name: Smoke test binary (Unix)
+        if: matrix.smoke && runner.os != 'Windows'
+        shell: bash
+        env:
+          EXPECTED_VER: ${{ needs.verify-tag.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          IS_MUSL: ${{ matrix.musl }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/gateaegis"
+          test -x "$BIN"
+          file "$BIN"
+          if [ "$IS_MUSL" = "true" ]; then
+            if ! file "$BIN" | grep -qiE 'statically linked|static-pie linked'; then
+              echo "ERROR: expected static musl binary for ${TARGET}" >&2
+              exit 1
+            fi
+            if ldd "$BIN" 2>&1 | grep -q 'libc\.so'; then
+              echo "ERROR: musl binary unexpectedly links glibc libc.so" >&2
+              exit 1
+            fi
+          fi
+          VER_OUT="$("$BIN" --version)"
+          echo "$VER_OUT"
+          grep -Fq "$EXPECTED_VER" <<<"$VER_OUT"
+          SUB_OUT="$("$BIN" version)"
+          echo "$SUB_OUT"
+          grep -Fq "$EXPECTED_VER" <<<"$SUB_OUT"
+          "$BIN" check --config examples/gateaegis.quickstart.toml
+          "$BIN" check --syntax-only --config examples/gateaegis.production.toml
+
+      - name: Smoke test binary (Windows)
+        if: matrix.smoke && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          EXPECTED_VER: ${{ needs.verify-tag.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = "target\$env:TARGET\release\gateaegis.exe"
+          if (-not (Test-Path $bin)) { throw "Missing binary: $bin" }
+          $verOut = & $bin --version
+          Write-Host $verOut
+          if ($verOut -notlike "*$env:EXPECTED_VER*") { throw "Unexpected --version output: $verOut" }
+          $subOut = (& $bin version) -join "`n"
+          Write-Host $subOut
+          if ($subOut -notlike "*$env:EXPECTED_VER*") { throw "Unexpected version output: $subOut" }
+          & $bin check --config examples/gateaegis.quickstart.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $bin check --syntax-only --config examples/gateaegis.production.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package release archive (Unix tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          PKG_NAME="gateaegis-${TAG}-${TARGET}"
+          STAGE="dist/${PKG_NAME}"
+          mkdir -p "${STAGE}/examples"
+          cp "target/${TARGET}/release/gateaegis" "${STAGE}/gateaegis"
+          chmod 0755 "${STAGE}/gateaegis"
+          cp LICENSE README.md README_ja.md "${STAGE}/"
+          cp examples/gateaegis.quickstart.toml examples/gateaegis.production.toml "${STAGE}/examples/"
+          tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          ls -lh "dist/${PKG_NAME}.tar.gz"
+
+      - name: Package release archive (Windows zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkgName = "gateaegis-$env:TAG-$env:TARGET"
+          $stage = "dist\$pkgName"
+          New-Item -ItemType Directory -Force -Path "$stage\examples" | Out-Null
+          Copy-Item "target\$env:TARGET\release\gateaegis.exe" "$stage\gateaegis.exe"
+          Copy-Item LICENSE, README.md, README_ja.md "$stage\"
+          Copy-Item examples\gateaegis.quickstart.toml, examples\gateaegis.production.toml "$stage\examples\"
+          Compress-Archive -Path $stage -DestinationPath "dist\$pkgName.zip" -CompressionLevel Optimal
+          Get-Item "dist\$pkgName.zip" | Format-Table Name, Length
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-asset-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release (Binaries & SHA256SUMS)
+    needs: [ci-gate, verify-tag, build-binaries]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download all target release archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-asset-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify asset completeness & generate SHA256SUMS.txt
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          EXPECTED=(
+            "gateaegis-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+            "gateaegis-${TAG}-x86_64-unknown-linux-musl.tar.gz"
+            "gateaegis-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+            "gateaegis-${TAG}-aarch64-unknown-linux-musl.tar.gz"
+            "gateaegis-${TAG}-aarch64-apple-darwin.tar.gz"
+            "gateaegis-${TAG}-x86_64-apple-darwin.tar.gz"
+            "gateaegis-${TAG}-x86_64-pc-windows-msvc.zip"
+          )
+          cd release-assets
+          for f in "${EXPECTED[@]}"; do
+            test -s "$f" || { echo "ERROR: missing or empty release asset $f" >&2; exit 1; }
+          done
+          LC_ALL=C sha256sum "${EXPECTED[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate release notes from CHANGELOG.md
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, pathlib, textwrap
+
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              r"^## \[" + re.escape(version) + r"\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.M | re.S,
+          )
+          m = pattern.search(changelog)
+          body = m.group(1).strip() if m else f"GateAegis {tag} pre-release."
+
+          header = textwrap.dedent(f"""\
+              # GateAegis `{tag}` (Early Public Preview)
+
+              > **Pre-Release Notice (Stage 2)**
+              > Prebuilt 100% Pure-Rust (Policy B — zero native C crypto/compression dependencies) standalone binaries for Linux, macOS, and Windows are attached below. Independent third-party security and cryptographic audits have not yet been completed. Crates.io publication is intentionally deferred for this preview release.
+
+              ## Highlights & Changes
+          """)
+
+          footer = textwrap.dedent(f"""\
+              ## Prebuilt Binaries
+
+              | Platform | Target | Archive |
+              | :--- | :--- | :--- |
+              | Linux (`x86_64`, glibc) | `x86_64-unknown-linux-gnu` | `gateaegis-{tag}-x86_64-unknown-linux-gnu.tar.gz` |
+              | Linux (`x86_64`, static musl) | `x86_64-unknown-linux-musl` | `gateaegis-{tag}-x86_64-unknown-linux-musl.tar.gz` |
+              | Linux (`aarch64`, glibc) | `aarch64-unknown-linux-gnu` | `gateaegis-{tag}-aarch64-unknown-linux-gnu.tar.gz` |
+              | Linux (`aarch64`, static musl) | `aarch64-unknown-linux-musl` | `gateaegis-{tag}-aarch64-unknown-linux-musl.tar.gz` |
+              | macOS (Apple Silicon) | `aarch64-apple-darwin` | `gateaegis-{tag}-aarch64-apple-darwin.tar.gz` |
+              | macOS (Intel) | `x86_64-apple-darwin` | `gateaegis-{tag}-x86_64-apple-darwin.tar.gz` |
+              | Windows (`x86_64`, MSVC) | `x86_64-pc-windows-msvc` | `gateaegis-{tag}-x86_64-pc-windows-msvc.zip` |
+
+              Each archive includes `gateaegis` (`gateaegis.exe` on Windows), `LICENSE`, `README.md`, `README_ja.md`, and `examples/gateaegis.{{quickstart,production}}.toml`.
+
+              ### Checksum Verification
+
+              ```sh
+              sha256sum -c SHA256SUMS.txt --ignore-missing
+              ```
+          """)
+
+          notes = f"{header}\n{body}\n\n{footer}"
+          pathlib.Path("release-notes.md").write_text(notes, encoding="utf-8")
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG already exists; uploading assets with --clobber."
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "GateAegis $TAG" \
+              --notes-file release-notes.md \
+              $PRERELEASE_FLAG
+          fi

@@ -6,7 +6,11 @@
 
 ## [Unreleased]
 
+## [0.1.0-alpha.1] - 2026-12-28
+
 ### 追加機能
+- **マルチターゲット向けビルド済み GitHub リリース（`.github/workflows/release.yml`）**:
+  - `x86_64`/`aarch64` Linux（`gnu` および静的 `musl`）、`aarch64`/`x86_64` macOS、`x86_64` Windows 向けにスタンドアロン `gateaegis` バイナリをビルド・スモーク検証・Policy B サプライチェーン監査し、`SHA256SUMS.txt` とともに自動公開する SHA 固定リリースワークフローを追加。
 - **L4 TCP/UDP ストリームプロキシ（`gateaegis-core::stream`, `gateaegis-tls::parse_client_hello_preread`）**:
   - 宣言的な `[[stream_upstreams]]` / `[[stream_listeners]]` を追加し、平文 TCP 転送、L4 TLS 1.3 終端（`Compatible` / `HybridRequired` / `PqcStrict`＋mTLS/CRL）、非破壊 TLS `ClientHello` SNI（完全一致・ワイルドカード）＆ALPN パススルー（`ssl_preread` による生バイト再送）、および有界 NAT セッションテーブル・アイドル回収を備えた UDP データグラム転送を実装。
   - L4 IP/CIDR ACL、リスナー毎・IP 毎の同時接続上限、信頼ピア制限付き受信＆送信 HAProxy PROXY protocol v1/v2、SSRF 検証、構造化 JSON ストリームログ、Prometheus カウンター、ルート／ACL／TLS のアトミックホットリロード、および `gateaegis migrate nginx` の `stream {}` ブロック変換に対応。

@@ -4,7 +4,7 @@
 
 **GateAegis** は、メモリ安全かつ 100% Pure-Rust で実装された高性能 Web サーバー／リバースプロキシ／ロードバランサー／階層型 HTTP キャッシュサーバーです。Nginx のモダンな代替と Cloudflare Pingora 級のプログラマブルな Rust 拡張性の両立を目指し、[QuantAegis](https://github.com/PyRin-c/quantaegis) および [`quantaegis-rustls`](https://github.com/PyRin-c/quantaegis-rustls) の耐量子暗号（PQC）スタックを標準搭載しています。
 
-> **現在のステータス: Early Public Preview（`v0.1.0-alpha.0`, Stage 2）**
+> **現在のステータス: Early Public Preview（`v0.1.0-alpha.1`, Stage 2）**
 >
 > GateAegis は、HTTP/1.1・HTTP/2・Pure-Rust HTTP/3（QUIC）、L4 TCP/UDP ストリームプロキシ（TLS 終端・`ssl_preread` SNI/ALPN パススルー）、ハイブリッド／厳格耐量子暗号対応の TLS 1.3、宣言的な Nginx 互換ルーティングおよび設定移行（`stream {}` 含む）、クラスタサーキットブレーカー＆統計的外れ値検出、Pingora 級プログラマブル Rust フック＋カスタム `LoadBalancer`/`CacheStorage` 注入、Pure-Rust 命令燃料制限付きサンドボックス WASM プラグイン（`wasmi`）、W-TinyLFU L1＋任意の暗号化 L2 HTTP/FastCGI キャッシュ、Pure-Rust エッジ認証・動的 `zstd`/`br`/`gzip` 圧縮、トラフィック制御、PROXY protocol v1/v2、クライアント UDS＆低層ソケットチューニング、アトミック再読込＋systemd FD 引き継ぎ、ロックフリー Prometheus ヒストグラム／ゲージ、Pure-Rust W3C TraceContext＋OTLP/HTTP JSON トレーシングを実装しています。**独立した第三者によるセキュリティ・暗号監査は未完了です。** 成熟度定義およびセキュリティ不変条件は [SECURITY_ja.md](SECURITY_ja.md)（[English](SECURITY.md)）と [脅威モデル](docs/threat-model/threat_model_ja.md) を参照してください。
 
@@ -32,7 +32,11 @@
 
 ## クイックスタート
 
-### スタンドアロン CLI
+### ビルド済みバイナリ
+
+主要ターゲット向け（Linux `x86_64`/`aarch64` の `gnu` および静的 `musl`、Apple Silicon／Intel macOS、Windows `x86_64`）のビルド済みアーカイブと `SHA256SUMS.txt` を [GitHub Releases](https://github.com/PyRin-c/gateaegis/releases) ページで配布しています。
+
+### スタンドアロン CLI（ソースから実行）
 
 ```bash
 # 1. クローン直後にそのまま検証・起動できるローカルクイックスタート
