@@ -85,6 +85,13 @@ pub struct WasmPluginConfig {
     /// [`crate::ServerBuilder::with_in_memory_wasm_module`]).
     #[serde(default)]
     pub module_path: Option<PathBuf>,
+    /// Optional signature-verified plugin store root. When set, the active version pointer is
+    /// read and verified against `plugin_trust_store` before the module is compiled.
+    #[serde(default)]
+    pub plugin_store: Option<PathBuf>,
+    /// Trust-store JSON used with `plugin_store`.
+    #[serde(default)]
+    pub plugin_trust_store: Option<PathBuf>,
     /// Maximum `wasmi` instruction fuel per request/response invocation (default `100_000`).
     #[serde(default = "default_max_fuel")]
     pub max_fuel: u64,
@@ -101,17 +108,24 @@ pub struct WasmPluginConfig {
     /// concurrency saturation; when `false` (default, fail-closed), return `500 Internal Server Error`.
     #[serde(default)]
     pub fail_open: bool,
+    /// Explicitly declare that this plugin is cache-pure. This is accepted only for read-only
+    /// plugins; the default is conservative cache bypass for every plugin route.
+    #[serde(default)]
+    pub cache_pure: bool,
 }
 
 impl Default for WasmPluginConfig {
     fn default() -> Self {
         Self {
             module_path: None,
+            plugin_store: None,
+            plugin_trust_store: None,
             max_fuel: default_max_fuel(),
             max_memory_bytes: default_max_memory_bytes(),
             max_concurrent_invocations: default_max_concurrent_invocations(),
             allowed_capabilities: Vec::new(),
             fail_open: false,
+            cache_pure: false,
         }
     }
 }
@@ -138,6 +152,7 @@ pub enum WasmPluginOutcome {
 enum HookPhase {
     Request,
     Response,
+    Stream,
 }
 
 struct PluginHostState {
@@ -163,9 +178,29 @@ pub(crate) fn validate_wasm_plugin_config(
             "wasm_plugin id must not be empty".into(),
         ));
     }
-    if cfg.module_path.is_none() && !has_in_memory_module {
+    if cfg.module_path.is_some() && cfg.plugin_store.is_some() {
         return Err(Error::ConfigValidation(format!(
-            "wasm_plugin '{id}' must specify `module_path` or be registered via ServerBuilder::with_in_memory_wasm_module"
+            "wasm_plugin '{id}' must not specify both `module_path` and `plugin_store`"
+        )));
+    }
+    if cfg.plugin_store.is_some() != cfg.plugin_trust_store.is_some() {
+        return Err(Error::ConfigValidation(format!(
+            "wasm_plugin '{id}' requires both `plugin_store` and `plugin_trust_store`"
+        )));
+    }
+    if cfg.module_path.is_none() && cfg.plugin_store.is_none() && !has_in_memory_module {
+        return Err(Error::ConfigValidation(format!(
+            "wasm_plugin '{id}' must specify `module_path`, `plugin_store`, or be registered via ServerBuilder::with_in_memory_wasm_module"
+        )));
+    }
+    if cfg.cache_pure
+        && cfg
+            .allowed_capabilities
+            .iter()
+            .any(|cap| !matches!(cap, WasmCapability::ReadRequest))
+    {
+        return Err(Error::ConfigValidation(format!(
+            "wasm_plugin '{id}' cache_pure requires read-only capabilities"
         )));
     }
     if cfg.max_fuel == 0 || cfg.max_fuel > MAX_WASM_FUEL {
@@ -187,6 +222,7 @@ pub(crate) fn validate_wasm_plugin_config(
 }
 
 /// Compiled, immutable Pure-Rust WASM plugin runtime shared safely across worker tasks.
+#[allow(clippy::struct_excessive_bools)]
 pub struct WasmPluginRuntime {
     id: String,
     engine: Engine,
@@ -195,9 +231,12 @@ pub struct WasmPluginRuntime {
     caps: HashSet<WasmCapability>,
     has_on_request: bool,
     has_on_response: bool,
+    has_on_stream_open: bool,
+    has_on_stream_close: bool,
     max_fuel: u64,
     max_memory_bytes: usize,
     fail_open: bool,
+    cache_pure: bool,
     concurrency: Arc<Semaphore>,
 }
 
@@ -226,6 +265,8 @@ impl WasmPluginRuntime {
 
         let mut has_on_request = false;
         let mut has_on_response = false;
+        let mut has_on_stream_open = false;
+        let mut has_on_stream_close = false;
         for export in module.exports() {
             match export.name() {
                 "on_request" => match export.ty() {
@@ -252,6 +293,30 @@ impl WasmPluginRuntime {
                         )));
                     }
                 },
+                "on_stream_open" => match export.ty() {
+                    ExternType::Func(ft)
+                        if ft.params().is_empty() && ft.results() == [ValType::I32] =>
+                    {
+                        has_on_stream_open = true;
+                    }
+                    _ => {
+                        return Err(Error::ConfigValidation(format!(
+                            "wasm_plugin '{id}' export `on_stream_open` must have signature `() -> i32`"
+                        )));
+                    }
+                },
+                "on_stream_close" => match export.ty() {
+                    ExternType::Func(ft)
+                        if ft.params() == [ValType::I32] && ft.results() == [ValType::I32] =>
+                    {
+                        has_on_stream_close = true;
+                    }
+                    _ => {
+                        return Err(Error::ConfigValidation(format!(
+                            "wasm_plugin '{id}' export `on_stream_close` must have signature `(i32) -> i32`"
+                        )));
+                    }
+                },
                 _ => {}
             }
         }
@@ -266,9 +331,12 @@ impl WasmPluginRuntime {
             caps,
             has_on_request,
             has_on_response,
+            has_on_stream_open,
+            has_on_stream_close,
             max_fuel: cfg.max_fuel,
             max_memory_bytes: cfg.max_memory_bytes,
             fail_open: cfg.fail_open,
+            cache_pure: cfg.cache_pure,
             concurrency: Arc::new(Semaphore::new(cfg.max_concurrent_invocations.max(1))),
         })
     }
@@ -280,14 +348,29 @@ impl WasmPluginRuntime {
         in_memory_bytes: Option<&[u8]>,
     ) -> Result<Self, Error> {
         if let Some(bytes) = in_memory_bytes {
+            if cfg.plugin_store.is_some() {
+                return Err(Error::ConfigValidation(format!(
+                    "wasm_plugin '{id}' cannot combine plugin_store with an in-memory module override"
+                )));
+            }
             return Self::from_bytes(id, cfg, bytes);
         }
-        let Some(path) = &cfg.module_path else {
-            return Err(Error::ConfigValidation(format!(
-                "wasm_plugin '{id}' has neither `module_path` nor in-memory module bytes"
-            )));
-        };
-        let meta = std::fs::metadata(path).map_err(|source| Error::Io {
+        if let Some(store) = &cfg.plugin_store {
+            let trust_store = cfg.plugin_trust_store.as_deref().ok_or_else(|| {
+                Error::ConfigValidation(format!(
+                    "wasm_plugin '{id}' plugin_store requires plugin_trust_store"
+                ))
+            })?;
+            let (_, bytes) =
+                crate::plugin_manager::read_verified_module(store, trust_store, &id, None)?;
+            return Self::from_bytes(id, cfg, &bytes);
+        }
+        let path = cfg.module_path.clone().ok_or_else(|| {
+            Error::ConfigValidation(format!(
+                "wasm_plugin '{id}' has neither `module_path`, `plugin_store`, nor in-memory module bytes"
+            ))
+        })?;
+        let meta = std::fs::metadata(&path).map_err(|source| Error::Io {
             context: format!("stat wasm_plugin '{id}' module '{}'", path.display()),
             source,
         })?;
@@ -297,7 +380,7 @@ impl WasmPluginRuntime {
                 path.display()
             )));
         }
-        let bytes = std::fs::read(path).map_err(|source| Error::Io {
+        let bytes = std::fs::read(&path).map_err(|source| Error::Io {
             context: format!("reading wasm_plugin '{id}' module '{}'", path.display()),
             source,
         })?;
@@ -341,6 +424,25 @@ impl WasmPluginRuntime {
     /// Returns whether this plugin exports a validated `on_response` hook.
     pub const fn has_on_response(&self) -> bool {
         self.has_on_response
+    }
+
+    /// Returns whether this plugin exports a validated stream-open hook.
+    pub const fn has_on_stream_open(&self) -> bool {
+        self.has_on_stream_open
+    }
+
+    /// Returns whether this plugin exports a validated stream-close hook.
+    pub const fn has_on_stream_close(&self) -> bool {
+        self.has_on_stream_close
+    }
+
+    /// Returns whether this plugin route must bypass shared HTTP cache lookup and storage.
+    ///
+    /// Plugins are unsafe by default because a hook can change response selection even when its
+    /// currently declared capabilities appear read-only. `cache_pure = true` is an explicit,
+    /// validated opt-in for read-only plugins.
+    pub fn is_cache_unsafe(&self) -> bool {
+        !self.cache_pure
     }
 
     /// Invokes `on_request() -> i32` off the Tokio async worker pool (`spawn_blocking`), bounded
@@ -411,6 +513,59 @@ impl WasmPluginRuntime {
             *resp_headers = updated;
         }
         Ok(())
+    }
+
+    /// Invokes the optional stream-open hook off the Tokio worker pool. A zero guest return value
+    /// permits forwarding; any non-zero value rejects the stream before dialing an upstream.
+    pub async fn invoke_on_stream_open_async(
+        self: &Arc<Self>,
+        sni: Option<&str>,
+        alpn: Option<&str>,
+        client_ip: &str,
+    ) -> Result<bool, WasmPluginError> {
+        if !self.has_on_stream_open {
+            return Ok(true);
+        }
+        let Ok(permit) = Arc::clone(&self.concurrency).try_acquire_owned() else {
+            return Err(WasmPluginError::Saturated);
+        };
+        let plugin = Arc::clone(self);
+        let sni = sni.unwrap_or_default().to_owned();
+        let alpn = alpn.unwrap_or_default().to_owned();
+        let client_ip = client_ip.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            plugin.run_on_stream_open_sync(&sni, &alpn, &client_ip)
+        })
+        .await
+        .map_err(|err| WasmPluginError::Trap(format!("blocking pool error: {err}")))?
+    }
+
+    /// Invokes the optional stream-close hook off the Tokio worker pool. Close hooks are
+    /// observational only; their integer return value is intentionally ignored.
+    pub async fn invoke_on_stream_close_async(
+        self: &Arc<Self>,
+        sni: Option<&str>,
+        alpn: Option<&str>,
+        client_ip: &str,
+        status: i32,
+    ) -> Result<(), WasmPluginError> {
+        if !self.has_on_stream_close {
+            return Ok(());
+        }
+        let Ok(permit) = Arc::clone(&self.concurrency).try_acquire_owned() else {
+            return Err(WasmPluginError::Saturated);
+        };
+        let plugin = Arc::clone(self);
+        let sni = sni.unwrap_or_default().to_owned();
+        let alpn = alpn.unwrap_or_default().to_owned();
+        let client_ip = client_ip.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            plugin.run_on_stream_close_sync(&sni, &alpn, &client_ip, status)
+        })
+        .await
+        .map_err(|err| WasmPluginError::Trap(format!("blocking pool error: {err}")))?
     }
 
     /// Invokes the plugin's optional `on_request() -> i32` export synchronously with fuel & memory caps.
@@ -528,6 +683,78 @@ impl WasmPluginRuntime {
         if self.caps.contains(&WasmCapability::MutateResponseHeaders) {
             *resp_headers = final_state.resp_headers;
         }
+        Ok(())
+    }
+
+    fn stream_state(&self, sni: &str, alpn: &str, client_ip: &str) -> PluginHostState {
+        let mut req_headers = HeaderMap::new();
+        if let Ok(value) = HeaderValue::from_str(sni) {
+            req_headers.insert(HeaderName::from_static("x-gateaegis-stream-sni"), value);
+        }
+        if let Ok(value) = HeaderValue::from_str(alpn) {
+            req_headers.insert(HeaderName::from_static("x-gateaegis-stream-alpn"), value);
+        }
+        if let Ok(value) = HeaderValue::from_str(client_ip) {
+            req_headers.insert(
+                HeaderName::from_static("x-gateaegis-stream-client-ip"),
+                value,
+            );
+        }
+        PluginHostState {
+            limits: self.build_limits(),
+            caps: self
+                .caps
+                .iter()
+                .copied()
+                .filter(|cap| *cap == WasmCapability::ReadRequest)
+                .collect(),
+            phase: HookPhase::Stream,
+            method: "STREAM".into(),
+            path: sni.into(),
+            req_headers,
+            resp_headers: HeaderMap::new(),
+            mutations: 0,
+            short_circuit: None,
+        }
+    }
+
+    fn run_on_stream_open_sync(
+        &self,
+        sni: &str,
+        alpn: &str,
+        client_ip: &str,
+    ) -> Result<bool, WasmPluginError> {
+        let mut store = self.new_store(self.stream_state(sni, alpn, client_ip))?;
+        let instance = self
+            .linker
+            .instantiate_and_start(&mut store, &self.module)
+            .map_err(|err| WasmPluginError::Trap(err.to_string()))?;
+        let func = instance
+            .get_typed_func::<(), i32>(&store, "on_stream_open")
+            .map_err(|err| WasmPluginError::Trap(err.to_string()))?;
+        let code = func
+            .call(&mut store, ())
+            .map_err(|err| WasmPluginError::Trap(err.to_string()))?;
+        Ok(code == 0)
+    }
+
+    fn run_on_stream_close_sync(
+        &self,
+        sni: &str,
+        alpn: &str,
+        client_ip: &str,
+        status: i32,
+    ) -> Result<(), WasmPluginError> {
+        let mut store = self.new_store(self.stream_state(sni, alpn, client_ip))?;
+        let instance = self
+            .linker
+            .instantiate_and_start(&mut store, &self.module)
+            .map_err(|err| WasmPluginError::Trap(err.to_string()))?;
+        let func = instance
+            .get_typed_func::<i32, i32>(&store, "on_stream_close")
+            .map_err(|err| WasmPluginError::Trap(err.to_string()))?;
+        func.call(&mut store, status)
+            .map_err(|err| WasmPluginError::Trap(err.to_string()))?;
         Ok(())
     }
 }
@@ -727,10 +954,11 @@ fn build_host_linker(engine: &Engine) -> Result<Linker<PluginHostState>, Error> 
              val_ptr: i32,
              val_len: i32|
              -> i32 {
-                if !caller
-                    .data()
-                    .caps
-                    .contains(&WasmCapability::MutateResponseHeaders)
+                if caller.data().phase != HookPhase::Response
+                    || !caller
+                        .data()
+                        .caps
+                        .contains(&WasmCapability::MutateResponseHeaders)
                 {
                     return -1;
                 }

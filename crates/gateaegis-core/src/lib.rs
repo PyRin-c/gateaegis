@@ -9,12 +9,14 @@
 pub mod access_log;
 pub mod acl;
 pub mod acme;
+pub mod adaptive;
 pub mod admin;
 pub mod auth;
 pub mod body;
 pub mod cache;
 pub mod compression;
 pub mod config;
+pub mod config_inspect;
 pub mod error;
 pub mod fastcgi;
 pub mod gateway;
@@ -24,6 +26,8 @@ pub mod http_sec;
 pub mod lb;
 pub mod metrics;
 pub mod migrate_nginx;
+pub mod plugin_manager;
+pub mod pqc_ops;
 pub mod proxy;
 pub mod proxy_protocol;
 pub mod rate_limit;
@@ -48,6 +52,10 @@ pub use acme::{
     AcmeChallengeStore, AcmeChallengeType, AcmeClient, AcmeKeyType, AcmeProviderConfig,
     Dns01Provider, dns01_txt_record,
 };
+pub use adaptive::{
+    AdaptiveController, AdaptiveMode, AdaptivePermit, AdaptiveRejectReason, AdaptiveStatus,
+    AdaptiveTrafficConfig,
+};
 pub use admin::{AdminClient, AdminHealthz, BoundAdmin};
 pub use auth::{
     AuthBasicConfig, AuthJwtConfig, AuthRequestConfig, CompiledBasicAuth, CompiledJwtAuth,
@@ -59,6 +67,12 @@ pub use cache::{
 };
 pub use compression::{CompressionAlgo, CompressionConfig, SubFilterConfig, SubFilterRule};
 pub use config::Config;
+pub use config_inspect::{
+    ConfigChange, ConfigDiffReport, ConfigInspectionDiagnostic, ExpectationCheck, ExplainRequest,
+    MigrationVerificationReport, ReplayCase, ReplayDifference, ReplayExpectation, ReplaySummary,
+    RequestExplanation, RouteExplanation, diff_configurations, explain_request, inspect_config,
+    parse_replay_jsonl, verify_expectations,
+};
 pub use error::Error;
 pub use fastcgi::{FastCgiEndpoint, FastCgiRouteParams, FastCgiRuntime};
 pub use gateway::{
@@ -78,6 +92,15 @@ pub use lb::{
 pub use metrics::{LatencyHistogram, MetricsSnapshot, ServerMetrics};
 pub use migrate_nginx::{
     MigrationDiagnostic, MigrationSeverity, NginxMigrationReport, migrate_nginx_conf,
+};
+pub use plugin_manager::{
+    PluginManifest, PluginTrustKey, PluginTrustStore, PluginVerification, PluginVersionInfo,
+    install_package, list_versions, read_verified_module, rollback, trust_add, trust_list,
+    trust_remove, verify_installed,
+};
+pub use pqc_ops::{
+    PqcCertificateInventory, PqcListenerInventory, PqcLiveMetrics, PqcOpsReport,
+    PqcProfileInventory, PqcUpstreamInventory, build_pqc_report, parse_live_metrics, render_human,
 };
 pub use proxy::{
     EarlyHintsLinks, HealthCheckConfig, RetryPolicyConfig, UpstreamHttpVersion, UpstreamRuntime,

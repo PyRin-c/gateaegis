@@ -72,7 +72,16 @@ jobs:
           cargo run --locked -p gateaegis -- check --config examples/gateaegis.quickstart.toml
           cargo run --locked -p gateaegis -- check --syntax-only --config examples/gateaegis.production.toml
 
-      - name: Verify Standalone Workspace Packaging (all 4 crates)
+      - name: Test Gateway controller, local reload and ADS
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: operator
+        run: |
+          python3 -m venv "$RUNNER_TEMP/gateaegis-operator"
+          PY="$RUNNER_TEMP/gateaegis-operator/bin/python"
+          "$PY" -m pip install --only-binary=:all: -r requirements.txt
+          GATEAEGIS_BIN="$GITHUB_WORKSPACE/target/debug/gateaegis" "$PY" -B -m unittest discover -s tests -v
+
+      - name: Verify Standalone Workspace Packaging
         if: matrix.os == 'ubuntu-latest'
         run: cargo package --workspace --locked
 
@@ -147,3 +156,8 @@ jobs:
             --gateaegis-bin target/debug/gateaegis \
             --duration 15 \
             --reload-interval 5
+
+      - name: Check Linux keep-alive density, response integrity and FD recovery
+        run: |
+          python3 scripts/capacity_test.py --gateaegis-bin target/debug/gateaegis \
+            --workers 1 --connections 256 --active 8 --samples 2000 --rps 1000

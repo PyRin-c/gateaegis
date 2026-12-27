@@ -236,6 +236,7 @@ async fn cache_isolates_scheme_and_port_caps_swr_body_and_preserves_revalidation
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            distributed_purge_dir: None,
         })
         .expect("cache"),
     );
@@ -504,6 +505,8 @@ async fn cache_isolates_scheme_and_port_caps_swr_body_and_preserves_revalidation
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
 
@@ -553,6 +556,7 @@ async fn cache_isolates_scheme_and_port_caps_swr_body_and_preserves_revalidation
             max_connections_per_endpoint: 16,
             max_pending_requests: 16,
             retry: RetryPolicyConfig::default(),
+            adaptive: gateaegis_core::adaptive::AdaptiveTrafficConfig::default(),
             health_check: None,
             passive_unhealthy_threshold: 0,
             passive_eject_ms: 10_000,

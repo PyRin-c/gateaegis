@@ -26,6 +26,7 @@ use crate::acl::{
     compile_bounded_regex,
 };
 use crate::acme::{AcmeChallengeType, AcmeProviderConfig, acme_cert_paths};
+use crate::adaptive::AdaptiveTrafficConfig;
 use crate::auth::{AuthBasicConfig, AuthJwtConfig, AuthRequestConfig, SecureLinkConfig};
 use crate::cache::RouteCacheRules;
 use crate::compression::{CompressionConfig, SubFilterConfig};
@@ -518,6 +519,14 @@ pub struct CacheConfig {
     /// When omitted, an ephemeral OS-CSPRNG key is generated per process boot.
     #[serde(default)]
     pub l2_key_file: Option<PathBuf>,
+    /// Optional HTTP upstream used for cache misses and revalidations (origin shield).
+    /// Cache keys remain scoped to the route's selected upstream.
+    #[serde(default)]
+    pub origin_shield_upstream: Option<String>,
+    /// Optional operator-owned absolute directory for durable cross-process purge events.
+    /// Every process sharing this cache must point at the same local/shared directory.
+    #[serde(default)]
+    pub distributed_purge_dir: Option<PathBuf>,
 }
 
 /// Endpoint entry inside an HTTP/HTTPS upstream cluster.
@@ -598,6 +607,9 @@ pub struct UpstreamConfig {
     /// Retry and retry-budget settings.
     #[serde(default)]
     pub retry: RetryPolicyConfig,
+    /// Optional adaptive concurrency, SLO feedback, priority queue, and deadline policy.
+    #[serde(default)]
+    pub adaptive: AdaptiveTrafficConfig,
     /// Optional active HTTP health check settings.
     #[serde(default)]
     pub health_check: Option<HealthCheckConfig>,
@@ -675,6 +687,7 @@ impl Default for UpstreamConfig {
             max_connections_per_endpoint: default_max_conns_per_endpoint(),
             max_pending_requests: default_max_pending_requests(),
             retry: RetryPolicyConfig::default(),
+            adaptive: AdaptiveTrafficConfig::default(),
             health_check: None,
             passive_unhealthy_threshold: default_passive_unhealthy_threshold(),
             passive_eject_ms: default_passive_eject_ms(),
@@ -1349,7 +1362,7 @@ impl Config {
         let uwsgi_ids = self.validate_uwsgi_upstreams()?;
         let scgi_ids = self.validate_scgi_upstreams()?;
         let memcached_ids = self.validate_memcached_upstreams()?;
-        self.validate_caches_and_rate_limits()?;
+        self.validate_caches_and_rate_limits(&upstream_ids)?;
         for (pid, pcfg) in &self.wasm_plugins {
             validate_wasm_plugin_config(pid, pcfg, extra_wasm_ids.contains(pid.as_str()))?;
         }
@@ -1364,12 +1377,14 @@ impl Config {
         )?;
         let tls_profile_names: HashSet<&str> =
             self.tls_profiles.keys().map(String::as_str).collect();
+        let wasm_plugin_ids: HashSet<&str> = self.wasm_plugins.keys().map(String::as_str).collect();
         validate_stream_config(
             &self.stream_upstreams,
             &self.stream_listeners,
             &tls_profile_names,
             &cert_ids,
             &listener_ids,
+            &wasm_plugin_ids,
         )?;
 
         Ok(())
@@ -1472,7 +1487,7 @@ impl Config {
         Ok(())
     }
 
-    fn validate_caches_and_rate_limits(&self) -> Result<(), Error> {
+    fn validate_caches_and_rate_limits(&self, upstream_ids: &HashSet<&str>) -> Result<(), Error> {
         for (id, cache) in &self.caches {
             if id.trim().is_empty() {
                 return Err(Error::ConfigValidation("cache id must not be empty".into()));
@@ -1496,6 +1511,32 @@ impl Config {
                 return Err(Error::ConfigValidation(format!(
                     "cache '{id}' specifies l2_key_file without disk_dir"
                 )));
+            }
+            if let Some(shield) = &cache.origin_shield_upstream
+                && !upstream_ids.contains(shield.as_str())
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "cache '{id}' origin_shield_upstream references unknown upstream '{shield}'"
+                )));
+            }
+            if let Some(dir) = &cache.distributed_purge_dir {
+                if !dir.is_absolute() {
+                    return Err(Error::ConfigValidation(format!(
+                        "cache '{id}' distributed_purge_dir must be absolute"
+                    )));
+                }
+                let metadata = std::fs::symlink_metadata(dir).map_err(|source| Error::Io {
+                    context: format!(
+                        "checking cache '{id}' distributed_purge_dir '{}'",
+                        dir.display()
+                    ),
+                    source,
+                })?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(Error::ConfigValidation(format!(
+                        "cache '{id}' distributed_purge_dir must be an existing non-symlink directory"
+                    )));
+                }
             }
         }
         for (id, rl) in &self.rate_limits {
@@ -1872,6 +1913,27 @@ impl Config {
             if up.retry.retry_budget_percent > 100 {
                 return Err(Error::ConfigValidation(format!(
                     "upstream '{}' retry_budget_percent must be <= 100",
+                    up.id
+                )));
+            }
+            up.adaptive
+                .validate(&format!("upstream '{}'", up.id))
+                .map_err(Error::ConfigValidation)?;
+            if up.adaptive.enabled
+                && !up.adaptive.is_observation_only()
+                && up.retry.total_timeout_ms == 0
+            {
+                return Err(Error::ConfigValidation(
+                    "adaptive enforcement requires a positive retry total timeout".into(),
+                ));
+            }
+            if up.adaptive.enabled
+                && !up.adaptive.is_observation_only()
+                && let Some(adaptive_budget) = up.adaptive.retry_budget_percent
+                && adaptive_budget > up.retry.retry_budget_percent
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "upstream '{}' adaptive.retry_budget_percent cannot exceed retry.retry_budget_percent",
                     up.id
                 )));
             }
@@ -3221,6 +3283,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -3377,6 +3440,64 @@ protocol = "http"
 "#;
         assert!(matches!(
             Config::from_toml_str(bad_cidr),
+            Err(Error::ConfigValidation(_))
+        ));
+    }
+
+    #[test]
+    fn parses_and_validates_adaptive_upstream_policy() {
+        let src = r#"
+[[listeners]]
+id = "http"
+bind = "127.0.0.1:0"
+protocol = "http"
+
+[[upstreams]]
+id = "api"
+allow_private_ips = true
+retry = { max_retries = 1, retry_budget_percent = 10 }
+endpoints = [{ addr = "127.0.0.1:8080" }]
+
+[upstreams.adaptive]
+enabled = true
+min_concurrency = 2
+initial_concurrency = 2
+max_concurrency = 8
+target_p99_ms = 200
+target_success_rate_percent = 99
+queue_capacity = 16
+priority_header = "x-gateaegis-priority"
+deadline_ms = 500
+retry_budget_percent = 5
+hedge_delay_ms = 50
+max_hedges = 1
+
+[[upstreams]]
+id = "jobs"
+allow_private_ips = true
+endpoints = [{ addr = "127.0.0.1:8081" }]
+
+[upstreams.adaptive]
+enabled = true
+mode = "observe"
+min_concurrency = 1
+initial_concurrency = 1
+max_concurrency = 2
+queue_capacity = 4
+"#;
+
+        let cfg = Config::from_toml_str(src).expect("adaptive config");
+        assert_eq!(cfg.upstreams.len(), 2);
+        let adaptive = &cfg.upstreams[0].adaptive;
+        assert!(adaptive.enabled);
+        assert_eq!(adaptive.min_concurrency, 2);
+        assert_eq!(adaptive.retry_budget_percent, Some(5));
+        assert_eq!(adaptive.max_hedges, 1);
+        assert!(cfg.upstreams[1].adaptive.is_observation_only());
+
+        let bad = src.replace("retry_budget_percent = 5", "retry_budget_percent = 11");
+        assert!(matches!(
+            Config::from_toml_str(&bad),
             Err(Error::ConfigValidation(_))
         ));
     }

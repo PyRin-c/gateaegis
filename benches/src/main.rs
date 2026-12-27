@@ -849,6 +849,8 @@ async fn bench_l1_cache_hit() -> BenchStats {
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
     let cfg = Config {

@@ -117,6 +117,41 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 
 ---
 
+## Fleet management
+
+Treat writers to the [fleet store](../fleet-rollout.md) as fully trusted configuration
+administrators. The store contains complete configurations. Restrict access and
+protect transport, retained versions, receipts and local backups. Generation and
+digest checks detect stale or mismatched publication. They do not authenticate
+writers or protect assets referenced outside the TOML. The existing Admin API
+remains local. Only a preconfigured loopback endpoint may be probed.
+
+### Distributed cache
+
+Trust the configured HTTP shield as an origin. Only share purge directories among
+nodes in the same administrative boundary. The latest record contains a purge
+key or tag in plaintext, which may include query parameters. Require filesystem
+access controls, coherent locks and atomic replacement. Keep the L2 directories
+local. A generation gap invalidates all local entries. Never reset the head
+without draining the fleet and clearing persistent entries.
+
+### WASM lifecycle
+
+The [plugin store](../wasm-plugins.md) and signer trust file are operator
+assets. Restrict writes and use immutable versions. Signed modules still execute
+under the configured fuel, memory and capability limits. HTTP and TCP share
+the same invocation limit. TCP hooks only receive read access to metadata.
+Revocation takes effect on a successful reload or restart.
+
+### Gateway API and xDS
+
+The optional [operator](../gateway-api-xds.md) trusts the API server, permitted
+HTTPRoute, Gateway and Service writers, and the configured ADS control plane.
+Confine ConfigMap writes to controlled namespaces. The publisher holds local
+reload authority. Only mount artifacts from a trusted namespace. Restrict egress
+when enabling private upstreams. Cluster status and projected volumes can lag
+the data plane. Verify serving behavior after a deployment or withdrawal.
+
 ## 4. Security Verification & Conformance Coverage
 
 - **HTTP/1.1 Smuggling & Desync Corpus**: 15+ raw-wire desync, duplicate `CL`, `CL+TE`, path traversal, and spoofed-header tests (`crates/gateaegis-core/tests/conformance_harness.rs`).

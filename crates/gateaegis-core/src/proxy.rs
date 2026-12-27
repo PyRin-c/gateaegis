@@ -33,6 +33,9 @@ use tokio::time::{Instant as TokioInstant, Sleep};
 use tokio_rustls::TlsConnector;
 
 use crate::Error;
+use crate::adaptive::{
+    AdaptiveController, AdaptivePermit, AdaptiveRejectReason, AdaptiveStatus, AdaptiveTrafficConfig,
+};
 use crate::body::{BodyError, GateBody, RequestBody};
 use crate::cache::{
     CaptureFinalRequestHeaders, DoNotCacheResponse, PostFilterRequestSnapshot, RouteAuthenticated,
@@ -566,6 +569,8 @@ pub struct UpstreamRuntime {
     pub max_idle_per_key: usize,
     /// Retry configuration.
     pub retry: RetryPolicyConfig,
+    /// Optional per-cluster adaptive concurrency and SLO controller.
+    pub adaptive: Option<Arc<AdaptiveController>>,
     /// Optional active health check configuration.
     pub health_check: Option<HealthCheckConfig>,
     /// Configuration generation (prevents reusing stale connections across reloads).
@@ -627,6 +632,8 @@ pub struct UpstreamRuntimeSpec {
     pub dns_ttl: Duration,
     /// Retry policy & budget.
     pub retry: RetryPolicyConfig,
+    /// Optional adaptive traffic policy.
+    pub adaptive: AdaptiveTrafficConfig,
     /// Optional active health check configuration.
     pub health_check: Option<HealthCheckConfig>,
     /// Optional compiled HMAC-SHA256 sticky cookie policy.
@@ -660,7 +667,18 @@ impl UpstreamRuntime {
                 )),
             );
         }
-        let retry_budget = RetryBudget::new(spec.retry.retry_budget_percent);
+        let mut retry = spec.retry;
+        if spec.adaptive.enabled
+            && !spec.adaptive.is_observation_only()
+            && let Some(budget) = spec.adaptive.retry_budget_percent
+        {
+            retry.retry_budget_percent = retry.retry_budget_percent.min(budget);
+        }
+        let retry_budget = RetryBudget::new(retry.retry_budget_percent);
+        let adaptive = spec
+            .adaptive
+            .enabled
+            .then(|| AdaptiveController::new(spec.adaptive));
         Self {
             id: spec.id,
             scheme: spec.scheme,
@@ -673,7 +691,8 @@ impl UpstreamRuntime {
             stream_idle_timeout: spec.stream_idle_timeout,
             idle_pool_ttl: Duration::from_secs(60),
             max_idle_per_key: spec.max_connections_per_endpoint.clamp(1, 32),
-            retry: spec.retry,
+            retry,
+            adaptive,
             health_check: spec.health_check,
             config_generation: spec.config_generation,
             sticky_cookie: spec.sticky_cookie,
@@ -794,6 +813,11 @@ impl UpstreamRuntime {
     /// Returns the cluster circuit breaker state and cumulative trip count, if configured.
     pub fn circuit_breaker_status(&self) -> Option<(CircuitBreakerState, u64)> {
         self.circuit_breaker.as_ref().map(|cb| cb.status())
+    }
+
+    /// Returns the current adaptive controller status, when `[upstreams.adaptive]` is enabled.
+    pub fn adaptive_status(&self) -> Option<AdaptiveStatus> {
+        self.adaptive.as_ref().map(|controller| controller.status())
     }
 
     /// Applies an atomic live upstream mutation (`add`, `remove`, `update`) without reloading.
@@ -1131,30 +1155,88 @@ impl UpstreamRuntime {
         internal_http_subrequest: bool,
     ) -> Result<Response<GateBody>, StatusCode> {
         metrics.inc_upstream_request();
+        let adaptive_started = Instant::now();
+        let adaptive_deadline = self
+            .adaptive
+            .as_ref()
+            .filter(|c| !c.config().is_observation_only())
+            .map(|controller| {
+                let config = controller.config();
+                let base_timeout = if config.deadline_ms == 0 {
+                    Duration::from_millis(self.retry.total_timeout_ms)
+                } else {
+                    Duration::from_millis(config.deadline_ms.min(self.retry.total_timeout_ms))
+                };
+                let grpc_timeout = if !internal_http_subrequest && is_grpc_request(req.headers()) {
+                    parse_grpc_timeout(req.headers())
+                } else {
+                    None
+                };
+                adaptive_started
+                    + grpc_timeout.map_or(base_timeout, |timeout| timeout.min(base_timeout))
+            });
+        let mut adaptive_permit = if let Some(controller) = &self.adaptive {
+            let config = controller.config();
+            let priority = adaptive_priority(&req, config);
+            let deadline = adaptive_deadline.unwrap_or(adaptive_started);
+            match controller.admit(priority, deadline).await {
+                Ok(permit) => Some(permit),
+                Err(AdaptiveRejectReason::QueueFull) => {
+                    metrics.inc_upstream_error();
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                Err(AdaptiveRejectReason::Deadline) => {
+                    metrics.inc_upstream_error();
+                    return Err(StatusCode::GATEWAY_TIMEOUT);
+                }
+            }
+        } else {
+            None
+        };
         let mut cb_permit = if let Some(cb) = &self.circuit_breaker {
             if let Ok(permit) = cb.try_acquire() {
                 Some(permit)
             } else {
                 metrics.inc_upstream_circuit_breaker_rejected();
                 metrics.inc_upstream_error();
+                if let Some(permit) = adaptive_permit.as_mut() {
+                    permit.record_outcome(adaptive_started.elapsed(), false);
+                }
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
         } else {
             None
         };
-        let res = self
-            .proxy_request_admitted(
-                conn_info,
-                meta,
-                req,
-                metrics,
-                shutdown,
-                internal_http_subrequest,
-                &mut cb_permit,
-            )
-            .await;
+        // Keep the per-attempt state out of every HTTP dispatcher future.
+        let res = Box::pin(self.proxy_request_admitted(
+            conn_info,
+            meta,
+            req,
+            metrics,
+            shutdown,
+            internal_http_subrequest,
+            &mut cb_permit,
+            adaptive_deadline,
+        ))
+        .await;
         match res {
             Ok(mut resp) => {
+                let adaptive_success = resp.status().as_u16() < 500;
+                if let Some(permit) = adaptive_permit.take() {
+                    if resp.body().is_end_stream() {
+                        let mut permit = permit;
+                        permit.record_outcome(adaptive_started.elapsed(), adaptive_success);
+                    } else {
+                        resp = resp.map(|inner| {
+                            GateBody::from_body(AdaptiveGuardedBody {
+                                inner,
+                                permit,
+                                started: adaptive_started,
+                                succeeded: adaptive_success,
+                            })
+                        });
+                    }
+                }
                 if let Some(mut permit) = cb_permit.take() {
                     permit.record_outcome(resp.status().as_u16() < 500);
                     // Hold `CircuitPermit` until the streaming response body finishes or drops so
@@ -1171,6 +1253,9 @@ impl UpstreamRuntime {
                 Ok(resp)
             }
             Err(status) => {
+                if let Some(permit) = adaptive_permit.as_mut() {
+                    permit.record_outcome(adaptive_started.elapsed(), false);
+                }
                 if let Some(permit) = cb_permit.as_mut() {
                     permit.record_outcome(false);
                 }
@@ -1179,7 +1264,11 @@ impl UpstreamRuntime {
         }
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(
+        clippy::if_not_else,
+        clippy::too_many_arguments,
+        clippy::too_many_lines
+    )]
     async fn proxy_request_admitted(
         self: &Arc<Self>,
         conn_info: &ConnectionInfo,
@@ -1189,6 +1278,7 @@ impl UpstreamRuntime {
         shutdown: watch::Receiver<bool>,
         internal_http_subrequest: bool,
         cb_permit: &mut Option<CircuitPermit>,
+        adaptive_deadline: Option<Instant>,
     ) -> Result<Response<GateBody>, StatusCode> {
         if self.retry.max_retries > 0 {
             self.retry_budget.record_request();
@@ -1242,10 +1332,10 @@ impl UpstreamRuntime {
             None
         };
         let base_total_timeout = Duration::from_millis(self.retry.total_timeout_ms);
-        let effective_deadline = match grpc_deadline {
+        let effective_deadline = adaptive_deadline.unwrap_or_else(|| match grpc_deadline {
             Some(gd) => Instant::now() + gd.min(base_total_timeout),
             None => Instant::now() + base_total_timeout,
-        };
+        });
 
         let client_ip_str = if self.custom_lb.is_some()
             || (self.pool.policy() == crate::lb::LbPolicyKind::ConsistentHash
@@ -1295,6 +1385,7 @@ impl UpstreamRuntime {
             1
         };
         let mut last_retryable_resp: Option<Response<GateBody>> = None;
+        let mut hedges_used = 0u8;
 
         for attempt in 0..max_attempts {
             let sel_key = LbSelectionKey {
@@ -1303,6 +1394,9 @@ impl UpstreamRuntime {
                 header_value: header_hash_val,
             };
 
+            if attempt > 0 && attempt.saturating_add(u32::from(hedges_used)) >= max_attempts {
+                break;
+            }
             if attempt > 0 {
                 // Verify an alternative endpoint, remaining deadline, AND retry budget BEFORE
                 // discarding any real upstream 5xx response (G10).
@@ -1439,8 +1533,20 @@ impl UpstreamRuntime {
             }
 
             let will_retry_on_5xx = retryable && attempt + 1 < max_attempts;
-            let attempt_res = self
-                .send_single_attempt(
+            let can_hedge = self.adaptive.as_ref().is_some_and(|controller| {
+                let cfg = controller.config();
+                !cfg.is_observation_only()
+                    && self.sticky_cookie.is_none()
+                    && cfg.hedge_delay_ms > 0
+                    && attempt + 1 < max_attempts
+                    && hedges_used < cfg.max_hedges
+                    && retryable
+                    && body_is_empty
+                    && !is_grpc
+                    && can_retry_method
+            });
+            let attempt_res = if !can_hedge {
+                self.send_single_attempt(
                     selected,
                     conn_info,
                     meta,
@@ -1454,7 +1560,101 @@ impl UpstreamRuntime {
                     metrics,
                     shutdown.clone(),
                 )
-                .await;
+                .await
+            } else {
+                let Some(controller) = self.adaptive.as_ref() else {
+                    unreachable!("hedging requires adaptive controller")
+                };
+                let delay = Duration::from_millis(controller.config().hedge_delay_ms);
+                let priority = adaptive_priority_headers(&parts.headers, controller.config());
+                let selected_index = selected.index;
+                let mut primary = Box::pin(self.send_single_attempt(
+                    selected,
+                    conn_info,
+                    meta,
+                    &effective_path,
+                    &parts,
+                    req_body,
+                    effective_deadline,
+                    attempt_start,
+                    will_retry_on_5xx,
+                    is_grpc,
+                    metrics,
+                    shutdown.clone(),
+                ));
+                tokio::select! {
+                    result = &mut primary => result,
+                    () = tokio::time::sleep(delay) => {
+                        let excluded = [selected_index];
+                        if let Some(hedge_selected) = self.select_upstream_target(None, &sel_key, &excluded) {
+                            if let Ok(mut hedge_permit) = controller.try_admit(priority) {
+                                if self.retry_budget.try_consume_retry() {
+                                    hedges_used = hedges_used.saturating_add(1);
+                                    metrics.inc_upstream_retry();
+                                    let hedge_started = Instant::now();
+                                    let mut hedge = Box::pin(self.send_single_attempt(
+                                        hedge_selected,
+                                        conn_info,
+                                        meta,
+                                        &effective_path,
+                                        &parts,
+                                        RequestBody::empty(0),
+                                        effective_deadline,
+                                        hedge_started,
+                                        will_retry_on_5xx,
+                                        is_grpc,
+                                        metrics,
+                                        shutdown.clone(),
+                                    ));
+                                    tokio::select! {
+                                        result = &mut primary => {
+                                            if attempt_succeeded(&result) {
+                                                hedge_permit.cancel();
+                                                result
+                                            } else {
+                                                let hedge_result = hedge.await;
+                                                hedge_permit.record_outcome(
+                                                    hedge_started.elapsed(),
+                                                    attempt_succeeded(&hedge_result),
+                                                );
+                                                if attempt_succeeded(&hedge_result) {
+                                                    hedge_result
+                                                } else {
+                                                    result
+                                                }
+                                            }
+                                        },
+                                        result = &mut hedge => {
+                                            if attempt_succeeded(&result) {
+                                                hedge_permit.record_outcome(hedge_started.elapsed(), true);
+                                                result
+                                            } else {
+                                                let primary_result = primary.await;
+                                                hedge_permit.record_outcome(
+                                                    hedge_started.elapsed(),
+                                                    attempt_succeeded(&result),
+                                                );
+                                                if attempt_succeeded(&primary_result) {
+                                                    primary_result
+                                                } else {
+                                                    result
+                                                }
+                                            }
+                                        },
+                                    }
+                                } else {
+                                    hedge_permit.cancel();
+                                    primary.await
+                                }
+                            } else {
+                                primary.await
+                            }
+                        } else {
+                            primary.await
+                        }
+                    },
+                }
+            };
 
             match attempt_res {
                 Ok(AttemptOutcome::Response(mut resp)) => {
@@ -3388,6 +3588,80 @@ fn translate_upstream_response(
     resp
 }
 
+fn adaptive_priority(req: &Request<RequestBody>, config: &AdaptiveTrafficConfig) -> u8 {
+    adaptive_priority_headers(req.headers(), config)
+}
+
+fn adaptive_priority_headers(headers: &HeaderMap, config: &AdaptiveTrafficConfig) -> u8 {
+    if config.priority_header.is_empty() {
+        return config.default_priority;
+    }
+    headers
+        .get(&config.priority_header)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u8>().ok())
+        .unwrap_or(config.default_priority)
+}
+
+fn attempt_succeeded(result: &Result<AttemptOutcome, AttemptError>) -> bool {
+    matches!(
+        result,
+        Ok(AttemptOutcome::Response(response)) if !response.status().is_server_error()
+    )
+}
+
+struct AdaptiveGuardedBody {
+    inner: GateBody,
+    permit: AdaptivePermit,
+    started: Instant,
+    succeeded: bool,
+}
+
+impl AdaptiveGuardedBody {
+    fn finish(&mut self, succeeded: bool) {
+        self.permit
+            .record_outcome(self.started.elapsed(), succeeded);
+    }
+}
+
+impl HttpBody for AdaptiveGuardedBody {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if frame.is_trailers() || self.inner.is_end_stream() {
+                    let succeeded = self.succeeded;
+                    self.finish(succeeded);
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                self.finish(false);
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                let succeeded = self.succeeded;
+                self.finish(succeeded);
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 struct CircuitGuardedBody {
     inner: GateBody,
     _permit: CircuitPermit,
@@ -4042,6 +4316,7 @@ mod tests {
             max_pending_requests: 1,
             dns_ttl: Duration::from_secs(1),
             retry: RetryPolicyConfig::default(),
+            adaptive: AdaptiveTrafficConfig::default(),
             health_check: None,
             sticky_cookie: None,
             srv_discovery: None,

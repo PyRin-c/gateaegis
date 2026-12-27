@@ -37,12 +37,41 @@ const HISTOGRAM_LABELS: [&str; 14] = [
     "0.25", "1", "5", "10",
 ];
 
-/// Lock-free fixed-bucket latency histogram (zero allocations, single atomic increment per sample).
+// Shared by every metrics instance. Workers write to separate cache lines without
+// registration, flushing on shutdown, or retaining state for departed threads.
+const LANES: usize = 32;
+std::thread_local! {
+    static LANE: usize = {
+        static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed) % LANES
+    };
+}
+
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct RequestLane {
+    total: AtomicU64,
+    success: AtomicU64,
+    upstream: AtomicU64,
+    responses_3xx: AtomicU64,
+    responses_4xx: AtomicU64,
+    responses_5xx: AtomicU64,
+    upstream_errors: AtomicU64,
+    upstream_circuit_breaker_rejected: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct HistogramLane {
+    sum_us: AtomicU64,
+    // One disjoint bin per observation, including a dedicated overflow bin.
+    hits: [AtomicU64; HISTOGRAM_BOUNDS_US.len() + 1],
+}
+
+/// Lock-free fixed-bucket latency histogram. Writers do two atomic additions.
 #[derive(Debug, Default)]
 pub struct LatencyHistogram {
-    buckets: [AtomicU64; 14],
-    count: AtomicU64,
-    sum_us: AtomicU64,
+    lanes: [HistogramLane; LANES],
 }
 
 impl LatencyHistogram {
@@ -50,34 +79,41 @@ impl LatencyHistogram {
     #[inline]
     pub fn observe(&self, dur: Duration) {
         let us = u64::try_from(dur.as_micros()).unwrap_or(u64::MAX);
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.sum_us.fetch_add(us, Ordering::Relaxed);
-        // Store per-bucket exact hits and accumulate monotonically on Prometheus scrape so
-        // recording only touches a single atomic cache line!
-        for (idx, &bound) in HISTOGRAM_BOUNDS_US.iter().enumerate() {
-            if us <= bound {
-                self.buckets[idx].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-        }
+        let lane = &self.lanes[LANE.with(|&id| id)];
+        let bin = HISTOGRAM_BOUNDS_US.partition_point(|bound| *bound < us);
+        lane.sum_us.fetch_add(us, Ordering::Relaxed);
+        lane.hits[bin].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Returns total recorded observations.
     pub fn count(&self) -> u64 {
-        self.count.load(Ordering::Relaxed)
+        self.lanes
+            .iter()
+            .flat_map(|l| &l.hits)
+            .fold(0_u64, |n, bin| {
+                n.saturating_add(bin.load(Ordering::Relaxed))
+            })
     }
 
     /// Renders this histogram in standard Prometheus exposition format (`_bucket`, `_sum`, `_count`).
     pub fn render(&self, out: &mut String, metric_name: &str) {
         let _ = writeln!(out, "# TYPE {metric_name} histogram");
+        let mut bins = [0_u64; HISTOGRAM_BOUNDS_US.len() + 1];
+        let mut sum_us = 0_u128;
+        for lane in &self.lanes {
+            for (n, bin) in bins.iter_mut().zip(&lane.hits) {
+                *n = n.saturating_add(bin.load(Ordering::Relaxed));
+            }
+            sum_us += u128::from(lane.sum_us.load(Ordering::Relaxed));
+        }
         let mut cumulative = 0u64;
         for (idx, label) in HISTOGRAM_LABELS.iter().enumerate() {
-            cumulative = cumulative.saturating_add(self.buckets[idx].load(Ordering::Relaxed));
+            cumulative = cumulative.saturating_add(bins[idx]);
             let _ = writeln!(out, "{metric_name}_bucket{{le=\"{label}\"}} {cumulative}");
         }
-        let total = self.count.load(Ordering::Relaxed).max(cumulative);
+        let total = cumulative.saturating_add(bins[HISTOGRAM_BOUNDS_US.len()]);
         #[allow(clippy::cast_precision_loss)]
-        let sum_secs = (self.sum_us.load(Ordering::Relaxed) as f64) / 1_000_000.0;
+        let sum_secs = (sum_us as f64) / 1_000_000.0;
         let _ = writeln!(out, "{metric_name}_bucket{{le=\"+Inf\"}} {total}");
         let _ = writeln!(out, "{metric_name}_sum {sum_secs:.6}");
         let _ = writeln!(out, "{metric_name}_count {total}");
@@ -101,18 +137,11 @@ pub struct ServerMetrics {
     classical_kx_connections: AtomicU64,
     ja4_client_pqc_offered: AtomicU64,
     ja4_client_mldsa_offered: AtomicU64,
-    requests_total: AtomicU64,
-    responses_2xx: AtomicU64,
-    responses_3xx: AtomicU64,
-    responses_4xx: AtomicU64,
+    requests: [RequestLane; LANES],
     responses_400: AtomicU64,
     responses_413: AtomicU64,
     responses_421: AtomicU64,
-    responses_5xx: AtomicU64,
-    upstream_requests: AtomicU64,
     upstream_retries: AtomicU64,
-    upstream_errors: AtomicU64,
-    upstream_circuit_breaker_rejected: AtomicU64,
     upstream_pqc_mtls_connections: AtomicU64,
     fastcgi_requests: AtomicU64,
     websocket_upgrades: AtomicU64,
@@ -333,17 +362,18 @@ impl ServerMetrics {
 
     /// Records an HTTP request and its final response status code.
     pub fn record_response_status(&self, status: StatusCode) {
-        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        let lane = &self.requests[LANE.with(|&id| id)];
+        lane.total.fetch_add(1, Ordering::Relaxed);
         let code = status.as_u16();
         match code {
             200..=299 => {
-                self.responses_2xx.fetch_add(1, Ordering::Relaxed);
+                lane.success.fetch_add(1, Ordering::Relaxed);
             }
             300..=399 => {
-                self.responses_3xx.fetch_add(1, Ordering::Relaxed);
+                lane.responses_3xx.fetch_add(1, Ordering::Relaxed);
             }
             400..=499 => {
-                self.responses_4xx.fetch_add(1, Ordering::Relaxed);
+                lane.responses_4xx.fetch_add(1, Ordering::Relaxed);
                 match status {
                     StatusCode::BAD_REQUEST => {
                         self.responses_400.fetch_add(1, Ordering::Relaxed);
@@ -358,7 +388,7 @@ impl ServerMetrics {
                 }
             }
             500..=599 => {
-                self.responses_5xx.fetch_add(1, Ordering::Relaxed);
+                lane.responses_5xx.fetch_add(1, Ordering::Relaxed);
             }
             _ => {}
         }
@@ -405,7 +435,9 @@ impl ServerMetrics {
 
     /// Records an upstream proxy request.
     pub fn inc_upstream_request(&self) {
-        self.upstream_requests.fetch_add(1, Ordering::Relaxed);
+        self.requests[LANE.with(|&id| id)]
+            .upstream
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Records an upstream retry attempt.
@@ -415,12 +447,15 @@ impl ServerMetrics {
 
     /// Records an upstream error.
     pub fn inc_upstream_error(&self) {
-        self.upstream_errors.fetch_add(1, Ordering::Relaxed);
+        self.requests[LANE.with(|&id| id)]
+            .upstream_errors
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Records an upstream request fast-rejected by a cluster circuit breaker.
     pub fn inc_upstream_circuit_breaker_rejected(&self) {
-        self.upstream_circuit_breaker_rejected
+        self.requests[LANE.with(|&id| id)]
+            .upstream_circuit_breaker_rejected
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -518,6 +553,11 @@ impl ServerMetrics {
 
     /// Returns a consistent-enough relaxed point-in-time [`MetricsSnapshot`].
     pub fn snapshot(&self) -> MetricsSnapshot {
+        let total = |counter: fn(&RequestLane) -> &AtomicU64| {
+            self.requests.iter().fold(0_u64, |n, lane| {
+                n.saturating_add(counter(lane).load(Ordering::Relaxed))
+            })
+        };
         MetricsSnapshot {
             connections_accepted: self.connections_accepted.load(Ordering::Relaxed),
             connections_shed: self.connections_shed.load(Ordering::Relaxed),
@@ -533,20 +573,20 @@ impl ServerMetrics {
             classical_kx_connections: self.classical_kx_connections.load(Ordering::Relaxed),
             ja4_client_pqc_offered: self.ja4_client_pqc_offered.load(Ordering::Relaxed),
             ja4_client_mldsa_offered: self.ja4_client_mldsa_offered.load(Ordering::Relaxed),
-            requests_total: self.requests_total.load(Ordering::Relaxed),
-            responses_2xx: self.responses_2xx.load(Ordering::Relaxed),
-            responses_3xx: self.responses_3xx.load(Ordering::Relaxed),
-            responses_4xx: self.responses_4xx.load(Ordering::Relaxed),
+            requests_total: total(|lane| &lane.total),
+            responses_2xx: total(|lane| &lane.success),
+            responses_3xx: total(|lane| &lane.responses_3xx),
+            responses_4xx: total(|lane| &lane.responses_4xx),
             responses_400: self.responses_400.load(Ordering::Relaxed),
             responses_413: self.responses_413.load(Ordering::Relaxed),
             responses_421: self.responses_421.load(Ordering::Relaxed),
-            responses_5xx: self.responses_5xx.load(Ordering::Relaxed),
-            upstream_requests: self.upstream_requests.load(Ordering::Relaxed),
+            responses_5xx: total(|lane| &lane.responses_5xx),
+            upstream_requests: total(|lane| &lane.upstream),
             upstream_retries: self.upstream_retries.load(Ordering::Relaxed),
-            upstream_errors: self.upstream_errors.load(Ordering::Relaxed),
-            upstream_circuit_breaker_rejected: self
-                .upstream_circuit_breaker_rejected
-                .load(Ordering::Relaxed),
+            upstream_errors: total(|lane| &lane.upstream_errors),
+            upstream_circuit_breaker_rejected: total(|lane| {
+                &lane.upstream_circuit_breaker_rejected
+            }),
             upstream_pqc_mtls_connections: self
                 .upstream_pqc_mtls_connections
                 .load(Ordering::Relaxed),
@@ -881,6 +921,24 @@ impl ServerMetrics {
         self.tls_handshake_duration
             .render(&mut out, "gateaegis_tls_handshake_duration_seconds");
 
+        if upstreams.iter().any(|up| up.adaptive.is_some()) {
+            let _ = writeln!(out, "# TYPE gateaegis_upstream_adaptive_limit gauge");
+            let _ = writeln!(out, "# TYPE gateaegis_upstream_adaptive_in_flight gauge");
+            let _ = writeln!(out, "# TYPE gateaegis_upstream_adaptive_queue_depth gauge");
+            let _ = writeln!(out, "# TYPE gateaegis_upstream_adaptive_p99_ms gauge");
+            let _ = writeln!(
+                out,
+                "# TYPE gateaegis_upstream_adaptive_success_rate_percent gauge"
+            );
+            let _ = writeln!(
+                out,
+                "# TYPE gateaegis_upstream_adaptive_rejected_total counter"
+            );
+            let _ = writeln!(
+                out,
+                "# TYPE gateaegis_upstream_adaptive_deadline_rejected_total counter"
+            );
+        }
         if !upstreams.is_empty() {
             let _ = writeln!(out, "# TYPE gateaegis_upstream_endpoints gauge");
             for up in upstreams {
@@ -917,6 +975,45 @@ impl ServerMetrics {
                         "gateaegis_upstream_circuit_breaker_state{{upstream=\"{cluster}\"}} {state_val}"
                     );
                 }
+                if let Some(adaptive) = up.adaptive {
+                    let _ = writeln!(
+                        out,
+                        "gateaegis_upstream_adaptive_limit{{upstream=\"{cluster}\"}} {}",
+                        adaptive.current_limit
+                    );
+                    let _ = writeln!(
+                        out,
+                        "gateaegis_upstream_adaptive_in_flight{{upstream=\"{cluster}\"}} {}",
+                        adaptive.in_flight
+                    );
+                    let _ = writeln!(
+                        out,
+                        "gateaegis_upstream_adaptive_queue_depth{{upstream=\"{cluster}\"}} {}",
+                        adaptive.queue_depth
+                    );
+                    if let Some(p99_ms) = adaptive.p99_ms {
+                        let _ = writeln!(
+                            out,
+                            "gateaegis_upstream_adaptive_p99_ms{{upstream=\"{cluster}\"}} {p99_ms}"
+                        );
+                    }
+                    if let Some(success_rate) = adaptive.success_rate_percent {
+                        let _ = writeln!(
+                            out,
+                            "gateaegis_upstream_adaptive_success_rate_percent{{upstream=\"{cluster}\"}} {success_rate}"
+                        );
+                    }
+                    let _ = writeln!(
+                        out,
+                        "gateaegis_upstream_adaptive_rejected_total{{upstream=\"{cluster}\"}} {}",
+                        adaptive.rejected
+                    );
+                    let _ = writeln!(
+                        out,
+                        "gateaegis_upstream_adaptive_deadline_rejected_total{{upstream=\"{cluster}\"}} {}",
+                        adaptive.deadline_rejected
+                    );
+                }
             }
         }
         out
@@ -934,6 +1031,52 @@ fn sanitize_prom_label(raw: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worker_exit_and_lane_reuse_preserve_counts_and_overflow() {
+        let metrics = ServerMetrics::default();
+        std::thread::scope(|s| {
+            for _ in 0..64 {
+                s.spawn(|| {
+                    for i in 0..500 {
+                        metrics.inc_upstream_request();
+                        metrics.record_response_status(if i % 2 == 0 {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::NOT_FOUND
+                        });
+                        metrics.observe_http_request_duration(Duration::from_micros(
+                            [100, 101, 10_000_000, 10_000_001][i % 4],
+                        ));
+                    }
+                });
+            }
+            let mut previous = 0;
+            for _ in 0..64 {
+                let count = metrics.http_request_duration.count();
+                assert!(count >= previous);
+                previous = count;
+                std::thread::yield_now();
+            }
+        });
+        let s = metrics.snapshot();
+        assert_eq!(s.requests_total, 32_000);
+        assert_eq!(s.upstream_requests, 32_000);
+        assert_eq!(s.responses_2xx, 16_000);
+        assert_eq!(s.responses_4xx, 16_000);
+        assert_eq!(s.http_latency_count, 32_000);
+        let mut result = String::new();
+        metrics.http_request_duration.render(&mut result, "test");
+        for (label, count) in [
+            ("0.0001", 8000),
+            ("0.00025", 16000),
+            ("10", 24000),
+            ("+Inf", 32000),
+        ] {
+            assert!(result.contains(&format!("test_bucket{{le=\"{label}\"}} {count}\n")));
+        }
+        assert!(result.contains("test_count 32000\n"));
+        assert!(result.contains("test_sum 160001.616000\n"));
+    }
     #[test]
     fn prometheus_labels_borrow_clean_names_and_keep_mapping() {
         assert!(matches!(

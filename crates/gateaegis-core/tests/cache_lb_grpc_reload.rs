@@ -101,6 +101,7 @@ fn l1_wtinylfu_protects_hot_entries_and_l2_key_file_persists_across_restarts() {
         max_vary_variants: 4,
         encrypt_l2_at_rest: false,
         l2_key_file: None,
+        distributed_purge_dir: None,
     })
     .expect("cache");
 
@@ -155,6 +156,7 @@ fn l1_wtinylfu_protects_hot_entries_and_l2_key_file_persists_across_restarts() {
             max_vary_variants: 4,
             encrypt_l2_at_rest: true,
             l2_key_file: Some(key_file.clone()),
+            distributed_purge_dir: None,
         })
         .expect("c1");
         let mut entry = (*make_entry("https://persist.example/secret", 16)).clone();
@@ -178,6 +180,7 @@ fn l1_wtinylfu_protects_hot_entries_and_l2_key_file_persists_across_restarts() {
             max_vary_variants: 4,
             encrypt_l2_at_rest: true,
             l2_key_file: Some(key_file.clone()),
+            distributed_purge_dir: None,
         })
         .expect("c2");
         let recovered = c2
@@ -204,6 +207,7 @@ fn l1_wtinylfu_protects_hot_entries_and_l2_key_file_persists_across_restarts() {
             max_vary_variants: 4,
             encrypt_l2_at_rest: true,
             l2_key_file: Some(key_file_2),
+            distributed_purge_dir: None,
         })
         .expect("c3");
         assert!(
@@ -415,6 +419,8 @@ async fn route_cache_rules_and_fastcgi_cache_end_to_end() {
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
 
@@ -453,6 +459,7 @@ async fn route_cache_rules_and_fastcgi_cache_end_to_end() {
             max_connections_per_endpoint: 16,
             max_pending_requests: 16,
             retry: RetryPolicyConfig::default(),
+            adaptive: gateaegis_core::adaptive::AdaptiveTrafficConfig::default(),
             health_check: None,
             passive_unhealthy_threshold: 0,
             passive_eject_ms: 5_000,
@@ -512,6 +519,7 @@ async fn route_cache_rules_and_fastcgi_cache_end_to_end() {
                 path_prefix: Some("/".into()),
                 cache_rules: RouteCacheRules {
                     valid_statuses,
+                    streaming_fill: false,
                     bypass_headers: vec!["x-bypass=1".into()],
                     no_cache_headers: vec!["x-no-cache".into()],
                     key_template: Some("$scheme://$host$uri".into()),
@@ -651,6 +659,228 @@ async fn route_cache_rules_and_fastcgi_cache_end_to_end() {
     handle.shutdown_gracefully().await.expect("shutdown");
 }
 
+#[tokio::test]
+async fn origin_shield_is_used_only_for_cacheable_get_misses() {
+    let spawn_origin = |label: &'static str, hits: Arc<AtomicUsize>| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+        let addr = listener.local_addr().expect("origin addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                            let mut response =
+                                Response::new(Full::new(Bytes::from(format!("{label}-v{n}"))));
+                            response.headers_mut().insert(
+                                CACHE_CONTROL,
+                                HeaderValue::from_static("public, max-age=60"),
+                            );
+                            Ok::<_, hyper::Error>(response)
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        addr
+    };
+
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let shield_hits = Arc::new(AtomicUsize::new(0));
+    let origin_addr = spawn_origin("origin", Arc::clone(&origin_hits)).await;
+    let shield_addr = spawn_origin("shield", Arc::clone(&shield_hits)).await;
+
+    let make_upstream = |id: &str, addr: SocketAddr| UpstreamConfig {
+        id: id.into(),
+        scheme: UpstreamScheme::Http,
+        sni_server_name: None,
+        tls_profile: None,
+        trust_bundle: None,
+        client_certificate: None,
+        client_private_key: None,
+        allow_private_ips: false,
+        allowed_cidrs: vec!["127.0.0.1/32".into()],
+        lb_policy: LbPolicyKind::WeightedRr,
+        consistent_hash_key: ConsistentHashKey::Path,
+        http_version: UpstreamHttpVersion::H1,
+        connect_timeout_ms: 2_000,
+        response_header_timeout_ms: 5_000,
+        stream_idle_timeout_ms: 5_000,
+        max_connections_per_endpoint: 16,
+        max_pending_requests: 16,
+        retry: RetryPolicyConfig::default(),
+        adaptive: gateaegis_core::adaptive::AdaptiveTrafficConfig::default(),
+        health_check: None,
+        passive_unhealthy_threshold: 0,
+        passive_eject_ms: 5_000,
+        max_ejection_percent: 100,
+        ejection_fail_closed: false,
+        circuit_breaker: None,
+        outlier_detection: None,
+        dns_ttl_ms: 2_000,
+        srv_service: None,
+        dns_server: None,
+        srv_refresh_secs: 30,
+        sticky_cookie: None,
+        proxy_protocol: None,
+        allowed_spiffe_trust_domains: Vec::new(),
+        allowed_spiffe_ids: Vec::new(),
+        endpoints: vec![UpstreamEndpointConfig {
+            addr: addr.to_string(),
+            weight: 1,
+            backup: false,
+            down: false,
+            slow_start_ms: 0,
+        }],
+    };
+
+    let mut caches = BTreeMap::new();
+    caches.insert(
+        "edge".into(),
+        CacheConfig {
+            memory_max_bytes: 1024 * 1024,
+            disk_dir: None,
+            disk_max_bytes: 0,
+            max_object_bytes: 64 * 1024,
+            collapsed_forwarding: true,
+            max_vary_variants: 4,
+            encrypt_l2_at_rest: false,
+            l2_key_file: None,
+            origin_shield_upstream: Some("shield".into()),
+            distributed_purge_dir: None,
+        },
+    );
+
+    let cfg = Config {
+        listeners: vec![ListenerConfig {
+            id: "http".into(),
+            bind: "127.0.0.1:0".parse().expect("listener addr"),
+            protocol: ListenerProtocol::Http,
+            tls_profile: None,
+            strict_sni: true,
+            certificates: Vec::new(),
+            client_auth_trust_bundle: None,
+            enable_http3: false,
+            quic_require_retry: false,
+            ..ListenerConfig::default()
+        }],
+        upstreams: vec![
+            make_upstream("origin", origin_addr),
+            make_upstream("shield", shield_addr),
+        ],
+        caches,
+        routes: vec![RouteConfig {
+            id: Some("shielded".into()),
+            listener: "http".into(),
+            host: "shield.example".into(),
+            path_prefix: Some("/".into()),
+            action: RouteAction::Proxy {
+                upstream: "origin".into(),
+                cache: Some("edge".into()),
+            },
+            ..RouteConfig::default()
+        }],
+        ..Config::default()
+    };
+
+    let handle = ServerBuilder::new(cfg)
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = handle.bound_listeners()[0].local_addr;
+
+    let (first, first_body) = send_h1(
+        addr,
+        Request::builder()
+            .uri("/cached")
+            .header(HOST, "shield.example")
+            .body(Full::new(Bytes::new()))
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(first.headers.get("x-cache").expect("x-cache"), "MISS");
+    assert_eq!(first_body.as_ref(), b"shield-v1");
+    assert_eq!(shield_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+
+    let (hit, hit_body) = send_h1(
+        addr,
+        Request::builder()
+            .uri("/cached")
+            .header(HOST, "shield.example")
+            .body(Full::new(Bytes::new()))
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(hit.headers.get("x-cache").expect("x-cache"), "HIT");
+    assert_eq!(hit_body.as_ref(), b"shield-v1");
+    assert_eq!(shield_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+
+    let (unsafe_response, unsafe_body) = send_h1(
+        addr,
+        Request::builder()
+            .method("POST")
+            .uri("/unsafe")
+            .header(HOST, "shield.example")
+            .body(Full::new(Bytes::from_static(b"payload")))
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(
+        unsafe_response.headers.get("x-cache").expect("x-cache"),
+        "BYPASS"
+    );
+    assert_eq!(unsafe_body.as_ref(), b"origin-v1");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(shield_hits.load(Ordering::SeqCst), 1);
+
+    let (no_store, no_store_body) = send_h1(
+        addr,
+        Request::builder()
+            .uri("/cached")
+            .header(HOST, "shield.example")
+            .header(CACHE_CONTROL, "no-store")
+            .body(Full::new(Bytes::new()))
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(no_store.headers.get("x-cache").expect("x-cache"), "BYPASS");
+    assert_eq!(no_store_body.as_ref(), b"origin-v2");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(shield_hits.load(Ordering::SeqCst), 1);
+
+    let (authorized, authorized_body) = send_h1(
+        addr,
+        Request::builder()
+            .uri("/cached")
+            .header(HOST, "shield.example")
+            .header("authorization", "Bearer test-token")
+            .body(Full::new(Bytes::new()))
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(
+        authorized.headers.get("x-cache").expect("x-cache"),
+        "BYPASS"
+    );
+    assert_eq!(authorized_body.as_ref(), b"origin-v3");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(shield_hits.load(Ordering::SeqCst), 1);
+
+    handle.shutdown_gracefully().await.expect("shutdown");
+}
+
 struct DelayedGrpcBody(mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>);
 
 impl http_body::Body for DelayedGrpcBody {
@@ -734,6 +964,7 @@ async fn grpc_unified_deadline_aborts_slow_streaming_body() {
                 max_retries: 0,
                 ..RetryPolicyConfig::default()
             },
+            adaptive: gateaegis_core::adaptive::AdaptiveTrafficConfig::default(),
             health_check: None,
             passive_unhealthy_threshold: 0,
             passive_eject_ms: 5_000,

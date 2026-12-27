@@ -371,14 +371,21 @@ impl ServerBuilder {
                 socket_options: sl.socket_options.clone(),
             });
         }
-        let stream_plane =
-            build_stream_data_plane(&self.config, &in_memory, &acme_challenges, None)?;
+        let wasm_plugins = build_wasm_plugins(&self.config, &in_memory)?;
+        let stream_plane = build_stream_data_plane(
+            &self.config,
+            &in_memory,
+            &acme_challenges,
+            Arc::clone(&wasm_plugins),
+            None,
+        )?;
 
         let snapshot = build_data_plane_snapshot(
             self.config,
             1,
             &in_memory,
             Arc::new(listener_tls_map),
+            wasm_plugins,
             None,
             None,
             None,
@@ -743,10 +750,24 @@ fn build_stream_listener_tls(
     Ok(TlsAcceptor::from(Arc::new(rustls_cfg)))
 }
 
+fn build_wasm_plugins(
+    config: &Config,
+    in_memory: &InMemoryTlsOverrides,
+) -> Result<Arc<HashMap<String, Arc<WasmPluginRuntime>>>, Error> {
+    let mut wasm_plugins = HashMap::with_capacity(config.wasm_plugins.len());
+    for (pid, pcfg) in &config.wasm_plugins {
+        let in_mem = in_memory.wasm_modules.get(pid).map(Vec::as_slice);
+        let runtime = WasmPluginRuntime::load(pid.clone(), pcfg, in_mem)?;
+        wasm_plugins.insert(pid.clone(), Arc::new(runtime));
+    }
+    Ok(Arc::new(wasm_plugins))
+}
+
 fn build_stream_data_plane(
     config: &Config,
     in_memory: &InMemoryTlsOverrides,
     acme_challenges: &Arc<AcmeChallengeStore>,
+    wasm_plugins: Arc<HashMap<String, Arc<WasmPluginRuntime>>>,
     prev: Option<&StreamDataPlane>,
 ) -> Result<StreamDataPlane, Error> {
     let mut listener_tls = HashMap::new();
@@ -762,6 +783,7 @@ fn build_stream_data_plane(
         &config.stream_listeners,
         &listener_tls,
         trusted_proxies,
+        wasm_plugins,
         prev,
     )
 }
@@ -809,6 +831,7 @@ fn build_data_plane_snapshot(
     generation: u64,
     in_memory: &InMemoryTlsOverrides,
     listener_tls: Arc<HashMap<String, Arc<LiveListenerTls>>>,
+    wasm_plugins: Arc<HashMap<String, Arc<WasmPluginRuntime>>>,
     prev_upstreams: Option<PrevUpstreams<'_>>,
     prev_caches: Option<&HashMap<String, (CacheConfig, Arc<HierarchicalCache>)>>,
     prev_rate_limiters: Option<&HashMap<String, (RateLimitConfig, Arc<RateLimiter>)>>,
@@ -963,6 +986,7 @@ fn build_data_plane_snapshot(
                 max_vary_variants: cache_cfg.max_vary_variants,
                 encrypt_l2_at_rest: cache_cfg.encrypt_l2_at_rest,
                 l2_key_file: cache_cfg.l2_key_file.clone(),
+                distributed_purge_dir: cache_cfg.distributed_purge_dir.clone(),
             },
             share_dir,
         )?;
@@ -975,13 +999,6 @@ fn build_data_plane_snapshot(
             cache.register_as_active_external();
         }
         caches.insert(id.clone(), (cache_cfg.clone(), cache));
-    }
-
-    let mut wasm_plugins = HashMap::with_capacity(config.wasm_plugins.len());
-    for (pid, pcfg) in &config.wasm_plugins {
-        let in_mem = in_memory.wasm_modules.get(pid).map(Vec::as_slice);
-        let runtime = WasmPluginRuntime::load(pid.clone(), pcfg, in_mem)?;
-        wasm_plugins.insert(pid.clone(), Arc::new(runtime));
     }
 
     let cache_scopes = Arc::new(CacheScopes::compile(&config));
@@ -1008,7 +1025,7 @@ fn build_data_plane_snapshot(
         static_mounts: Arc::new(static_mounts),
         rate_limiters: Arc::new(rate_limiters),
         conn_limiters: Arc::new(conn_limiters),
-        wasm_plugins: Arc::new(wasm_plugins),
+        wasm_plugins,
     })
 }
 
@@ -1214,6 +1231,7 @@ struct RequestCache<'a> {
     extra_scope: Option<String>,
     authority: String,
     custom_key: Option<String>,
+    origin_shield: Option<Arc<UpstreamRuntime>>,
 }
 
 impl<'a> RequestCache<'a> {
@@ -1223,6 +1241,7 @@ impl<'a> RequestCache<'a> {
         prefix: &'a str,
         vars: &RequestVars<'a>,
         port: u16,
+        origin_shield: Option<Arc<UpstreamRuntime>>,
     ) -> Self {
         Self {
             cache,
@@ -1235,6 +1254,7 @@ impl<'a> RequestCache<'a> {
                 .key_template
                 .as_deref()
                 .map(|tmpl| expand_request_vars(tmpl, vars)),
+            origin_shield,
         }
     }
 
@@ -1245,6 +1265,7 @@ impl<'a> RequestCache<'a> {
         public_vars: &RequestVars<'a>,
         post_vars: &RequestVars<'_>,
         port: u16,
+        origin_shield: Option<Arc<UpstreamRuntime>>,
     ) -> Self {
         let norm_target = normalize_gateway_scope_authority(post_vars.http_host);
         Self {
@@ -1263,13 +1284,14 @@ impl<'a> RequestCache<'a> {
                 .key_template
                 .as_deref()
                 .map(|tmpl| expand_request_vars(tmpl, post_vars)),
+            origin_shield,
         }
     }
 
     async fn serve<F, Fut>(
         self,
         meta: &RequestMeta,
-        req: Request<RequestBody>,
+        mut req: Request<RequestBody>,
         shutdown: watch::Receiver<bool>,
         fetch: F,
     ) -> Response<GateBody>
@@ -1277,6 +1299,9 @@ impl<'a> RequestCache<'a> {
         F: Fn(Request<RequestBody>) -> Fut + Send + Sync,
         Fut: Future<Output = Response<GateBody>> + Send + 'static,
     {
+        if self.origin_shield.is_some() {
+            req.extensions_mut().insert(crate::cache::ShieldRoute);
+        }
         let changed_path =
             (req.uri().path() != meta.normalized_path).then(|| req.uri().path().to_owned());
         let path = changed_path.as_deref().unwrap_or(&meta.normalized_path);
@@ -1637,6 +1662,7 @@ fn build_upstream_runtimes(
             max_pending_requests: up.max_pending_requests,
             dns_ttl: Duration::from_millis(up.dns_ttl_ms),
             retry: up.retry.clone(),
+            adaptive: up.adaptive.clone(),
             health_check: up.health_check.clone(),
             sticky_cookie,
             srv_discovery,
@@ -1760,7 +1786,7 @@ impl ReloadController {
                 "unknown cache '{cache_id}'"
             )));
         };
-        Ok(cache.purge_entries(mode, target))
+        cache.try_purge(mode, target)
     }
 
     /// Lists all active upstream clusters and their live endpoint statuses.
@@ -1776,6 +1802,7 @@ impl ReloadController {
                     endpoints: rt.list_endpoint_statuses(),
                     circuit_breaker_state: cb.map(|(s, _)| s),
                     circuit_breaker_trips: cb.map_or(0, |(_, t)| t),
+                    adaptive: rt.adaptive_status(),
                 }
             })
             .collect();
@@ -1802,6 +1829,7 @@ impl ReloadController {
             endpoints,
             circuit_breaker_state: cb.map(|(s, _)| s),
             circuit_breaker_trips: cb.map_or(0, |(_, t)| t),
+            adaptive: rt.adaptive_status(),
         })
     }
 
@@ -1846,8 +1874,57 @@ impl ReloadController {
             .await
     }
 
+    /// The path always comes from the local server's startup arguments. Verify and parse
+    /// the same bounded bytes. Includes cannot be covered by a single-file digest.
+    pub(crate) async fn reload_if_current(
+        &self,
+        path: &std::path::Path,
+        generation: u64,
+        digest: String,
+        force: bool,
+    ) -> Result<ReloadOutcome, Error> {
+        use std::io::Read;
+        let path = path.to_owned();
+        self.reload_checked(
+            Some(generation),
+            move || {
+                let mut input = String::new();
+                let max = crate::config::ConfigFileLimits::default().max_bytes;
+                std::fs::File::open(path)
+                    .and_then(|file| file.take(max as u64 + 1).read_to_string(&mut input))
+                    .map_err(|_| {
+                        Error::ConfigValidation("unable to read fleet configuration".into())
+                    })?;
+                if input.len() > max {
+                    return Err(Error::ConfigValidation(
+                        "fleet configuration exceeds the byte limit".into(),
+                    ));
+                }
+                if crate::admin::config_digest(input.as_bytes()) != digest {
+                    return Err(Error::ConfigValidation(
+                        "configuration digest mismatch".into(),
+                    ));
+                }
+                Config::from_toml_str(&input)
+                    .map_err(|_| Error::ConfigValidation("invalid fleet configuration".into()))
+            },
+            force,
+        )
+        .await
+    }
+
     async fn reload_with_reader(
         &self,
+        read_validated: impl FnOnce() -> Result<Config, Error> + Send + 'static,
+        force_ticket_rotation: bool,
+    ) -> Result<ReloadOutcome, Error> {
+        self.reload_checked(None, read_validated, force_ticket_rotation)
+            .await
+    }
+
+    async fn reload_checked(
+        &self,
+        generation: Option<u64>,
         read_validated: impl FnOnce() -> Result<Config, Error> + Send + 'static,
         force_ticket_rotation: bool,
     ) -> Result<ReloadOutcome, Error> {
@@ -1855,6 +1932,11 @@ impl ReloadController {
         // Cancellation releases the publication lock for in-memory and ACME updates.
         let reader = Arc::clone(&self.disk_reader).lock_owned().await;
         let guard = self.reload_lock.lock().await;
+        if generation.is_some_and(|expected| expected != self.current_generation()) {
+            return Err(Error::ConfigValidation(
+                "configuration generation changed".into(),
+            ));
+        }
         let next_config = tokio::task::spawn_blocking(move || {
             let _reader = reader;
             read_validated()
@@ -1946,10 +2028,12 @@ impl ReloadController {
             }
         }
         let prev_stream = self.stream_plane.load();
+        let wasm_plugins = build_wasm_plugins(&next_config, &self.in_memory)?;
         let next_stream_plane = build_stream_data_plane(
             &next_config,
             &self.in_memory,
             &self.acme_challenges,
+            Arc::clone(&wasm_plugins),
             Some(&prev_stream),
         )?;
 
@@ -2005,6 +2089,7 @@ impl ReloadController {
             next_gen,
             &self.in_memory,
             Arc::new(next_listener_tls),
+            wasm_plugins,
             Some((
                 prev_snap.config.upstreams.as_slice(),
                 prev_snap.upstreams.as_ref(),
@@ -2149,6 +2234,7 @@ impl ReloadController {
                 cfg,
                 &self.in_memory,
                 &self.acme_challenges,
+                Arc::clone(&prev_snap.wasm_plugins),
                 Some(&prev_stream),
             ) {
                 self.stream_plane.store(Arc::new(next_stream_plane));
@@ -3462,7 +3548,9 @@ async fn handle_accepted_stream<S>(
                 peer_addr: effective_peer_addr,
                 tls: Some(tls_info),
             };
-            let bounded_io = IdleTimeoutIo::new(tls_stream, idle_timeout);
+            // Indirection limits the size of the HTTP driver variant of the shared
+            // accept future. The smaller handshake variant still lives inline.
+            let bounded_io = IdleTimeoutIo::new(Box::new(tls_stream), idle_timeout);
             serve_http_io(bounded_io, conn_info, runtime, shutdown).await;
         } else {
             let tls_stream = tokio::select! {
@@ -3501,7 +3589,7 @@ async fn handle_accepted_stream<S>(
                 peer_addr: effective_peer_addr,
                 tls: Some(tls_info),
             };
-            let bounded_io = IdleTimeoutIo::new(tls_stream, idle_timeout);
+            let bounded_io = IdleTimeoutIo::new(Box::new(tls_stream), idle_timeout);
             serve_http_io(bounded_io, conn_info, runtime, shutdown).await;
         }
     } else {
@@ -3634,7 +3722,11 @@ async fn serve_http_io<I>(
         h1.timer(TokioTimer::new())
             .header_read_timeout(Duration::from_millis(limits.header_read_timeout_ms))
             .max_buf_size(limits.max_header_bytes.max(65_536));
-        let conn = h1.serve_connection(io, svc).with_upgrades();
+        // Hyper's H1 dispatcher embeds Option<Service::Future> in every connection, even
+        // between requests. Keep the full proxy/cache dispatch state only while a request
+        // is active. H2 already schedules each stream independently.
+        let compact = service_fn(move |req| Box::pin(hyper::service::Service::call(&svc, req)));
+        let conn = h1.serve_connection(io, compact).with_upgrades();
         tokio::pin!(conn);
         tokio::select! {
             biased;
@@ -4387,6 +4479,16 @@ pub(crate) async fn dispatch_http_request(
                         }
                     }
                 }
+                // A plugin that can mutate request or response headers is not cache-pure. Bypass
+                // both lookup and storage so one request's guest-derived state cannot be served to
+                // another client or persist in L1/L2 across generations.
+                if m.wasm_plugins.iter().any(|pid| {
+                    snap.wasm_plugins
+                        .get(pid)
+                        .is_some_and(|plugin| plugin.is_cache_unsafe())
+                }) {
+                    parts.extensions.insert(CachePolicyDecision::Bypass);
+                }
                 wasm_response_eligible = true;
 
                 // 5f. Built-in immediate actions (`RedirectHttps`, `Redirect`, `FixedResponse`).
@@ -4626,15 +4728,27 @@ pub(crate) async fn dispatch_http_request(
                             );
                         };
                         let cache_ctx = cache.as_deref().and_then(|cid| {
-                            let (_, cache) = snap.caches.get(cid)?;
+                            let (cache_cfg, cache) = snap.caches.get(cid)?;
                             let prefix = snap.cache_scopes.proxy.get(effective_upstream)?;
-                            Some(RequestCache::new(
+                            let origin_shield = cache_cfg
+                                .origin_shield_upstream
+                                .as_deref()
+                                .and_then(|id| snap.upstreams.get(id).cloned());
+                            let mut ctx = RequestCache::new(
                                 cache,
                                 m.cache_rules,
                                 prefix,
                                 &vars,
                                 conn_info.local_addr.port(),
-                            ))
+                                origin_shield,
+                            );
+                            if let Some(shield) = &ctx.origin_shield {
+                                ctx.extra_scope = Some(format!(
+                                    "shield:{}:",
+                                    snap.cache_scopes.proxy.get(&shield.id)?
+                                ));
+                            }
+                            Some(ctx)
                         });
 
                         if m.propagate_pqc_headers {
@@ -4791,10 +4905,28 @@ pub(crate) async fn dispatch_http_request(
                                                             chosen_up_id.as_str(),
                                                             String::as_str,
                                                         );
-                                                    Some((Arc::clone(cache_arc), prefix.to_owned()))
+                                                    let origin_shield = snap_for_hook
+                                                        .caches
+                                                        .get(cid)
+                                                        .and_then(|(cfg, _)| {
+                                                            cfg.origin_shield_upstream
+                                                                .as_deref()
+                                                                .and_then(|id| {
+                                                                    snap_for_hook
+                                                                        .upstreams
+                                                                        .get(id)
+                                                                        .cloned()
+                                                                })
+                                                        });
+                                                    let prefix = if let Some(shield) = &origin_shield {
+                                                        format!("{prefix}shield:{}:", snap_for_hook.cache_scopes.proxy.get(&shield.id)?)
+                                                    } else { prefix.to_owned() };
+                                                    Some((Arc::clone(cache_arc), prefix, origin_shield))
                                                 });
 
-                                            if let Some((cache_arc, prefix)) = hook_cache {
+                                            if let Some((cache_arc, prefix, origin_shield)) =
+                                                hook_cache
+                                            {
                                                 let fail_slot: Arc<Mutex<Option<StatusCode>>> =
                                                     Arc::new(Mutex::new(None));
                                                 let fail_slot_cb = Arc::clone(&fail_slot);
@@ -4807,7 +4939,7 @@ pub(crate) async fn dispatch_http_request(
                                                 let path = changed_path
                                                     .as_deref()
                                                     .unwrap_or(&meta_ref.normalized_path);
-                                                let mut scope = if effective_custom_key.is_some() {
+                                                let scope = if effective_custom_key.is_some() {
                                                     prefix
                                                 } else {
                                                     let mut s = String::with_capacity(
@@ -4818,7 +4950,7 @@ pub(crate) async fn dispatch_http_request(
                                                     s.push_str(&meta_ref.forwarded_path);
                                                     s
                                                 };
-                                                let _ = &mut scope;
+                                                if origin_shield.is_some() { req.extensions_mut().insert(crate::cache::ShieldRoute); }
                                                 let resp = cache_arc
                                                     .handle_cached_request_with_rules(
                                                         &scope,
@@ -4830,7 +4962,11 @@ pub(crate) async fn dispatch_http_request(
                                                         req,
                                                         sh_proxy.clone(),
                                                         move |up_req| {
-                                                            let up = Arc::clone(&chosen_up);
+                                                            let up = origin_shield
+                                                                .as_ref().filter(|_| up_req.extensions().get::<crate::cache::ShieldFetch>().is_some()).cloned()
+                                                                .unwrap_or_else(|| {
+                                                                    Arc::clone(&chosen_up)
+                                                                });
                                                             let filter = Arc::clone(&up_filter);
                                                             let conn = conn_info.clone();
                                                             let m_owned = meta_ref.clone();
@@ -4930,8 +5066,19 @@ pub(crate) async fn dispatch_http_request(
                                 let meta_ref = &meta;
                                 let metrics = Arc::clone(&runtime.metrics);
                                 let sh_proxy = shutdown.clone();
+                                let shield = ctx.origin_shield.clone();
                                 ctx.serve(meta_ref, req, sh_proxy.clone(), move |mut up_req| {
-                                    let up = Arc::clone(&up);
+                                    let up = Arc::clone(
+                                        shield
+                                            .as_ref()
+                                            .filter(|_| {
+                                                up_req
+                                                    .extensions()
+                                                    .get::<crate::cache::ShieldFetch>()
+                                                    .is_some()
+                                            })
+                                            .unwrap_or(&up),
+                                    );
                                     let conn = conn_info.clone();
                                     let m_owned = meta_ref.clone();
                                     let metrics = Arc::clone(&metrics);
@@ -5010,6 +5157,7 @@ pub(crate) async fn dispatch_http_request(
                                 prefix,
                                 &vars,
                                 conn_info.local_addr.port(),
+                                None,
                             ))
                         });
                         let r = if let Some(fcgi) = snap.fastcgi_upstreams.get(upstream).cloned() {
@@ -5187,6 +5335,7 @@ pub(crate) async fn dispatch_http_request(
                                                                                 conn_info
                                                                                     .local_addr
                                                                                     .port(),
+                                                                                None,
                                                                             ),
                                                                         )
                                                                     });
@@ -5264,6 +5413,7 @@ pub(crate) async fn dispatch_http_request(
                                             prefix,
                                             &gw_vars,
                                             conn_info.local_addr.port(),
+                                            None,
                                         ))
                                     });
                                     if let Some(ctx) = cache_ctx {
@@ -5395,6 +5545,7 @@ pub(crate) async fn dispatch_http_request(
                                                                                 conn_info
                                                                                     .local_addr
                                                                                     .port(),
+                                                                                None,
                                                                             ),
                                                                         )
                                                                     });
@@ -5466,6 +5617,7 @@ pub(crate) async fn dispatch_http_request(
                                             prefix,
                                             &gw_vars,
                                             conn_info.local_addr.port(),
+                                            None,
                                         ))
                                     });
                                     if let Some(ctx) = cache_ctx {
@@ -6971,30 +7123,38 @@ struct IdleTimeoutIo<T> {
     inner: T,
     framing: Option<(Arc<HttpConnection>, framing::Framing)>,
     timeout: Duration,
-    reset_granularity: Duration,
+    deadline: TokioInstant,
     sleep: Pin<Box<Sleep>>,
 }
 
 impl<T> IdleTimeoutIo<T> {
     fn new(inner: T, timeout: Duration) -> Self {
-        let reset_granularity = (timeout / 4).min(Duration::from_millis(250));
+        let sleep = Box::pin(tokio::time::sleep(timeout));
         Self {
             inner,
             timeout,
-            reset_granularity,
+            deadline: sleep.deadline(),
             framing: None,
-            sleep: Box::pin(tokio::time::sleep(timeout)),
+            sleep,
         }
     }
 
     fn reset_deadline(&mut self) {
-        let target = TokioInstant::now() + self.timeout;
-        if target.saturating_duration_since(self.sleep.deadline()) >= self.reset_granularity {
-            self.sleep.as_mut().reset(target);
-        }
+        // Traffic can only postpone the deadline. Avoid moving an active timer between
+        // wheel slots on every burst, without rounding away the last part of a timeout.
+        self.deadline = TokioInstant::now()
+            .checked_add(self.timeout)
+            .unwrap_or(self.deadline);
     }
 
     fn poll_idle_expired(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.sleep.as_mut().poll(cx).is_pending() {
+            return false;
+        }
+        if TokioInstant::now() >= self.deadline {
+            return true;
+        }
+        self.sleep.as_mut().reset(self.deadline);
         self.sleep.as_mut().poll(cx).is_ready()
     }
 
@@ -7501,26 +7661,45 @@ mod idle_timeout_tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn vectored_write_forwards_buffers_and_keeps_idle_timeout() -> Result<()> {
         let mut io = IdleTimeoutIo::new(VectoredSink::default(), Duration::from_secs(1));
         assert!(io.is_write_vectored());
-        let now = Instant::now();
-        io.sleep.as_mut().reset(now);
+        let old_timer = io.sleep.deadline();
+        tokio::time::advance(Duration::from_millis(150)).await;
         let bufs = [IoSlice::new(b"ab"), IoSlice::new(b"cd")];
 
         assert_eq!(io.write_vectored(&bufs).await?, 4);
         assert_eq!(io.inner.written, b"abcd");
-        let deadline = io.sleep.deadline();
-        assert!(deadline > now);
+        let deadline = io.deadline;
+        assert_eq!(deadline, old_timer + Duration::from_millis(150));
+        assert_eq!(io.sleep.deadline(), old_timer);
 
         assert_eq!(io.write_vectored(&[]).await?, 0);
-        assert_eq!(io.sleep.deadline(), deadline);
+        assert_eq!(io.deadline, deadline);
 
         io.inner.stalled = true;
-        io.sleep.as_mut().reset(Instant::now());
-        let result = io.write_vectored(&bufs).await;
+        // Let Tokio drive the old wake and the newly registered timer without further IO.
+        let result = tokio::time::timeout(Duration::from_secs(2), io.write_vectored(&bufs)).await?;
         assert!(matches!(result, Err(err) if err.kind() == ErrorKind::TimedOut));
+        assert!(Instant::now() >= deadline);
+        assert!(Instant::now() <= deadline + Duration::from_millis(2));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_read_wakes_at_postponed_deadline() -> Result<()> {
+        use tokio::io::AsyncReadExt;
+        let (stream, _client) = tokio::io::duplex(64);
+        let mut io = IdleTimeoutIo::new(stream, Duration::from_secs(10));
+        tokio::time::advance(Duration::from_secs(9)).await;
+        io.write_all(b"data").await?;
+        let renewed = io.deadline;
+        // With time paused, Tokio automatically advances to the next timer when idle.
+        let result = io.read_u8().await;
+        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::TimedOut));
+        assert!(Instant::now() >= renewed);
+        assert!(Instant::now() <= renewed + Duration::from_millis(2));
         Ok(())
     }
 }

@@ -297,6 +297,8 @@ async fn proxy_handler_supports_full_pingora_class_lifecycle_hooks() {
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
 
@@ -594,6 +596,8 @@ async fn upstream_request_filter_injected_authorization_prevents_shared_caching(
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
     let mut valid_statuses = BTreeMap::new();
@@ -739,6 +743,8 @@ async fn server_builder_injects_custom_load_balancer_and_cache_storage() {
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
 
@@ -915,6 +921,8 @@ async fn hook_only_upstream_cache_scope_invalidates_after_endpoint_reload() {
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
     let mut valid_statuses = BTreeMap::new();
@@ -1159,6 +1167,8 @@ async fn external_cache_tag_purge_is_selective_and_304_no_store_evicts_external(
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
     let cfg = Config {
@@ -1277,6 +1287,8 @@ async fn proxy_set_header_authorization_prevents_shared_caching() {
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
         },
     );
     let mut valid_statuses = BTreeMap::new();

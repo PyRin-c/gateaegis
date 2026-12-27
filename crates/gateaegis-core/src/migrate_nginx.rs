@@ -16,6 +16,7 @@ use std::path::PathBuf;
 
 use gateaegis_platform::SocketOptionsConfig;
 use gateaegis_tls::{MinTlsVersion, TlsPolicySpec, TlsProfileKind};
+use serde::Serialize;
 
 use crate::Error;
 use crate::access_log::{AccessLogConfig, AccessLogFormat, AccessLogSink};
@@ -46,7 +47,8 @@ use crate::traffic::{
 };
 
 /// Severity of an Nginx migration diagnostic.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MigrationSeverity {
     /// Informational migration note (e.g. automatic improvement applied).
     Info,
@@ -57,7 +59,7 @@ pub enum MigrationSeverity {
 }
 
 /// Line-numbered diagnostic emitted during `nginx.conf` -> `gateaegis.toml` migration.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct MigrationDiagnostic {
     /// 1-based line number in the source `nginx.conf`.
     pub line: usize,
@@ -662,6 +664,7 @@ impl NginxConverter {
             max_connections_per_endpoint: 128,
             max_pending_requests: 256,
             retry: RetryPolicyConfig::default(),
+            adaptive: crate::adaptive::AdaptiveTrafficConfig::default(),
             health_check: None,
             passive_unhealthy_threshold: 3,
             passive_eject_ms: 10_000,
@@ -835,6 +838,8 @@ impl NginxConverter {
                 max_vary_variants: 8,
                 encrypt_l2_at_rest: false,
                 l2_key_file: None,
+                origin_shield_upstream: None,
+                distributed_purge_dir: None,
             },
         );
     }
@@ -2513,6 +2518,7 @@ impl NginxConverter {
             max_connections_per_endpoint: 128,
             max_pending_requests: 256,
             retry: RetryPolicyConfig::default(),
+            adaptive: crate::adaptive::AdaptiveTrafficConfig::default(),
             health_check: None,
             passive_unhealthy_threshold: 3,
             passive_eject_ms: 10_000,

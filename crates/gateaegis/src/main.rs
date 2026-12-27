@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod fleet;
+
 #[cfg(all(feature = "idle-trim", target_os = "linux", target_env = "gnu"))]
 mod idle_trim;
 
@@ -12,12 +14,22 @@ use clap::{Parser, Subcommand, ValueEnum};
 use gateaegis_core::admin::AdminClient;
 use gateaegis_core::cache::PurgeMode;
 use gateaegis_core::config::Config;
+use gateaegis_core::config_inspect::{
+    ExplainRequest, MAX_REPLAY_BYTES, ReplayCase, diff_configurations, explain_request,
+    inspect_config, parse_replay_jsonl, verify_expectations,
+};
 use gateaegis_core::lb::UpstreamMutationOp;
-use gateaegis_core::migrate_nginx::{MigrationSeverity, migrate_nginx_conf};
+use gateaegis_core::migrate_nginx::{MigrationDiagnostic, MigrationSeverity, migrate_nginx_conf};
+use gateaegis_core::plugin_manager::{
+    PluginTrustKey, install_package, list_versions, rollback, trust_add, trust_list, trust_remove,
+    verify_installed,
+};
+use gateaegis_core::pqc_ops::{build_pqc_report, render_human};
 use gateaegis_core::server::ServerBuilder;
 use gateaegis_platform::AdminEndpoint;
 use gateaegis_tls::DiagnosticSeverity;
 use serde::Deserialize;
+use serde_json::to_string_pretty;
 use tracing_subscriber::EnvFilter;
 
 /// Minimal configuration extractor used by `reload`, `status`, and `cache purge` so an
@@ -26,6 +38,13 @@ use tracing_subscriber::EnvFilter;
 #[derive(Deserialize)]
 struct AdminOnlyConfig {
     admin: Option<AdminEndpoint>,
+}
+
+#[derive(serde::Serialize)]
+struct NginxVerificationOutput<'a> {
+    migration_diagnostics: &'a [MigrationDiagnostic],
+    nginx_syntax_checked: bool,
+    replay: &'a gateaegis_core::MigrationVerificationReport,
 }
 
 #[derive(Debug, Parser)]
@@ -41,6 +60,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Deploy validated configuration generations across GateAegis nodes.
+    Fleet {
+        #[command(subcommand)]
+        action: fleet::Action,
+    },
     /// Run GateAegis in the foreground using the specified configuration file.
     Run {
         /// Path to `gateaegis.toml`.
@@ -84,13 +108,58 @@ enum Commands {
         #[command(subcommand)]
         action: UpstreamAction,
     },
+    /// Inventory TLS/PQC posture and produce a secret-free migration or compliance report.
+    Tls {
+        #[command(subcommand)]
+        action: TlsAction,
+    },
     /// Convert existing reverse-proxy configurations into `gateaegis.toml` with full diagnostics.
     Migrate {
         #[command(subcommand)]
         source: MigrateSource,
     },
+    /// Explain declarative request routing without contacting filesystems, upstreams, or plugins.
+    Explain {
+        #[command(subcommand)]
+        action: ExplainAction,
+    },
+    /// Compare two immutable configurations and optionally replay representative requests.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Manage locally installed, signature-verified WASM plugin versions.
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
+    },
     /// Print build, version, and Pure-Rust PQC provider information.
     Version,
+}
+
+#[derive(Debug, Subcommand)]
+enum TlsAction {
+    /// Summarize whether configured TLS paths are ready for a PQC migration.
+    Readiness(TlsReportArgs),
+    /// List profiles, certificates, listeners, and HTTPS upstream trust boundaries.
+    Inventory(TlsReportArgs),
+    /// Produce ordered actions for moving compatible/classical paths to PQC policies.
+    MigrationPlan(TlsReportArgs),
+    /// Produce a machine-readable policy and operational compliance report.
+    ComplianceReport(TlsReportArgs),
+}
+
+#[derive(Clone, Debug, clap::Args)]
+struct TlsReportArgs {
+    /// Path to `gateaegis.toml`.
+    #[arg(short, long)]
+    config: PathBuf,
+    /// Query the isolated Admin API for bounded live PQC negotiation counters.
+    #[arg(long)]
+    live: bool,
+    /// Emit stable JSON for CI or audit archives.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -209,13 +278,163 @@ enum MigrateSource {
         #[arg(long)]
         strict: bool,
     },
+    /// Verify migrated behavior against a JSONL expectation file and optional `nginx -t` check.
+    #[command(name = "verify-nginx", visible_alias = "nginx-verify")]
+    VerifyNginx {
+        /// Source `nginx.conf` used for conversion and optional syntax validation.
+        input: PathBuf,
+        /// GateAegis configuration to verify.  Defaults to the in-memory migration result.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// JSONL request cases with optional `expect` fields.
+        #[arg(long)]
+        replay: PathBuf,
+        /// Optional Nginx executable.  When provided, run `nginx -t -c <input>`.
+        #[arg(long)]
+        nginx_bin: Option<PathBuf>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ExplainAction {
+    /// Explain route, forwarded path, ACL, auth, cache, TLS, and rate-limit policy.
+    Request {
+        /// Path to `gateaegis.toml`.
+        #[arg(short, long)]
+        config: PathBuf,
+        /// HTTP host / `:authority`.
+        #[arg(long)]
+        host: String,
+        /// Request path, optionally with a query string.
+        #[arg(long)]
+        path: String,
+        /// HTTP method.
+        #[arg(long, default_value = "GET")]
+        method: String,
+        /// Optional listener ID when several listeners overlap.
+        #[arg(long)]
+        listener: Option<String>,
+        /// Optional client address used to evaluate IP ACLs.
+        #[arg(long)]
+        client_ip: Option<std::net::IpAddr>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// Show static field changes and replay route/security behavior across two configurations.
+    Diff {
+        /// Previous configuration.
+        old: PathBuf,
+        /// Candidate configuration.
+        new: PathBuf,
+        /// Optional JSONL replay cases.
+        #[arg(long)]
+        replay: Option<PathBuf>,
+        /// Emit machine-readable JSON for CI.
+        #[arg(long)]
+        json: bool,
+        /// Return a failure exit code when replay `expect` values do not match.
+        #[arg(long)]
+        fail_on_expectation: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PluginAction {
+    /// Verify and install a package directory containing manifest.json and module.wasm.
+    Install {
+        /// Package directory.
+        package: PathBuf,
+        /// Versioned plugin store root.
+        #[arg(long, default_value = "plugins")]
+        store: PathBuf,
+        /// Trusted Ed25519 key store.
+        #[arg(long, default_value = "plugins/trust.json")]
+        trust_store: PathBuf,
+        /// Replace an already installed version.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Verify the active or explicitly selected installed plugin version.
+    Verify {
+        /// Plugin identifier.
+        id: String,
+        /// Optional version; defaults to the active pointer.
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long, default_value = "plugins")]
+        store: PathBuf,
+        #[arg(long, default_value = "plugins/trust.json")]
+        trust_store: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Activate a previously installed and signature-verified version.
+    Rollback {
+        /// Plugin identifier.
+        id: String,
+        /// Version to activate.
+        version: String,
+        #[arg(long, default_value = "plugins")]
+        store: PathBuf,
+        #[arg(long, default_value = "plugins/trust.json")]
+        trust_store: PathBuf,
+    },
+    /// List installed versions and the active pointer.
+    Version {
+        /// Plugin identifier.
+        id: String,
+        #[arg(long, default_value = "plugins")]
+        store: PathBuf,
+    },
+    /// Manage trusted Ed25519 signing keys.
+    Trust {
+        #[command(subcommand)]
+        action: PluginTrustAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PluginTrustAction {
+    /// Add or replace a trusted key (32-byte hexadecimal public key).
+    Add {
+        #[arg(long, default_value = "plugins/trust.json")]
+        trust_store: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        public_key: String,
+    },
+    /// Remove a trusted signing key.
+    Remove {
+        #[arg(long, default_value = "plugins/trust.json")]
+        trust_store: PathBuf,
+        #[arg(long)]
+        id: String,
+    },
+    /// List trusted signing keys.
+    List {
+        #[arg(long, default_value = "plugins/trust.json")]
+        trust_store: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Fleet { action } => fleet::execute(action).await,
         Commands::Version => {
             println!("gateaegis {}", env!("CARGO_PKG_VERSION"));
             println!(
@@ -300,15 +519,160 @@ async fn main() -> ExitCode {
                 .await
             }
         },
+        Commands::Tls { action } => run_tls_report(action).await,
         Commands::Migrate { source } => match source {
             MigrateSource::Nginx {
                 input,
                 output,
                 strict,
             } => run_migrate_nginx(&input, output.as_deref(), strict),
+            MigrateSource::VerifyNginx {
+                input,
+                config,
+                replay,
+                nginx_bin,
+                json,
+            } => run_verify_nginx(
+                &input,
+                config.as_deref(),
+                &replay,
+                nginx_bin.as_deref(),
+                json,
+            ),
+        },
+        Commands::Explain { action } => match action {
+            ExplainAction::Request {
+                config,
+                host,
+                path,
+                method,
+                listener,
+                client_ip,
+                json,
+            } => run_explain_request(
+                &config,
+                ExplainRequest {
+                    listener,
+                    host,
+                    path,
+                    method,
+                    client_ip,
+                },
+                json,
+            ),
+        },
+        Commands::Config { action } => match action {
+            ConfigAction::Diff {
+                old,
+                new,
+                replay,
+                json,
+                fail_on_expectation,
+            } => run_config_diff(&old, &new, replay.as_deref(), json, fail_on_expectation),
+        },
+        Commands::Plugin { action } => match action {
+            PluginAction::Install {
+                package,
+                store,
+                trust_store,
+                replace,
+            } => run_plugin_install(&package, &store, &trust_store, replace),
+            PluginAction::Verify {
+                id,
+                version,
+                store,
+                trust_store,
+                json,
+            } => run_plugin_verify(&id, version.as_deref(), &store, &trust_store, json),
+            PluginAction::Rollback {
+                id,
+                version,
+                store,
+                trust_store,
+            } => run_plugin_rollback(&id, &version, &store, &trust_store),
+            PluginAction::Version { id, store } => run_plugin_versions(&id, &store),
+            PluginAction::Trust { action } => match action {
+                PluginTrustAction::Add {
+                    trust_store,
+                    id,
+                    public_key,
+                } => run_plugin_trust_add(&trust_store, &id, &public_key),
+                PluginTrustAction::Remove { trust_store, id } => {
+                    run_plugin_trust_remove(&trust_store, &id)
+                }
+                PluginTrustAction::List { trust_store, json } => {
+                    run_plugin_trust_list(&trust_store, json)
+                }
+            },
         },
         Commands::Run { config } => run_server(&config).await,
     }
+}
+
+async fn run_tls_report(action: TlsAction) -> ExitCode {
+    let (args, mode) = match action {
+        TlsAction::Readiness(args) => (args, "readiness"),
+        TlsAction::Inventory(args) => (args, "inventory"),
+        TlsAction::MigrationPlan(args) => (args, "migration_plan"),
+        TlsAction::ComplianceReport(args) => (args, "compliance_report"),
+    };
+    let cfg = match Config::load_file(&args.config) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("tls {mode} FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let metrics = if args.live {
+        match build_admin_client_from_loaded_config(&cfg) {
+            Ok(client) => match client.metrics().await {
+                Ok(metrics) => Some(metrics),
+                Err(err) => {
+                    eprintln!("tls {mode} WARNING (live metrics unavailable): {err}");
+                    None
+                }
+            },
+            Err(err) => {
+                eprintln!("tls {mode} WARNING (admin endpoint unavailable): {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let report = match build_pqc_report(&cfg, mode, metrics.as_deref()) {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("tls {mode} FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if args.json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(json) => println!("{json}"),
+            Err(err) => {
+                eprintln!("tls {mode} FAILED (JSON): {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        print!("{}", render_human(&report));
+    }
+    if mode != "inventory"
+        && (report.status == "not_ready"
+            || (args.live && (!report.live.available || report.live.truncated)))
+    {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn build_admin_client_from_loaded_config(config: &Config) -> Result<AdminClient, String> {
+    let admin_ep = config.admin.clone().ok_or_else(|| {
+        String::from("configuration does not define an [admin] control-plane endpoint")
+    })?;
+    AdminClient::new(admin_ep).map_err(|err| err.to_string())
 }
 
 fn build_admin_client_from_config(path: &Path) -> Result<AdminClient, String> {
@@ -536,6 +900,462 @@ fn run_migrate_nginx(input: &Path, output: Option<&Path>, strict: bool) -> ExitC
     ExitCode::SUCCESS
 }
 
+fn parse_replay_file(path: &Path) -> Result<Vec<ReplayCase>, String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(MAX_REPLAY_BYTES as u64 + 1)
+                .read_to_string(&mut text)
+        })
+        .map_err(|err| format!("failed to read replay '{}': {err}", path.display()))?;
+    parse_replay_jsonl(&text).map_err(|err| err.to_string())
+}
+
+fn run_explain_request(path: &Path, request: ExplainRequest, json: bool) -> ExitCode {
+    let cfg = match Config::load_file(path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("explain request FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let explanation = match explain_request(&cfg, request) {
+        Ok(explanation) => explanation,
+        Err(err) => {
+            eprintln!("explain request FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if json {
+        match to_string_pretty(&explanation) {
+            Ok(value) => println!("{value}"),
+            Err(err) => {
+                eprintln!("explain request JSON serialization FAILED: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        print_explanation(&explanation);
+    }
+    ExitCode::SUCCESS
+}
+
+fn print_explanation(explanation: &gateaegis_core::RequestExplanation) {
+    println!("listener: {}", explanation.listener);
+    println!("normalized_host: {}", explanation.normalized_host);
+    println!("normalized_path: {}", explanation.normalized_path);
+    println!(
+        "method_allowed: {}",
+        explanation
+            .method_allowed
+            .map_or_else(|| "unknown".to_string(), |allowed| allowed.to_string())
+    );
+    if let Some(route) = &explanation.route {
+        println!("route: {}", route.id);
+        println!("forwarded_path: {}", route.forwarded_path);
+        println!("action: {}", route.action);
+        println!("acl: {}", route.acl);
+        println!("authentication: {}", route.authentication);
+        println!("cache: {}", route.cache);
+        println!("tls: {}", route.tls);
+        println!("rate_limit: {}", route.rate_limit);
+        println!("rewrite: {}", route.rewrite);
+        for dynamic in &route.dynamic {
+            println!("dynamic: {dynamic}");
+        }
+    } else {
+        println!("route: (none)");
+    }
+    for warning in &explanation.warnings {
+        println!("warning: {warning}");
+    }
+}
+
+fn run_config_diff(
+    old_path: &Path,
+    new_path: &Path,
+    replay_path: Option<&Path>,
+    json: bool,
+    fail_on_expectation: bool,
+) -> ExitCode {
+    let old = match Config::load_file(old_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("config diff FAILED (old): {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let new = match Config::load_file(new_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("config diff FAILED (new): {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let replay = match replay_path.map(parse_replay_file).transpose() {
+        Ok(replay) => replay.unwrap_or_default(),
+        Err(err) => {
+            eprintln!("config diff FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let report = match diff_configurations(&old, &new, &replay) {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("config diff FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if json {
+        let status = print_json_report(&report, "config diff");
+        if fail_on_expectation
+            && report
+                .replay
+                .iter()
+                .any(|item| !item.expectation_errors.is_empty())
+        {
+            return ExitCode::FAILURE;
+        }
+        return status;
+    }
+    println!("static changes: {}", report.changes.len());
+    println!("route diagnostics: {}", report.diagnostics.len());
+    for diagnostic in &report.diagnostics {
+        println!(
+            "  [{}] {}{}",
+            diagnostic.code,
+            diagnostic.message,
+            diagnostic
+                .route
+                .as_deref()
+                .map_or(String::new(), |route| format!(" (route={route})"))
+        );
+    }
+    for change in &report.changes {
+        println!(
+            "  [{}] {}: {} -> {}{}",
+            change.category,
+            change.path,
+            display_json_value(&change.old),
+            display_json_value(&change.new),
+            if change.redacted { " (redacted)" } else { "" }
+        );
+    }
+    println!("replay cases: {}", report.replay.len());
+    println!(
+        "summary: total={} unchanged={} changed={} upstream_changed={} newly_rejected={} indeterminate={} tls_weakened={}",
+        report.summary.total,
+        report.summary.unchanged,
+        report.summary.changed,
+        report.summary.upstream_changed,
+        report.summary.newly_rejected,
+        report.summary.indeterminate,
+        report.summary.tls_weakened,
+    );
+    for replay in &report.replay {
+        if replay.changes.is_empty() && replay.expectation_errors.is_empty() {
+            println!("  [{}] unchanged", replay.index);
+        } else {
+            println!("  [{}] {}", replay.index, replay.changes.join(", "));
+            for error in &replay.expectation_errors {
+                println!("    expectation: {error}");
+            }
+        }
+    }
+    if fail_on_expectation
+        && report
+            .replay
+            .iter()
+            .any(|item| !item.expectation_errors.is_empty())
+    {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn display_json_value(value: &serde_json::Value) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "[unserializable]".into())
+}
+
+fn print_json_report<T: serde::Serialize>(report: &T, name: &str) -> ExitCode {
+    match to_string_pretty(report) {
+        Ok(value) => {
+            println!("{value}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{name} JSON serialization FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_plugin_install(package: &Path, store: &Path, trust_store: &Path, replace: bool) -> ExitCode {
+    match install_package(package, store, trust_store, replace) {
+        Ok(result) => {
+            println!(
+                "plugin install OK: id={} version={} signer={} module={}",
+                result.id,
+                result.version,
+                result.signing_key_id,
+                result.module_path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("plugin install FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_plugin_verify(
+    id: &str,
+    version: Option<&str>,
+    store: &Path,
+    trust_store: &Path,
+    json: bool,
+) -> ExitCode {
+    match verify_installed(store, trust_store, id, version) {
+        Ok(result) => {
+            if json {
+                match serde_json::to_string_pretty(&result) {
+                    Ok(value) => println!("{value}"),
+                    Err(err) => {
+                        eprintln!("plugin verify JSON serialization FAILED: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!(
+                    "plugin verify OK: id={} version={} current={} signer={} module={}",
+                    result.id,
+                    result.version,
+                    result.current,
+                    result.signing_key_id,
+                    result.module_path.display()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("plugin verify FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_plugin_rollback(id: &str, version: &str, store: &Path, trust_store: &Path) -> ExitCode {
+    match rollback(store, trust_store, id, version) {
+        Ok(result) => {
+            println!(
+                "plugin rollback OK: id={} active_version={} signer={}",
+                result.id, result.version, result.signing_key_id
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("plugin rollback FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_plugin_versions(id: &str, store: &Path) -> ExitCode {
+    match list_versions(store, id) {
+        Ok(versions) => {
+            if versions.is_empty() {
+                println!("plugin {id}: no installed versions");
+            } else {
+                for version in versions {
+                    println!(
+                        "plugin {} version={} current={}",
+                        version.id, version.version, version.current
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("plugin version FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn test_nginx_config(executable: &Path, input: &Path) -> std::io::Result<()> {
+    let status = std::process::Command::new(executable)
+        .arg("-t")
+        .arg("-c")
+        .arg(input.canonicalize()?)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("nginx -t returned {status}")))
+    }
+}
+
+fn run_verify_nginx(
+    input: &Path,
+    config_path: Option<&Path>,
+    replay_path: &Path,
+    nginx_bin: Option<&Path>,
+    json: bool,
+) -> ExitCode {
+    let source = match std::fs::read_to_string(input) {
+        Ok(source) => source,
+        Err(err) => {
+            eprintln!(
+                "nginx verification FAILED to read '{}': {err}",
+                input.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let migration = match migrate_nginx_conf(&source) {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("nginx verification FAILED during migration: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let config = match config_path {
+        Some(path) => match Config::load_file(path) {
+            Ok(config) => config,
+            Err(err) => {
+                eprintln!("nginx verification FAILED to load GateAegis config: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => migration.config,
+    };
+    let replay = match parse_replay_file(replay_path) {
+        Ok(replay) => replay,
+        Err(err) => {
+            eprintln!("nginx verification FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(executable) = nginx_bin
+        && let Err(err) = test_nginx_config(executable, input)
+    {
+        eprintln!("nginx verification FAILED: {err}");
+        return ExitCode::FAILURE;
+    }
+    let report = match verify_expectations(&config, &replay) {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("nginx verification FAILED during replay: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let migration_failed = migration
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity == MigrationSeverity::ManualActionRequired);
+    let replay_failed = report.checks.iter().any(|check| !check.passed);
+    if json {
+        let status = print_json_report(
+            &NginxVerificationOutput {
+                migration_diagnostics: &migration.diagnostics,
+                nginx_syntax_checked: nginx_bin.is_some(),
+                replay: &report,
+            },
+            "nginx verification",
+        );
+        return if migration_failed || replay_failed {
+            ExitCode::FAILURE
+        } else {
+            status
+        };
+    }
+    println!(
+        "nginx migration diagnostics: {}",
+        migration.diagnostics.len()
+    );
+    println!("replay cases: {}", report.cases);
+    for diagnostic in &migration.diagnostics {
+        println!(
+            "  line {} [{:?}] {}",
+            diagnostic.line, diagnostic.severity, diagnostic.message
+        );
+    }
+    for check in &report.checks {
+        if check.passed {
+            println!("  [{}] PASS", check.index);
+        } else {
+            println!("  [{}] FAIL: {}", check.index, check.errors.join(", "));
+        }
+    }
+    if migration_failed || replay_failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_plugin_trust_add(path: &Path, id: &str, public_key: &str) -> ExitCode {
+    match trust_add(
+        path,
+        PluginTrustKey {
+            id: id.to_string(),
+            public_key: public_key.to_string(),
+        },
+    ) {
+        Ok(()) => {
+            println!("plugin trust add OK: key={id}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("plugin trust add FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_plugin_trust_remove(path: &Path, id: &str) -> ExitCode {
+    match trust_remove(path, id) {
+        Ok(()) => {
+            println!("plugin trust remove OK: key={id}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("plugin trust remove FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_plugin_trust_list(path: &Path, json: bool) -> ExitCode {
+    match trust_list(path) {
+        Ok(store) => {
+            if json {
+                match serde_json::to_string_pretty(&store) {
+                    Ok(value) => println!("{value}"),
+                    Err(err) => {
+                        eprintln!("plugin trust list JSON serialization FAILED: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else if store.keys.is_empty() {
+                println!("(no trusted plugin keys)");
+            } else {
+                for key in store.keys {
+                    println!("key={} public_key={}", key.id, key.public_key);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("plugin trust list FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn run_check(path: &Path, syntax_only: bool) -> ExitCode {
     let cfg = match Config::load_file(path) {
         Ok(cfg) => cfg,
@@ -546,6 +1366,7 @@ fn run_check(path: &Path, syntax_only: bool) -> ExitCode {
     };
 
     if syntax_only {
+        print_inspection_diagnostics(&cfg);
         println!(
             "configuration syntax & semantics OK (skipped disk preflight): {} listener(s), {} tls profile(s), {} certificate(s), {} route(s)",
             cfg.listeners.len(),
@@ -571,6 +1392,7 @@ fn run_check(path: &Path, syntax_only: bool) -> ExitCode {
         cfg.certificates.len(),
         cfg.routes.len()
     );
+    print_inspection_diagnostics(&cfg);
     let budget = cfg.capacity_diagnostic();
     println!("  [INFO] [{}] {}", budget.code, budget.message);
     for diag in &report.diagnostics {
@@ -581,6 +1403,26 @@ fn run_check(path: &Path, syntax_only: bool) -> ExitCode {
         println!("  [{level}] [{}] {}", diag.code, diag.message);
     }
     ExitCode::SUCCESS
+}
+
+fn print_inspection_diagnostics(config: &Config) {
+    match inspect_config(config) {
+        Ok(diagnostics) => {
+            for diagnostic in diagnostics {
+                println!(
+                    "  [{}] [{}] {}{}",
+                    diagnostic.severity.to_ascii_uppercase(),
+                    diagnostic.code,
+                    diagnostic.message,
+                    diagnostic
+                        .route
+                        .as_deref()
+                        .map_or(String::new(), |route| format!(" (route={route})"))
+                );
+            }
+        }
+        Err(err) => println!("  [WARN] [INSPECTION_FAILED] {err}"),
+    }
 }
 
 async fn run_server(path: &Path) -> ExitCode {
