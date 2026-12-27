@@ -57,6 +57,7 @@ GateAegis は `QuantAegis` および `quantaegis-rustls` を基盤とする 100%
 
 | 脅威 | 攻撃ベクトル | GateAegis の対策 |
 |---|---|---|
+| 診断出力への認証情報の混入 | Rust フックが HTTP ヘッダーを `Debug` で整形する | リクエストの正規化時と応答フィルターの実行前に、`Authorization`・`Proxy-Authorization`・`Cookie`・`Set-Cookie` の各値に機密フラグを設定する。上流への送信、最終応答ヘッダー、管理 API リクエストにも適用する。フックは生の値にアクセスできるため、その値を直接ログに記録しない。 |
 | HTTP/2・HTTP/3 Connection Coalescing 迂回 | `a.example` 向けに認証された TLS 接続で `b.example` を要求 | `check_sni_host_coalescing` がハンドシェイク時と最新リロード後双方のリゾルバを照合（`default_cert` フォールバックなし）し、不一致やリロード後の vhost 失効時は `421 Misdirected Request` を返却。 |
 | パス正規化差異／ACL 回避 | `/%61dmin`, `/api/..;/secret`, `/api//v1`, `%2f`, `%5c`, `%00`, `\` | ルーティング・ACL・静的配信・キャッシュキー・上流転送のすべてに先立ち、単一の RFC 3986 §6.2.2.2 正規化（`validate_and_normalize_path`）を 1 回だけ適用。 |
 | `Host` / `:authority` 不一致・オープンリダイレクト | `:authority` と `Host` の矛盾、ポート不一致、`evil?.example.com`、括弧なし IPv6 | 厳格な RFC 1123/5952 許可リスト（`extract_and_validate_host`）によりホスト・ポートの完全一致を強制（不一致時は `400 Bad Request`）。 |

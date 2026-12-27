@@ -38,6 +38,7 @@ use zeroize::Zeroizing;
 
 use crate::Error;
 use crate::cache::PurgeMode;
+use crate::http_sec::mark_sensitive_headers;
 use crate::lb::{UpstreamMutationOp, UpstreamSummary};
 use crate::metrics::ServerMetrics;
 use crate::server::{ReloadController, ReloadOutcome};
@@ -503,8 +504,9 @@ where
 
 async fn handle_admin_request(
     ctx: &AdminContext,
-    req: Request<hyper::body::Incoming>,
+    mut req: Request<hyper::body::Incoming>,
 ) -> Response<Full<Bytes>> {
+    mark_sensitive_headers(req.headers_mut());
     // 1. Constant-time Bearer token verification for `LoopbackToken`.
     if let Some(expected) = &ctx.expected_bearer {
         let provided = req
@@ -1152,9 +1154,10 @@ where
     } else {
         Bytes::new()
     };
-    let req = builder
+    let mut req = builder
         .body(Full::new(payload))
         .map_err(|err| Error::Admin(format!("building admin HTTP request: {err}")))?;
+    mark_sensitive_headers(req.headers_mut());
 
     let resp = tokio::time::timeout(ADMIN_CONN_TIMEOUT, sender.send_request(req))
         .await

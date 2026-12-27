@@ -81,8 +81,8 @@ use crate::handler::{
 };
 use crate::http_sec::{
     IpNet, check_sni_host_coalescing, extract_and_validate_host, inject_pqc_telemetry_headers,
-    rewrite_uri_path, sanitize_incoming_headers, validate_and_normalize_path,
-    validate_content_length,
+    mark_sensitive_headers, rewrite_uri_path, sanitize_incoming_headers,
+    validate_and_normalize_path, validate_content_length,
 };
 use crate::lb::{
     CircuitBreaker, EndpointSpec, LoadBalancer, PassiveHealthPolicy, UpstreamMutationOp,
@@ -5893,6 +5893,8 @@ pub(crate) async fn dispatch_http_request(
 
     // 10. Structured `access_log`, latency histogram, cache hit/miss metric, W3C OTLP span
     //     export, and RAII `ConnPermit` held until body stream finishes.
+    // Response rules and filters may have appended cookies since the last hook.
+    mark_sensitive_headers(resp.headers_mut());
     if let Some(xc) = resp.headers().get("x-cache").and_then(|v| v.to_str().ok()) {
         runtime.metrics.record_cache_status(xc);
     }

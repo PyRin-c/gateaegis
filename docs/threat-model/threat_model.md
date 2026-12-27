@@ -57,6 +57,7 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 
 | Threat | Attack Vector | GateAegis Mitigation |
 |---|---|---|
+| Credentials in diagnostics | A Rust hook formats an HTTP header map with `Debug` | Mark every `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` value sensitive during request sanitization and before response filters. The same protection applies to outbound proxy requests, final response headers and admin requests. Hooks retain access to the bytes and must avoid logging them directly. |
 | HTTP/2 & HTTP/3 Connection Coalescing Bypass | Reusing a TLS connection authenticated for `a.example` to request `b.example` | `check_sni_host_coalescing` verifies both the handshake-time resolver AND the latest hot-reloaded listener resolver (without `default_cert` fallback), returning `421 Misdirected Request` on any mismatch or post-reload vhost revocation. |
 | Path Canonicalization / ACL Confusion | `/%61dmin`, `/api/..;/secret`, `/api//v1`, `%2f`, `%5c`, `%00`, `\` | Single canonical RFC 3986 §6.2.2.2 normalization (`validate_and_normalize_path`) applied once before routing, ACLs, static lookup, cache keying, and upstream forwarding. |
 | `Host` / `:authority` Disagreement & Open Redirect | Conflicting `:authority` and `Host`, ports mismatch, `evil?.example.com`, unbracketed IPv6 | Strict RFC 1123/5952 allowlist (`extract_and_validate_host`) enforcing exact host and port equality (`400 Bad Request`). |

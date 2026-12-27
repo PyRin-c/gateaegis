@@ -3217,6 +3217,8 @@ fn build_upstream_request(
             }
         }
     }
+    // Also cover values supplied by upstream request filters and proxy_set_header.
+    crate::http_sec::mark_sensitive_headers(req.headers_mut());
     if let Some(grpc_rem) = grpc_remaining {
         let ms = u64::try_from(grpc_rem.as_millis())
             .unwrap_or(u64::MAX)
@@ -3291,6 +3293,7 @@ fn build_websocket_h1_request(
         req.headers_mut().insert(HOST, val);
     }
     append_forwarding_headers(req.headers_mut(), conn_info, meta);
+    crate::http_sec::mark_sensitive_headers(req.headers_mut());
     Ok(req)
 }
 

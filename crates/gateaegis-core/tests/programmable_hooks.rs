@@ -84,6 +84,11 @@ async fn spawn_echo_backend(tag: &'static str, hits: Arc<AtomicUsize>) -> Socket
                         let mut builder = Response::builder().status(StatusCode::OK);
                         if path == "/private" {
                             builder = builder.header("cache-control", "private, max-age=60");
+                        } else if path == "/cookies" {
+                            assert_eq!(req.headers()["cookie"], "session=fixture-in");
+                            builder = builder
+                                .header("set-cookie", "session=fixture-out")
+                                .header("set-cookie", "theme=fixture-theme");
                         }
                         let body = format!("{tag}|hit={count}|tok={injected}|path={path}");
                         Ok::<_, hyper::Error>(
@@ -135,6 +140,10 @@ impl ProxyHandler for FullHooksHandler {
         req: &'a Request<RequestBody>,
         _default_upstream: &'a str,
     ) -> BoxFuture<'a, Option<UpstreamPeerOverride>> {
+        if req.uri().path() == "/cookies" {
+            assert!(req.headers()["cookie"].is_sensitive());
+            assert!(!format!("{:?}", req.headers()).contains("fixture-in"));
+        }
         let target_hdr = req
             .headers()
             .get("x-route-cluster")
@@ -238,10 +247,19 @@ impl ProxyHandler for FullHooksHandler {
     fn response_filter<'a>(
         &'a self,
         _conn: &'a ConnectionInfo,
-        _meta: &'a RequestMeta,
+        meta: &'a RequestMeta,
         ctx: &'a mut Self::Ctx,
         resp: &'a mut Response<GateBody>,
     ) -> BoxFuture<'a, ()> {
+        if meta.normalized_path == "/cookies" {
+            assert!(
+                resp.headers()
+                    .get_all("set-cookie")
+                    .iter()
+                    .all(HeaderValue::is_sensitive)
+            );
+            assert!(!format!("{:?}", resp.headers()).contains("fixture-"));
+        }
         let routed = ctx.routed_to.clone();
         Box::pin(async move {
             if let Some(tag) = routed
@@ -462,6 +480,20 @@ async fn proxy_handler_supports_full_pingora_class_lifecycle_hooks() {
         assert!(body.starts_with("a2|"), "expected pinned a2, got {body}");
     }
     assert_eq!(hits_a1.load(Ordering::Acquire), 0);
+
+    // Headers are masked for Debug inside hooks, while HTTP peers receive the original values.
+    let (status, headers, _) = send_get(
+        addr,
+        "hooks.test",
+        "/cookies",
+        &[("cookie", "session=fixture-in"), ("x-cache-mode", "bypass")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut cookies = headers.get_all("set-cookie").iter();
+    assert_eq!(cookies.next().expect("session"), "session=fixture-out");
+    assert_eq!(cookies.next().expect("theme"), "theme=fixture-theme");
+    assert!(cookies.next().is_none());
 
     // 6. `fail_to_proxy` catches upstream dial failure to `dead` cluster (including gRPC requests
     //    whose fallback maps to HTTP 200 + grpc-status!) and returns degraded 200.
