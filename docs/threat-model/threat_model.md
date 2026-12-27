@@ -85,6 +85,7 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 
 | Threat | Attack Vector | GateAegis Mitigation |
 |---|---|---|
+| Interrupted admin startup | A second process tries to start on an occupied admin address | `LoopbackToken` binds the listener and obtains its local address before publishing a token. A bind failure leaves the existing token file unchanged. |
 | Unauthorized Reload / Cache Purge | Exposing `/reload` or `/cache/purge` on public listeners or world-writable IPC | Strictly isolated `AdminTransport`: Unix `0600` UDS (staged in private `0700` dir before atomic rename, refusing to unlink non-sockets), Windows local-only Named Pipe (`reject_remote_clients(true)`), or `LoopbackToken` (loopback-only TCP + CSPRNG 256-bit bearer token verified in constant time; written atomically with `0600` on Unix and inheriting parent directory NTFS ACLs on Windows — place inside an owner-only directory or prefer `windows_named_pipe` on multi-user Windows hosts). |
 | Broken Reload Taking Down Traffic | Invalid config/cert, L2 wipe, or key mismatch during live reload | Full preflight validation (TOML parse, semantics, restart-only limit guards, leaf SPKI + dummy sign verification, upstream/static build BEFORE cache creation) before atomic `ArcSwap` publish; failure leaves active generation & L2 disk files untouched. Listener TLS session state & QUIC Retry token key preserved when cryptographic & transport identity are unchanged, rotated immediately when changed or forced. |
 

@@ -123,8 +123,6 @@ pub async fn start_admin_server(
 
     match endpoint {
         AdminEndpoint::LoopbackToken { bind, token_file } => {
-            let token = generate_bearer_token()?;
-            write_owner_only_token(token_file, &token)?;
             let tcp = TcpListener::bind(bind).await.map_err(|source| Error::Io {
                 context: format!("binding admin loopback listener on {bind}"),
                 source,
@@ -133,6 +131,11 @@ pub async fn start_admin_server(
                 context: "reading admin local_addr".into(),
                 source,
             })?;
+            // Publish the new credential only after the listener is fully bound. If binding or
+            // address inspection fails, an existing token remains valid for the still-running
+            // admin endpoint instead of being replaced by an unusable credential.
+            let token = generate_bearer_token()?;
+            write_owner_only_token(token_file, &token)?;
             let ctx = Arc::new(AdminContext {
                 controller,
                 metrics,

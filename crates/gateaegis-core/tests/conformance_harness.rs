@@ -1112,6 +1112,52 @@ async fn admin_client_cross_platform_and_production_config_validation() {
 }
 
 #[tokio::test]
+async fn admin_startup_preserves_existing_token_when_bind_fails() {
+    use gateaegis_platform::AdminEndpoint;
+
+    let blocker = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind admin port blocker");
+    let occupied_admin_addr = blocker.local_addr().expect("blocker local addr");
+
+    let tmp = unique_temp_dir("admin-bind-failure");
+    let token_path = tmp.join("admin.token");
+    std::fs::write(&token_path, b"existing-token").expect("write existing token");
+
+    let cfg = Config {
+        admin: Some(AdminEndpoint::LoopbackToken {
+            bind: occupied_admin_addr,
+            token_file: token_path.clone(),
+        }),
+        listeners: vec![ListenerConfig {
+            id: "http".to_string(),
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            protocol: ListenerProtocol::Http,
+            ..ListenerConfig::default()
+        }],
+        ..Config::default()
+    };
+
+    let server = ServerBuilder::new(cfg).build().expect("build");
+    let err = server
+        .start()
+        .await
+        .err()
+        .expect("occupied admin bind must fail");
+    assert!(
+        matches!(&err, gateaegis_core::Error::Io { source, .. }
+            if source.kind() == std::io::ErrorKind::AddrInUse),
+        "unexpected startup error: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&token_path).expect("read existing token"),
+        b"existing-token"
+    );
+
+    std::fs::remove_dir_all(&tmp).expect("remove");
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines, clippy::items_after_statements)]
 async fn audit_hardening_drain_reload_cache_retry_head_range_and_resumption() {
     use gateaegis_core::config::{CacheConfig, UpstreamConfig, UpstreamEndpointConfig};

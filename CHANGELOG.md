@@ -6,6 +6,9 @@ All notable changes to **GateAegis** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Preserve the current loopback admin token file when the new listener cannot bind.
+
 ## [0.1.0-alpha.1] - 2026-12-28
 
 ### Added
