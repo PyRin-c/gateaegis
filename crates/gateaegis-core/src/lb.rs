@@ -546,6 +546,9 @@ pub struct UpstreamSummary {
     /// Cumulative number of times the cluster circuit breaker has tripped to `Open`.
     #[serde(default)]
     pub circuit_breaker_trips: u64,
+    /// Current adaptive admission and SLO status, when adaptive traffic control is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive: Option<crate::adaptive::AdaptiveStatus>,
 }
 
 /// Live upstream pool mutation accepted by the Admin API (`POST /upstreams/mutate`).

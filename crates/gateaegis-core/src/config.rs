@@ -26,6 +26,7 @@ use crate::acl::{
     compile_bounded_regex,
 };
 use crate::acme::{AcmeChallengeType, AcmeProviderConfig, acme_cert_paths};
+use crate::adaptive::AdaptiveTrafficConfig;
 use crate::auth::{AuthBasicConfig, AuthJwtConfig, AuthRequestConfig, SecureLinkConfig};
 use crate::cache::RouteCacheRules;
 use crate::compression::{CompressionConfig, SubFilterConfig};
@@ -598,6 +599,9 @@ pub struct UpstreamConfig {
     /// Retry and retry-budget settings.
     #[serde(default)]
     pub retry: RetryPolicyConfig,
+    /// Optional adaptive concurrency, SLO feedback, priority queue, and deadline policy.
+    #[serde(default)]
+    pub adaptive: AdaptiveTrafficConfig,
     /// Optional active HTTP health check settings.
     #[serde(default)]
     pub health_check: Option<HealthCheckConfig>,
@@ -675,6 +679,7 @@ impl Default for UpstreamConfig {
             max_connections_per_endpoint: default_max_conns_per_endpoint(),
             max_pending_requests: default_max_pending_requests(),
             retry: RetryPolicyConfig::default(),
+            adaptive: AdaptiveTrafficConfig::default(),
             health_check: None,
             passive_unhealthy_threshold: default_passive_unhealthy_threshold(),
             passive_eject_ms: default_passive_eject_ms(),
@@ -1872,6 +1877,27 @@ impl Config {
             if up.retry.retry_budget_percent > 100 {
                 return Err(Error::ConfigValidation(format!(
                     "upstream '{}' retry_budget_percent must be <= 100",
+                    up.id
+                )));
+            }
+            up.adaptive
+                .validate(&format!("upstream '{}'", up.id))
+                .map_err(Error::ConfigValidation)?;
+            if up.adaptive.enabled
+                && !up.adaptive.is_observation_only()
+                && up.retry.total_timeout_ms == 0
+            {
+                return Err(Error::ConfigValidation(
+                    "adaptive enforcement requires a positive retry total timeout".into(),
+                ));
+            }
+            if up.adaptive.enabled
+                && !up.adaptive.is_observation_only()
+                && let Some(adaptive_budget) = up.adaptive.retry_budget_percent
+                && adaptive_budget > up.retry.retry_budget_percent
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "upstream '{}' adaptive.retry_budget_percent cannot exceed retry.retry_budget_percent",
                     up.id
                 )));
             }
@@ -3221,6 +3247,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -3377,6 +3404,64 @@ protocol = "http"
 "#;
         assert!(matches!(
             Config::from_toml_str(bad_cidr),
+            Err(Error::ConfigValidation(_))
+        ));
+    }
+
+    #[test]
+    fn parses_and_validates_adaptive_upstream_policy() {
+        let src = r#"
+[[listeners]]
+id = "http"
+bind = "127.0.0.1:0"
+protocol = "http"
+
+[[upstreams]]
+id = "api"
+allow_private_ips = true
+retry = { max_retries = 1, retry_budget_percent = 10 }
+endpoints = [{ addr = "127.0.0.1:8080" }]
+
+[upstreams.adaptive]
+enabled = true
+min_concurrency = 2
+initial_concurrency = 2
+max_concurrency = 8
+target_p99_ms = 200
+target_success_rate_percent = 99
+queue_capacity = 16
+priority_header = "x-gateaegis-priority"
+deadline_ms = 500
+retry_budget_percent = 5
+hedge_delay_ms = 50
+max_hedges = 1
+
+[[upstreams]]
+id = "jobs"
+allow_private_ips = true
+endpoints = [{ addr = "127.0.0.1:8081" }]
+
+[upstreams.adaptive]
+enabled = true
+mode = "observe"
+min_concurrency = 1
+initial_concurrency = 1
+max_concurrency = 2
+queue_capacity = 4
+"#;
+
+        let cfg = Config::from_toml_str(src).expect("adaptive config");
+        assert_eq!(cfg.upstreams.len(), 2);
+        let adaptive = &cfg.upstreams[0].adaptive;
+        assert!(adaptive.enabled);
+        assert_eq!(adaptive.min_concurrency, 2);
+        assert_eq!(adaptive.retry_budget_percent, Some(5));
+        assert_eq!(adaptive.max_hedges, 1);
+        assert!(cfg.upstreams[1].adaptive.is_observation_only());
+
+        let bad = src.replace("retry_budget_percent = 5", "retry_budget_percent = 11");
+        assert!(matches!(
+            Config::from_toml_str(&bad),
             Err(Error::ConfigValidation(_))
         ));
     }

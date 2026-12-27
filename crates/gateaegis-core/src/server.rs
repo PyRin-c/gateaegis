@@ -1637,6 +1637,7 @@ fn build_upstream_runtimes(
             max_pending_requests: up.max_pending_requests,
             dns_ttl: Duration::from_millis(up.dns_ttl_ms),
             retry: up.retry.clone(),
+            adaptive: up.adaptive.clone(),
             health_check: up.health_check.clone(),
             sticky_cookie,
             srv_discovery,
@@ -1776,6 +1777,7 @@ impl ReloadController {
                     endpoints: rt.list_endpoint_statuses(),
                     circuit_breaker_state: cb.map(|(s, _)| s),
                     circuit_breaker_trips: cb.map_or(0, |(_, t)| t),
+                    adaptive: rt.adaptive_status(),
                 }
             })
             .collect();
@@ -1802,6 +1804,7 @@ impl ReloadController {
             endpoints,
             circuit_breaker_state: cb.map(|(s, _)| s),
             circuit_breaker_trips: cb.map_or(0, |(_, t)| t),
+            adaptive: rt.adaptive_status(),
         })
     }
 

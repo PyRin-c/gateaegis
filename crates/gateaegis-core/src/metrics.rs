@@ -921,6 +921,24 @@ impl ServerMetrics {
         self.tls_handshake_duration
             .render(&mut out, "gateaegis_tls_handshake_duration_seconds");
 
+        if upstreams.iter().any(|up| up.adaptive.is_some()) {
+            let _ = writeln!(out, "# TYPE gateaegis_upstream_adaptive_limit gauge");
+            let _ = writeln!(out, "# TYPE gateaegis_upstream_adaptive_in_flight gauge");
+            let _ = writeln!(out, "# TYPE gateaegis_upstream_adaptive_queue_depth gauge");
+            let _ = writeln!(out, "# TYPE gateaegis_upstream_adaptive_p99_ms gauge");
+            let _ = writeln!(
+                out,
+                "# TYPE gateaegis_upstream_adaptive_success_rate_percent gauge"
+            );
+            let _ = writeln!(
+                out,
+                "# TYPE gateaegis_upstream_adaptive_rejected_total counter"
+            );
+            let _ = writeln!(
+                out,
+                "# TYPE gateaegis_upstream_adaptive_deadline_rejected_total counter"
+            );
+        }
         if !upstreams.is_empty() {
             let _ = writeln!(out, "# TYPE gateaegis_upstream_endpoints gauge");
             for up in upstreams {
@@ -955,6 +973,45 @@ impl ServerMetrics {
                     let _ = writeln!(
                         out,
                         "gateaegis_upstream_circuit_breaker_state{{upstream=\"{cluster}\"}} {state_val}"
+                    );
+                }
+                if let Some(adaptive) = up.adaptive {
+                    let _ = writeln!(
+                        out,
+                        "gateaegis_upstream_adaptive_limit{{upstream=\"{cluster}\"}} {}",
+                        adaptive.current_limit
+                    );
+                    let _ = writeln!(
+                        out,
+                        "gateaegis_upstream_adaptive_in_flight{{upstream=\"{cluster}\"}} {}",
+                        adaptive.in_flight
+                    );
+                    let _ = writeln!(
+                        out,
+                        "gateaegis_upstream_adaptive_queue_depth{{upstream=\"{cluster}\"}} {}",
+                        adaptive.queue_depth
+                    );
+                    if let Some(p99_ms) = adaptive.p99_ms {
+                        let _ = writeln!(
+                            out,
+                            "gateaegis_upstream_adaptive_p99_ms{{upstream=\"{cluster}\"}} {p99_ms}"
+                        );
+                    }
+                    if let Some(success_rate) = adaptive.success_rate_percent {
+                        let _ = writeln!(
+                            out,
+                            "gateaegis_upstream_adaptive_success_rate_percent{{upstream=\"{cluster}\"}} {success_rate}"
+                        );
+                    }
+                    let _ = writeln!(
+                        out,
+                        "gateaegis_upstream_adaptive_rejected_total{{upstream=\"{cluster}\"}} {}",
+                        adaptive.rejected
+                    );
+                    let _ = writeln!(
+                        out,
+                        "gateaegis_upstream_adaptive_deadline_rejected_total{{upstream=\"{cluster}\"}} {}",
+                        adaptive.deadline_rejected
                     );
                 }
             }
