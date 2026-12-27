@@ -75,7 +75,11 @@ cp "$cache/pingora/target/release/gateaegis-benchmark-pingora" "{wsl_out}/pingor
 chmod 755 "{wsl_out}/gateaegis" "{wsl_out}/pingora"
 sha256sum "{wsl_out}/gateaegis" "{wsl_out}/pingora" > "{wsl_out}/SHA256SUMS"
 """
-    subprocess.run(["wsl", "-d", "Ubuntu", "--", "bash", "-s"], input=script, text=True, check=True)
+    subprocess.run(
+        ["wsl", "-d", "Ubuntu", "--", "bash", "-s"],
+        input=script.replace("\r\n", "\n").encode("utf-8"),
+        check=True,
+    )
 
 
 def main():
