@@ -13,7 +13,7 @@ GateAegis は `QuantAegis` および `quantaegis-rustls` を基盤とする 100%
 1. **メモリ安全性とサプライチェーン純度（Policy B）**:
    - データプレーン・プロトコル・TLS・キャッシュ・ACME・設定・CLI の全クレート（`gateaegis-tls`, `gateaegis-core`, `gateaegis`, `benches`）で `#![forbid(unsafe_code)]` を強制。
    - OS 固有 FFI は `gateaegis-platform`（`#![deny(unsafe_code)]`、局所 `// SAFETY:` 証明付き）に厳格隔離。
-   - すべてのサポート対象ネイティブサーバー環境（Linux / Windows / macOS）でネイティブ C/C++/ASM の暗号・圧縮依存（`openssl*`, `aws-lc*`, `ring`, `boring`, `zstd-sys`, `libz-sys`）、`sha1`、`num-bigint-dig`、および QuantAegis/RSA の `hazmat` feature 伝播を完全に禁止（`deny.toml` および `cargo tree --workspace -e features` で強制）。（※ `quinn-proto 0.11` は `Cargo.lock` 内の `cfg(wasm32-unknown-unknown)` 専用に `ring` を宣言していますが、ネイティブ環境ではコンパイルされません。）
+   - すべてのサポート対象ネイティブサーバー環境（Linux / Windows / macOS）でネイティブ C/C++/ASM の暗号・圧縮依存（`openssl*`, `aws-lc*`, `ring`, `boring`, `zstd-sys`, `libz-sys`）、`sha1`、`num-bigint-dig`、および QuantAegis/RSA の `hazmat` feature 伝播を完全に禁止（`deny.toml` および `scripts/policy_b_check.py` で強制）。（※ `quinn-proto 0.11` は `Cargo.lock` 内の `cfg(wasm32-unknown-unknown)` 専用に `ring` を宣言していますが、ネイティブ環境ではコンパイルされません。）
 2. **耐量子暗号（PQC）の完全性**:
    - `Compatible`（エッジ移行）、`HybridRequired`（PQ ハイブリッド鍵交換必須）、`PqcStrict`（`ML-KEM` + `ML-DSA-65/87` ゼロトラスト mTLS）のポリシーを厳格分離。
    - `HybridRequired` / `PqcStrict` から古典鍵交換・RSA・TLS 1.2 への暗黙ダウングレードを一切禁止。
@@ -102,7 +102,7 @@ GateAegis は `QuantAegis` および `quantaegis-rustls` を基盤とする 100%
 
 | 脅威 | 攻撃ベクトル | GateAegis の対策 |
 |---|---|---|
-| ネイティブ C 暗号／非安全依存のサイレント混入 | 推移依存による `ring`, `aws-lc-rs`, `openssl-sys`, `sha1`, `hazmat` の有効化 | QUIC/TLS クレートでの `default-features = false`、`deny.toml` 禁止リスト、および CI での `cargo tree --workspace -e features` Policy B 監査ゲート。 |
+| ネイティブ C 暗号／非安全依存のサイレント混入 | 推移依存による `ring`, `aws-lc-rs`, `openssl-sys`, `sha1`, `hazmat` の有効化 | CI で [Policy B 検査スクリプト](../../scripts/policy_b_check.py) を実行し、`deny.toml` の全ネイティブターゲットについて解決されたパッケージと有効な機能を検査する。各配布ビルドでは既定の機能での通常依存・ビルド依存も検査する。 |
 
 ---
 

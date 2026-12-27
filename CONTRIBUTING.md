@@ -19,6 +19,8 @@ When modifying protocol parsing, TLS policy defaults, caching isolation, authent
 
 ## Standard Verification Commands
 
+The Policy B checks require Python 3.11 or later and use only the standard library.
+
 ```sh
 cargo fmt --all -- --check
 cargo fmt --manifest-path benches/Cargo.toml -- --check
@@ -28,6 +30,8 @@ cargo clippy --manifest-path benches/Cargo.toml --all-targets --locked -- -D war
 cargo test --workspace --all-targets --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo deny check --locked
+python scripts/test_policy_b_check.py
+python scripts/policy_b_check.py --all-targets
 ```
 
 For extended verification on Linux/WSL, see [`fuzz/README.md`](fuzz/README.md) (`cargo +nightly fuzz`), [`scripts/h2spec_conformance.py`](scripts/h2spec_conformance.py) (external strict `h2spec`), and [`scripts/soak_test.py`](scripts/soak_test.py) (multi-protocol stability soak).

@@ -115,16 +115,12 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Policy B Pure-Rust Supply-Chain Tree Audit (${{ matrix.target }})
-        shell: bash
-        run: |
-          set -euo pipefail
-          TREE="$(cargo tree --locked -p gateaegis --target "${{ matrix.target }}" -e features)"
-          if echo "$TREE" | grep -E 'openssl|aws-lc|boring|zstd-sys|libz-sys|num-bigint-dig|sha1|quantaegis-.*hazmat|rsa.*hazmat|\bring\b'; then
-            echo "ERROR: Policy B supply-chain violation detected for ${{ matrix.target }}!" >&2
-            exit 1
-          fi
-          echo "Policy B Pure-Rust supply-chain audit PASSED for ${{ matrix.target }}."
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Verify Policy B for the release binary (${{ matrix.target }})
+        run: python scripts/policy_b_check.py --release-target "${{ matrix.target }}"
 
       - name: Build release binary (${{ matrix.target }})
         shell: bash

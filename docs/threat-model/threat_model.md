@@ -13,7 +13,7 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 1. **Memory Safety & Supply-Chain Purity (Policy B)**:
    - `#![forbid(unsafe_code)]` across all data-plane, protocol, TLS, cache, ACME, config, and CLI crates (`gateaegis-tls`, `gateaegis-core`, `gateaegis`, `benches`).
    - `#![deny(unsafe_code)]` in `gateaegis-platform` (isolating individually `// SAFETY:`-documented OS boundaries for Linux systemd FD adoption and the opt-in GNU/Linux `idle-trim` feature).
-   - Zero native C/C++/ASM cryptography or compression dependencies (`openssl*`, `aws-lc*`, `ring`, `boring`, `zstd-sys`, `libz-sys`), zero `sha1`, zero `num-bigint-dig`, and zero QuantAegis/RSA `hazmat` feature propagation on all supported native server targets (Linux / Windows / macOS)—enforced by `deny.toml` and `cargo tree --workspace -e features`. *(Note: `quinn-proto 0.11` declares `ring` exclusively under `cfg(wasm32-unknown-unknown)` in `Cargo.lock`, which is never compiled on native server targets.)*
+   - Zero native C/C++/ASM cryptography or compression dependencies (`openssl*`, `aws-lc*`, `ring`, `boring`, `zstd-sys`, `libz-sys`), zero `sha1`, zero `num-bigint-dig`, and zero QuantAegis/RSA `hazmat` feature propagation on all supported native server targets (Linux / Windows / macOS)—enforced by `deny.toml` and `scripts/policy_b_check.py`. *(Note: `quinn-proto 0.11` declares `ring` exclusively under `cfg(wasm32-unknown-unknown)` in `Cargo.lock`, which is never compiled on native server targets.)*
 2. **Post-Quantum Cryptography Integrity**:
    - Strict policy separation across `Compatible` (edge migration), `HybridRequired` (PQ hybrid KX mandatory), and `PqcStrict` (`ML-KEM` + `ML-DSA-65/87` zero-trust mTLS).
    - No implicit downgrade from `HybridRequired` / `PqcStrict` to classical key exchange, RSA, or TLS 1.2.
@@ -102,7 +102,7 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 
 | Threat | Attack Vector | GateAegis Mitigation |
 |---|---|---|
-| Silent Native C Crypto / Unsafe Dep Intrusion | Transitive dependency enabling `ring`, `aws-lc-rs`, `openssl-sys`, `sha1`, or `hazmat` | `default-features = false` on QUIC/TLS crates, `deny.toml` ban list, and automated `cargo tree --workspace -e features` Policy B audit gate on every milestone. |
+| Silent Native C Crypto / Unsafe Dep Intrusion | Transitive dependency enabling `ring`, `aws-lc-rs`, `openssl-sys`, `sha1`, or `hazmat` | CI checks the resolved packages and enabled features for every native target in `deny.toml` with [the Policy B checker](../../scripts/policy_b_check.py). Each release build also checks normal and build dependencies for the selected binary with its default features. |
 
 ---
 
