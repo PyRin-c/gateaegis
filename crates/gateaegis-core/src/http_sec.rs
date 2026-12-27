@@ -600,11 +600,24 @@ fn decode_hex_byte(hi: u8, lo: u8) -> Option<u8> {
     Some((decode_hex_nibble(hi)? << 4) | decode_hex_nibble(lo)?)
 }
 
+/// Keep the original bytes and ordering, but redact credentials in `HeaderValue::Debug`.
+/// Iterating over values also covers repeated Cookie and Set-Cookie fields.
+pub(crate) fn mark_sensitive_headers(headers: &mut HeaderMap) {
+    for (name, value) in headers {
+        if matches!(
+            name.as_str(),
+            "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+        ) {
+            value.set_sensitive(true);
+        }
+    }
+}
+
 /// Strips untrusted `Forwarded` / `X-Forwarded-*` headers (including underscore variants when
 /// `peer_ip` is outside `trusted_proxies`), **unconditionally** strips external `Sec-GateAegis-*`
 /// / `Sec_GateAegis_*` headers, and strips client-nominated `Connection` hop-by-hop headers
 /// BEFORE GateAegis injects verified telemetry or runs `early_request_filter` (preventing
-/// RFC 9110 §7.6.1 header-deletion gadgets).
+/// RFC 9110 §7.6.1 header-deletion gadgets). Marks credentials and cookies as sensitive.
 pub fn sanitize_incoming_headers(
     headers: &mut HeaderMap,
     peer_ip: IpAddr,
@@ -647,6 +660,7 @@ pub fn sanitize_incoming_headers(
     for name in stripped {
         headers.remove(name);
     }
+    mark_sensitive_headers(headers);
     is_trusted_proxy
 }
 
@@ -903,6 +917,39 @@ mod tests {
                 "path '{bad}' must be rejected with 400"
             );
         }
+    }
+
+    #[test]
+    fn sanitized_headers_mask_all_credential_values_without_changing_them() {
+        let mut headers = HeaderMap::new();
+        let names = [
+            "Authorization",
+            "Proxy-Authorization",
+            "Cookie",
+            "Set-Cookie",
+        ];
+        for name in names {
+            headers.append(name, HeaderValue::from_static("fixture-one"));
+            headers.append(name, HeaderValue::from_static("fixture-two"));
+        }
+        headers.insert("x-trace", HeaderValue::from_static("visible"));
+        let mut custom = HeaderValue::from_static("fixture-custom");
+        custom.set_sensitive(true);
+        headers.insert("x-custom", custom);
+
+        sanitize_incoming_headers(&mut headers, Ipv4Addr::LOCALHOST.into(), &[]);
+        for name in names {
+            let mut values = headers.get_all(name).iter();
+            for expected in ["fixture-one", "fixture-two"] {
+                let value = values.next().expect("preserved header");
+                assert!(value.is_sensitive());
+                assert_eq!(value, expected);
+            }
+            assert!(values.next().is_none());
+        }
+        let debug = format!("{headers:?}");
+        assert!(debug.contains("visible"));
+        assert!(!debug.contains("fixture-"));
     }
 
     #[test]

@@ -6,6 +6,14 @@ All notable changes to **GateAegis** are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Check the resolved Cargo packages and features for every native target in `deny.toml` and for each release binary.
+- Validate the release archive list and recheck SHA-256 before uploading the named assets.
+
+### Fixed
+- Preserve the current loopback admin token file when the new listener cannot bind.
+- Mask credential and cookie header values in Rust `Debug` output, including repeated headers. Forwarding preserves their bytes and order.
+
 ## [0.1.0-alpha.1] - 2026-12-28
 
 ### Added

@@ -58,18 +58,18 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo package --workspace --locked
 
-      - name: Policy B Native-Target Pure-Rust Supply-Chain Tree Audit
-        shell: bash
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Verify Policy B on the native host
+        run: python scripts/policy_b_check.py
+
+      - name: Test Policy B and check every supported target
+        if: runner.os == 'Linux'
         run: |
-          # Native targets (Linux/Windows/macOS) must have ZERO C crypto, ring, sha1, or QuantAegis/RSA hazmat.
-          # Note: quinn-proto 0.11 declares ring exclusively under cfg(wasm32-unknown-unknown),
-          # which is never compiled on native server targets.
-          TREE=$(cargo tree --workspace --locked -e features)
-          if echo "$TREE" | grep -E 'openssl|aws-lc|boring|zstd-sys|libz-sys|num-bigint-dig|sha1|quantaegis-.*hazmat|rsa.*hazmat|\bring\b'; then
-            echo "ERROR: Policy B supply-chain violation detected on native target!"
-            exit 1
-          fi
-          echo "Policy B Pure-Rust supply-chain tree audit PASSED."
+          python scripts/test_policy_b_check.py
+          python scripts/policy_b_check.py --all-targets
 
   msrv:
     name: MSRV Check (Rust 1.88.0)

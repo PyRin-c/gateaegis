@@ -38,6 +38,7 @@ use zeroize::Zeroizing;
 
 use crate::Error;
 use crate::cache::PurgeMode;
+use crate::http_sec::mark_sensitive_headers;
 use crate::lb::{UpstreamMutationOp, UpstreamSummary};
 use crate::metrics::ServerMetrics;
 use crate::server::{ReloadController, ReloadOutcome};
@@ -123,8 +124,6 @@ pub async fn start_admin_server(
 
     match endpoint {
         AdminEndpoint::LoopbackToken { bind, token_file } => {
-            let token = generate_bearer_token()?;
-            write_owner_only_token(token_file, &token)?;
             let tcp = TcpListener::bind(bind).await.map_err(|source| Error::Io {
                 context: format!("binding admin loopback listener on {bind}"),
                 source,
@@ -133,6 +132,11 @@ pub async fn start_admin_server(
                 context: "reading admin local_addr".into(),
                 source,
             })?;
+            // Publish the new credential only after the listener is fully bound. If binding or
+            // address inspection fails, an existing token remains valid for the still-running
+            // admin endpoint instead of being replaced by an unusable credential.
+            let token = generate_bearer_token()?;
+            write_owner_only_token(token_file, &token)?;
             let ctx = Arc::new(AdminContext {
                 controller,
                 metrics,
@@ -500,8 +504,9 @@ where
 
 async fn handle_admin_request(
     ctx: &AdminContext,
-    req: Request<hyper::body::Incoming>,
+    mut req: Request<hyper::body::Incoming>,
 ) -> Response<Full<Bytes>> {
+    mark_sensitive_headers(req.headers_mut());
     // 1. Constant-time Bearer token verification for `LoopbackToken`.
     if let Some(expected) = &ctx.expected_bearer {
         let provided = req
@@ -1149,9 +1154,10 @@ where
     } else {
         Bytes::new()
     };
-    let req = builder
+    let mut req = builder
         .body(Full::new(payload))
         .map_err(|err| Error::Admin(format!("building admin HTTP request: {err}")))?;
+    mark_sensitive_headers(req.headers_mut());
 
     let resp = tokio::time::timeout(ADMIN_CONN_TIMEOUT, sender.send_request(req))
         .await

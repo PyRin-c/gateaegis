@@ -19,6 +19,8 @@ GateAegis は [`quantaegis`](https://github.com/PyRin-c/quantaegis) および [`
 
 ## 標準検証コマンド
 
+Policy B の検査には Python 3.11 以降の標準ライブラリを使用します。
+
 ```sh
 cargo fmt --all -- --check
 cargo fmt --manifest-path benches/Cargo.toml -- --check
@@ -28,6 +30,8 @@ cargo clippy --manifest-path benches/Cargo.toml --all-targets --locked -- -D war
 cargo test --workspace --all-targets --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo deny check --locked
+python scripts/test_policy_b_check.py
+python scripts/policy_b_check.py --all-targets
 ```
 
 Linux/WSL 上での拡張検証については、[`fuzz/README.md`](fuzz/README.md)（`cargo +nightly fuzz`）、[`scripts/h2spec_conformance.py`](scripts/h2spec_conformance.py)（外部 `h2spec` 厳格適合性）、および [`scripts/soak_test.py`](scripts/soak_test.py)（多プロトコル長期安定性ソーク試験）を参照してください。

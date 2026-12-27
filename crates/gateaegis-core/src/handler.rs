@@ -16,6 +16,7 @@ use gateaegis_tls::NegotiatedTlsInfo;
 use http::{HeaderValue, Request, Response, StatusCode};
 
 use crate::body::{GateBody, RequestBody};
+use crate::http_sec::mark_sensitive_headers;
 
 /// Boxed `Send` future returned by programmable handler hooks.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -297,6 +298,7 @@ impl<H: ProxyHandler> ErasedProxyHandler for HandlerAdapter<H> {
             } else {
                 self.0.handle_request(conn, meta, &mut ctx, req).await
             };
+            mark_sensitive_headers(resp.headers_mut());
             self.0
                 .response_filter(conn, meta, &mut ctx, &mut resp)
                 .await;
@@ -327,6 +329,7 @@ impl<H: ProxyHandler> ErasedProxyHandler for HandlerAdapter<H> {
             } else {
                 delegate(req).await
             };
+            mark_sensitive_headers(resp.headers_mut());
             self.0
                 .response_filter(conn, meta, &mut ctx, &mut resp)
                 .await;
@@ -407,6 +410,7 @@ impl<H: ProxyHandler> ErasedProxyHandler for HandlerAdapter<H> {
                     }
                 }
             };
+            mark_sensitive_headers(resp.headers_mut());
             {
                 let mut guard = ctx.lock().await;
                 self.0

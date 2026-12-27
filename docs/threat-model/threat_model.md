@@ -13,7 +13,7 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 1. **Memory Safety & Supply-Chain Purity (Policy B)**:
    - `#![forbid(unsafe_code)]` across all data-plane, protocol, TLS, cache, ACME, config, and CLI crates (`gateaegis-tls`, `gateaegis-core`, `gateaegis`, `benches`).
    - `#![deny(unsafe_code)]` in `gateaegis-platform` (isolating individually `// SAFETY:`-documented OS boundaries for Linux systemd FD adoption and the opt-in GNU/Linux `idle-trim` feature).
-   - Zero native C/C++/ASM cryptography or compression dependencies (`openssl*`, `aws-lc*`, `ring`, `boring`, `zstd-sys`, `libz-sys`), zero `sha1`, zero `num-bigint-dig`, and zero QuantAegis/RSA `hazmat` feature propagation on all supported native server targets (Linux / Windows / macOS)—enforced by `deny.toml` and `cargo tree --workspace -e features`. *(Note: `quinn-proto 0.11` declares `ring` exclusively under `cfg(wasm32-unknown-unknown)` in `Cargo.lock`, which is never compiled on native server targets.)*
+   - Zero native C/C++/ASM cryptography or compression dependencies (`openssl*`, `aws-lc*`, `ring`, `boring`, `zstd-sys`, `libz-sys`), zero `sha1`, zero `num-bigint-dig`, and zero QuantAegis/RSA `hazmat` feature propagation on all supported native server targets (Linux / Windows / macOS)—enforced by `deny.toml` and `scripts/policy_b_check.py`. *(Note: `quinn-proto 0.11` declares `ring` exclusively under `cfg(wasm32-unknown-unknown)` in `Cargo.lock`, which is never compiled on native server targets.)*
 2. **Post-Quantum Cryptography Integrity**:
    - Strict policy separation across `Compatible` (edge migration), `HybridRequired` (PQ hybrid KX mandatory), and `PqcStrict` (`ML-KEM` + `ML-DSA-65/87` zero-trust mTLS).
    - No implicit downgrade from `HybridRequired` / `PqcStrict` to classical key exchange, RSA, or TLS 1.2.
@@ -57,6 +57,7 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 
 | Threat | Attack Vector | GateAegis Mitigation |
 |---|---|---|
+| Credentials in diagnostics | A Rust hook formats an HTTP header map with `Debug` | Mark every `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` value sensitive during request sanitization and before response filters. The same protection applies to outbound proxy requests, final response headers and admin requests. Hooks retain access to the bytes and must avoid logging them directly. |
 | HTTP/2 & HTTP/3 Connection Coalescing Bypass | Reusing a TLS connection authenticated for `a.example` to request `b.example` | `check_sni_host_coalescing` verifies both the handshake-time resolver AND the latest hot-reloaded listener resolver (without `default_cert` fallback), returning `421 Misdirected Request` on any mismatch or post-reload vhost revocation. |
 | Path Canonicalization / ACL Confusion | `/%61dmin`, `/api/..;/secret`, `/api//v1`, `%2f`, `%5c`, `%00`, `\` | Single canonical RFC 3986 §6.2.2.2 normalization (`validate_and_normalize_path`) applied once before routing, ACLs, static lookup, cache keying, and upstream forwarding. |
 | `Host` / `:authority` Disagreement & Open Redirect | Conflicting `:authority` and `Host`, ports mismatch, `evil?.example.com`, unbracketed IPv6 | Strict RFC 1123/5952 allowlist (`extract_and_validate_host`) enforcing exact host and port equality (`400 Bad Request`). |
@@ -85,6 +86,7 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 
 | Threat | Attack Vector | GateAegis Mitigation |
 |---|---|---|
+| Interrupted admin startup | A second process tries to start on an occupied admin address | `LoopbackToken` binds the listener and obtains its local address before publishing a token. A bind failure leaves the existing token file unchanged. |
 | Unauthorized Reload / Cache Purge | Exposing `/reload` or `/cache/purge` on public listeners or world-writable IPC | Strictly isolated `AdminTransport`: Unix `0600` UDS (staged in private `0700` dir before atomic rename, refusing to unlink non-sockets), Windows local-only Named Pipe (`reject_remote_clients(true)`), or `LoopbackToken` (loopback-only TCP + CSPRNG 256-bit bearer token verified in constant time; written atomically with `0600` on Unix and inheriting parent directory NTFS ACLs on Windows — place inside an owner-only directory or prefer `windows_named_pipe` on multi-user Windows hosts). |
 | Broken Reload Taking Down Traffic | Invalid config/cert, L2 wipe, or key mismatch during live reload | Full preflight validation (TOML parse, semantics, restart-only limit guards, leaf SPKI + dummy sign verification, upstream/static build BEFORE cache creation) before atomic `ArcSwap` publish; failure leaves active generation & L2 disk files untouched. Listener TLS session state & QUIC Retry token key preserved when cryptographic & transport identity are unchanged, rotated immediately when changed or forced. |
 
@@ -100,7 +102,8 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 
 | Threat | Attack Vector | GateAegis Mitigation |
 |---|---|---|
-| Silent Native C Crypto / Unsafe Dep Intrusion | Transitive dependency enabling `ring`, `aws-lc-rs`, `openssl-sys`, `sha1`, or `hazmat` | `default-features = false` on QUIC/TLS crates, `deny.toml` ban list, and automated `cargo tree --workspace -e features` Policy B audit gate on every milestone. |
+| Unintended release contents | Archive set differs from the download list or changes after checksumming | Require exactly the expected nonempty regular files, recheck SHA-256 before upload and pass only the named archives and manifest to the release CLI. These hashes check consistency and do not establish build provenance. |
+| Silent Native C Crypto / Unsafe Dep Intrusion | Transitive dependency enabling `ring`, `aws-lc-rs`, `openssl-sys`, `sha1`, or `hazmat` | CI checks the resolved packages and enabled features for every native target in `deny.toml` with [the Policy B checker](../../scripts/policy_b_check.py). Each release build also checks normal and build dependencies for the selected binary with its default features. |
 
 ---
 
