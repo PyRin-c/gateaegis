@@ -102,6 +102,7 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 
 | Threat | Attack Vector | GateAegis Mitigation |
 |---|---|---|
+| Unverified origin | A download cannot be tied to the intended build | [SEC-007](../security/release-verification.md) binds each archive to a CycloneDX inventory. Only tag-triggered signing jobs receive OIDC and attestation write permissions. Publication requires verification against the workflow, ref and commit. |
 | Unintended release contents | Archive set differs from the download list or changes after checksumming | Require exactly the expected nonempty regular files, recheck SHA-256 before upload and pass only the named archives and manifest to the release CLI. These hashes check consistency and do not establish build provenance. |
 | Silent Native C Crypto / Unsafe Dep Intrusion | Transitive dependency enabling `ring`, `aws-lc-rs`, `openssl-sys`, `sha1`, or `hazmat` | CI checks the resolved packages and enabled features for every native target in `deny.toml` with [the Policy B checker](../../scripts/policy_b_check.py). Each release build also checks normal and build dependencies for the selected binary with its default features. |
 

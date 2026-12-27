@@ -36,6 +36,8 @@
 
 Prebuilt release archives (`x86_64`/`aarch64` Linux `gnu` & static `musl`, Apple Silicon & Intel macOS, and Windows `x86_64`) with `SHA256SUMS.txt` are published on the [GitHub Releases](https://github.com/PyRin-c/gateaegis/releases) page.
 
+For releases after `v0.1.0-alpha.1`, [verify the signed build provenance and CycloneDX inventory](docs/security/release-verification.md) before extracting the archive. See [security requirements and CI evidence](docs/security/requirements.md) for the checks on each commit.
+
 ### Standalone CLI (From Source)
 
 ```bash
