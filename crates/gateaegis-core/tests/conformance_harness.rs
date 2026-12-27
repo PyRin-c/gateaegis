@@ -1669,3 +1669,381 @@ async fn send_h1_get(addr: SocketAddr, host: &str, path: &str) -> Response<Bytes
     let bytes = body.collect().await.expect("body").to_bytes();
     Response::from_parts(parts, bytes)
 }
+
+#[tokio::test]
+async fn h2_fixed_response_drains_and_enforces_body_limit() {
+    let policy_spec = TlsPolicySpec {
+        policy: TlsProfileKind::Compatible,
+        min_version: MinTlsVersion::Tls13,
+        allow_rsa_signing: false,
+    };
+    let (cert_der, key_der) = self_signed_ed25519("h2fixed.example", 9101);
+    let loaded = load_certificate_from_der(
+        "h2fixed_cert",
+        vec![cert_der.clone()],
+        key_der,
+        &policy_spec,
+    )
+    .expect("cert bundle");
+
+    let mut cfg = Config::default();
+    cfg.limits.max_body_bytes = 64;
+    cfg.tls_profiles
+        .insert("edge".to_string(), policy_spec.clone());
+    cfg.listeners.push(ListenerConfig {
+        id: "https".to_string(),
+        bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        protocol: ListenerProtocol::Https,
+        tls_profile: Some("edge".to_string()),
+        strict_sni: true,
+        certificates: vec!["h2fixed_cert".to_string()],
+        ..ListenerConfig::default()
+    });
+    cfg.routes.push(RouteConfig {
+        id: Some("fixed_root".to_string()),
+        listener: "https".to_string(),
+        host: "h2fixed.example".to_string(),
+        path_prefix: Some("/".to_string()),
+        action: RouteAction::FixedResponse {
+            status: 200,
+            body: "fixed-ok".to_string(),
+            content_type: "text/plain".to_string(),
+        },
+        ..RouteConfig::default()
+    });
+
+    let handle = ServerBuilder::new(cfg)
+        .with_in_memory_certificate("h2fixed_cert", vec!["h2fixed.example".to_string()], loaded)
+        .build()
+        .expect("build server")
+        .start()
+        .await
+        .expect("start server");
+    let addr = handle.bound_listeners()[0].local_addr;
+
+    let (client_cfg, _) = build_tcp_client_config(
+        &policy_spec,
+        core::slice::from_ref(&cert_der),
+        None,
+        vec![b"h2".to_vec()],
+    )
+    .expect("client cfg");
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+    let tls_stream = connector
+        .connect(
+            parse_sni_server_name("h2fixed.example").expect("sni"),
+            TcpStream::connect(addr).await.expect("tcp"),
+        )
+        .await
+        .expect("tls");
+
+    let (mut h2_tx, h2_conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream))
+            .await
+            .expect("h2 handshake");
+    tokio::spawn(async move {
+        let _ = h2_conn.await;
+    });
+
+    // 1. Valid streamed POST body within limit drains cleanly and returns 200.
+    let ok_req = Request::builder()
+        .version(Version::HTTP_2)
+        .method(Method::POST)
+        .uri("https://h2fixed.example/")
+        .body(VecChunkBody {
+            chunks: vec![Bytes::from_static(b"small-body")].into(),
+        })
+        .expect("ok req");
+    let ok_resp = h2_tx.send_request(ok_req).await.expect("ok resp");
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(
+        ok_resp.collect().await.expect("body").to_bytes(),
+        Bytes::from_static(b"fixed-ok")
+    );
+
+    // 2. Streamed POST body without Content-Length exceeding max_body_bytes (64) must return 413.
+    let big_req = Request::builder()
+        .version(Version::HTTP_2)
+        .method(Method::POST)
+        .uri("https://h2fixed.example/")
+        .body(VecChunkBody {
+            chunks: vec![Bytes::from(vec![b'x'; 40]), Bytes::from(vec![b'y'; 40])].into(),
+        })
+        .expect("big req");
+    let big_resp = h2_tx.send_request(big_req).await.expect("big resp");
+    assert_eq!(big_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    drop(h2_tx);
+    handle.shutdown_gracefully().await.expect("shutdown");
+}
+
+struct VecChunkBody {
+    chunks: std::collections::VecDeque<Bytes>,
+}
+
+impl http_body::Body for VecChunkBody {
+    type Data = Bytes;
+    type Error = core::convert::Infallible;
+
+    fn poll_frame(
+        mut self: core::pin::Pin<&mut Self>,
+        _cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        core::task::Poll::Ready(
+            self.chunks
+                .pop_front()
+                .map(|b| Ok(http_body::Frame::data(b))),
+        )
+    }
+}
+
+enum TestH2Body {
+    Empty,
+    Pending,
+    EmptyDataFlood(core::pin::Pin<Box<tokio::time::Sleep>>),
+}
+
+impl http_body::Body for TestH2Body {
+    type Data = Bytes;
+    type Error = core::convert::Infallible;
+
+    fn poll_frame(
+        mut self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        match &mut *self {
+            Self::Empty => core::task::Poll::Ready(None),
+            Self::Pending => core::task::Poll::Pending,
+            Self::EmptyDataFlood(sleep) => {
+                if sleep.as_mut().poll(cx).is_ready() {
+                    sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_millis(25));
+                    core::task::Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::new()))))
+                } else {
+                    core::task::Poll::Pending
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
+
+#[tokio::test]
+async fn h2_fixed_response_stalled_stream_times_out_408_and_releases_conn_limit() {
+    let policy_spec = TlsPolicySpec {
+        policy: TlsProfileKind::Compatible,
+        min_version: MinTlsVersion::Tls13,
+        allow_rsa_signing: false,
+    };
+    let (cert_der, key_der) = self_signed_ed25519("h2stall.example", 9102);
+    let loaded = load_certificate_from_der(
+        "h2stall_cert",
+        vec![cert_der.clone()],
+        key_der,
+        &policy_spec,
+    )
+    .expect("cert bundle");
+
+    let mut cfg = Config::default();
+    cfg.limits.idle_timeout_ms = 200;
+    cfg.tls_profiles
+        .insert("edge".to_string(), policy_spec.clone());
+    cfg.conn_limits.insert(
+        "one_slot".to_string(),
+        gateaegis_core::ConnLimitConfig {
+            max_concurrent: 1,
+            key: gateaegis_core::RateLimitKey::Global,
+            max_entries: 64,
+            status: 503,
+        },
+    );
+    cfg.listeners.push(ListenerConfig {
+        id: "https".to_string(),
+        bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        protocol: ListenerProtocol::Https,
+        tls_profile: Some("edge".to_string()),
+        strict_sni: true,
+        certificates: vec!["h2stall_cert".to_string()],
+        ..ListenerConfig::default()
+    });
+    cfg.routes.push(RouteConfig {
+        id: Some("limited_fixed".to_string()),
+        listener: "https".to_string(),
+        host: "h2stall.example".to_string(),
+        path_exact: Some("/limited".to_string()),
+        conn_limit: Some("one_slot".to_string()),
+        action: RouteAction::FixedResponse {
+            status: 200,
+            body: "ok".to_string(),
+            content_type: "text/plain".to_string(),
+        },
+        ..RouteConfig::default()
+    });
+    cfg.routes.push(RouteConfig {
+        id: Some("keepalive_fixed".to_string()),
+        listener: "https".to_string(),
+        host: "h2stall.example".to_string(),
+        path_exact: Some("/ping".to_string()),
+        action: RouteAction::FixedResponse {
+            status: 200,
+            body: "pong".to_string(),
+            content_type: "text/plain".to_string(),
+        },
+        ..RouteConfig::default()
+    });
+
+    let handle = ServerBuilder::new(cfg)
+        .with_in_memory_certificate("h2stall_cert", vec!["h2stall.example".to_string()], loaded)
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = handle.bound_listeners()[0].local_addr;
+
+    let (client_cfg, _) = build_tcp_client_config(
+        &policy_spec,
+        core::slice::from_ref(&cert_der),
+        None,
+        vec![b"h2".to_vec()],
+    )
+    .expect("client cfg");
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+    let tls_stream = connector
+        .connect(
+            parse_sni_server_name("h2stall.example").expect("sni"),
+            TcpStream::connect(addr).await.expect("tcp"),
+        )
+        .await
+        .expect("tls");
+
+    let (mut h2_tx, h2_conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream))
+            .await
+            .expect("h2 handshake");
+    tokio::spawn(async move {
+        let _ = h2_conn.await;
+    });
+
+    // Stream 1: POST /limited without END_STREAM — stalls holding `one_slot` conn_limit.
+    let mut stalled_tx = h2_tx.clone();
+    let stalled_task = tokio::spawn(async move {
+        let req = Request::builder()
+            .version(Version::HTTP_2)
+            .method(Method::POST)
+            .uri("https://h2stall.example/limited")
+            .body(TestH2Body::Pending)
+            .expect("stalled req");
+        stalled_tx.send_request(req).await.expect("stalled resp")
+    });
+
+    // Keep the shared HTTP/2 connection continuously active on another stream so connection-level
+    // `IdleTimeoutIo` never fires while Stream 1 is stalled.
+    let stop_pings = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_pings);
+    let mut ping_tx = h2_tx.clone();
+    let ping_task = tokio::spawn(async move {
+        let mut pings_ok = 0usize;
+        while !stop_flag.load(Ordering::Relaxed) {
+            let req = Request::builder()
+                .version(Version::HTTP_2)
+                .method(Method::GET)
+                .uri("https://h2stall.example/ping")
+                .body(TestH2Body::Empty)
+                .expect("ping req");
+            let resp = ping_tx.send_request(req).await.expect("ping send");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.collect().await.expect("ping body").to_bytes();
+            assert_eq!(body, Bytes::from_static(b"pong"));
+            pings_ok += 1;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(pings_ok > 0, "keepalive ping stream must execute");
+    });
+
+    // Wait briefly until Stream 1 is actively holding `one_slot` (concurrent GET gets 503).
+    let mut saw_503 = false;
+    for _ in 0..20 {
+        let probe = Request::builder()
+            .version(Version::HTTP_2)
+            .method(Method::GET)
+            .uri("https://h2stall.example/limited")
+            .body(TestH2Body::Empty)
+            .expect("probe");
+        let resp = h2_tx.send_request(probe).await.expect("probe resp");
+        if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+            saw_503 = true;
+            let _ = resp.collect().await;
+            break;
+        }
+        let _ = resp.collect().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(saw_503, "stalled stream must hold conn_limit slot");
+
+    // Stream 1 MUST time out with 408 even though `/ping` keeps the H2 connection busy.
+    let stalled_resp = tokio::time::timeout(Duration::from_secs(2), stalled_task)
+        .await
+        .expect("stalled stream must time out promptly")
+        .expect("stalled join");
+    assert_eq!(stalled_resp.status(), StatusCode::REQUEST_TIMEOUT);
+    let _ = stalled_resp.collect().await;
+
+    stop_pings.store(true, Ordering::Relaxed);
+    ping_task.await.expect("ping task join");
+
+    // Immediately after Stream 1 times out, `one_slot` MUST be released so a fresh request succeeds.
+    let after = Request::builder()
+        .version(Version::HTTP_2)
+        .method(Method::GET)
+        .uri("https://h2stall.example/limited")
+        .body(TestH2Body::Empty)
+        .expect("after");
+    let after_resp = h2_tx.send_request(after).await.expect("after resp");
+    assert_eq!(after_resp.status(), StatusCode::OK);
+    assert_eq!(
+        after_resp.collect().await.expect("body").to_bytes(),
+        Bytes::from_static(b"ok")
+    );
+
+    // Stream 2: repeated zero-length DATA frames without byte progress MUST ALSO time out with
+    // 408 and release `one_slot`.
+    let mut empty_tx = h2_tx.clone();
+    let empty_task = tokio::spawn(async move {
+        let req = Request::builder()
+            .version(Version::HTTP_2)
+            .method(Method::POST)
+            .uri("https://h2stall.example/limited")
+            .body(TestH2Body::EmptyDataFlood(Box::pin(tokio::time::sleep(
+                Duration::from_millis(25),
+            ))))
+            .expect("empty flood req");
+        empty_tx.send_request(req).await.expect("empty flood resp")
+    });
+    let empty_resp = tokio::time::timeout(Duration::from_secs(2), empty_task)
+        .await
+        .expect("empty-DATA stream must time out promptly")
+        .expect("empty flood join");
+    assert_eq!(empty_resp.status(), StatusCode::REQUEST_TIMEOUT);
+    let _ = empty_resp.collect().await;
+
+    let reuse = Request::builder()
+        .version(Version::HTTP_2)
+        .method(Method::GET)
+        .uri("https://h2stall.example/limited")
+        .body(TestH2Body::Empty)
+        .expect("reuse");
+    let reuse_resp = h2_tx.send_request(reuse).await.expect("reuse resp");
+    assert_eq!(reuse_resp.status(), StatusCode::OK);
+    assert_eq!(
+        reuse_resp.collect().await.expect("reuse body").to_bytes(),
+        Bytes::from_static(b"ok")
+    );
+
+    drop(h2_tx);
+    handle.shutdown_gracefully().await.expect("shutdown");
+}

@@ -1,0 +1,58 @@
+name: Continuous Fuzzing (cargo-fuzz)
+
+on:
+  schedule:
+    # Weekly scheduled smoke fuzzing campaign (Sunday 03:00 UTC)
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      seconds_per_target:
+        description: "Seconds to fuzz each target"
+        required: false
+        default: "30"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Build & Run All 10 Fuzz Targets (ASan + libFuzzer)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+        with:
+          components: llvm-tools-preview
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Build all fuzz targets
+        run: cargo +nightly fuzz build --fuzz-dir fuzz
+
+      - name: Run smoke fuzzing across all targets
+        env:
+          FUZZ_SECS: ${{ github.event.inputs.seconds_per_target || '30' }}
+        run: |
+          set -euo pipefail
+          for target in \
+            http_sec_input \
+            config_toml \
+            migrate_nginx \
+            proxy_protocol \
+            fastcgi_cgi \
+            cache_headers \
+            tls_client_hello \
+            pbes2_pkcs8 \
+            wasm_plugin_loader \
+            auth_parsers; do
+            echo "=== Fuzzing ${target} (${FUZZ_SECS}s) ==="
+            cargo +nightly fuzz run --fuzz-dir fuzz "${target}" -- \
+              -max_total_time="${FUZZ_SECS}" -timeout=5
+          done

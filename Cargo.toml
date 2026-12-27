@@ -6,7 +6,7 @@ members = [
     "crates/gateaegis-core",
     "crates/gateaegis",
 ]
-exclude = ["benches"]
+exclude = ["benches", "fuzz"]
 
 [workspace.package]
 version = "0.1.0-alpha.0"

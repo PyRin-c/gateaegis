@@ -29,6 +29,8 @@ pub enum BodyError {
     Transport(String),
     /// Application or upstream streaming error.
     Stream(String),
+    /// Incoming stream stalled without progress past the per-stream idle timeout.
+    Timeout,
 }
 
 impl fmt::Display for BodyError {
@@ -39,6 +41,7 @@ impl fmt::Display for BodyError {
             }
             Self::Transport(msg) => write!(f, "HTTP body transport error: {msg}"),
             Self::Stream(msg) => write!(f, "HTTP body stream error: {msg}"),
+            Self::Timeout => write!(f, "request body stream timed out without progress"),
         }
     }
 }
@@ -162,6 +165,50 @@ impl RequestBody {
             _ => {
                 let collected = BodyExt::collect(self).await?;
                 Ok(collected.to_bytes())
+            }
+        }
+    }
+
+    /// Drains and discards any remaining request frames until `END_STREAM` without buffering
+    /// payload bytes into memory.
+    ///
+    /// Enforces [`Self::max_bytes`] and lets the underlying HTTP/2 or HTTP/1.1 transport validate
+    /// body framing (including `Content-Length` parity and trailer pseudo-header rules).
+    pub async fn drain(mut self) -> Result<(), BodyError> {
+        if self.is_known_empty() {
+            return Ok(());
+        }
+        while let Some(frame) = BodyExt::frame(&mut self).await {
+            let _ = frame?;
+        }
+        Ok(())
+    }
+
+    /// Drains and discards remaining frames until `END_STREAM` while enforcing a per-stream
+    /// no-progress timeout (`frame_idle_timeout`) so a stalled HTTP/2 stream—or a stream emitting
+    /// only empty zero-length `DATA` frames—cannot hold route concurrency slots indefinitely while
+    /// other multiplexed streams keep the TCP connection active.
+    pub async fn drain_with_idle_timeout(
+        mut self,
+        frame_idle_timeout: Duration,
+    ) -> Result<(), BodyError> {
+        if self.is_known_empty() {
+            return Ok(());
+        }
+        let mut deadline = Instant::now() + frame_idle_timeout;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(BodyError::Timeout);
+            }
+            match tokio::time::timeout_at(deadline, BodyExt::frame(&mut self)).await {
+                Ok(Some(frame_res)) => {
+                    let frame = frame_res?;
+                    if frame.data_ref().is_some_and(|data| !data.is_empty()) {
+                        deadline = Instant::now() + frame_idle_timeout;
+                    }
+                }
+                Ok(None) => return Ok(()),
+                Err(_) => return Err(BodyError::Timeout),
             }
         }
     }
@@ -710,6 +757,57 @@ mod tests {
 
     #[tokio::test]
     async fn request_body_enforces_hard_byte_cap() {
+        struct StalledBody;
+        impl Body for StalledBody {
+            type Data = Bytes;
+            type Error = BodyError;
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                Poll::Pending
+            }
+        }
+        struct EmptyFrameFloodBody {
+            sleep: Pin<Box<Sleep>>,
+        }
+        impl Body for EmptyFrameFloodBody {
+            type Data = Bytes;
+            type Error = BodyError;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                if self.sleep.as_mut().poll(cx).is_ready() {
+                    self.sleep
+                        .as_mut()
+                        .reset(Instant::now() + Duration::from_millis(5));
+                    Poll::Ready(Some(Ok(Frame::data(Bytes::new()))))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+
+        struct AlwaysReadyEmptyBody {
+            eof_at: Instant,
+        }
+        impl Body for AlwaysReadyEmptyBody {
+            type Data = Bytes;
+            type Error = BodyError;
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                if Instant::now() >= self.eof_at {
+                    Poll::Ready(None)
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                    Poll::Ready(Some(Ok(Frame::data(Bytes::new()))))
+                }
+            }
+        }
+
         let ok_body = RequestBody::from_bytes(Bytes::from_static(b"hello"), 8);
         assert_eq!(
             ok_body.collect_bytes().await.expect("within limit"),
@@ -720,6 +818,47 @@ mod tests {
         assert!(matches!(
             too_big.collect_bytes().await,
             Err(BodyError::BodyTooLarge { limit: 5 })
+        ));
+
+        RequestBody::empty(8).drain().await.expect("empty drain");
+        RequestBody::from_bytes(Bytes::from_static(b"hello"), 8)
+            .drain()
+            .await
+            .expect("within-limit drain");
+        assert!(matches!(
+            RequestBody::from_bytes(Bytes::from_static(b"0123456789"), 5)
+                .drain()
+                .await,
+            Err(BodyError::BodyTooLarge { limit: 5 })
+        ));
+
+        assert!(matches!(
+            RequestBody::from_body(StalledBody, 1024)
+                .drain_with_idle_timeout(Duration::from_millis(25))
+                .await,
+            Err(BodyError::Timeout)
+        ));
+
+        let empty_flood = EmptyFrameFloodBody {
+            sleep: Box::pin(tokio::time::sleep(Duration::from_millis(5))),
+        };
+        assert!(matches!(
+            RequestBody::from_body(empty_flood, 1024)
+                .drain_with_idle_timeout(Duration::from_millis(40))
+                .await,
+            Err(BodyError::Timeout)
+        ));
+
+        // Always-Ready empty DATA stream (never yields `Pending`) must still trip `Timeout`
+        // once `deadline` elapses instead of running to EOF.
+        let always_ready_empty = AlwaysReadyEmptyBody {
+            eof_at: Instant::now() + Duration::from_millis(120),
+        };
+        assert!(matches!(
+            RequestBody::from_body(always_ready_empty, 1024)
+                .drain_with_idle_timeout(Duration::from_millis(15))
+                .await,
+            Err(BodyError::Timeout)
         ));
     }
 

@@ -2,7 +2,7 @@
 
 **English** | [日本語](threat_model_ja.md)
 
-> **Maturity Status**: Stage 2 (`v0.1.0-alpha.0` Early Public Preview). Core protocol, TLS/PQC, proxy, cache, auth, compression, observability, and internal conformance/benchmark suites are implemented; continuous `cargo-fuzz`, external `h2spec`, multi-host Linux comparative benchmarks, and independent third-party cryptographic/security audits of `QuantAegis`, `quantaegis-rustls`, and `GateAegis` are planned prior to `v1.0.0`. See [SECURITY.md](../../SECURITY.md) for full maturity definitions.
+> **Maturity Status**: Stage 2 (`v0.1.0-alpha.0` Early Public Preview). Core protocol, TLS/PQC, L4 stream proxy, circuit breaking, outlier detection, sandboxed Pure-Rust WASM plugins, cache, auth, compression, observability, internal conformance, external strict `h2spec` conformance, isolated 10-target `cargo-fuzz` suite, and multi-protocol soak stability suites are implemented; multi-host Linux comparative benchmarks and independent third-party cryptographic/security audits of `QuantAegis`, `quantaegis-rustls`, and `GateAegis` are planned prior to `v1.0.0`. See [SECURITY.md](../../SECURITY.md) for full maturity definitions.
 
 ---
 
@@ -12,7 +12,7 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 
 1. **Memory Safety & Supply-Chain Purity (Policy B)**:
    - `#![forbid(unsafe_code)]` across all data-plane, protocol, TLS, cache, ACME, config, and CLI crates (`gateaegis-tls`, `gateaegis-core`, `gateaegis`, `benches`).
-   - `#![deny(unsafe_code)]` in `gateaegis-platform` (currently zero `unsafe` blocks).
+   - `#![deny(unsafe_code)]` in `gateaegis-platform` (isolating individually `// SAFETY:`-documented OS boundaries for Linux systemd FD adoption and the opt-in GNU/Linux `idle-trim` feature).
    - Zero native C/C++/ASM cryptography or compression dependencies (`openssl*`, `aws-lc*`, `ring`, `boring`, `zstd-sys`, `libz-sys`), zero `sha1`, zero `num-bigint-dig`, and zero QuantAegis/RSA `hazmat` feature propagation on all supported native server targets (Linux / Windows / macOS)—enforced by `deny.toml` and `cargo tree --workspace -e features`. *(Note: `quinn-proto 0.11` declares `ring` exclusively under `cfg(wasm32-unknown-unknown)` in `Cargo.lock`, which is never compiled on native server targets.)*
 2. **Post-Quantum Cryptography Integrity**:
    - Strict policy separation across `Compatible` (edge migration), `HybridRequired` (PQ hybrid KX mandatory), and `PqcStrict` (`ML-KEM` + `ML-DSA-65/87` zero-trust mTLS).
@@ -79,7 +79,7 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 |---|---|---|
 | Symlink / TOCTOU Path Traversal & Windows NTFS Traps | Swapping symlinks mid-open, `..`, ADS (`file:stream`), reserved DOS names (`CON`, `NUL`) | Directory-handle capability confinement via `cap-std` (`Dir::open_ambient_dir`), explicit rejection of symlinks, `:` characters, and Windows reserved device names on all platforms. |
 | Cache Poisoning / Cross-Tenant Leakage | Sharing `Set-Cookie`, `Authorization`, `Cache-Control: private` responses across collapsed waiters; `strip_prefix` or origin-change collision; unsafe-method stale reads | Cache key scopes `upstream_id + origin_fingerprint + forwarded_path + host + public_path`; non-cacheable responses (`private`, `no-store`, `Set-Cookie`, authenticated requests) NEVER populate cache and NEVER fan out via Collapsed Forwarding; RFC 9111 §4.4 unsafe-method invalidation, §4.2.3 initial `Age`/`Date`, `purge_epoch` fencing, and bounded `max_vary_variants` (`1..=32`) with `Vary: *` non-storable. |
-| Disk L2 Data Exposure / Corruption | Reading plaintext cached responses on shared disk, file swapping, or crash-torn writes | Optional Pure-Rust ChaCha20-Poly1305 AEAD encryption at rest (`encrypt_l2_at_rest = true`, ephemeral per-start `Zeroizing` key) with per-file random 96-bit nonce and explicit filename-stem AAD binding (rejecting tampered, truncated, or swapped files); atomic temp-file write + rename; per-generation filename isolation across reloads; bounded `disk_max_bytes` and `max_object_bytes`. |
+| Disk L2 Data Exposure / Corruption | Reading plaintext cached responses on shared disk, file swapping, or crash-torn writes | Optional Pure-Rust ChaCha20-Poly1305 AEAD encryption at rest (`encrypt_l2_at_rest = true`, ephemeral per-start `Zeroizing` key or persistent 32-byte `l2_key_file`) with per-file random 96-bit nonce and explicit filename-stem AAD binding (rejecting tampered, truncated, or swapped files); atomic temp-file write + rename; per-instance filename isolation (`enc-<tag>-<hash>`) for ephemeral-key encrypted L2 caches (while persistent `l2_key_file` uses key-derived stems and plaintext L2 uses hash-only stems coordinated across reloads/restarts); bounded `disk_max_bytes` and `max_object_bytes`. |
 
 ### Boundary 5: Administrative Control Plane → Data Plane
 
@@ -116,6 +116,8 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 ## 4. Security Verification & Conformance Coverage
 
 - **HTTP/1.1 Smuggling & Desync Corpus**: 15+ raw-wire desync, duplicate `CL`, `CL+TE`, path traversal, and spoofed-header tests (`crates/gateaegis-core/tests/conformance_harness.rs`).
-- **HTTP/2 & HTTP/3 Parity & Abuse**: Multiplexing, `:authority`/Host mismatch (`400`), SNI coalescing (`421`), Rapid Reset recovery, H1==H2==H3 byte parity, and graceful `GOAWAY` drain.
+- **HTTP/2 & HTTP/3 Parity & External `h2spec` Conformance**: Internal multiplexing, `:authority`/Host mismatch (`400`), SNI coalescing (`421`), Rapid Reset recovery, H1==H2==H3 byte parity, and graceful `GOAWAY` drain tests, plus external `h2spec` (v2.6.0 `-S` strict RFC mode over Pure-Rust Policy B TLS 1.3 across both `fixed_response` and `reverse_proxy` routes via [`scripts/h2spec_conformance.py`](../../scripts/h2spec_conformance.py) in CI).
+- **Continuous Fuzzing (`fuzz/`)**: 10 isolated `cargo-fuzz` / libFuzzer + AddressSanitizer targets covering HTTP security normalization, TOML config, Nginx migration, PROXY protocol v1/v2, FastCGI CGI/path confinement, cache headers, TLS `ClientHello`/JA4/`ssl_preread`, PKCS#8 PBES2, `wasmi` plugin loading, and auth parsers ([`fuzz/README.md`](../../fuzz/README.md), scheduled in `.github/workflows/fuzz.yml`).
+- **Multi-Protocol Soak Stability**: Automated concurrent HTTP/1.1, HTTPS TLS 1.3, L1/L2 cache + purge, L4 TCP/UDP stream, and live hot-reload soak verification asserting zero errors and bounded RSS/FD counts ([`scripts/soak_test.py`](../../scripts/soak_test.py), smoke-tested in CI).
 - **TLS & PQC Negative Matrix**: `ML-DSA-44` rejection under `PqcStrict`, RSA/TLS 1.2 opt-in isolation, QUIC `PROTOCOL_VIOLATION` on policy mismatch, and ACME `tls-alpn-01` isolation.
 - **Vulnerability Reporting**: See [SECURITY.md](../../SECURITY.md).

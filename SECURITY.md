@@ -6,16 +6,16 @@
 
 > **Current Maturity: Stage 2 (`v0.1.0-alpha.0` Early Public Preview)**
 >
-> GateAegis implements a 100% Pure-Rust Policy B TLS/QUIC/ACME stack (dual certificates per host, OCSP stapling, mTLS CRL revocation, PBES2 encrypted keys, SPIFFE/SPIRE ML-DSA-65/87 mTLS, ACME `http-01`/`tls-alpn-01`/`dns-01`, JA4 + PQC fingerprinting), HTTP/1.1–3 reverse proxy, PROXY protocol v1/v2, client UDS & low-level TCP socket tuning, `SIGHUP` + systemd socket activation, LB (with live Admin API mutation and DNS SRV), W-TinyLFU L1 + strict encrypted L2 HTTP/FastCGI cache, Pure-Rust auth (`auth_basic` / `auth_jwt` / `auth_request` / `secure_link`), Pure-Rust dynamic `zstd`/`br`/`gzip` + `sub_filter`, declarative Nginx web operations, lock-free Prometheus histograms/gauges + Pure-Rust W3C TraceContext / OTLP JSON tracing, Nginx migration tool, internal HTTP smuggling/H2/H3 conformance harness, and open-loop Pure-Rust benchmarks.
+> GateAegis implements a 100% Pure-Rust Policy B TLS/QUIC/ACME stack (dual certificates per host, OCSP stapling, mTLS CRL revocation, PBES2 encrypted keys, SPIFFE/SPIRE ML-DSA-65/87 mTLS, ACME `http-01`/`tls-alpn-01`/`dns-01`, JA4 + PQC fingerprinting), HTTP/1.1–3 reverse proxy, L4 TCP/UDP stream proxy (TLS termination & `ssl_preread` SNI/ALPN passthrough), PROXY protocol v1/v2, client UDS & low-level TCP socket tuning, `SIGHUP` + systemd socket activation, LB (with cluster circuit breaking, statistical outlier detection, live Admin API mutation, and DNS SRV), W-TinyLFU L1 + strict encrypted L2 HTTP/FastCGI cache, Pure-Rust auth (`auth_basic` / `auth_jwt` / `auth_request` / `secure_link`), Pure-Rust dynamic `zstd`/`br`/`gzip` + `sub_filter`, declarative Nginx web operations, full Pingora-class Rust hooks + sandboxed Pure-Rust `wasmi` WASM plugins, lock-free Prometheus histograms/gauges + Pure-Rust W3C TraceContext / OTLP JSON tracing, Nginx migration tool, internal HTTP smuggling/H2/H3 conformance tests, external `h2spec` strict RFC conformance, isolated 10-target `cargo-fuzz` suite, multi-protocol stability soak testing, and open-loop Pure-Rust benchmarks.
 >
-> **Important Disclosure**: Neither GateAegis nor its upstream cryptographic dependencies (`quantaegis`, `quantaegis-rustls`) have completed an independent third-party cryptographic/security audit or FIPS 140-3 CMVP validation. Continuous `cargo-fuzz` campaigns, external `h2spec` runs, multi-host Linux comparative benchmarks, and independent third-party audits are planned ahead of `v1.0.0`.
+> **Important Disclosure**: Neither GateAegis nor its upstream cryptographic dependencies (`quantaegis`, `quantaegis-rustls`) have completed an independent third-party cryptographic/security audit or FIPS 140-3 CMVP validation. Multi-host Linux comparative benchmarks, public API freeze, and independent third-party audits are planned ahead of `v1.0.0`.
 
 | Stage | Label | Meaning |
 | :--- | :--- | :--- |
 | **Stage 0** | `design` | Architecture, threat model, and upstream integration design |
 | **Stage 1** | `experimental` | Core TLS 1.3 / safe TLS 1.2 / HTTP 1.1–3 / proxy / LB / cache / FastCGI implementation passing interop tests |
-| **Stage 2** (Current) | `preview / hardened` | Feature-complete early public preview (`v0.1.x` Pre-Audit Preview) with internal conformance tests and supply-chain gates |
-| **Stage 3** | `pre-audit` | Public library & config APIs frozen, continuous `cargo-fuzz` + external `h2spec` + multi-host Linux benchmarks complete, independent security audit underway |
+| **Stage 2** (Current) | `preview / hardened` | Feature-complete public preview (`v0.1.x` Pre-Audit Preview) with internal & external `h2spec` conformance, `cargo-fuzz` suite, soak testing, and Policy B supply-chain gates |
+| **Stage 3** | `pre-audit` | Public library & config APIs frozen, multi-host Linux benchmarks complete, independent security audit underway |
 | **Stage 4** | `audited` | Independent third-party security & cryptographic audit completed and critical/high findings resolved (`>= 1.0.0`) |
 
 ## Core Security Invariants

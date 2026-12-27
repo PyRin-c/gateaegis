@@ -62,3 +62,9 @@ cargo run --release
 2. **Pure-Rust でのサブミリ秒コールド PQC ハンドシェイク**: セッション再開を明示無効化（`Resumption::disabled()`）した完全コールド TLS 1.3 握手でも、100% 安全な Pure-Rust で中央値 **601 us**（`Compatible` Hybrid+Ed25519, **2,125 HS/s**）および **870 us**（`PqcStrict` ML-KEM+ML-DSA-65, **1,737 HS/s**）を達成しています。ハンドシェイク比率が高いエッジ環境では `limits.handshake_pool_threads > 0` を設定することで、TCP TLS 握手 CPU をデータプレーンワーカーから分離できます。
 3. **`ring` / `aws-lc-rs` なしの Pure-Rust HTTP/3**: `quinn-proto` の Pure-Rust 暗号ブリッジにより、ハイブリッド耐量子 QUIC 上で **34,646 RPS**（p50 **219 us**）を維持します。
 4. **今後のマルチホスト Linux 比較**: 10GbE 以上のネットワークを介した独立 Linux ホスト間での Nginx（OpenSSL 3.5+、`keepalive` 有効）および Pingora との比較、ならびに生レイテンシヒストグラムと RSS/CPU プロファイルの公開を予定しています。Docker ベースの再現可能な比較ハーネスは [`benches/oss-comparison/`](../../benches/oss-comparison/README.md) に同梱しています。
+
+## 長期安定性ソークおよび外部適合性検証スナップショット（Linux / WSL2 Release ビルド）
+
+- **多プロトコル 60 秒ソーク試験（[`scripts/soak_test.py`](../../scripts/soak_test.py)）**: HTTP/1.1 リバースプロキシ（`2,694`）、RFC 9111 L1/L2 キャッシュ（`578,913`）、HTTPS TLS 1.3（`1,346`）、L4 TCP ストリーム（`10,707`）、L4 UDP NAT ストリーム（`5,830`）、および検証済み管理操作 `10` 件（応答世代ヘッダー切替を確認した 5 回の無停止ホットリロード＋専用キーの `MISS → HIT → purge（計 5 件削除）→ MISS` を確認した 5 回のキャッシュパージ）の合計 **599,500 操作でエラー 0 件・全ワーカー正常終了**。ピーク RSS **17,632 KiB**（ウォームアップ後〜安定化後の増加 +844 KiB）、安定化後 FD 数 **23 → 18**、グレースフル終了コード `0`（60 秒試行での観測値）。
+- **外部 `h2spec` v2.6.0（TLS 1.3 上の `-S` 厳格 RFC モード、[`scripts/h2spec_conformance.py`](../../scripts/h2spec_conformance.py)）**: 固定応答（`/`）・リバースプロキシ（`/proxy`）双方で **147 / 147 全合格（0 失敗）**。
+- **継続 `cargo-fuzz` + ASan（[`fuzz/`](../../fuzz/README.md)）**: 10 ターゲット合計 **15,911,209 回** 実行で **クラッシュ 0・パニック 0・不変条件違反 0**。

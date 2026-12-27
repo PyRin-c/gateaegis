@@ -18,6 +18,17 @@ All notable changes to **GateAegis** are documented in this file.
   - Added `ServerBuilder::with_load_balancer` (with `SelectedEndpoint::new_external`) and `ServerBuilder::with_cache_storage` preserving injected `LoadBalancer` and `CacheStorage` implementations across hot reloads.
 - **Pure-Rust Sandboxed WASM Plugins (`gateaegis-core::wasm_plugin`)**:
   - 100% Pure-Rust `wasmi` interpreter-based `[wasm_plugins.<id>]` request/response plugin runtime (`#![forbid(unsafe_code)]`, zero JIT / W^X pages, zero C dependencies) with deterministic fuel metering, `ResourceLimiter` linear-memory & table caps, bounded concurrent invocations, explicit least-privilege capabilities (`read_request`, `mutate_request_headers`, `mutate_response_headers`, `short_circuit_response`), framing-header protection, fail-closed/fail-open error handling, Prometheus telemetry, and hot reload.
+- **Continuous Fuzzing (`fuzz/`, `.github/workflows/fuzz.yml`)**:
+  - Added an isolated 10-target `cargo-fuzz` / libFuzzer + AddressSanitizer workspace covering HTTP security normalization, TOML config parsing/validation, Nginx migration, PROXY protocol v1/v2, FastCGI CGI/path confinement, HTTP cache headers, TLS `ClientHello`/JA4/`ssl_preread`, PKCS#8 PBES2 decryption, `wasmi` plugin loading, and auth parsers.
+- **External HTTP/2 Conformance & Multi-Protocol Soak Harnesses (`scripts/h2spec_conformance.py`, `scripts/soak_test.py`, `.github/workflows/ci.yml`)**:
+  - Added automated external `h2spec` (v2.6.0, standard and `-S` strict RFC mode over Pure-Rust Policy B TLS 1.3) covering both `fixed_response` and `reverse_proxy` routes and wired into GitHub Actions CI.
+  - Added a multi-protocol stability soak harness exercising concurrent HTTP/1.1, HTTPS TLS 1.3, L1/L2 caching + live purge, L4 TCP/UDP streams, and live hot reloads with zero-error and RSS/FD-bound assertions.
+
+### Fixed
+- **HTTP/2 `FixedResponse` Request Stream Draining (`gateaegis-core::body`, `server`)**:
+  - Added zero-buffering `RequestBody::drain` and drained unread HTTP/2 request streams before completing `FixedResponse` routes so `h2` strictly enforces RFC 9113 §5.1/§8.1.2 `Content-Length`, trailer pseudo-header, and stream-state rules (`h2spec --strict` 147/147 pass across both fixed-response and reverse-proxy paths) as well as `max_body_bytes` (`413`).
+- **Cross-Platform `upstream_pool` Test Determinism**:
+  - Raised the `/too-big-head` integration test payload from 72 KiB to 96 KiB for deterministic rejection above Hyper's 64 KiB read buffer cap across Linux, macOS, and Windows.
 
 ## [0.1.0-alpha.0] - 2026-12-27 (Early Public Preview)
 

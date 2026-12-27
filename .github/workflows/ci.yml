@@ -29,10 +29,11 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Check formatting (workspace + benches)
+      - name: Check formatting (workspace + benches + fuzz)
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path benches/Cargo.toml -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
       - name: Clippy (-D warnings, workspace + benches)
         run: |
@@ -95,3 +96,41 @@ jobs:
         with:
           command: check
           arguments: --locked
+
+  conformance-soak:
+    name: External h2spec (Strict) & Multi-Protocol Soak Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.23"
+
+      - name: Build GateAegis CLI
+        run: cargo build --locked -p gateaegis
+
+      - name: Build pinned h2spec v2.6.0 (modern TLS 1.3 Go runtime)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v2.6.0 https://github.com/summerwind/h2spec.git /tmp/h2spec-src
+          test "$(git -C /tmp/h2spec-src rev-parse HEAD)" = "70ac2294010887f48b18e2d64f5cccd48421fad1"
+          (cd /tmp/h2spec-src && CGO_ENABLED=0 go build -o /tmp/h2spec ./cmd/h2spec)
+
+      - name: Run external h2spec (strict RFC mode across fixed_response & reverse_proxy)
+        run: |
+          python3 scripts/h2spec_conformance.py \
+            --gateaegis-bin target/debug/gateaegis \
+            --h2spec-bin /tmp/h2spec \
+            --strict
+
+      - name: Run multi-protocol stability soak smoke (HTTP/1.1 + HTTPS + Cache + L4 TCP/UDP + live reload)
+        run: |
+          python3 scripts/soak_test.py \
+            --gateaegis-bin target/debug/gateaegis \
+            --duration 15 \
+            --reload-interval 5

@@ -531,4 +531,32 @@ mod tests {
         let mut bad_v1 = std::io::Cursor::new(b"PROXY TCP4 999.1.1.1 1.1.1.1 80 80\r\n".to_vec());
         assert!(read_proxy_protocol_header(&mut bad_v1).await.is_err());
     }
+
+    #[test]
+    fn ipv4_mapped_ipv6_canonical_roundtrip_v1_and_v2() {
+        let raw_v1 = b"PROXY TCP6 ::ffff:198.51.100.1 ::ffff:203.0.113.2 12345 443\r\n";
+        let parsed = parse_proxy_v1(raw_v1).expect("parse v1 mapped");
+        let src = parsed.source.expect("src");
+        let dst = parsed.destination.expect("dst");
+
+        for ver in [ProxyProtocolVersion::V1, ProxyProtocolVersion::V2] {
+            let encoded = encode_proxy_protocol_header(ver, src, dst);
+            let roundtrip = match ver {
+                ProxyProtocolVersion::V1 => parse_proxy_v1(&encoded).expect("reparse v1"),
+                ProxyProtocolVersion::V2 => {
+                    parse_proxy_v2(encoded[12], encoded[13], &encoded[16..]).expect("reparse v2")
+                }
+            };
+            assert_eq!(
+                roundtrip.source.map(|s| (s.ip().to_canonical(), s.port())),
+                Some((src.ip().to_canonical(), src.port()))
+            );
+            assert_eq!(
+                roundtrip
+                    .destination
+                    .map(|d| (d.ip().to_canonical(), d.port())),
+                Some((dst.ip().to_canonical(), dst.port()))
+            );
+        }
+    }
 }

@@ -40,6 +40,10 @@ tarpaulin-report.*
 # Internal / private documentation (never published)
 /docs_inside/
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
 # OS metadata
 .DS_Store
 Thumbs.db

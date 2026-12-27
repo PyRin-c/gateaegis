@@ -90,6 +90,9 @@ QuantAegis (Pure-Rust PQC プリミティブ: ML-KEM / ML-DSA / SLH-DSA)
 - [Pure-Rust ベンチマークレポート](docs/benchmarks/pure-rust-baseline_ja.md)（[English](docs/benchmarks/pure-rust-baseline.md)）
 - [再現可能な OSS 比較ハーネス](benches/oss-comparison/README.md)
 - [脅威モデル（Threat Model）](docs/threat-model/threat_model_ja.md)（[English](docs/threat-model/threat_model.md)）
+- [継続ファジングワークスペース（`cargo-fuzz`）](fuzz/README.md)
+- [外部 `h2spec` HTTP/2 適合性ハーネス](scripts/h2spec_conformance.py)
+- [多プロトコル長期安定性ソークハーネス](scripts/soak_test.py)
 - [セキュリティポリシー](SECURITY_ja.md)（[English](SECURITY.md)）
 - [コントリビューションガイド](CONTRIBUTING_ja.md)（[English](CONTRIBUTING.md)）
 

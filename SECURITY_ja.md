@@ -6,16 +6,16 @@
 
 > **現在の成熟度: Stage 2（`v0.1.0-alpha.0` Early Public Preview）**
 >
-> GateAegis は、100% Pure-Rust Policy B の TLS/QUIC/ACME スタック（同一ホスト デュアル証明書、OCSP ステープリング、mTLS CRL 失効確認、PBES2 暗号化秘密鍵、SPIFFE/SPIRE ML-DSA-65/87 mTLS、ACME `http-01`/`tls-alpn-01`/`dns-01`、JA4 + PQC フィンガープリント）、HTTP/1.1–3 リバースプロキシ、PROXY protocol v1/v2、クライアント UDS＆低層 TCP ソケットチューニング、`SIGHUP`＋systemd ソケットアクティベーション、ロードバランサー（Admin API 動的変更・DNS SRV 対応）、W-TinyLFU L1＋厳格暗号化 L2 HTTP/FastCGI キャッシュ、Pure-Rust 認証（`auth_basic` / `auth_jwt` / `auth_request` / `secure_link`）、Pure-Rust 動的 `zstd`/`br`/`gzip` 圧縮＋`sub_filter`、宣言的 Nginx 互換 Web 運用、ロックフリー Prometheus ヒストグラム／ゲージ＋Pure-Rust W3C TraceContext / OTLP JSON トレーシング、Nginx 移行ツール、内部 HTTP スマグリング／H2／H3 適合性テスト、オープンループ Pure-Rust ベンチマークを実装しています。
+> GateAegis は、100% Pure-Rust Policy B の TLS/QUIC/ACME スタック（同一ホスト デュアル証明書、OCSP ステープリング、mTLS CRL 失効確認、PBES2 暗号化秘密鍵、SPIFFE/SPIRE ML-DSA-65/87 mTLS、ACME `http-01`/`tls-alpn-01`/`dns-01`、JA4 + PQC フィンガープリント）、HTTP/1.1–3 リバースプロキシ、L4 TCP/UDP ストリームプロキシ（TLS 終端＆`ssl_preread` SNI/ALPN パススルー）、PROXY protocol v1/v2、クライアント UDS＆低層 TCP ソケットチューニング、`SIGHUP`＋systemd ソケットアクティベーション、ロードバランサー（クラスタサーキットブレーカー・統計的外れ値検出・Admin API 動的変更・DNS SRV 対応）、W-TinyLFU L1＋厳格暗号化 L2 HTTP/FastCGI キャッシュ、Pure-Rust 認証（`auth_basic` / `auth_jwt` / `auth_request` / `secure_link`）、Pure-Rust 動的 `zstd`/`br`/`gzip` 圧縮＋`sub_filter`、宣言的 Nginx 互換 Web 運用、Pingora 級プログラマブル Rust フック＋Pure-Rust サンドボックス `wasmi` WASM プラグイン、ロックフリー Prometheus ヒストグラム／ゲージ＋Pure-Rust W3C TraceContext / OTLP JSON トレーシング、Nginx 移行ツール、内部 HTTP スマグリング／H2／H3 適合性テスト、外部 `h2spec` 厳格 RFC 適合性試験、10 ターゲット隔離 `cargo-fuzz` スイート、多プロトコル長期安定性ソークテスト、およびオープンループ Pure-Rust ベンチマークを実装しています。
 >
-> **重要なお知らせ**: GateAegis 本体および上流の暗号依存クレート（`quantaegis`, `quantaegis-rustls`）はいずれも、独立した第三者による暗号・セキュリティ監査および FIPS 140-3 CMVP 認証を完了していません。`v1.0.0` に向け、継続的な `cargo-fuzz` 検証、外部 `h2spec` 適合性試験、マルチホスト Linux 比較ベンチマーク、および独立第三者監査を予定しています。
+> **重要なお知らせ**: GateAegis 本体および上流の暗号依存クレート（`quantaegis`, `quantaegis-rustls`）はいずれも、独立した第三者による暗号・セキュリティ監査および FIPS 140-3 CMVP 認証を完了していません。`v1.0.0` に向け、マルチホスト Linux 比較ベンチマーク、公開 API 凍結、および独立第三者監査を予定しています。
 
 | Stage | ラベル | 意味 |
 | :--- | :--- | :--- |
 | **Stage 0** | `design` | アーキテクチャ、脅威モデル、および上流暗号統合の設計 |
 | **Stage 1** | `experimental` | TLS 1.3 / 安全な TLS 1.2 / HTTP 1.1–3 / プロキシ / LB / キャッシュ / FastCGI の中核実装と相互運用テスト通過 |
-| **Stage 2**（現在） | `preview / hardened` | 内部適合性テストおよびサプライチェーンゲートを備えた早期公開プレビュー（`v0.1.x` Pre-Audit Preview） |
-| **Stage 3** | `pre-audit` | 公開ライブラリ・設定 API 凍結、継続 `cargo-fuzz`＋外部 `h2spec`＋マルチホスト Linux ベンチマーク完了、第三者監査実施中 |
+| **Stage 2**（現在） | `preview / hardened` | 内部および外部 `h2spec` 適合性・`cargo-fuzz` スイート・ソークテスト・Policy B サプライチェーンゲートを備えた公開プレビュー（`v0.1.x` Pre-Audit Preview） |
+| **Stage 3** | `pre-audit` | 公開ライブラリ・設定 API 凍結、マルチホスト Linux ベンチマーク完了、第三者監査実施中 |
 | **Stage 4** | `audited` | 独立第三者セキュリティ・暗号監査を完了し Critical/High 指摘を解消（`>= 1.0.0`） |
 
 ## コアセキュリティ不変条件

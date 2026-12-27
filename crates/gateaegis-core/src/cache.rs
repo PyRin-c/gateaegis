@@ -5207,8 +5207,16 @@ mod tests {
         // placeholder `failed_unlinks` key at startup): now that `path_b` is unblocked, replacing
         // the same stem MUST adopt the placeholder as `old_key`, clear `failed_unlinks`, account
         // ONLY for the new file's bytes (no double-counting), and HIT the new value after restart!
+        // Restore the marker cleared by startup so this write must remove it.
+        std::fs::write(&tombstone_b, b"").expect("restore tombstone before replacement");
+        assert!(tombstone_b.is_file());
         d_restart_still_blocked.put(pk_b, &sk, make_entry_for(pk_b, b"fresh-B"));
-        assert!(!tombstone_b.exists());
+        assert!(
+            !tombstone_b
+                .try_exists()
+                .expect("check tombstone after replacement"),
+            "successful replacement must remove the tombstone"
+        );
         let expected_new_bytes = std::fs::metadata(&path_b).expect("new b meta").len();
         {
             let guard = d_restart_still_blocked.state.lock().expect("lock");

@@ -4110,6 +4110,54 @@ pub(crate) async fn dispatch_http_request(
                         body: text,
                         content_type,
                     } => {
+                        // On HTTP/2 requests that have not yet received `END_STREAM`, drain the
+                        // incoming stream (without buffering payload bytes) under a per-stream
+                        // no-progress timeout before completing the response so `h2` validates
+                        // `Content-Length` parity, trailer rules, and stream-state transitions
+                        // (RFC 9113 §5.1 / §8.1.2) while preventing a stalled stream on a busy
+                        // multiplexed connection from holding `conn_limit` permits indefinitely.
+                        if parts.version == http::Version::HTTP_2
+                            && let Some(req_body) = body_opt.take()
+                            && !req_body.is_known_empty()
+                        {
+                            let frame_idle =
+                                Duration::from_millis(snap.config.limits.idle_timeout_ms);
+                            let mut drain_shutdown = shutdown.clone();
+                            let drained = tokio::select! {
+                                res = req_body.drain_with_idle_timeout(frame_idle) => Some(res),
+                                () = wait_shutdown(&mut drain_shutdown) => None,
+                            };
+                            match drained {
+                                Some(Ok(())) => {}
+                                Some(Err(crate::body::BodyError::BodyTooLarge { .. })) => {
+                                    break 'dispatch (
+                                        simple_text_response(
+                                            StatusCode::PAYLOAD_TOO_LARGE,
+                                            "request body exceeds configured limit",
+                                        ),
+                                        Some(route),
+                                    );
+                                }
+                                Some(Err(crate::body::BodyError::Timeout)) => {
+                                    break 'dispatch (
+                                        simple_text_response(
+                                            StatusCode::REQUEST_TIMEOUT,
+                                            "request body timed out",
+                                        ),
+                                        Some(route),
+                                    );
+                                }
+                                Some(Err(_)) | None => {
+                                    break 'dispatch (
+                                        simple_text_response(
+                                            StatusCode::BAD_REQUEST,
+                                            "malformed or aborted request stream",
+                                        ),
+                                        Some(route),
+                                    );
+                                }
+                            }
+                        }
                         let is_head = parts.method == Method::HEAD;
                         let r = if let Some(pre) = m.fixed_response {
                             let resp_body = if is_head {

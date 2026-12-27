@@ -22,9 +22,12 @@ GateAegis は [`quantaegis`](https://github.com/PyRin-c/quantaegis) および [`
 ```sh
 cargo fmt --all -- --check
 cargo fmt --manifest-path benches/Cargo.toml -- --check
+cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --manifest-path benches/Cargo.toml --all-targets --locked -- -D warnings
 cargo test --workspace --all-targets --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo deny check --locked
 ```
+
+Linux/WSL 上での拡張検証については、[`fuzz/README.md`](fuzz/README.md)（`cargo +nightly fuzz`）、[`scripts/h2spec_conformance.py`](scripts/h2spec_conformance.py)（外部 `h2spec` 厳格適合性）、および [`scripts/soak_test.py`](scripts/soak_test.py)（多プロトコル長期安定性ソーク試験）を参照してください。

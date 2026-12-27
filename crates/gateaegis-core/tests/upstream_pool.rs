@@ -41,7 +41,7 @@ async fn origin(stream: TcpStream, proxy_header: bool) -> std::io::Result<()> {
             let length = if path == "/big-head" {
                 48 * 1024
             } else {
-                72 * 1024
+                96 * 1024
             };
             io.write_all(b"HTTP/1.1 200 OK\r\nX-Wide: ").await?;
             for _ in 0..length / 4096 {

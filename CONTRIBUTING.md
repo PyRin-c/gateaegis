@@ -22,9 +22,12 @@ When modifying protocol parsing, TLS policy defaults, caching isolation, authent
 ```sh
 cargo fmt --all -- --check
 cargo fmt --manifest-path benches/Cargo.toml -- --check
+cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --manifest-path benches/Cargo.toml --all-targets --locked -- -D warnings
 cargo test --workspace --all-targets --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo deny check --locked
 ```
+
+For extended verification on Linux/WSL, see [`fuzz/README.md`](fuzz/README.md) (`cargo +nightly fuzz`), [`scripts/h2spec_conformance.py`](scripts/h2spec_conformance.py) (external strict `h2spec`), and [`scripts/soak_test.py`](scripts/soak_test.py) (multi-protocol stability soak).
