@@ -14,6 +14,7 @@ idle-trim = ["gateaegis-platform/idle-trim", "gateaegis-core/idle-trim"]
 
 [dependencies]
 clap.workspace = true
+fs2 = "0.4.3"
 gateaegis-core.workspace = true
 gateaegis-platform.workspace = true
 gateaegis-tls.workspace = true

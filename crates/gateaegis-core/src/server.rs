@@ -1849,8 +1849,57 @@ impl ReloadController {
             .await
     }
 
+    /// The path always comes from the local server's startup arguments. Verify and parse
+    /// the same bounded bytes. Includes cannot be covered by a single-file digest.
+    pub(crate) async fn reload_if_current(
+        &self,
+        path: &std::path::Path,
+        generation: u64,
+        digest: String,
+        force: bool,
+    ) -> Result<ReloadOutcome, Error> {
+        use std::io::Read;
+        let path = path.to_owned();
+        self.reload_checked(
+            Some(generation),
+            move || {
+                let mut input = String::new();
+                let max = crate::config::ConfigFileLimits::default().max_bytes;
+                std::fs::File::open(path)
+                    .and_then(|file| file.take(max as u64 + 1).read_to_string(&mut input))
+                    .map_err(|_| {
+                        Error::ConfigValidation("unable to read fleet configuration".into())
+                    })?;
+                if input.len() > max {
+                    return Err(Error::ConfigValidation(
+                        "fleet configuration exceeds the byte limit".into(),
+                    ));
+                }
+                if crate::admin::config_digest(input.as_bytes()) != digest {
+                    return Err(Error::ConfigValidation(
+                        "configuration digest mismatch".into(),
+                    ));
+                }
+                Config::from_toml_str(&input)
+                    .map_err(|_| Error::ConfigValidation("invalid fleet configuration".into()))
+            },
+            force,
+        )
+        .await
+    }
+
     async fn reload_with_reader(
         &self,
+        read_validated: impl FnOnce() -> Result<Config, Error> + Send + 'static,
+        force_ticket_rotation: bool,
+    ) -> Result<ReloadOutcome, Error> {
+        self.reload_checked(None, read_validated, force_ticket_rotation)
+            .await
+    }
+
+    async fn reload_checked(
+        &self,
+        generation: Option<u64>,
         read_validated: impl FnOnce() -> Result<Config, Error> + Send + 'static,
         force_ticket_rotation: bool,
     ) -> Result<ReloadOutcome, Error> {
@@ -1858,6 +1907,11 @@ impl ReloadController {
         // Cancellation releases the publication lock for in-memory and ACME updates.
         let reader = Arc::clone(&self.disk_reader).lock_owned().await;
         let guard = self.reload_lock.lock().await;
+        if generation.is_some_and(|expected| expected != self.current_generation()) {
+            return Err(Error::ConfigValidation(
+                "configuration generation changed".into(),
+            ));
+        }
         let next_config = tokio::task::spawn_blocking(move || {
             let _reader = reader;
             read_validated()
