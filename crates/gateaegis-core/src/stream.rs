@@ -18,14 +18,15 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use gateaegis_platform::SocketOptionsConfig;
 use gateaegis_tls::{
-    MAX_JA4_CLIENT_HELLO_BYTES, expected_tls_record_len, parse_client_hello_preread,
+    MAX_JA4_CLIENT_HELLO_BYTES, PrereadScanStatus, parse_client_hello_preread,
+    scan_client_hello_preread,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -703,6 +704,7 @@ pub(crate) struct CompiledStreamListener {
     pub(crate) proxy_protocol: bool,
     pub(crate) acl: CompiledAccessList,
     pub(crate) max_connections: usize,
+    pub(crate) conn_limit_per_ip: Option<usize>,
     pub(crate) per_ip_limiter: Option<Arc<ConnLimiter>>,
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) udp_max_datagram_bytes: usize,
@@ -722,6 +724,7 @@ impl StreamDataPlane {
         listener_cfgs: &[StreamListenerConfig],
         listener_tls: &HashMap<String, TlsAcceptor>,
         trusted_proxies: Vec<IpNet>,
+        prev: Option<&Self>,
     ) -> Result<Self, Error> {
         let mut upstreams = HashMap::with_capacity(upstream_cfgs.len());
         for cfg in upstream_cfgs {
@@ -734,14 +737,23 @@ impl StreamDataPlane {
         let mut listeners = HashMap::with_capacity(listener_cfgs.len());
         for lcfg in listener_cfgs {
             let acl = CompiledAccessList::compile(&lcfg.access_rules)?;
-            let per_ip_limiter = lcfg.conn_limit_per_ip.map(|cap| {
-                Arc::new(ConnLimiter::new(&ConnLimitConfig {
-                    max_concurrent: cap,
-                    key: RateLimitKey::ClientIp,
-                    max_entries: 65_536,
-                    status: 503,
-                }))
-            });
+            // Preserve active per-IP concurrency counters across reloads when `conn_limit_per_ip`
+            // is unchanged so hot reload never resets active per-IP throttling!
+            let per_ip_limiter = if let Some(prev_plane) = prev
+                && let Some(prev_l) = prev_plane.listeners.get(&lcfg.id)
+                && prev_l.conn_limit_per_ip == lcfg.conn_limit_per_ip
+            {
+                prev_l.per_ip_limiter.clone()
+            } else {
+                lcfg.conn_limit_per_ip.map(|cap| {
+                    Arc::new(ConnLimiter::new(&ConnLimitConfig {
+                        max_concurrent: cap,
+                        key: RateLimitKey::ClientIp,
+                        max_entries: 65_536,
+                        status: 503,
+                    }))
+                })
+            };
             let routes = lcfg
                 .routes
                 .iter()
@@ -771,6 +783,7 @@ impl StreamDataPlane {
                     max_connections: lcfg
                         .max_connections
                         .unwrap_or(DEFAULT_STREAM_MAX_CONNECTIONS),
+                    conn_limit_per_ip: lcfg.conn_limit_per_ip,
                     per_ip_limiter,
                     idle_timeout: lcfg.idle_timeout_ms.map(Duration::from_millis),
                     udp_max_datagram_bytes: lcfg.udp_max_datagram_bytes,
@@ -810,12 +823,37 @@ pub(crate) struct StreamListenerContext {
     pub(crate) conn_permits: Arc<Semaphore>,
     pub(crate) handshake_permits: Arc<Semaphore>,
     pub(crate) tls_handshake_timeout: Duration,
+    pub(crate) reload_rx: watch::Receiver<u64>,
     pub(crate) force_cancel: watch::Receiver<bool>,
 }
 
 // ---------------------------------------------------------------------------
 // TCP Stream Listener Loop
 // ---------------------------------------------------------------------------
+
+struct ActiveStreamCountGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveStreamCountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_dynamic_cap(
+    counter: &Arc<AtomicUsize>,
+    cap: usize,
+) -> Option<ActiveStreamCountGuard> {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= cap {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(ActiveStreamCountGuard(Arc::clone(counter))),
+            Err(next) => cur = next,
+        }
+    }
+}
 
 /// Runs a TCP L4 stream listener until `shutdown` fires, draining active streams until
 /// `force_cancel` triggers.
@@ -824,13 +862,7 @@ pub(crate) async fn run_tcp_stream_listener(
     ctx: StreamListenerContext,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let initial_cap = ctx
-        .plane
-        .load()
-        .listeners
-        .get(&ctx.id)
-        .map_or(DEFAULT_STREAM_MAX_CONNECTIONS, |l| l.max_connections);
-    let listener_permits = Arc::new(Semaphore::new(initial_cap));
+    let active_count = Arc::new(AtomicUsize::new(0));
     let mut active = JoinSet::new();
 
     loop {
@@ -857,7 +889,13 @@ pub(crate) async fn run_tcp_stream_listener(
                     ctx.metrics.inc_connection_shed();
                     continue;
                 };
-                let Ok(listener_permit) = Arc::clone(&listener_permits).try_acquire_owned() else {
+                let current_cap = ctx
+                    .plane
+                    .load()
+                    .listeners
+                    .get(&ctx.id)
+                    .map_or(DEFAULT_STREAM_MAX_CONNECTIONS, |l| l.max_connections);
+                let Some(listener_guard) = try_acquire_dynamic_cap(&active_count, current_cap) else {
                     ctx.metrics.inc_connection_shed();
                     continue;
                 };
@@ -867,7 +905,7 @@ pub(crate) async fn run_tcp_stream_listener(
                 let c = ctx.clone();
                 active.spawn(async move {
                     let _g = global_permit;
-                    let _l = listener_permit;
+                    let _l = listener_guard;
                     handle_tcp_stream(stream, peer_addr, c).await;
                 });
             }
@@ -905,7 +943,7 @@ async fn handle_tcp_stream(
     };
 
     let mut effective_peer = raw_peer;
-    let mut effective_dst = ctx.local_addr;
+    let mut effective_dst = client.local_addr().unwrap_or(ctx.local_addr);
 
     // 1. Optional inbound PROXY protocol v1/v2 (strictly restricted to trusted_proxies).
     if listener.proxy_protocol {
@@ -1202,17 +1240,13 @@ async fn read_client_hello_prefix(
 ) -> Result<Option<gateaegis_tls::ClientHelloPreread>, PrereadAbort> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut chunk = [0u8; 2048];
-    let mut target_len: Option<usize> = None;
 
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return Err(PrereadAbort::Timeout);
         }
-        let max_read = target_len
-            .map_or(MAX_JA4_CLIENT_HELLO_BYTES, |t| {
-                t.min(MAX_JA4_CLIENT_HELLO_BYTES)
-            })
+        let max_read = MAX_JA4_CLIENT_HELLO_BYTES
             .saturating_sub(buf.len())
             .min(chunk.len());
         if max_read == 0 {
@@ -1233,21 +1267,10 @@ async fn read_client_hello_prefix(
         };
         buf.extend_from_slice(&chunk[..n]);
 
-        if buf.len() >= 5 && target_len.is_none() {
-            if buf[0] != 0x16 {
-                // Non-TLS traffic (or unexpected first byte): stop buffering immediately and allow
-                // fallback routing with the exact received bytes intact.
-                return Ok(None);
-            }
-            match expected_tls_record_len(buf) {
-                Some(len) => target_len = Some(len),
-                None => return Ok(None),
-            }
-        }
-        if let Some(need) = target_len
-            && buf.len() >= need
-        {
-            return Ok(parse_client_hello_preread(buf));
+        match scan_client_hello_preread(buf) {
+            PrereadScanStatus::NeedMore => {}
+            PrereadScanStatus::Ready(parsed) => return Ok(Some(parsed)),
+            PrereadScanStatus::NotTls | PrereadScanStatus::Invalid => return Ok(None),
         }
     }
 }
@@ -1570,6 +1593,12 @@ struct UdpSessionEntry {
     reply_task: tokio::task::JoinHandle<()>,
 }
 
+impl Drop for UdpSessionEntry {
+    fn drop(&mut self) {
+        self.reply_task.abort();
+    }
+}
+
 /// Runs a UDP L4 stream listener with bounded NAT session tracking and idle reaping.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn run_udp_stream_listener(
@@ -1589,13 +1618,29 @@ pub(crate) async fn run_udp_stream_listener(
     let mut sessions: HashMap<SocketAddr, UdpSessionEntry> = HashMap::new();
     let mut reap_tick = tokio::time::interval(Duration::from_millis(250));
     reap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut main_reload = ctx.reload_rx.clone();
+    let mut main_reload_open = true;
 
     loop {
+        let desired_dgram = ctx
+            .plane
+            .load()
+            .listeners
+            .get(&ctx.id)
+            .map_or(DEFAULT_UDP_MAX_DATAGRAM_BYTES, |l| l.udp_max_datagram_bytes);
+        if recv_buf.len() != desired_dgram {
+            recv_buf.resize(desired_dgram, 0);
+        }
         tokio::select! {
             biased;
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     break;
+                }
+            }
+            res = main_reload.changed(), if main_reload_open => {
+                if res.is_err() {
+                    main_reload_open = false;
                 }
             }
             _ = reap_tick.tick() => {
@@ -1618,13 +1663,14 @@ pub(crate) async fn run_udp_stream_listener(
                                 .try_into()
                                 .unwrap_or(u64::MAX)
                         });
-                    if now_ms.saturating_sub(sess.last_activity_ms.load(Ordering::Relaxed)) >= idle_ms {
+                    if sess.reply_task.is_finished()
+                        || now_ms.saturating_sub(sess.last_activity_ms.load(Ordering::Relaxed)) >= idle_ms
+                    {
                         expired.push(*peer);
                     }
                 }
                 for peer in expired {
                     if let Some(sess) = sessions.remove(&peer) {
-                        sess.reply_task.abort();
                         let bi = sess.bytes_in.load(Ordering::Relaxed);
                         let bo = sess.bytes_out.load(Ordering::Relaxed);
                         emit_stream_log(
@@ -1654,6 +1700,28 @@ pub(crate) async fn run_udp_stream_listener(
                 };
                 let payload = &recv_buf[..n];
                 let now_ms = u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+                if sessions
+                    .get(&peer_addr)
+                    .is_some_and(|sess| sess.reply_task.is_finished())
+                    && let Some(dead) = sessions.remove(&peer_addr)
+                {
+                    let plane = ctx.plane.load();
+                    emit_stream_log(
+                        plane.listeners.get(&ctx.id).and_then(|l| l.logger.as_deref()),
+                        &ctx.id,
+                        "udp",
+                        peer_addr.ip(),
+                        Some(&dead.upstream_id),
+                        Some(&dead.endpoint_addr),
+                        None,
+                        None,
+                        "upstream_error",
+                        dead.bytes_in.load(Ordering::Relaxed),
+                        dead.bytes_out.load(Ordering::Relaxed),
+                        dead.started,
+                    );
+                }
 
                 if let Some(sess) = sessions.get(&peer_addr) {
                     sess.last_activity_ms.store(now_ms, Ordering::Relaxed);
@@ -1810,17 +1878,41 @@ pub(crate) async fn run_udp_stream_listener(
                 let reply_act = Arc::clone(&last_act);
                 let reply_bo = Arc::clone(&bytes_out);
                 let reply_metrics = Arc::clone(&ctx.metrics);
-                let reply_max = listener.udp_max_datagram_bytes;
+                let reply_plane = Arc::clone(&ctx.plane);
+                let reply_listener_id = ctx.id.clone();
+                let mut reply_reload = ctx.reload_rx.clone();
+                let mut reply_reload_open = true;
+                let mut buf = vec![0u8; listener.udp_max_datagram_bytes];
                 let reply_task = tokio::spawn(async move {
-                    let mut buf = vec![0u8; reply_max];
-                    while let Ok(rn) = reply_up.recv(&mut buf).await {
-                        let ts = u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        reply_act.store(ts, Ordering::Relaxed);
-                        if reply_down.send_to(&buf[..rn], peer_addr).await.is_ok() {
-                            reply_bo.fetch_add(rn as u64, Ordering::Relaxed);
-                            reply_metrics.add_stream_bytes(0, rn as u64);
-                        } else {
-                            break;
+                    loop {
+                        let desired = reply_plane
+                            .load()
+                            .listeners
+                            .get(&reply_listener_id)
+                            .map_or(DEFAULT_UDP_MAX_DATAGRAM_BYTES, |l| l.udp_max_datagram_bytes);
+                        if buf.len() != desired {
+                            buf.resize(desired, 0);
+                        }
+                        tokio::select! {
+                            biased;
+                            res = reply_reload.changed(), if reply_reload_open => {
+                                if res.is_err() {
+                                    reply_reload_open = false;
+                                }
+                            }
+                            res = reply_up.recv(&mut buf) => {
+                                let Ok(rn) = res else {
+                                    break;
+                                };
+                                let ts = u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+                                reply_act.store(ts, Ordering::Relaxed);
+                                if reply_down.send_to(&buf[..rn], peer_addr).await.is_ok() {
+                                    reply_bo.fetch_add(rn as u64, Ordering::Relaxed);
+                                    reply_metrics.add_stream_bytes(0, rn as u64);
+                                } else {
+                                    break;
+                                }
+                            }
                         }
                     }
                 });

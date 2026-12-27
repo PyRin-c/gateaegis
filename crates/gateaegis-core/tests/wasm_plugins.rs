@@ -390,9 +390,110 @@ async fn wasm_plugin_traps_infinite_loop_via_fuel_and_caps_memory_growth() {
 
     let snap = handle.metrics().snapshot();
     assert!(snap.wasm_traps >= 2);
-    assert!(snap.wasm_invocations >= 4);
+    assert!(snap.wasm_invocations >= 3);
     let prom = handle.metrics().render_prometheus();
     assert!(prom.contains("gateaegis_wasm_traps_total "));
+
+    handle.shutdown_gracefully().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn wasm_plugin_validates_abi_at_load_and_skips_on_response_for_acl_denials() {
+    // 1. Export `on_request` with invalid signature (missing `i32` return) MUST fail at build().
+    let bad_abi_wat = r#"
+    (module
+      (memory (export "memory") 1)
+      (func (export "on_request"))
+    )
+    "#;
+    let bad_wasm = wat::parse_str(bad_abi_wat).expect("bad wat");
+    let mut bad_plugins = BTreeMap::new();
+    bad_plugins.insert("bad".into(), WasmPluginConfig::default());
+    let bad_cfg = Config {
+        listeners: vec![ListenerConfig {
+            id: "http".into(),
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            protocol: ListenerProtocol::Http,
+            ..ListenerConfig::default()
+        }],
+        wasm_plugins: bad_plugins,
+        ..Config::default()
+    };
+    let build_err = ServerBuilder::new(bad_cfg)
+        .with_in_memory_wasm_module("bad", bad_wasm)
+        .build()
+        .err()
+        .expect("invalid ABI signature must fail build");
+    assert!(
+        build_err.to_string().contains("on_request"),
+        "unexpected error: {build_err}"
+    );
+
+    // 2. Route denied by IP ACL MUST NOT execute WASM `on_response` hook!
+    let resp_wat = r#"
+    (module
+      (import "env" "set_response_header" (func $set_resp (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "x-wasm-ran")
+      (data (i32.const 16) "1")
+      (func (export "on_response") (param $status i32) (result i32)
+        (drop (call $set_resp (i32.const 0) (i32.const 10) (i32.const 16) (i32.const 1)))
+        (i32.const 0)
+      )
+    )
+    "#;
+    let resp_wasm = wat::parse_str(resp_wat).expect("resp wat");
+    let mut plugins = BTreeMap::new();
+    plugins.insert(
+        "tagger".into(),
+        WasmPluginConfig {
+            allowed_capabilities: vec![WasmCapability::MutateResponseHeaders],
+            ..WasmPluginConfig::default()
+        },
+    );
+    let cfg = Config {
+        listeners: vec![ListenerConfig {
+            id: "http".into(),
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            protocol: ListenerProtocol::Http,
+            ..ListenerConfig::default()
+        }],
+        wasm_plugins: plugins,
+        routes: vec![RouteConfig {
+            listener: "http".into(),
+            host: "acl.test".into(),
+            path_prefix: Some("/".into()),
+            access_rules: vec![gateaegis_core::acl::IpAccessRule {
+                action: gateaegis_core::acl::AccessAction::Deny,
+                cidr: "all".into(),
+            }],
+            wasm_plugins: vec!["tagger".into()],
+            action: RouteAction::FixedResponse {
+                status: 200,
+                body: "ok".into(),
+                content_type: "text/plain".into(),
+            },
+            ..RouteConfig::default()
+        }],
+        ..Config::default()
+    };
+
+    let handle = ServerBuilder::new(cfg)
+        .with_in_memory_wasm_module("tagger", resp_wasm)
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = handle.bound_listeners()[0].local_addr;
+
+    let (st, hdrs, _) = send_get(addr, "acl.test", "/denied").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(
+        hdrs.get("x-wasm-ran").is_none(),
+        "WASM on_response must not execute on ACL-rejected responses"
+    );
+    assert_eq!(handle.metrics().snapshot().wasm_invocations, 0);
 
     handle.shutdown_gracefully().await.expect("shutdown");
 }

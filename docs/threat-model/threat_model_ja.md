@@ -92,9 +92,9 @@ GateAegis は `QuantAegis` および `quantaegis-rustls` を基盤とする 100%
 
 | 脅威 | 攻撃ベクトル | GateAegis の対策 |
 |---|---|---|
-| CPU 枯渇／無限ループ | 悪意またはバグのあるプラグインによる無限ループ | Pure-Rust インタプリタ `wasmi` で呼び出し単位の命令燃料制限（`max_fuel`, `1..=100_000_000`）を強制し、Tokio ワーカーを枯渇させずに決定的にトラップ。 |
+| CPU 枯渇／無限ループ | 悪意またはバグのあるプラグインによる無限ループ | `tokio::task::spawn_blocking` へオフロードした Pure-Rust インタプリタ `wasmi` で呼び出し単位の命令燃料制限（`max_fuel`, `1..=100_000_000`）を強制し、Tokio 非同期ワーカーを枯渇させずに決定的にトラップ。 |
 | 線形メモリ／OOM 枯渇 | 無制限な `memory.grow` や大量同時インスタンス生成 | ストア単位の `wasmi::ResourceLimiter` で `max_memory_bytes`（64 KiB〜64 MiB）・単一メモリ・有界テーブルを強制し、プラグイン毎の `max_concurrent_invocations` セマフォで同時実行数を制限。 |
-| 権限昇格・HTTP スマグリング | 無権限ヘッダー改ざん・強制応答・TLS/ACL/認証バイパス | 最小権限のケイパビリティ許可リスト（`allowed_capabilities` は既定空＝全拒否）、フレーミング／スマグリングヘッダー（`host`, `content-length`, `transfer-encoding`, `connection`, `upgrade`, `te`）の無条件拒否、および TLS/421・パス正規化・ACL・認証・レート制限の**後段**実行を強制。 |
+| 権限昇格・HTTP スマグリング | 無権限ヘッダー改ざん・強制応答・TLS/ACL/認証バイパス | 最小権限のケイパビリティ許可リスト（`allowed_capabilities` は既定空＝全拒否）、フレーミング／スマグリングヘッダー（`host`, `content-length`, `transfer-encoding`, `connection`, `upgrade`, `te`）の無条件拒否、TLS/421・パス正規化・ACL・認証・レート制限を通過した要求のみへの `on_request` / `on_response` 適用（事前拒否応答には非適用）、およびロード時のエクスポート ABI 署名検証を強制。 |
 
 ### 境界 7: ビルドおよび依存サプライチェーン
 

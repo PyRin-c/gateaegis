@@ -36,8 +36,9 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 pub use ja4::{
-    ClientHelloFingerprint, ClientHelloPreread, MAX_JA4_CLIENT_HELLO_BYTES,
+    ClientHelloFingerprint, ClientHelloPreread, MAX_JA4_CLIENT_HELLO_BYTES, PrereadScanStatus,
     expected_tls_record_len, parse_client_hello_ja4, parse_client_hello_preread,
+    scan_client_hello_preread,
 };
 pub use pbes2::{
     decrypt_encrypted_pkcs8_der, decrypt_encrypted_pkcs8_pem, encrypt_pkcs8_der_to_pem_pbes2,

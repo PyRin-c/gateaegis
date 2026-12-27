@@ -241,24 +241,131 @@ pub struct ClientHelloPreread {
     pub alpn_protocols: Vec<String>,
 }
 
-/// Parses a raw TLS record buffer beginning with a `ClientHello` handshake record and extracts
-/// its SNI and full ALPN protocol list for non-destructive L4 passthrough routing (`ssl_preread`).
-/// Returns `None` if the buffer is incomplete or not a valid TLS `ClientHello`.
-pub fn parse_client_hello_preread(record_buf: &[u8]) -> Option<ClientHelloPreread> {
-    if record_buf.len() < 5 || record_buf[0] != 0x16 {
-        return None;
-    }
-    let rec_len = usize::from(u16::from_be_bytes([record_buf[3], record_buf[4]]));
-    if record_buf.len() < 5 + rec_len {
-        return None;
-    }
-    let hs = &record_buf[5..5 + rec_len];
-    if hs.len() < 4 || hs[0] != 0x01 {
-        return None;
-    }
-    let hs_len = (usize::from(hs[1]) << 16) | (usize::from(hs[2]) << 8) | usize::from(hs[3]);
-    let body = hs.get(4..4 + hs_len)?;
+/// Incremental scan result for non-destructive L4 `ssl_preread` buffering (supports both
+/// single-record and multi-record fragmented TLS `ClientHello` messages).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PrereadScanStatus {
+    /// More bytes are needed to finish the TLS `ClientHello` handshake message.
+    NeedMore,
+    /// Traffic does not start with a TLS Handshake (`0x16`) record.
+    NotTls,
+    /// Complete TLS `ClientHello` parsed cleanly.
+    Ready(ClientHelloPreread),
+    /// Malformed or oversized TLS `ClientHello` record sequence.
+    Invalid,
+}
 
+/// Incrementally inspects `record_buf` containing one or more raw TLS records (up to
+/// [`MAX_JA4_CLIENT_HELLO_BYTES`]) and reassembles fragmented TLS `ClientHello` handshake records
+/// without mutating the original wire bytes.
+pub fn scan_client_hello_preread(record_buf: &[u8]) -> PrereadScanStatus {
+    if record_buf.is_empty() {
+        return PrereadScanStatus::NeedMore;
+    }
+    if record_buf[0] != 0x16 {
+        return PrereadScanStatus::NotTls;
+    }
+    if record_buf.len() < 5 {
+        return PrereadScanStatus::NeedMore;
+    }
+
+    // Fast path: check first TLS record header.
+    let first_len = usize::from(u16::from_be_bytes([record_buf[3], record_buf[4]]));
+    if first_len == 0 || first_len > MAX_JA4_CLIENT_HELLO_BYTES {
+        return PrereadScanStatus::Invalid;
+    }
+    let first_end = 5 + first_len;
+    if record_buf.len() < first_end {
+        return PrereadScanStatus::NeedMore;
+    }
+    let first_payload = &record_buf[5..first_end];
+    if first_payload.len() >= 4 {
+        if first_payload[0] != 0x01 {
+            return PrereadScanStatus::Invalid;
+        }
+        let hs_len = (usize::from(first_payload[1]) << 16)
+            | (usize::from(first_payload[2]) << 8)
+            | usize::from(first_payload[3]);
+        if hs_len > MAX_JA4_CLIENT_HELLO_BYTES {
+            return PrereadScanStatus::Invalid;
+        }
+        let total_hs_bytes = 4 + hs_len;
+        if first_payload.len() >= total_hs_bytes {
+            return match parse_client_hello_handshake_body(&first_payload[4..total_hs_bytes]) {
+                Some(parsed) => PrereadScanStatus::Ready(parsed),
+                None => PrereadScanStatus::Invalid,
+            };
+        }
+    }
+
+    // Multi-record fragmented ClientHello reassembly across consecutive `0x16` handshake records.
+    let mut reassembled = Vec::with_capacity(first_payload.len().min(4096));
+    let mut offset = 0usize;
+    let mut expected_hs_total: Option<usize> = None;
+
+    while offset < record_buf.len() {
+        if record_buf.len() - offset < 5 {
+            return PrereadScanStatus::NeedMore;
+        }
+        if record_buf[offset] != 0x16 {
+            return PrereadScanStatus::Invalid;
+        }
+        let rec_len = usize::from(u16::from_be_bytes([
+            record_buf[offset + 3],
+            record_buf[offset + 4],
+        ]));
+        if rec_len == 0 || rec_len > MAX_JA4_CLIENT_HELLO_BYTES {
+            return PrereadScanStatus::Invalid;
+        }
+        let Some(rec_end) = offset.checked_add(5 + rec_len) else {
+            return PrereadScanStatus::Invalid;
+        };
+        if rec_end > record_buf.len() {
+            return PrereadScanStatus::NeedMore;
+        }
+        let frag = &record_buf[offset + 5..rec_end];
+        if reassembled.len().saturating_add(frag.len()) > MAX_JA4_CLIENT_HELLO_BYTES {
+            return PrereadScanStatus::Invalid;
+        }
+        reassembled.extend_from_slice(frag);
+        offset = rec_end;
+
+        if expected_hs_total.is_none() && reassembled.len() >= 4 {
+            if reassembled[0] != 0x01 {
+                return PrereadScanStatus::Invalid;
+            }
+            let hs_len = (usize::from(reassembled[1]) << 16)
+                | (usize::from(reassembled[2]) << 8)
+                | usize::from(reassembled[3]);
+            if hs_len > MAX_JA4_CLIENT_HELLO_BYTES {
+                return PrereadScanStatus::Invalid;
+            }
+            expected_hs_total = Some(4 + hs_len);
+        }
+        if let Some(need) = expected_hs_total
+            && reassembled.len() >= need
+        {
+            return match parse_client_hello_handshake_body(&reassembled[4..need]) {
+                Some(parsed) => PrereadScanStatus::Ready(parsed),
+                None => PrereadScanStatus::Invalid,
+            };
+        }
+    }
+
+    PrereadScanStatus::NeedMore
+}
+
+/// Parses a raw TLS record buffer beginning with one or more `ClientHello` handshake records and
+/// extracts its SNI and full ALPN protocol list for non-destructive L4 passthrough routing
+/// (`ssl_preread`). Returns `None` if the buffer is incomplete or not a valid TLS `ClientHello`.
+pub fn parse_client_hello_preread(record_buf: &[u8]) -> Option<ClientHelloPreread> {
+    match scan_client_hello_preread(record_buf) {
+        PrereadScanStatus::Ready(parsed) => Some(parsed),
+        _ => None,
+    }
+}
+
+fn parse_client_hello_handshake_body(body: &[u8]) -> Option<ClientHelloPreread> {
     let mut pos = 0usize;
     // client_version (2B) + random (32B)
     pos = pos.checked_add(34)?;

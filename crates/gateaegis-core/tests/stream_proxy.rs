@@ -590,6 +590,95 @@ async fn udp_stream_proxy_forwards_datagrams_reuses_nat_session_and_enforces_acl
     handle.shutdown_gracefully().await.expect("shutdown");
 }
 
+#[tokio::test]
+async fn tcp_ssl_preread_reassembles_fragmented_multi_record_client_hello() {
+    let (alpha_addr, alpha_cert) =
+        spawn_tls_tagged_echo("frag.svc.test", 251, vec![b"http/1.1".to_vec()], "frag-ok").await;
+    let (fallback_addr, _) =
+        spawn_tls_tagged_echo("other.svc.test", 252, vec![b"http/1.1".to_vec()], "fb").await;
+
+    let cfg = Config {
+        stream_upstreams: vec![
+            stream_upstream("u_frag", vec![alpha_addr]),
+            stream_upstream("u_fb", vec![fallback_addr]),
+        ],
+        stream_listeners: vec![StreamListenerConfig {
+            id: "frag_mux".into(),
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            protocol: StreamProtocol::Tcp,
+            upstream: Some("u_fb".into()),
+            ssl_preread: true,
+            routes: vec![StreamRouteRule {
+                sni: Some("frag.svc.test".into()),
+                alpn: Some("http/1.1".into()),
+                upstream: "u_frag".into(),
+            }],
+            ..StreamListenerConfig::default()
+        }],
+        ..Config::default()
+    };
+
+    let handle = ServerBuilder::new(cfg)
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = handle.bound_stream_listeners()[0].local_addr;
+
+    // Build a real TLS 1.3 ClientHello using a client connection, capture it, split its TLS
+    // handshake payload across 2 separate 0x16 TLS records, and verify `scan_client_hello_preread`
+    // AND live `ssl_preread` routing!
+    let profile = TlsPolicySpec {
+        policy: TlsProfileKind::Compatible,
+        ..TlsPolicySpec::default()
+    };
+    let (client_cfg, _) =
+        build_tcp_client_config(&profile, &[alpha_cert], None, vec![b"http/1.1".to_vec()])
+            .expect("client cfg");
+    let mut client_conn = tokio_rustls::rustls::ClientConnection::new(
+        Arc::new(client_cfg),
+        parse_sni_server_name("frag.svc.test").expect("sni"),
+    )
+    .expect("client conn");
+    let mut raw_ch = Vec::new();
+    client_conn.write_tls(&mut raw_ch).expect("write ch");
+    assert_eq!(raw_ch[0], 0x16);
+    let orig_len = usize::from(u16::from_be_bytes([raw_ch[3], raw_ch[4]]));
+    let payload = &raw_ch[5..5 + orig_len];
+    let split = 20;
+    let mut fragmented = Vec::new();
+    // Record 1: first 20 bytes of ClientHello handshake message
+    fragmented.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, u8::try_from(split).expect("u8")]);
+    fragmented.extend_from_slice(&payload[..split]);
+    // Record 2: remaining bytes of ClientHello handshake message
+    let rem = payload.len() - split;
+    let rem_u16 = u16::try_from(rem).expect("u16");
+    fragmented.extend_from_slice(&[0x16, 0x03, 0x01]);
+    fragmented.extend_from_slice(&rem_u16.to_be_bytes());
+    fragmented.extend_from_slice(&payload[split..]);
+
+    let parsed = gateaegis_tls::parse_client_hello_preread(&fragmented).expect("parsed frag");
+    assert_eq!(parsed.sni.as_deref(), Some("frag.svc.test"));
+    assert_eq!(parsed.alpn_protocols, vec!["http/1.1"]);
+
+    // Send fragmented ClientHello over real TCP to `frag_mux` and verify backend receives it and
+    // replies with a TLS ServerHello (0x16) and `stream_preread_routed` increments!
+    let mut tcp = TcpStream::connect(addr).await.expect("connect");
+    tcp.write_all(&fragmented[..10]).await.expect("part1");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    tcp.write_all(&fragmented[10..]).await.expect("part2");
+    let mut sh = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(2), tcp.read_exact(&mut sh))
+        .await
+        .expect("timeout")
+        .expect("server hello");
+    assert_eq!(sh[0], 0x16, "backend must reply with TLS handshake record");
+    assert_eq!(handle.metrics().snapshot().stream_preread_routed, 1);
+
+    handle.shutdown_gracefully().await.expect("shutdown");
+}
+
 #[test]
 fn nginx_stream_block_migrates_tcp_udp_preread_and_acls() {
     let conf = r"
@@ -598,6 +687,10 @@ stream {
         least_conn;
         server 10.0.1.10:5432 weight=3;
         server 10.0.1.11:5432 backup;
+    }
+
+    upstream pg_cluster_s1 {
+        server 10.0.2.20:5432;
     }
 
     server {
@@ -622,15 +715,47 @@ stream {
 ";
     let report = migrate_nginx_conf(conf).expect("migrate stream");
     assert!(report.config.validate().is_ok());
-    assert_eq!(report.config.stream_upstreams.len(), 2);
+    // `pg_cluster` + pre-existing `pg_cluster_s1` + cloned non-colliding variant + inline UDP
+    assert_eq!(report.config.stream_upstreams.len(), 4);
     assert_eq!(report.config.stream_listeners.len(), 3);
+    let base_pg = report
+        .config
+        .stream_upstreams
+        .iter()
+        .find(|u| u.id == "pg_cluster")
+        .expect("base pg");
+    assert_eq!(base_pg.lb_policy, LbPolicyKind::P2cLeastRequests);
     assert_eq!(
-        report.config.stream_upstreams[0].lb_policy,
-        LbPolicyKind::P2cLeastRequests
+        base_pg.proxy_protocol, None,
+        "shared base upstream must not be overwritten by another server's `proxy_protocol on`"
     );
+    let existing_s1 = report
+        .config
+        .stream_upstreams
+        .iter()
+        .find(|u| u.id == "pg_cluster_s1")
+        .expect("pre-existing pg_cluster_s1 preserved");
+    assert_eq!(existing_s1.endpoints[0].addr, "10.0.2.20:5432");
+    assert_eq!(existing_s1.proxy_protocol, None);
+
+    let srv1_up_id = report.config.stream_listeners[0]
+        .upstream
+        .as_deref()
+        .expect("srv1 up");
+    assert_ne!(
+        srv1_up_id, "pg_cluster_s1",
+        "cloned variant must not collide with pre-existing upstream name"
+    );
+    let srv1_up = report
+        .config
+        .stream_upstreams
+        .iter()
+        .find(|u| u.id == srv1_up_id)
+        .expect("srv1 upstream variant");
+    assert_eq!(srv1_up.proxy_protocol, Some(ProxyProtocolVersion::V2));
     assert_eq!(
-        report.config.stream_upstreams[0].proxy_protocol,
-        Some(ProxyProtocolVersion::V2)
+        report.config.stream_listeners[2].upstream.as_deref(),
+        Some("pg_cluster")
     );
     assert!(report.config.stream_listeners[0].proxy_protocol);
     assert_eq!(report.config.stream_listeners[0].access_rules.len(), 2);
@@ -640,4 +765,79 @@ stream {
     );
     assert!(report.config.stream_listeners[2].ssl_preread);
     assert!(Config::from_toml_str(&report.toml).is_ok());
+}
+
+#[tokio::test]
+async fn udp_stream_existing_session_resizes_reply_buffer_on_reload() {
+    // Backend echoes small pings as-is, and responds to "BIG" with a 1024-byte datagram.
+    let backend = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind udp backend");
+    let backend_addr = backend.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = backend.recv_from(&mut buf).await {
+            if &buf[..n] == b"BIG" {
+                let big = vec![b'Z'; 1024];
+                let _ = backend.send_to(&big, peer).await;
+            } else {
+                let _ = backend.send_to(&buf[..n], peer).await;
+            }
+        }
+    });
+
+    let make_cfg = |max_dgram: usize| Config {
+        stream_upstreams: vec![stream_upstream("u_udp_resize", vec![backend_addr])],
+        stream_listeners: vec![StreamListenerConfig {
+            id: "udp_resize".into(),
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            protocol: StreamProtocol::Udp,
+            upstream: Some("u_udp_resize".into()),
+            udp_max_datagram_bytes: max_dgram,
+            ..StreamListenerConfig::default()
+        }],
+        ..Config::default()
+    };
+
+    let handle = ServerBuilder::new(make_cfg(256))
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let proxy_addr = handle.bound_stream_listeners()[0].local_addr;
+
+    let client = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("client udp");
+
+    // Establish an active NAT session while `udp_max_datagram_bytes == 256`.
+    client.send_to(b"hello", proxy_addr).await.expect("send1");
+    let mut rbuf = vec![0u8; 2048];
+    let (n1, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut rbuf))
+        .await
+        .expect("t1")
+        .expect("r1");
+    assert_eq!(&rbuf[..n1], b"hello");
+
+    // Hot-reload `udp_max_datagram_bytes` up to 4096 while the NAT session stays alive!
+    handle
+        .reload_config(make_cfg(4096), false)
+        .await
+        .expect("reload");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Existing NAT reply task MUST have resized its receive buffer immediately and deliver all 1024 bytes!
+    client.send_to(b"BIG", proxy_addr).await.expect("send2");
+    let (n2, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut rbuf))
+        .await
+        .expect("t2")
+        .expect("r2");
+    assert_eq!(
+        n2, 1024,
+        "existing UDP NAT reply task must resize buffer after hot reload"
+    );
+    assert!(rbuf[..n2].iter().all(|&b| b == b'Z'));
+
+    handle.shutdown_gracefully().await.expect("shutdown");
 }

@@ -2632,13 +2632,35 @@ impl NginxConverter {
 
         let upstream_id = if let Some((target, pp_line)) = proxy_pass {
             if let Some(&idx) = self.stream_upstream_names.get(&target) {
-                if let Some(ms) = connect_timeout_ms {
-                    self.stream_upstreams[idx].connect_timeout_ms = ms;
+                let base = &self.stream_upstreams[idx];
+                let desired_pp = outbound_pp.then_some(ProxyProtocolVersion::V2);
+                let needs_clone = connect_timeout_ms
+                    .is_some_and(|ms| ms != base.connect_timeout_ms)
+                    || desired_pp != base.proxy_protocol;
+                if needs_clone {
+                    // Clone a per-server variant with a guaranteed-unique name so sibling `server`
+                    // blocks never overwrite each other or collide with user-declared upstreams.
+                    let variant_id = loop {
+                        self.inline_upstream_counter += 1;
+                        let candidate = format!("{target}_s{}", self.inline_upstream_counter);
+                        if !self.stream_upstream_names.contains_key(&candidate) {
+                            break candidate;
+                        }
+                    };
+                    let mut cloned = base.clone();
+                    cloned.id.clone_from(&variant_id);
+                    if let Some(ms) = connect_timeout_ms {
+                        cloned.connect_timeout_ms = ms;
+                    }
+                    cloned.proxy_protocol = desired_pp;
+                    let new_idx = self.stream_upstreams.len();
+                    self.stream_upstreams.push(cloned);
+                    self.stream_upstream_names
+                        .insert(variant_id.clone(), new_idx);
+                    Some(variant_id)
+                } else {
+                    Some(target)
                 }
-                if outbound_pp {
-                    self.stream_upstreams[idx].proxy_protocol = Some(ProxyProtocolVersion::V2);
-                }
-                Some(target)
             } else if target.contains('$') {
                 self.diag(
                     pp_line,
@@ -2650,8 +2672,13 @@ impl NginxConverter {
                 );
                 None
             } else {
-                self.inline_upstream_counter += 1;
-                let id = format!("stream_inline_{}", self.inline_upstream_counter);
+                let id = loop {
+                    self.inline_upstream_counter += 1;
+                    let candidate = format!("stream_inline_{}", self.inline_upstream_counter);
+                    if !self.stream_upstream_names.contains_key(&candidate) {
+                        break candidate;
+                    }
+                };
                 let allowed_cidrs = self.collect_ssrf_allowlist_for_endpoints(
                     pp_line,
                     "stream.proxy_pass",

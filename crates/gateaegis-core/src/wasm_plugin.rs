@@ -24,7 +24,8 @@ use http::{HeaderMap, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use wasmi::{
-    Caller, Config as WasmiConfig, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
+    Caller, Config as WasmiConfig, Engine, ExternType, Linker, Module, Store, StoreLimits,
+    StoreLimitsBuilder, ValType,
 };
 
 use crate::Error;
@@ -192,6 +193,8 @@ pub struct WasmPluginRuntime {
     module: Module,
     linker: Linker<PluginHostState>,
     caps: HashSet<WasmCapability>,
+    has_on_request: bool,
+    has_on_response: bool,
     max_fuel: u64,
     max_memory_bytes: usize,
     fail_open: bool,
@@ -199,7 +202,9 @@ pub struct WasmPluginRuntime {
 }
 
 impl WasmPluginRuntime {
-    /// Compiles and validates a `.wasm` module binary from bytes under `cfg`.
+    /// Compiles and validates a `.wasm` module binary from bytes under `cfg`, strictly verifying
+    /// exported hook ABI signatures (`on_request() -> i32`, `on_response(i32) -> i32`) at load
+    /// time so signature mismatches fail fast instead of being silently ignored.
     pub fn from_bytes(
         id: String,
         cfg: &WasmPluginConfig,
@@ -218,6 +223,39 @@ impl WasmPluginRuntime {
                 "wasm_plugin '{id}' failed to compile/validate: {err}"
             ))
         })?;
+
+        let mut has_on_request = false;
+        let mut has_on_response = false;
+        for export in module.exports() {
+            match export.name() {
+                "on_request" => match export.ty() {
+                    ExternType::Func(ft)
+                        if ft.params().is_empty() && ft.results() == [ValType::I32] =>
+                    {
+                        has_on_request = true;
+                    }
+                    _ => {
+                        return Err(Error::ConfigValidation(format!(
+                            "wasm_plugin '{id}' export `on_request` must have signature `() -> i32`"
+                        )));
+                    }
+                },
+                "on_response" => match export.ty() {
+                    ExternType::Func(ft)
+                        if ft.params() == [ValType::I32] && ft.results() == [ValType::I32] =>
+                    {
+                        has_on_response = true;
+                    }
+                    _ => {
+                        return Err(Error::ConfigValidation(format!(
+                            "wasm_plugin '{id}' export `on_response` must have signature `(i32) -> i32`"
+                        )));
+                    }
+                },
+                _ => {}
+            }
+        }
+
         let linker = build_host_linker(&engine)?;
         let caps: HashSet<WasmCapability> = cfg.allowed_capabilities.iter().copied().collect();
         Ok(Self {
@@ -226,6 +264,8 @@ impl WasmPluginRuntime {
             module,
             linker,
             caps,
+            has_on_request,
+            has_on_response,
             max_fuel: cfg.max_fuel,
             max_memory_bytes: cfg.max_memory_bytes,
             fail_open: cfg.fail_open,
@@ -293,16 +333,108 @@ impl WasmPluginRuntime {
             .build()
     }
 
-    /// Invokes the plugin's optional `on_request() -> i32` export with fuel & memory caps.
+    /// Returns whether this plugin exports a validated `on_request` hook.
+    pub const fn has_on_request(&self) -> bool {
+        self.has_on_request
+    }
+
+    /// Returns whether this plugin exports a validated `on_response` hook.
+    pub const fn has_on_response(&self) -> bool {
+        self.has_on_response
+    }
+
+    /// Invokes `on_request() -> i32` off the Tokio async worker pool (`spawn_blocking`), bounded
+    /// by `max_concurrent_invocations`, `max_fuel`, and `max_memory_bytes`.
+    pub async fn invoke_on_request_async(
+        self: &Arc<Self>,
+        method: &str,
+        normalized_path: &str,
+        req_headers: &mut HeaderMap,
+    ) -> Result<WasmPluginOutcome, WasmPluginError> {
+        if !self.has_on_request {
+            return Ok(WasmPluginOutcome::Continue);
+        }
+        let Ok(permit) = Arc::clone(&self.concurrency).try_acquire_owned() else {
+            return Err(WasmPluginError::Saturated);
+        };
+        let plugin = Arc::clone(self);
+        let method_owned = method.to_owned();
+        let path_owned = normalized_path.to_owned();
+        let headers_in = req_headers.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut hdrs = headers_in;
+            let outcome = plugin.run_on_request_sync(&method_owned, &path_owned, &mut hdrs)?;
+            Ok::<_, WasmPluginError>((outcome, hdrs))
+        })
+        .await
+        .map_err(|e| WasmPluginError::Trap(format!("blocking pool error: {e}")))??;
+        if matches!(result.0, WasmPluginOutcome::Continue)
+            && self.caps.contains(&WasmCapability::MutateRequestHeaders)
+        {
+            *req_headers = result.1;
+        }
+        Ok(result.0)
+    }
+
+    /// Invokes `on_response(status: i32) -> i32` off the Tokio async worker pool
+    /// (`spawn_blocking`), bounded by `max_concurrent_invocations`, `max_fuel`, and
+    /// `max_memory_bytes`.
+    pub async fn invoke_on_response_async(
+        self: &Arc<Self>,
+        method: &str,
+        normalized_path: &str,
+        req_headers: &HeaderMap,
+        status: StatusCode,
+        resp_headers: &mut HeaderMap,
+    ) -> Result<(), WasmPluginError> {
+        if !self.has_on_response {
+            return Ok(());
+        }
+        let Ok(permit) = Arc::clone(&self.concurrency).try_acquire_owned() else {
+            return Err(WasmPluginError::Saturated);
+        };
+        let plugin = Arc::clone(self);
+        let method_owned = method.to_owned();
+        let path_owned = normalized_path.to_owned();
+        let req_hdrs = req_headers.clone();
+        let resp_hdrs_in = resp_headers.clone();
+        let updated = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut rh = resp_hdrs_in;
+            plugin.run_on_response_sync(&method_owned, &path_owned, &req_hdrs, status, &mut rh)?;
+            Ok::<_, WasmPluginError>(rh)
+        })
+        .await
+        .map_err(|e| WasmPluginError::Trap(format!("blocking pool error: {e}")))??;
+        if self.caps.contains(&WasmCapability::MutateResponseHeaders) {
+            *resp_headers = updated;
+        }
+        Ok(())
+    }
+
+    /// Invokes the plugin's optional `on_request() -> i32` export synchronously with fuel & memory caps.
     pub fn invoke_on_request(
         &self,
         method: &str,
         normalized_path: &str,
         req_headers: &mut HeaderMap,
     ) -> Result<WasmPluginOutcome, WasmPluginError> {
+        if !self.has_on_request {
+            return Ok(WasmPluginOutcome::Continue);
+        }
         let Ok(_permit) = self.concurrency.try_acquire() else {
             return Err(WasmPluginError::Saturated);
         };
+        self.run_on_request_sync(method, normalized_path, req_headers)
+    }
+
+    fn run_on_request_sync(
+        &self,
+        method: &str,
+        normalized_path: &str,
+        req_headers: &mut HeaderMap,
+    ) -> Result<WasmPluginOutcome, WasmPluginError> {
         let state = PluginHostState {
             limits: self.build_limits(),
             caps: self.caps.clone(),
@@ -342,7 +474,8 @@ impl WasmPluginRuntime {
         Ok(WasmPluginOutcome::Continue)
     }
 
-    /// Invokes the plugin's optional `on_response(status: i32) -> i32` export with fuel & memory caps.
+    /// Invokes the plugin's optional `on_response(status: i32) -> i32` export synchronously with
+    /// fuel & memory caps.
     pub fn invoke_on_response(
         &self,
         method: &str,
@@ -351,9 +484,23 @@ impl WasmPluginRuntime {
         status: StatusCode,
         resp_headers: &mut HeaderMap,
     ) -> Result<(), WasmPluginError> {
+        if !self.has_on_response {
+            return Ok(());
+        }
         let Ok(_permit) = self.concurrency.try_acquire() else {
             return Err(WasmPluginError::Saturated);
         };
+        self.run_on_response_sync(method, normalized_path, req_headers, status, resp_headers)
+    }
+
+    fn run_on_response_sync(
+        &self,
+        method: &str,
+        normalized_path: &str,
+        req_headers: &HeaderMap,
+        status: StatusCode,
+        resp_headers: &mut HeaderMap,
+    ) -> Result<(), WasmPluginError> {
         let state = PluginHostState {
             limits: self.build_limits(),
             caps: self.caps.clone(),

@@ -12,8 +12,10 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use gateaegis_core::body::{GateBody, RequestBody};
@@ -31,6 +33,8 @@ use gateaegis_core::proxy::RetryPolicyConfig;
 use gateaegis_core::server::ServerBuilder;
 use http::{HeaderValue, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Empty, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
@@ -459,7 +463,8 @@ async fn proxy_handler_supports_full_pingora_class_lifecycle_hooks() {
     }
     assert_eq!(hits_a1.load(Ordering::Acquire), 0);
 
-    // 6. `fail_to_proxy` catches upstream dial failure to `dead` cluster and returns degraded 200.
+    // 6. `fail_to_proxy` catches upstream dial failure to `dead` cluster (including gRPC requests
+    //    whose fallback maps to HTTP 200 + grpc-status!) and returns degraded 200.
     let (st_f, hdr_f, body_f) = send_get(
         addr,
         "hooks.test",
@@ -474,6 +479,154 @@ async fn proxy_handler_supports_full_pingora_class_lifecycle_hooks() {
     );
     assert!(body_f.contains("\"failover\":true"));
     assert!(body_f.contains("\"upstream\":\"dead\""));
+
+    // Send TWO consecutive cached gRPC requests to `dead` with `x-cache-mode: ttl30` (which
+    // installs a 200 TTL via `OverrideTtlSecs(30)`!): NEITHER request may cache the synthetic
+    // HTTP 200 gRPC error, and BOTH must trigger `fail_to_proxy`.
+    for attempt in 1..=2 {
+        let (st_grpc, hdr_grpc, body_grpc) = send_get(
+            addr,
+            "hooks.test",
+            "/grpc.Fail/Call",
+            &[
+                ("x-route-cluster", "dead"),
+                ("x-cache-mode", "ttl30"),
+                ("content-type", "application/grpc"),
+            ],
+        )
+        .await;
+        assert_eq!(st_grpc, StatusCode::OK);
+        assert_eq!(
+            hdr_grpc.get("x-failover").and_then(|v| v.to_str().ok()),
+            Some("degraded"),
+            "cached gRPC upstream failure #{attempt} must trigger fail_to_proxy and never serve a cached synthetic 200"
+        );
+        assert_ne!(
+            hdr_grpc.get("x-cache").and_then(|v| v.to_str().ok()),
+            Some("HIT"),
+            "synthetic gRPC failure must never be cached under OverrideTtlSecs"
+        );
+        assert!(body_grpc.contains("\"failover\":true"));
+    }
+
+    handle.shutdown_gracefully().await.expect("shutdown");
+}
+
+struct AuthInjectingHandler;
+
+impl ProxyHandler for AuthInjectingHandler {
+    type Ctx = ();
+
+    fn new_ctx(&self) -> Self::Ctx {}
+
+    fn handle_request<'a>(
+        &'a self,
+        _conn: &'a ConnectionInfo,
+        _meta: &'a RequestMeta,
+        _ctx: &'a mut Self::Ctx,
+        _req: Request<RequestBody>,
+    ) -> BoxFuture<'a, Response<GateBody>> {
+        Box::pin(async { Response::new(GateBody::empty()) })
+    }
+
+    fn upstream_request_filter<'a>(
+        &'a self,
+        _conn: &'a ConnectionInfo,
+        _meta: &'a RequestMeta,
+        _ctx: &'a mut Self::Ctx,
+        req: &'a mut Request<RequestBody>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            req.headers_mut().insert(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer internal-injected-secret"),
+            );
+        })
+    }
+}
+
+#[tokio::test]
+async fn upstream_request_filter_injected_authorization_prevents_shared_caching() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let ep = spawn_echo_backend("auth-origin", Arc::clone(&hits)).await;
+
+    let mut caches = BTreeMap::new();
+    caches.insert(
+        "c1".into(),
+        CacheConfig {
+            memory_max_bytes: 256 * 1024,
+            disk_dir: None,
+            disk_max_bytes: 0,
+            max_object_bytes: 64 * 1024,
+            collapsed_forwarding: true,
+            max_vary_variants: 4,
+            encrypt_l2_at_rest: false,
+            l2_key_file: None,
+        },
+    );
+    let mut valid_statuses = BTreeMap::new();
+    valid_statuses.insert("200".into(), 60);
+
+    let cfg = Config {
+        listeners: vec![ListenerConfig {
+            id: "http".into(),
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            protocol: ListenerProtocol::Http,
+            ..ListenerConfig::default()
+        }],
+        caches,
+        upstreams: vec![UpstreamConfig {
+            id: "u1".into(),
+            allow_private_ips: true,
+            endpoints: vec![UpstreamEndpointConfig {
+                addr: ep.to_string(),
+                weight: 1,
+                backup: false,
+                down: false,
+                slow_start_ms: 0,
+            }],
+            ..UpstreamConfig::default()
+        }],
+        routes: vec![RouteConfig {
+            listener: "http".into(),
+            host: "authcache.test".into(),
+            path_prefix: Some("/".into()),
+            cache_rules: gateaegis_core::cache::RouteCacheRules {
+                valid_statuses,
+                ..gateaegis_core::cache::RouteCacheRules::default()
+            },
+            action: RouteAction::Proxy {
+                upstream: "u1".into(),
+                cache: Some("c1".into()),
+            },
+            ..RouteConfig::default()
+        }],
+        ..Config::default()
+    };
+
+    let handle = ServerBuilder::new(cfg)
+        .with_handler(AuthInjectingHandler)
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = handle.bound_listeners()[0].local_addr;
+
+    let (st1, h1, b1) = send_get(addr, "authcache.test", "/secret", &[]).await;
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(
+        h1.get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("BYPASS")
+    );
+    let (st2, h2, b2) = send_get(addr, "authcache.test", "/secret", &[]).await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(
+        h2.get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("BYPASS")
+    );
+    assert_ne!(b1, b2, "post-filter Authorization must prevent caching");
+    assert_eq!(hits.load(Ordering::Acquire), 2);
 
     handle.shutdown_gracefully().await.expect("shutdown");
 }
@@ -666,6 +819,624 @@ async fn server_builder_injects_custom_load_balancer_and_cache_storage() {
     let (s4, _, b4) = send_get(addr, "inject.test", "/beta2", &[]).await;
     assert_eq!(s4, StatusCode::OK);
     assert!(b4.starts_with("beta|hit=2"));
+
+    handle.shutdown_gracefully().await.expect("shutdown");
+}
+
+struct HookOnlyUpstreamRouter;
+
+impl ProxyHandler for HookOnlyUpstreamRouter {
+    type Ctx = ();
+
+    fn new_ctx(&self) -> Self::Ctx {}
+
+    fn handle_request<'a>(
+        &'a self,
+        _conn: &'a ConnectionInfo,
+        _meta: &'a RequestMeta,
+        _ctx: &'a mut Self::Ctx,
+        _req: Request<RequestBody>,
+    ) -> BoxFuture<'a, Response<GateBody>> {
+        Box::pin(async { Response::new(GateBody::empty()) })
+    }
+
+    fn upstream_peer<'a>(
+        &'a self,
+        _conn: &'a ConnectionInfo,
+        _meta: &'a RequestMeta,
+        _ctx: &'a mut Self::Ctx,
+        req: &'a Request<RequestBody>,
+        _default_upstream: &'a str,
+    ) -> BoxFuture<'a, Option<UpstreamPeerOverride>> {
+        let use_hook_only = req.headers().contains_key("x-use-hook-upstream");
+        Box::pin(async move {
+            if use_hook_only {
+                Some(UpstreamPeerOverride {
+                    upstream: Some("u_hook_only".into()),
+                    preferred_endpoint: None,
+                })
+            } else {
+                None
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn hook_only_upstream_cache_scope_invalidates_after_endpoint_reload() {
+    let default_hits = Arc::new(AtomicUsize::new(0));
+    let v1_hits = Arc::new(AtomicUsize::new(0));
+    let v2_hits = Arc::new(AtomicUsize::new(0));
+    let ep_default = spawn_echo_backend("default", Arc::clone(&default_hits)).await;
+    let ep_v1 = spawn_echo_backend("hook-v1", Arc::clone(&v1_hits)).await;
+    let ep_v2 = spawn_echo_backend("hook-v2", Arc::clone(&v2_hits)).await;
+
+    let mut caches = BTreeMap::new();
+    caches.insert(
+        "shared".into(),
+        CacheConfig {
+            memory_max_bytes: 256 * 1024,
+            disk_dir: None,
+            disk_max_bytes: 0,
+            max_object_bytes: 64 * 1024,
+            collapsed_forwarding: true,
+            max_vary_variants: 4,
+            encrypt_l2_at_rest: false,
+            l2_key_file: None,
+        },
+    );
+    let mut valid_statuses = BTreeMap::new();
+    valid_statuses.insert("200".into(), 60);
+
+    let make_cfg = |hook_ep: SocketAddr| Config {
+        listeners: vec![ListenerConfig {
+            id: "http".into(),
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            protocol: ListenerProtocol::Http,
+            ..ListenerConfig::default()
+        }],
+        caches: caches.clone(),
+        upstreams: vec![
+            UpstreamConfig {
+                id: "u_default".into(),
+                allow_private_ips: true,
+                endpoints: vec![UpstreamEndpointConfig {
+                    addr: ep_default.to_string(),
+                    weight: 1,
+                    backup: false,
+                    down: false,
+                    slow_start_ms: 0,
+                }],
+                ..UpstreamConfig::default()
+            },
+            // Not referenced by any static route; only reachable via `ProxyHandler::upstream_peer`.
+            UpstreamConfig {
+                id: "u_hook_only".into(),
+                allow_private_ips: true,
+                endpoints: vec![UpstreamEndpointConfig {
+                    addr: hook_ep.to_string(),
+                    weight: 1,
+                    backup: false,
+                    down: false,
+                    slow_start_ms: 0,
+                }],
+                ..UpstreamConfig::default()
+            },
+        ],
+        routes: vec![RouteConfig {
+            listener: "http".into(),
+            host: "hookscope.test".into(),
+            path_prefix: Some("/".into()),
+            cache_rules: gateaegis_core::cache::RouteCacheRules {
+                valid_statuses: valid_statuses.clone(),
+                ..gateaegis_core::cache::RouteCacheRules::default()
+            },
+            action: RouteAction::Proxy {
+                upstream: "u_default".into(),
+                cache: Some("shared".into()),
+            },
+            ..RouteConfig::default()
+        }],
+        ..Config::default()
+    };
+
+    let handle = ServerBuilder::new(make_cfg(ep_v1))
+        .with_handler(HookOnlyUpstreamRouter)
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = handle.bound_listeners()[0].local_addr;
+
+    let (s1, h1, b1) = send_get(
+        addr,
+        "hookscope.test",
+        "/item",
+        &[("x-use-hook-upstream", "1")],
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(
+        h1.get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    assert!(b1.starts_with("hook-v1|hit=1"));
+
+    let (s2, h2, b2) = send_get(
+        addr,
+        "hookscope.test",
+        "/item",
+        &[("x-use-hook-upstream", "1")],
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(h2.get("x-cache").and_then(|v| v.to_str().ok()), Some("HIT"));
+    assert_eq!(b2, b1);
+    assert_eq!(v1_hits.load(Ordering::Acquire), 1);
+
+    // Hot-reload `u_hook_only` to point at `ep_v2`: cache scope fingerprint must change.
+    handle
+        .reload_config(make_cfg(ep_v2), false)
+        .await
+        .expect("reload");
+
+    let (s3, h3, b3) = send_get(
+        addr,
+        "hookscope.test",
+        "/item",
+        &[("x-use-hook-upstream", "1")],
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+    assert_eq!(
+        h3.get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    assert!(
+        b3.starts_with("hook-v2|hit=1"),
+        "expected fresh response from reloaded hook-only upstream, got {b3}"
+    );
+    assert_eq!(v2_hits.load(Ordering::Acquire), 1);
+
+    handle.shutdown_gracefully().await.expect("shutdown");
+}
+
+#[derive(Default)]
+struct TaggedExternalCache {
+    entries: Mutex<HashMap<(String, String), Arc<CachedEntry>>>,
+}
+
+impl CacheStorage for TaggedExternalCache {
+    fn get(&self, primary_key: &str, secondary_key: &str) -> Option<Arc<CachedEntry>> {
+        self.entries
+            .lock()
+            .ok()?
+            .get(&(primary_key.to_string(), secondary_key.to_string()))
+            .cloned()
+    }
+
+    fn put(&self, primary_key: &str, secondary_key: &str, entry: Arc<CachedEntry>) {
+        if let Ok(mut map) = self.entries.lock() {
+            map.insert((primary_key.to_string(), secondary_key.to_string()), entry);
+        }
+    }
+
+    fn purge(&self, mode: &PurgeMode, target: &str) -> usize {
+        let Ok(mut map) = self.entries.lock() else {
+            return 0;
+        };
+        let before = map.len();
+        map.retain(|(pk, _), entry| match mode {
+            PurgeMode::Exact => pk != target && !pk.ends_with(target),
+            PurgeMode::Prefix => !pk.contains(target),
+            PurgeMode::Tag => !entry.tags.iter().any(|t| t == target),
+        });
+        before.saturating_sub(map.len())
+    }
+}
+
+#[tokio::test]
+async fn external_cache_tag_purge_is_selective_and_304_no_store_evicts_external() {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind");
+    let backend_addr = listener.local_addr().expect("addr");
+    let reval_calls = Arc::new(AtomicUsize::new(0));
+    let b_hits = Arc::new(AtomicUsize::new(0));
+    let reval_calls_task = Arc::clone(&reval_calls);
+    let b_hits_task = Arc::clone(&b_hits);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let reval_calls = Arc::clone(&reval_calls_task);
+            let b_hits = Arc::clone(&b_hits_task);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let reval_calls = Arc::clone(&reval_calls);
+                    let b_hits = Arc::clone(&b_hits);
+                    async move {
+                        let path = req.uri().path().to_string();
+                        let resp = match path.as_str() {
+                            "/a" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("cache-control", "public, max-age=60")
+                                .header("surrogate-key", "group-a")
+                                .body(Full::new(Bytes::from_static(b"body-a")))
+                                .expect("resp"),
+                            "/b" => {
+                                let n = b_hits.fetch_add(1, Ordering::AcqRel) + 1;
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("cache-control", "public, max-age=60")
+                                    .header("surrogate-key", "group-b")
+                                    .body(Full::new(Bytes::from(format!("body-b-{n}"))))
+                                    .expect("resp")
+                            }
+                            "/reval" => {
+                                let n = reval_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                                if n == 1 {
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("cache-control", "public, max-age=1")
+                                        .header("etag", "\"v1\"")
+                                        .body(Full::new(Bytes::from_static(b"reval-v1")))
+                                        .expect("resp")
+                                } else if n == 2 && req.headers().contains_key("if-none-match") {
+                                    Response::builder()
+                                        .status(StatusCode::NOT_MODIFIED)
+                                        .header("cache-control", "no-store")
+                                        .header("etag", "\"v1\"")
+                                        .body(Full::new(Bytes::new()))
+                                        .expect("resp")
+                                } else {
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("cache-control", "no-store")
+                                        .body(Full::new(Bytes::from(format!("reval-fresh-{n}"))))
+                                        .expect("resp")
+                                }
+                            }
+                            _ => Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .expect("resp"),
+                        };
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let mut caches = BTreeMap::new();
+    caches.insert(
+        "ext".into(),
+        CacheConfig {
+            memory_max_bytes: 64 * 1024,
+            disk_dir: None,
+            disk_max_bytes: 0,
+            max_object_bytes: 32 * 1024,
+            collapsed_forwarding: true,
+            max_vary_variants: 4,
+            encrypt_l2_at_rest: false,
+            l2_key_file: None,
+        },
+    );
+    let cfg = Config {
+        listeners: vec![ListenerConfig {
+            id: "http".into(),
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            protocol: ListenerProtocol::Http,
+            ..ListenerConfig::default()
+        }],
+        caches,
+        upstreams: vec![UpstreamConfig {
+            id: "u1".into(),
+            allow_private_ips: true,
+            endpoints: vec![UpstreamEndpointConfig {
+                addr: backend_addr.to_string(),
+                weight: 1,
+                backup: false,
+                down: false,
+                slow_start_ms: 0,
+            }],
+            ..UpstreamConfig::default()
+        }],
+        routes: vec![RouteConfig {
+            listener: "http".into(),
+            host: "ext.test".into(),
+            path_prefix: Some("/".into()),
+            action: RouteAction::Proxy {
+                upstream: "u1".into(),
+                cache: Some("ext".into()),
+            },
+            ..RouteConfig::default()
+        }],
+        ..Config::default()
+    };
+
+    let ext = Arc::new(TaggedExternalCache::default());
+    let handle = ServerBuilder::new(cfg.clone())
+        .with_cache_storage("ext", Arc::clone(&ext) as Arc<dyn CacheStorage>)
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = handle.bound_listeners()[0].local_addr;
+
+    // Populate `/a` (group-a), `/b` (group-b), and `/reval` (max-age=1s).
+    assert_eq!(
+        send_get(addr, "ext.test", "/a", &[]).await.0,
+        StatusCode::OK
+    );
+    let (_, _, b_initial) = send_get(addr, "ext.test", "/b", &[]).await;
+    assert_eq!(b_initial, "body-b-1");
+    let (_, _, r1) = send_get(addr, "ext.test", "/reval", &[]).await;
+    assert_eq!(r1, "reval-v1");
+
+    // Purge only `group-a`: `/b` must remain indexed and servable from external storage even after
+    // L1 is rebuilt cold via hot reload!
+    handle
+        .purge_cache("ext", &PurgeMode::Tag, "group-a")
+        .expect("tag purge");
+
+    let mut cfg2 = cfg;
+    cfg2.caches.get_mut("ext").expect("cache").memory_max_bytes = 128 * 1024;
+    handle.reload_config(cfg2, false).await.expect("reload");
+
+    let (sb, hb, bb) = send_get(addr, "ext.test", "/b", &[]).await;
+    assert_eq!(sb, StatusCode::OK);
+    assert_eq!(hb.get("x-cache").and_then(|v| v.to_str().ok()), Some("HIT"));
+    assert_eq!(bb, "body-b-1");
+    assert_eq!(b_hits.load(Ordering::Acquire), 1);
+
+    // Wait for `/reval` (max-age=1s) to expire; backend returns `304` + `Cache-Control: no-store`.
+    // RFC 9111 non-cacheable 304 evicts both L1 and external CacheStorage and immediately returns
+    // a fresh unconditional BYPASS fetch (`reval-fresh-3`).
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let (sr2, hr2, br2) = send_get(addr, "ext.test", "/reval", &[]).await;
+    assert_eq!(sr2, StatusCode::OK);
+    assert_eq!(
+        hr2.get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("BYPASS")
+    );
+    assert_eq!(br2, "reval-fresh-3");
+
+    // External storage must no longer contain `/reval` (evicted by 304 no-store propagation).
+    assert!(
+        ext.entries
+            .lock()
+            .expect("lock")
+            .keys()
+            .all(|(pk, _)| !pk.contains("/reval")),
+        "304 no-store must evict the stale entry from external CacheStorage"
+    );
+
+    // Next request must fetch fresh content from backend instead of resurrecting stale external data.
+    let (sr3, _, br3) = send_get(addr, "ext.test", "/reval", &[]).await;
+    assert_eq!(sr3, StatusCode::OK);
+    assert_eq!(br3, "reval-fresh-4");
+
+    handle.shutdown_gracefully().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn proxy_set_header_authorization_prevents_shared_caching() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let ep = spawn_echo_backend("route-auth-origin", Arc::clone(&hits)).await;
+
+    let mut caches = BTreeMap::new();
+    caches.insert(
+        "c1".into(),
+        CacheConfig {
+            memory_max_bytes: 256 * 1024,
+            disk_dir: None,
+            disk_max_bytes: 0,
+            max_object_bytes: 64 * 1024,
+            collapsed_forwarding: true,
+            max_vary_variants: 4,
+            encrypt_l2_at_rest: false,
+            l2_key_file: None,
+        },
+    );
+    let mut valid_statuses = BTreeMap::new();
+    valid_statuses.insert("200".into(), 60);
+    let mut proxy_set_headers = BTreeMap::new();
+    proxy_set_headers.insert("authorization".into(), "Bearer route-injected".into());
+
+    let cfg = Config {
+        listeners: vec![ListenerConfig {
+            id: "http".into(),
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            protocol: ListenerProtocol::Http,
+            ..ListenerConfig::default()
+        }],
+        caches,
+        upstreams: vec![UpstreamConfig {
+            id: "u1".into(),
+            allow_private_ips: true,
+            endpoints: vec![UpstreamEndpointConfig {
+                addr: ep.to_string(),
+                weight: 1,
+                backup: false,
+                down: false,
+                slow_start_ms: 0,
+            }],
+            ..UpstreamConfig::default()
+        }],
+        routes: vec![RouteConfig {
+            listener: "http".into(),
+            host: "psetauth.test".into(),
+            path_prefix: Some("/".into()),
+            proxy_set_headers,
+            cache_rules: gateaegis_core::cache::RouteCacheRules {
+                valid_statuses,
+                ..gateaegis_core::cache::RouteCacheRules::default()
+            },
+            action: RouteAction::Proxy {
+                upstream: "u1".into(),
+                cache: Some("c1".into()),
+            },
+            ..RouteConfig::default()
+        }],
+        ..Config::default()
+    };
+
+    let handle = ServerBuilder::new(cfg)
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = handle.bound_listeners()[0].local_addr;
+
+    let (s1, h1, b1) = send_get(addr, "psetauth.test", "/private-data", &[]).await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(
+        h1.get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("BYPASS")
+    );
+    let (s2, h2, b2) = send_get(addr, "psetauth.test", "/private-data", &[]).await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(
+        h2.get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("BYPASS")
+    );
+    assert_ne!(b1, b2);
+    assert_eq!(hits.load(Ordering::Acquire), 2);
+
+    handle.shutdown_gracefully().await.expect("shutdown");
+}
+
+struct MissingPinHandler;
+
+impl ProxyHandler for MissingPinHandler {
+    type Ctx = ();
+
+    fn new_ctx(&self) -> Self::Ctx {}
+
+    fn handle_request<'a>(
+        &'a self,
+        _conn: &'a ConnectionInfo,
+        _meta: &'a RequestMeta,
+        _ctx: &'a mut Self::Ctx,
+        _req: Request<RequestBody>,
+    ) -> BoxFuture<'a, Response<GateBody>> {
+        Box::pin(async { Response::new(GateBody::empty()) })
+    }
+
+    fn upstream_peer<'a>(
+        &'a self,
+        _conn: &'a ConnectionInfo,
+        _meta: &'a RequestMeta,
+        _ctx: &'a mut Self::Ctx,
+        _req: &'a Request<RequestBody>,
+        _default_upstream: &'a str,
+    ) -> BoxFuture<'a, Option<UpstreamPeerOverride>> {
+        Box::pin(async {
+            Some(UpstreamPeerOverride {
+                upstream: None,
+                preferred_endpoint: Some("127.0.0.1:1".into()),
+            })
+        })
+    }
+}
+
+struct AlwaysBetaLb {
+    ep_beta: String,
+}
+
+impl LoadBalancer for AlwaysBetaLb {
+    fn select(&self, _key: &LbSelectionKey<'_>, excluded: &[usize]) -> Option<SelectedEndpoint> {
+        if excluded.contains(&1) {
+            None
+        } else {
+            Some(SelectedEndpoint::new_external(1, self.ep_beta.clone()))
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_preferred_endpoint_falls_back_to_custom_load_balancer() {
+    let alpha_hits = Arc::new(AtomicUsize::new(0));
+    let beta_hits = Arc::new(AtomicUsize::new(0));
+    let ep_alpha = spawn_echo_backend("alpha", Arc::clone(&alpha_hits)).await;
+    let ep_beta = spawn_echo_backend("beta", Arc::clone(&beta_hits)).await;
+
+    let cfg = Config {
+        listeners: vec![ListenerConfig {
+            id: "http".into(),
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            protocol: ListenerProtocol::Http,
+            ..ListenerConfig::default()
+        }],
+        upstreams: vec![UpstreamConfig {
+            id: "pool".into(),
+            allow_private_ips: true,
+            endpoints: vec![
+                UpstreamEndpointConfig {
+                    addr: ep_alpha.to_string(),
+                    weight: 100,
+                    backup: false,
+                    down: false,
+                    slow_start_ms: 0,
+                },
+                UpstreamEndpointConfig {
+                    addr: ep_beta.to_string(),
+                    weight: 1,
+                    backup: false,
+                    down: false,
+                    slow_start_ms: 0,
+                },
+            ],
+            ..UpstreamConfig::default()
+        }],
+        routes: vec![RouteConfig {
+            listener: "http".into(),
+            host: "customfb.test".into(),
+            path_prefix: Some("/".into()),
+            action: RouteAction::Proxy {
+                upstream: "pool".into(),
+                cache: None,
+            },
+            ..RouteConfig::default()
+        }],
+        ..Config::default()
+    };
+
+    let handle = ServerBuilder::new(cfg)
+        .with_handler(MissingPinHandler)
+        .with_load_balancer(
+            "pool",
+            Arc::new(AlwaysBetaLb {
+                ep_beta: ep_beta.to_string(),
+            }),
+        )
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = handle.bound_listeners()[0].local_addr;
+
+    for _ in 0..3 {
+        let (st, _, body) = send_get(addr, "customfb.test", "/check", &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            body.starts_with("beta|"),
+            "missing preferred_endpoint must fall back to custom LB, got {body}"
+        );
+    }
+    assert_eq!(alpha_hits.load(Ordering::Acquire), 0);
+    assert_eq!(beta_hits.load(Ordering::Acquire), 3);
 
     handle.shutdown_gracefully().await.expect("shutdown");
 }

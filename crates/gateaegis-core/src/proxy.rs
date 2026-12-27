@@ -34,10 +34,14 @@ use tokio_rustls::TlsConnector;
 
 use crate::Error;
 use crate::body::{BodyError, GateBody, RequestBody};
+use crate::cache::{
+    CaptureFinalRequestHeaders, DoNotCacheResponse, PostFilterRequestSnapshot, RouteAuthenticated,
+};
 use crate::handler::{ConnectionInfo, RequestMeta};
 use crate::lb::{
-    CircuitBreaker, CircuitBreakerState, EndpointSpec, InFlightGuard, LbSelectionKey, LoadBalancer,
-    SelectedEndpoint, SelectedTarget, UpstreamEndpointStatus, UpstreamMutationOp, UpstreamPool,
+    CircuitBreaker, CircuitBreakerState, CircuitPermit, EndpointSpec, InFlightGuard,
+    LbSelectionKey, LoadBalancer, SelectedEndpoint, SelectedTarget, UpstreamEndpointStatus,
+    UpstreamMutationOp, UpstreamPool,
 };
 use crate::metrics::ServerMetrics;
 use crate::proxy_protocol::{ProxyProtocolVersion, encode_proxy_protocol_header};
@@ -1104,7 +1108,7 @@ impl UpstreamRuntime {
         excluded: &[usize],
     ) -> Option<SelectedTarget> {
         if let Some(pref) = preferred_addr
-            && let Some(found) = self.pool.select_target(Some(pref), key, excluded)
+            && let Some(found) = self.pool.select_preferred_only(pref, excluded)
         {
             return Some(found);
         }
@@ -1113,7 +1117,7 @@ impl UpstreamRuntime {
                 .select(key, excluded)
                 .map(SelectedEndpoint::into_target);
         }
-        self.pool.select_target(preferred_addr, key, excluded)
+        self.pool.select_target(None, key, excluded)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1146,19 +1150,36 @@ impl UpstreamRuntime {
                 metrics,
                 shutdown,
                 internal_http_subrequest,
+                &mut cb_permit,
             )
             .await;
-        if let Some(permit) = cb_permit.as_mut() {
-            let ok = match &res {
-                Ok(resp) => resp.status().as_u16() < 500,
-                Err(_) => false,
-            };
-            permit.record_outcome(ok);
+        match res {
+            Ok(mut resp) => {
+                if let Some(mut permit) = cb_permit.take() {
+                    permit.record_outcome(resp.status().as_u16() < 500);
+                    // Hold `CircuitPermit` until the streaming response body finishes or drops so
+                    // `max_concurrent_requests` accounts for active streaming transfers!
+                    if !resp.body().is_end_stream() {
+                        resp = resp.map(|inner| {
+                            GateBody::from_body(CircuitGuardedBody {
+                                inner,
+                                _permit: permit,
+                            })
+                        });
+                    }
+                }
+                Ok(resp)
+            }
+            Err(status) => {
+                if let Some(permit) = cb_permit.as_mut() {
+                    permit.record_outcome(false);
+                }
+                Err(status)
+            }
         }
-        res
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn proxy_request_admitted(
         self: &Arc<Self>,
         conn_info: &ConnectionInfo,
@@ -1167,6 +1188,7 @@ impl UpstreamRuntime {
         metrics: &ServerMetrics,
         shutdown: watch::Receiver<bool>,
         internal_http_subrequest: bool,
+        cb_permit: &mut Option<CircuitPermit>,
     ) -> Result<Response<GateBody>, StatusCode> {
         if self.retry.max_retries > 0 {
             self.retry_budget.record_request();
@@ -1182,14 +1204,33 @@ impl UpstreamRuntime {
 
         if !internal_http_subrequest {
             // Detect WebSocket Upgrade (RFC 6455 HTTP/1.1 or RFC 8441 HTTP/2 Extended CONNECT).
+            // Pass `&mut cb_permit` so any pre-upgrade failure leaves the permit intact for
+            // `proxy_request_inner` to record circuit-breaker outcomes uniformly, while successful
+            // tunnels claim ownership right before spawning the bridge task.
             if is_h1_websocket_upgrade(&req) {
                 return Ok(self
-                    .proxy_h1_websocket(conn_info, meta, &effective_path, req, metrics, shutdown)
+                    .proxy_h1_websocket(
+                        conn_info,
+                        meta,
+                        &effective_path,
+                        req,
+                        metrics,
+                        shutdown,
+                        cb_permit,
+                    )
                     .await);
             }
             if is_h2_extended_connect_websocket(&req) {
                 return Ok(self
-                    .proxy_h2_websocket(conn_info, meta, &effective_path, req, metrics, shutdown)
+                    .proxy_h2_websocket(
+                        conn_info,
+                        meta,
+                        &effective_path,
+                        req,
+                        metrics,
+                        shutdown,
+                        cb_permit,
+                    )
                     .await);
             }
         }
@@ -1558,6 +1599,11 @@ impl UpstreamRuntime {
                         selected.address(),
                         is_grpc.then_some(header_timeout),
                     )?;
+                    let post_snap = capture_final_request_snapshot(
+                        orig_parts,
+                        &upstream_req,
+                        NegotiatedHttpProto::Http2,
+                    );
                     let raw_resp = match self
                         .execute_h2_request(&mut h2_sender, upstream_req, header_timeout, is_grpc)
                         .await
@@ -1578,6 +1624,7 @@ impl UpstreamRuntime {
                         attempt_start,
                         will_retry_on_5xx,
                         is_grpc.then_some(deadline),
+                        post_snap,
                         metrics,
                         shutdown,
                     ));
@@ -1608,6 +1655,11 @@ impl UpstreamRuntime {
                         selected.address(),
                         is_grpc.then_some(header_timeout),
                     )?;
+                    let post_snap = capture_final_request_snapshot(
+                        orig_parts,
+                        &upstream_req,
+                        NegotiatedHttpProto::Http1,
+                    );
                     let raw_resp = match self
                         .execute_h1_request(&mut h1_sender, upstream_req, header_timeout)
                         .await
@@ -1628,6 +1680,7 @@ impl UpstreamRuntime {
                         attempt_start,
                         will_retry_on_5xx,
                         is_grpc.then_some(deadline),
+                        post_snap,
                         metrics,
                         shutdown,
                     ));
@@ -1669,6 +1722,11 @@ impl UpstreamRuntime {
                         selected.address(),
                         is_grpc.then_some(header_timeout),
                     )?;
+                    let post_snap = capture_final_request_snapshot(
+                        orig_parts,
+                        &upstream_req,
+                        NegotiatedHttpProto::Http2,
+                    );
                     let raw_resp = match self
                         .execute_h2_request(&mut h2_sender, upstream_req, header_timeout, is_grpc)
                         .await
@@ -1689,6 +1747,7 @@ impl UpstreamRuntime {
                         attempt_start,
                         will_retry_on_5xx,
                         is_grpc.then_some(deadline),
+                        post_snap,
                         metrics,
                         shutdown,
                     ));
@@ -1746,6 +1805,7 @@ impl UpstreamRuntime {
             selected.address(),
             is_grpc.then_some(header_timeout),
         )?;
+        let post_snap = capture_final_request_snapshot(orig_parts, &upstream_req, negotiated_proto);
 
         let key = self.make_pool_key(dialed_addr, negotiated_proto);
         match negotiated_proto {
@@ -1785,6 +1845,7 @@ impl UpstreamRuntime {
                     attempt_start,
                     will_retry_on_5xx,
                     is_grpc.then_some(deadline),
+                    post_snap,
                     metrics,
                     shutdown,
                 ))
@@ -1823,6 +1884,7 @@ impl UpstreamRuntime {
                     attempt_start,
                     will_retry_on_5xx,
                     is_grpc.then_some(deadline),
+                    post_snap,
                     metrics,
                     shutdown,
                 ))
@@ -1841,6 +1903,7 @@ impl UpstreamRuntime {
         attempt_start: Instant,
         will_retry_on_5xx: bool,
         stream_deadline: Option<Instant>,
+        post_snap: Option<PostFilterRequestSnapshot>,
         metrics: &ServerMetrics,
         shutdown: watch::Receiver<bool>,
     ) -> AttemptOutcome {
@@ -1852,7 +1915,7 @@ impl UpstreamRuntime {
         let elapsed = attempt_start.elapsed();
         metrics.observe_upstream_request_duration(elapsed);
         guard.record_outcome(elapsed, !status.is_server_error());
-        let resp = translate_upstream_response(
+        let mut resp = translate_upstream_response(
             upstream_resp,
             self.stream_idle_timeout,
             stream_deadline,
@@ -1861,6 +1924,9 @@ impl UpstreamRuntime {
             lease,
             shutdown,
         );
+        if let Some(snap) = post_snap {
+            resp.extensions_mut().insert(snap);
+        }
         if will_retry_on_5xx && is_retryable_status {
             // Preserve the actual upstream response until retry eligibility, endpoint selection,
             // deadline, and retry budget all succeed (G10).
@@ -2151,7 +2217,7 @@ impl UpstreamRuntime {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn proxy_h1_websocket(
         &self,
         conn_info: &ConnectionInfo,
@@ -2160,16 +2226,22 @@ impl UpstreamRuntime {
         mut client_req: Request<RequestBody>,
         metrics: &ServerMetrics,
         shutdown: watch::Receiver<bool>,
+        cb_permit: &mut Option<CircuitPermit>,
     ) -> Response<GateBody> {
         let attempt_start = Instant::now();
         let client_ip_str = conn_info.peer_addr.ip().to_string();
         let header_hash_val = self.extract_consistent_hash_header(client_req.headers());
+        let pinned_addr = client_req
+            .extensions()
+            .get::<PreferredEndpointOverride>()
+            .map(|p| p.0.clone());
         let sel_key = LbSelectionKey {
             client_ip: &client_ip_str,
             path: effective_path,
             header_value: header_hash_val,
         };
-        let Some(mut selected) = self.pool.select_target(None, &sel_key, &[]) else {
+        let Some(mut selected) = self.select_upstream_target(pinned_addr.as_deref(), &sel_key, &[])
+        else {
             return proxy_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "no healthy upstream endpoints for WebSocket",
@@ -2291,7 +2363,7 @@ impl UpstreamRuntime {
             selected
                 .guard
                 .record_outcome(attempt_start.elapsed(), healthy);
-            return translate_upstream_response(
+            let mut resp = translate_upstream_response(
                 upstream_resp,
                 self.stream_idle_timeout,
                 None,
@@ -2300,9 +2372,15 @@ impl UpstreamRuntime {
                 None,
                 shutdown,
             );
+            resp.extensions_mut().insert(DoNotCacheResponse);
+            return resp;
         }
 
         selected.guard.record_outcome(attempt_start.elapsed(), true);
+        let tunnel_cb_permit = cb_permit.take().map(|mut p| {
+            p.record_outcome(true);
+            p
+        });
         metrics.inc_websocket_upgrade();
         let client_upgrade = hyper::upgrade::on(&mut client_req);
         let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
@@ -2321,13 +2399,14 @@ impl UpstreamRuntime {
         tokio::spawn(async move {
             let _in_flight_guard = selected.guard;
             let _conn_permit = conn_permit;
+            let _cb_permit = tunnel_cb_permit;
             bridge_upgraded_streams(client_upgrade, upstream_upgrade, idle_timeout, shutdown).await;
         });
 
         resp
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn proxy_h2_websocket(
         &self,
         conn_info: &ConnectionInfo,
@@ -2336,9 +2415,15 @@ impl UpstreamRuntime {
         mut client_req: Request<RequestBody>,
         metrics: &ServerMetrics,
         shutdown: watch::Receiver<bool>,
+        cb_permit: &mut Option<CircuitPermit>,
     ) -> Response<GateBody> {
         let attempt_start = Instant::now();
         if self.http_version == UpstreamHttpVersion::H1 {
+            // Capability mismatch on an H1-only upstream is not an upstream outcome; cancel
+            // the permit without recording success or failure so HalfOpen probes aren't skewed.
+            if let Some(p) = cb_permit.take() {
+                p.cancel();
+            }
             return proxy_error_response(
                 StatusCode::NOT_IMPLEMENTED,
                 "HTTP/2 Extended CONNECT requires an HTTP/2-capable upstream",
@@ -2347,12 +2432,17 @@ impl UpstreamRuntime {
         }
         let client_ip_str = conn_info.peer_addr.ip().to_string();
         let header_hash_val = self.extract_consistent_hash_header(client_req.headers());
+        let pinned_addr = client_req
+            .extensions()
+            .get::<PreferredEndpointOverride>()
+            .map(|p| p.0.clone());
         let sel_key = LbSelectionKey {
             client_ip: &client_ip_str,
             path: effective_path,
             header_value: header_hash_val,
         };
-        let Some(mut selected) = self.pool.select_target(None, &sel_key, &[]) else {
+        let Some(mut selected) = self.select_upstream_target(pinned_addr.as_deref(), &sel_key, &[])
+        else {
             return proxy_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "no healthy upstream endpoints for HTTP/2 WebSocket",
@@ -2510,7 +2600,7 @@ impl UpstreamRuntime {
             selected
                 .guard
                 .record_outcome(attempt_start.elapsed(), healthy);
-            return translate_upstream_response(
+            let mut resp = translate_upstream_response(
                 upstream_resp,
                 self.stream_idle_timeout,
                 None,
@@ -2519,9 +2609,15 @@ impl UpstreamRuntime {
                 None,
                 shutdown,
             );
+            resp.extensions_mut().insert(DoNotCacheResponse);
+            return resp;
         }
 
         selected.guard.record_outcome(attempt_start.elapsed(), true);
+        let tunnel_cb_permit = cb_permit.take().map(|mut p| {
+            p.record_outcome(true);
+            p
+        });
         metrics.inc_websocket_upgrade();
         let client_upgrade = hyper::upgrade::on(&mut client_req);
         let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
@@ -2534,6 +2630,7 @@ impl UpstreamRuntime {
         tokio::spawn(async move {
             let _in_flight_guard = selected.guard;
             let _conn_permit = conn_permit;
+            let _cb_permit = tunnel_cb_permit;
             bridge_upgraded_streams(client_upgrade, upstream_upgrade, idle_timeout, shutdown).await;
         });
 
@@ -3132,6 +3229,28 @@ fn build_upstream_request(
     Ok(req)
 }
 
+fn capture_final_request_snapshot(
+    orig_parts: &http::request::Parts,
+    upstream_req: &Request<RequestBody>,
+    proto: NegotiatedHttpProto,
+) -> Option<PostFilterRequestSnapshot> {
+    orig_parts.extensions.get::<CaptureFinalRequestHeaders>()?;
+    let mut headers = upstream_req.headers().clone();
+    if proto == NegotiatedHttpProto::Http2
+        && !headers.contains_key(HOST)
+        && let Some(auth) = upstream_req.uri().authority()
+        && let Ok(val) = HeaderValue::from_str(auth.as_str())
+    {
+        headers.insert(HOST, val);
+    }
+    let has_authorization = headers.contains_key(http::header::AUTHORIZATION)
+        || orig_parts.extensions.get::<RouteAuthenticated>().is_some();
+    Some(PostFilterRequestSnapshot {
+        headers,
+        has_authorization,
+    })
+}
+
 fn build_websocket_h1_request(
     client_req: &Request<RequestBody>,
     conn_info: &ConnectionInfo,
@@ -3264,6 +3383,31 @@ fn translate_upstream_response(
         resp.extensions_mut().insert(hints);
     }
     resp
+}
+
+struct CircuitGuardedBody {
+    inner: GateBody,
+    _permit: CircuitPermit,
+}
+
+impl HttpBody for CircuitGuardedBody {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 struct UpstreamResponseBody {
@@ -3631,6 +3775,7 @@ fn proxy_error_response(
             HeaderName::from_static("grpc-message"),
             HeaderValue::from_static(msg),
         );
+        resp.extensions_mut().insert(DoNotCacheResponse);
         return resp;
     }
 
@@ -3640,6 +3785,7 @@ fn proxy_error_response(
         CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
+    resp.extensions_mut().insert(DoNotCacheResponse);
     resp
 }
 

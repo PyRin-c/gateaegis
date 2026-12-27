@@ -92,9 +92,9 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 
 | Threat | Attack Vector | GateAegis Mitigation |
 |---|---|---|
-| CPU Starvation / Infinite Loops | Malicious or buggy plugin spinning in an infinite loop | Pure-Rust `wasmi` interpreter with mandatory per-invocation fuel metering (`max_fuel`, bounded `1..=100_000_000`), trapping deterministically without starving Tokio workers. |
+| CPU Starvation / Infinite Loops | Malicious or buggy plugin spinning in an infinite loop | Pure-Rust `wasmi` interpreter offloaded via `tokio::task::spawn_blocking` with mandatory per-invocation fuel metering (`max_fuel`, bounded `1..=100_000_000`), trapping deterministically without starving Tokio async workers. |
 | Linear Memory / OOM Exhaustion | Plugin issuing unbounded `memory.grow` or spawning excessive concurrent stores | Per-store `wasmi::ResourceLimiter` enforcing `max_memory_bytes` (64 KiB..=64 MiB), single memory, bounded tables, plus per-plugin `max_concurrent_invocations` semaphore. |
-| Privilege Escalation & Smuggling | Unauthorized header rewriting, short-circuiting, or bypassing TLS/ACL/Auth gates | Fail-closed capability allowlist (`allowed_capabilities` defaults empty); framing/smuggling headers (`host`, `content-length`, `transfer-encoding`, `connection`, `upgrade`, `te`) unconditionally blocked; plugins execute strictly *after* TLS/421, path normalization, ACL, Auth, and Rate-Limit gates. |
+| Privilege Escalation & Smuggling | Unauthorized header rewriting, short-circuiting, or bypassing TLS/ACL/Auth gates | Fail-closed capability allowlist (`allowed_capabilities` defaults empty); framing/smuggling headers (`host`, `content-length`, `transfer-encoding`, `connection`, `upgrade`, `te`) unconditionally blocked; both `on_request` and `on_response` hooks execute strictly *after* TLS/421, path normalization, ACL, Auth, and Rate-Limit gates pass (never on pre-route rejections), and exported hook ABI signatures are strictly validated at load time. |
 
 ### Boundary 7: Build & Dependency Supply Chain
 
