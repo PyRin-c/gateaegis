@@ -3,7 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::too_many_lines)]
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -537,7 +537,7 @@ async fn memcached_gateway_e2e_keepalive_stale_redial_gzip_404_fallback_and_inje
         s.insert("/mc/plain".to_string(), (0, b"hello-memcached".to_vec()));
         s.insert("/mc/gz".to_string(), (1, b"fake-gzip-bytes".to_vec()));
     }
-    let drop_next_after_reply = Arc::new(AtomicUsize::new(0));
+    let drop_next_after_reply = Arc::new(AtomicBool::new(false));
     let accepted_conns = Arc::new(AtomicUsize::new(0));
     let seen_commands = Arc::new(Mutex::new(Vec::<String>::new()));
 
@@ -591,10 +591,7 @@ async fn memcached_gateway_e2e_keepalive_stale_redial_gzip_404_fallback_and_inje
                     if sock.write_all(&reply).await.is_err() {
                         return;
                     }
-                    if drop_i
-                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-                        .is_ok()
-                    {
+                    if drop_i.swap(false, Ordering::SeqCst) {
                         // Immediately close connection after replying so next request sees a stale socket.
                         return;
                     }
@@ -757,7 +754,7 @@ async fn memcached_gateway_e2e_keepalive_stale_redial_gzip_404_fallback_and_inje
     );
 
     // 3. HEAD returns Content-Length with empty body.
-    drop_next_after_reply.store(1, Ordering::SeqCst);
+    drop_next_after_reply.store(true, Ordering::SeqCst);
     let (st3, hdr3, body3) = send_h1(
         addr,
         Request::builder()
