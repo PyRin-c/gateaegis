@@ -38,6 +38,10 @@ for one / two / four workers. Tail times varied between trials. A 65 s mixed
 soak completed 316,439 operations with zero errors, six reload attempts, six
 entries purged, no stalls, +400 KiB RSS and a change of −5 FDs.
 
+A subsequent 900 s mixed run completed 4,607,737 operations with zero
+errors or stalls, 29 reload attempts and 29 entries purged. RSS increased by 1,136 KiB
+and the final file descriptor count was six below its initial value.
+
 Repeat with isolated hosts, representative upstreams, protocol mixes and a
 long soak before sizing a deployment. These short tests establish neither
 a latency guarantee nor sustained multicore scaling. High percentiles need

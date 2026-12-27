@@ -100,6 +100,17 @@ QuantAegis (Pure-Rust PQC primitives: ML-KEM / ML-DSA / SLH-DSA)
 - [Security Policy](SECURITY.md)
 - [Contributing Guidelines](CONTRIBUTING.md)
 
+### Operations guides
+
+- [PL-11 Connection capacity and tail latency](docs/benchmarks/connection-capacity.md)
+- [PL-12 Request explanations and migration replay](docs/pl12-config-inspection.md)
+- [PL-13 Adaptive traffic control](docs/pl13-adaptive-traffic.md)
+- [PL-14 TLS inventory and PQC readiness](docs/pl14-pqc-operations.md)
+- [PL-15 Fleet rollout and rollback](docs/pl15-fleet.md)
+- [PL-16 Streaming fill, origin shield and shared purge](docs/pl16-distributed-cache.md)
+- [PL-17 Signed WASM plugins and TCP hooks](docs/pl17-wasm-plugins.md)
+- [PL-18 Gateway API controller and xDS](docs/pl18-gateway-xds.md)
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).

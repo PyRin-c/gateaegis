@@ -139,6 +139,15 @@ under the configured fuel, memory and capability limits. HTTP and TCP share
 the same invocation limit. TCP hooks only receive read access to metadata.
 Revocation takes effect on a successful reload or restart.
 
+### Gateway API and xDS
+
+The optional [operator](../pl18-gateway-xds.md) trusts the API server, permitted
+HTTPRoute, Gateway and Service writers, and the configured ADS control plane.
+Confine ConfigMap writes to controlled namespaces. The publisher holds local
+reload authority. Only mount artifacts from a trusted namespace. Restrict egress
+when enabling private upstreams. Cluster status and projected volumes can lag
+the data plane. Verify serving behavior after a deployment or withdrawal.
+
 ## 4. Security Verification & Conformance Coverage
 
 - **HTTP/1.1 Smuggling & Desync Corpus**: 15+ raw-wire desync, duplicate `CL`, `CL+TE`, path traversal, and spoofed-header tests (`crates/gateaegis-core/tests/conformance_harness.rs`).
