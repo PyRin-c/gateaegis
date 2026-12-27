@@ -94,3 +94,40 @@ content_type = "text/plain"
     }
     Ok(())
 }
+
+#[test]
+fn tls_commands_report_missing_material_without_disclosing_paths() -> io::Result<()> {
+    let dir = TestDir(std::env::temp_dir().join(format!("ga-pqc-{}", std::process::id())));
+    fs::create_dir(&dir.0)?;
+    fs::write(
+        dir.0.join("edge.toml"),
+        r#"
+[[listeners]]
+id="local"
+bind="127.0.0.1:8080"
+protocol="http"
+[tls_profiles.origin]
+policy="pqc_strict"
+[[upstreams]]
+id="origin"
+scheme="https"
+sni_server_name="origin.example.test"
+tls_profile="origin"
+trust_bundle="sensitive-marker.pem"
+endpoints=[{addr="192.0.2.1:443"}]
+"#,
+    )?;
+    for mode in [
+        "readiness",
+        "inventory",
+        "migration-plan",
+        "compliance-report",
+    ] {
+        let output = run(&dir, &["tls", mode, "--config", "edge.toml"], true)?;
+        let report = serde_json::from_slice::<serde_json::Value>(&output.stdout)?;
+        assert_eq!(output.status.success(), mode == "inventory");
+        assert_eq!(report["status"], "not_ready");
+        assert_eq!(report["mode"], mode.replace('-', "_"));
+    }
+    Ok(())
+}
