@@ -1377,12 +1377,14 @@ impl Config {
         )?;
         let tls_profile_names: HashSet<&str> =
             self.tls_profiles.keys().map(String::as_str).collect();
+        let wasm_plugin_ids: HashSet<&str> = self.wasm_plugins.keys().map(String::as_str).collect();
         validate_stream_config(
             &self.stream_upstreams,
             &self.stream_listeners,
             &tls_profile_names,
             &cert_ids,
             &listener_ids,
+            &wasm_plugin_ids,
         )?;
 
         Ok(())

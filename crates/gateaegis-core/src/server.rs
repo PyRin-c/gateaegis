@@ -371,14 +371,21 @@ impl ServerBuilder {
                 socket_options: sl.socket_options.clone(),
             });
         }
-        let stream_plane =
-            build_stream_data_plane(&self.config, &in_memory, &acme_challenges, None)?;
+        let wasm_plugins = build_wasm_plugins(&self.config, &in_memory)?;
+        let stream_plane = build_stream_data_plane(
+            &self.config,
+            &in_memory,
+            &acme_challenges,
+            Arc::clone(&wasm_plugins),
+            None,
+        )?;
 
         let snapshot = build_data_plane_snapshot(
             self.config,
             1,
             &in_memory,
             Arc::new(listener_tls_map),
+            wasm_plugins,
             None,
             None,
             None,
@@ -743,10 +750,24 @@ fn build_stream_listener_tls(
     Ok(TlsAcceptor::from(Arc::new(rustls_cfg)))
 }
 
+fn build_wasm_plugins(
+    config: &Config,
+    in_memory: &InMemoryTlsOverrides,
+) -> Result<Arc<HashMap<String, Arc<WasmPluginRuntime>>>, Error> {
+    let mut wasm_plugins = HashMap::with_capacity(config.wasm_plugins.len());
+    for (pid, pcfg) in &config.wasm_plugins {
+        let in_mem = in_memory.wasm_modules.get(pid).map(Vec::as_slice);
+        let runtime = WasmPluginRuntime::load(pid.clone(), pcfg, in_mem)?;
+        wasm_plugins.insert(pid.clone(), Arc::new(runtime));
+    }
+    Ok(Arc::new(wasm_plugins))
+}
+
 fn build_stream_data_plane(
     config: &Config,
     in_memory: &InMemoryTlsOverrides,
     acme_challenges: &Arc<AcmeChallengeStore>,
+    wasm_plugins: Arc<HashMap<String, Arc<WasmPluginRuntime>>>,
     prev: Option<&StreamDataPlane>,
 ) -> Result<StreamDataPlane, Error> {
     let mut listener_tls = HashMap::new();
@@ -762,6 +783,7 @@ fn build_stream_data_plane(
         &config.stream_listeners,
         &listener_tls,
         trusted_proxies,
+        wasm_plugins,
         prev,
     )
 }
@@ -809,6 +831,7 @@ fn build_data_plane_snapshot(
     generation: u64,
     in_memory: &InMemoryTlsOverrides,
     listener_tls: Arc<HashMap<String, Arc<LiveListenerTls>>>,
+    wasm_plugins: Arc<HashMap<String, Arc<WasmPluginRuntime>>>,
     prev_upstreams: Option<PrevUpstreams<'_>>,
     prev_caches: Option<&HashMap<String, (CacheConfig, Arc<HierarchicalCache>)>>,
     prev_rate_limiters: Option<&HashMap<String, (RateLimitConfig, Arc<RateLimiter>)>>,
@@ -978,13 +1001,6 @@ fn build_data_plane_snapshot(
         caches.insert(id.clone(), (cache_cfg.clone(), cache));
     }
 
-    let mut wasm_plugins = HashMap::with_capacity(config.wasm_plugins.len());
-    for (pid, pcfg) in &config.wasm_plugins {
-        let in_mem = in_memory.wasm_modules.get(pid).map(Vec::as_slice);
-        let runtime = WasmPluginRuntime::load(pid.clone(), pcfg, in_mem)?;
-        wasm_plugins.insert(pid.clone(), Arc::new(runtime));
-    }
-
     let cache_scopes = Arc::new(CacheScopes::compile(&config));
     Ok(DataPlaneSnapshot {
         cache_scopes,
@@ -1009,7 +1025,7 @@ fn build_data_plane_snapshot(
         static_mounts: Arc::new(static_mounts),
         rate_limiters: Arc::new(rate_limiters),
         conn_limiters: Arc::new(conn_limiters),
-        wasm_plugins: Arc::new(wasm_plugins),
+        wasm_plugins,
     })
 }
 
@@ -2012,10 +2028,12 @@ impl ReloadController {
             }
         }
         let prev_stream = self.stream_plane.load();
+        let wasm_plugins = build_wasm_plugins(&next_config, &self.in_memory)?;
         let next_stream_plane = build_stream_data_plane(
             &next_config,
             &self.in_memory,
             &self.acme_challenges,
+            Arc::clone(&wasm_plugins),
             Some(&prev_stream),
         )?;
 
@@ -2071,6 +2089,7 @@ impl ReloadController {
             next_gen,
             &self.in_memory,
             Arc::new(next_listener_tls),
+            wasm_plugins,
             Some((
                 prev_snap.config.upstreams.as_slice(),
                 prev_snap.upstreams.as_ref(),
@@ -2215,6 +2234,7 @@ impl ReloadController {
                 cfg,
                 &self.in_memory,
                 &self.acme_challenges,
+                Arc::clone(&prev_snap.wasm_plugins),
                 Some(&prev_stream),
             ) {
                 self.stream_plane.store(Arc::new(next_stream_plane));
@@ -4458,6 +4478,16 @@ pub(crate) async fn dispatch_http_request(
                             }
                         }
                     }
+                }
+                // A plugin that can mutate request or response headers is not cache-pure. Bypass
+                // both lookup and storage so one request's guest-derived state cannot be served to
+                // another client or persist in L1/L2 across generations.
+                if m.wasm_plugins.iter().any(|pid| {
+                    snap.wasm_plugins
+                        .get(pid)
+                        .is_some_and(|plugin| plugin.is_cache_unsafe())
+                }) {
+                    parts.extensions.insert(CachePolicyDecision::Bypass);
                 }
                 wasm_response_eligible = true;
 

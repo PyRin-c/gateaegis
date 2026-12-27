@@ -5,6 +5,7 @@ members = [
     "crates/gateaegis-platform",
     "crates/gateaegis-core",
     "crates/gateaegis",
+    "crates/gateaegis-wasm-sdk",
 ]
 exclude = ["benches", "fuzz"]
 
