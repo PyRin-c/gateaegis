@@ -100,6 +100,17 @@ QuantAegis (Pure-Rust PQC プリミティブ: ML-KEM / ML-DSA / SLH-DSA)
 - [セキュリティポリシー](SECURITY_ja.md)（[English](SECURITY.md)）
 - [コントリビューションガイド](CONTRIBUTING_ja.md)（[English](CONTRIBUTING.md)）
 
+### 運用ガイド
+
+- [接続容量と末尾遅延の計測](docs/benchmarks/connection-capacity.md)
+- [リクエストの説明と移行検証](docs/config-inspection_ja.md)
+- [適応型トラフィック制御](docs/adaptive-traffic.md)
+- [TLS インベントリと PQC 移行準備](docs/pqc-operations_ja.md)
+- [クラスタへの段階配布とロールバック](docs/fleet-rollout_ja.md)
+- [キャッシュ配信と分散パージ](docs/distributed-cache.md)
+- [署名付き WASM プラグインと TCP フック](docs/wasm-plugins.md)
+- [Gateway API コントローラーと xDS](docs/gateway-api-xds.md)
+
 ## ライセンス
 
 [Apache License, Version 2.0](LICENSE) の下でライセンスされています。

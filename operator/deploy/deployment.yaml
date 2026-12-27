@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gateaegis-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateaegis-gateway-controller
+  namespace: gateaegis-system
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: gateaegis-gateway-controller
+  template:
+    metadata:
+      labels:
+        app: gateaegis-gateway-controller
+    spec:
+      serviceAccountName: gateaegis-gateway-controller
+      containers:
+        - name: controller
+          image: ghcr.io/pyrin-c/gateaegis-gateway-operator:dev
+          imagePullPolicy: IfNotPresent
+          args: ["watch"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi

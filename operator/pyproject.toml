@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gateaegis-gateway-operator"
+version = "0.1.0"
+description = "Fail-closed Gateway API HTTPRoute reconciler and xDS ADS client for GateAegis"
+requires-python = ">=3.11"
+dependencies = [
+  "kubernetes-asyncio>=32,<36",
+  "grpcio>=1.76,<2",
+  "protobuf>=6,<7",
+  "googleapis-common-protos>=1.72,<2",
+  "xds-protos>=1.84,<2",
+]
+
+[project.scripts]
+gateaegis-operator = "gateaegis_operator.main:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
