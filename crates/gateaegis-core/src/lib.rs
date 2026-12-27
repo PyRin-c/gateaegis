@@ -15,6 +15,7 @@ pub mod body;
 pub mod cache;
 pub mod compression;
 pub mod config;
+pub mod config_inspect;
 pub mod error;
 pub mod fastcgi;
 pub mod gateway;
@@ -59,6 +60,12 @@ pub use cache::{
 };
 pub use compression::{CompressionAlgo, CompressionConfig, SubFilterConfig, SubFilterRule};
 pub use config::Config;
+pub use config_inspect::{
+    ConfigChange, ConfigDiffReport, ConfigInspectionDiagnostic, ExpectationCheck, ExplainRequest,
+    MigrationVerificationReport, ReplayCase, ReplayDifference, ReplayExpectation, ReplaySummary,
+    RequestExplanation, RouteExplanation, diff_configurations, explain_request, inspect_config,
+    parse_replay_jsonl, verify_expectations,
+};
 pub use error::Error;
 pub use fastcgi::{FastCgiEndpoint, FastCgiRouteParams, FastCgiRuntime};
 pub use gateway::{

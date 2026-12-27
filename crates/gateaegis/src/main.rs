@@ -12,12 +12,17 @@ use clap::{Parser, Subcommand, ValueEnum};
 use gateaegis_core::admin::AdminClient;
 use gateaegis_core::cache::PurgeMode;
 use gateaegis_core::config::Config;
+use gateaegis_core::config_inspect::{
+    ExplainRequest, MAX_REPLAY_BYTES, ReplayCase, diff_configurations, explain_request,
+    inspect_config, parse_replay_jsonl, verify_expectations,
+};
 use gateaegis_core::lb::UpstreamMutationOp;
-use gateaegis_core::migrate_nginx::{MigrationSeverity, migrate_nginx_conf};
+use gateaegis_core::migrate_nginx::{MigrationDiagnostic, MigrationSeverity, migrate_nginx_conf};
 use gateaegis_core::server::ServerBuilder;
 use gateaegis_platform::AdminEndpoint;
 use gateaegis_tls::DiagnosticSeverity;
 use serde::Deserialize;
+use serde_json::to_string_pretty;
 use tracing_subscriber::EnvFilter;
 
 /// Minimal configuration extractor used by `reload`, `status`, and `cache purge` so an
@@ -26,6 +31,13 @@ use tracing_subscriber::EnvFilter;
 #[derive(Deserialize)]
 struct AdminOnlyConfig {
     admin: Option<AdminEndpoint>,
+}
+
+#[derive(serde::Serialize)]
+struct NginxVerificationOutput<'a> {
+    migration_diagnostics: &'a [MigrationDiagnostic],
+    nginx_syntax_checked: bool,
+    replay: &'a gateaegis_core::MigrationVerificationReport,
 }
 
 #[derive(Debug, Parser)]
@@ -88,6 +100,16 @@ enum Commands {
     Migrate {
         #[command(subcommand)]
         source: MigrateSource,
+    },
+    /// Explain declarative request routing without contacting filesystems, upstreams, or plugins.
+    Explain {
+        #[command(subcommand)]
+        action: ExplainAction,
+    },
+    /// Compare two immutable configurations and optionally replay representative requests.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
     },
     /// Print build, version, and Pure-Rust PQC provider information.
     Version,
@@ -209,9 +231,76 @@ enum MigrateSource {
         #[arg(long)]
         strict: bool,
     },
+    /// Verify migrated behavior against a JSONL expectation file and optional `nginx -t` check.
+    #[command(name = "verify-nginx", visible_alias = "nginx-verify")]
+    VerifyNginx {
+        /// Source `nginx.conf` used for conversion and optional syntax validation.
+        input: PathBuf,
+        /// GateAegis configuration to verify.  Defaults to the in-memory migration result.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// JSONL request cases with optional `expect` fields.
+        #[arg(long)]
+        replay: PathBuf,
+        /// Optional Nginx executable.  When provided, run `nginx -t -c <input>`.
+        #[arg(long)]
+        nginx_bin: Option<PathBuf>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ExplainAction {
+    /// Explain route, forwarded path, ACL, auth, cache, TLS, and rate-limit policy.
+    Request {
+        /// Path to `gateaegis.toml`.
+        #[arg(short, long)]
+        config: PathBuf,
+        /// HTTP host / `:authority`.
+        #[arg(long)]
+        host: String,
+        /// Request path, optionally with a query string.
+        #[arg(long)]
+        path: String,
+        /// HTTP method.
+        #[arg(long, default_value = "GET")]
+        method: String,
+        /// Optional listener ID when several listeners overlap.
+        #[arg(long)]
+        listener: Option<String>,
+        /// Optional client address used to evaluate IP ACLs.
+        #[arg(long)]
+        client_ip: Option<std::net::IpAddr>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// Show static field changes and replay route/security behavior across two configurations.
+    Diff {
+        /// Previous configuration.
+        old: PathBuf,
+        /// Candidate configuration.
+        new: PathBuf,
+        /// Optional JSONL replay cases.
+        #[arg(long)]
+        replay: Option<PathBuf>,
+        /// Emit machine-readable JSON for CI.
+        #[arg(long)]
+        json: bool,
+        /// Return a failure exit code when replay `expect` values do not match.
+        #[arg(long)]
+        fail_on_expectation: bool,
+    },
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -306,6 +395,49 @@ async fn main() -> ExitCode {
                 output,
                 strict,
             } => run_migrate_nginx(&input, output.as_deref(), strict),
+            MigrateSource::VerifyNginx {
+                input,
+                config,
+                replay,
+                nginx_bin,
+                json,
+            } => run_verify_nginx(
+                &input,
+                config.as_deref(),
+                &replay,
+                nginx_bin.as_deref(),
+                json,
+            ),
+        },
+        Commands::Explain { action } => match action {
+            ExplainAction::Request {
+                config,
+                host,
+                path,
+                method,
+                listener,
+                client_ip,
+                json,
+            } => run_explain_request(
+                &config,
+                ExplainRequest {
+                    listener,
+                    host,
+                    path,
+                    method,
+                    client_ip,
+                },
+                json,
+            ),
+        },
+        Commands::Config { action } => match action {
+            ConfigAction::Diff {
+                old,
+                new,
+                replay,
+                json,
+                fail_on_expectation,
+            } => run_config_diff(&old, &new, replay.as_deref(), json, fail_on_expectation),
         },
         Commands::Run { config } => run_server(&config).await,
     }
@@ -536,6 +668,310 @@ fn run_migrate_nginx(input: &Path, output: Option<&Path>, strict: bool) -> ExitC
     ExitCode::SUCCESS
 }
 
+fn parse_replay_file(path: &Path) -> Result<Vec<ReplayCase>, String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(MAX_REPLAY_BYTES as u64 + 1)
+                .read_to_string(&mut text)
+        })
+        .map_err(|err| format!("failed to read replay '{}': {err}", path.display()))?;
+    parse_replay_jsonl(&text).map_err(|err| err.to_string())
+}
+
+fn run_explain_request(path: &Path, request: ExplainRequest, json: bool) -> ExitCode {
+    let cfg = match Config::load_file(path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("explain request FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let explanation = match explain_request(&cfg, request) {
+        Ok(explanation) => explanation,
+        Err(err) => {
+            eprintln!("explain request FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if json {
+        match to_string_pretty(&explanation) {
+            Ok(value) => println!("{value}"),
+            Err(err) => {
+                eprintln!("explain request JSON serialization FAILED: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        print_explanation(&explanation);
+    }
+    ExitCode::SUCCESS
+}
+
+fn print_explanation(explanation: &gateaegis_core::RequestExplanation) {
+    println!("listener: {}", explanation.listener);
+    println!("normalized_host: {}", explanation.normalized_host);
+    println!("normalized_path: {}", explanation.normalized_path);
+    println!(
+        "method_allowed: {}",
+        explanation
+            .method_allowed
+            .map_or_else(|| "unknown".to_string(), |allowed| allowed.to_string())
+    );
+    if let Some(route) = &explanation.route {
+        println!("route: {}", route.id);
+        println!("forwarded_path: {}", route.forwarded_path);
+        println!("action: {}", route.action);
+        println!("acl: {}", route.acl);
+        println!("authentication: {}", route.authentication);
+        println!("cache: {}", route.cache);
+        println!("tls: {}", route.tls);
+        println!("rate_limit: {}", route.rate_limit);
+        println!("rewrite: {}", route.rewrite);
+        for dynamic in &route.dynamic {
+            println!("dynamic: {dynamic}");
+        }
+    } else {
+        println!("route: (none)");
+    }
+    for warning in &explanation.warnings {
+        println!("warning: {warning}");
+    }
+}
+
+fn run_config_diff(
+    old_path: &Path,
+    new_path: &Path,
+    replay_path: Option<&Path>,
+    json: bool,
+    fail_on_expectation: bool,
+) -> ExitCode {
+    let old = match Config::load_file(old_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("config diff FAILED (old): {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let new = match Config::load_file(new_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("config diff FAILED (new): {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let replay = match replay_path.map(parse_replay_file).transpose() {
+        Ok(replay) => replay.unwrap_or_default(),
+        Err(err) => {
+            eprintln!("config diff FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let report = match diff_configurations(&old, &new, &replay) {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("config diff FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if json {
+        let status = print_json_report(&report, "config diff");
+        if fail_on_expectation
+            && report
+                .replay
+                .iter()
+                .any(|item| !item.expectation_errors.is_empty())
+        {
+            return ExitCode::FAILURE;
+        }
+        return status;
+    }
+    println!("static changes: {}", report.changes.len());
+    println!("route diagnostics: {}", report.diagnostics.len());
+    for diagnostic in &report.diagnostics {
+        println!(
+            "  [{}] {}{}",
+            diagnostic.code,
+            diagnostic.message,
+            diagnostic
+                .route
+                .as_deref()
+                .map_or(String::new(), |route| format!(" (route={route})"))
+        );
+    }
+    for change in &report.changes {
+        println!(
+            "  [{}] {}: {} -> {}{}",
+            change.category,
+            change.path,
+            display_json_value(&change.old),
+            display_json_value(&change.new),
+            if change.redacted { " (redacted)" } else { "" }
+        );
+    }
+    println!("replay cases: {}", report.replay.len());
+    println!(
+        "summary: total={} unchanged={} changed={} upstream_changed={} newly_rejected={} indeterminate={} tls_weakened={}",
+        report.summary.total,
+        report.summary.unchanged,
+        report.summary.changed,
+        report.summary.upstream_changed,
+        report.summary.newly_rejected,
+        report.summary.indeterminate,
+        report.summary.tls_weakened,
+    );
+    for replay in &report.replay {
+        if replay.changes.is_empty() && replay.expectation_errors.is_empty() {
+            println!("  [{}] unchanged", replay.index);
+        } else {
+            println!("  [{}] {}", replay.index, replay.changes.join(", "));
+            for error in &replay.expectation_errors {
+                println!("    expectation: {error}");
+            }
+        }
+    }
+    if fail_on_expectation
+        && report
+            .replay
+            .iter()
+            .any(|item| !item.expectation_errors.is_empty())
+    {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn display_json_value(value: &serde_json::Value) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "[unserializable]".into())
+}
+
+fn print_json_report<T: serde::Serialize>(report: &T, name: &str) -> ExitCode {
+    match to_string_pretty(report) {
+        Ok(value) => {
+            println!("{value}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{name} JSON serialization FAILED: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn test_nginx_config(executable: &Path, input: &Path) -> std::io::Result<()> {
+    let status = std::process::Command::new(executable)
+        .arg("-t")
+        .arg("-c")
+        .arg(input.canonicalize()?)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("nginx -t returned {status}")))
+    }
+}
+
+fn run_verify_nginx(
+    input: &Path,
+    config_path: Option<&Path>,
+    replay_path: &Path,
+    nginx_bin: Option<&Path>,
+    json: bool,
+) -> ExitCode {
+    let source = match std::fs::read_to_string(input) {
+        Ok(source) => source,
+        Err(err) => {
+            eprintln!(
+                "nginx verification FAILED to read '{}': {err}",
+                input.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let migration = match migrate_nginx_conf(&source) {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("nginx verification FAILED during migration: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let config = match config_path {
+        Some(path) => match Config::load_file(path) {
+            Ok(config) => config,
+            Err(err) => {
+                eprintln!("nginx verification FAILED to load GateAegis config: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => migration.config,
+    };
+    let replay = match parse_replay_file(replay_path) {
+        Ok(replay) => replay,
+        Err(err) => {
+            eprintln!("nginx verification FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(executable) = nginx_bin
+        && let Err(err) = test_nginx_config(executable, input)
+    {
+        eprintln!("nginx verification FAILED: {err}");
+        return ExitCode::FAILURE;
+    }
+    let report = match verify_expectations(&config, &replay) {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("nginx verification FAILED during replay: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let migration_failed = migration
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity == MigrationSeverity::ManualActionRequired);
+    let replay_failed = report.checks.iter().any(|check| !check.passed);
+    if json {
+        let status = print_json_report(
+            &NginxVerificationOutput {
+                migration_diagnostics: &migration.diagnostics,
+                nginx_syntax_checked: nginx_bin.is_some(),
+                replay: &report,
+            },
+            "nginx verification",
+        );
+        return if migration_failed || replay_failed {
+            ExitCode::FAILURE
+        } else {
+            status
+        };
+    }
+    println!(
+        "nginx migration diagnostics: {}",
+        migration.diagnostics.len()
+    );
+    println!("replay cases: {}", report.cases);
+    for diagnostic in &migration.diagnostics {
+        println!(
+            "  line {} [{:?}] {}",
+            diagnostic.line, diagnostic.severity, diagnostic.message
+        );
+    }
+    for check in &report.checks {
+        if check.passed {
+            println!("  [{}] PASS", check.index);
+        } else {
+            println!("  [{}] FAIL: {}", check.index, check.errors.join(", "));
+        }
+    }
+    if migration_failed || replay_failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn run_check(path: &Path, syntax_only: bool) -> ExitCode {
     let cfg = match Config::load_file(path) {
         Ok(cfg) => cfg,
@@ -546,6 +982,7 @@ fn run_check(path: &Path, syntax_only: bool) -> ExitCode {
     };
 
     if syntax_only {
+        print_inspection_diagnostics(&cfg);
         println!(
             "configuration syntax & semantics OK (skipped disk preflight): {} listener(s), {} tls profile(s), {} certificate(s), {} route(s)",
             cfg.listeners.len(),
@@ -571,6 +1008,7 @@ fn run_check(path: &Path, syntax_only: bool) -> ExitCode {
         cfg.certificates.len(),
         cfg.routes.len()
     );
+    print_inspection_diagnostics(&cfg);
     let budget = cfg.capacity_diagnostic();
     println!("  [INFO] [{}] {}", budget.code, budget.message);
     for diag in &report.diagnostics {
@@ -581,6 +1019,26 @@ fn run_check(path: &Path, syntax_only: bool) -> ExitCode {
         println!("  [{level}] [{}] {}", diag.code, diag.message);
     }
     ExitCode::SUCCESS
+}
+
+fn print_inspection_diagnostics(config: &Config) {
+    match inspect_config(config) {
+        Ok(diagnostics) => {
+            for diagnostic in diagnostics {
+                println!(
+                    "  [{}] [{}] {}{}",
+                    diagnostic.severity.to_ascii_uppercase(),
+                    diagnostic.code,
+                    diagnostic.message,
+                    diagnostic
+                        .route
+                        .as_deref()
+                        .map_or(String::new(), |route| format!(" (route={route})"))
+                );
+            }
+        }
+        Err(err) => println!("  [WARN] [INSPECTION_FAILED] {err}"),
+    }
 }
 
 async fn run_server(path: &Path) -> ExitCode {
