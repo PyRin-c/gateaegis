@@ -1350,7 +1350,8 @@ impl UpstreamRuntime {
         };
 
         // Determine whether this request is safely retryable (idempotent method + empty body).
-        let can_retry_method = is_idempotent_method(req.method());
+        let can_retry_method = is_idempotent_method(req.method())
+            && req.extensions().get::<ContinuityAttempt>().is_none();
         let (parts, body) = req.into_parts();
         let header_hash_val = self.extract_consistent_hash_header(&parts.headers);
         let pinned_addr = parts
@@ -1374,10 +1375,7 @@ impl UpstreamRuntime {
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|v| v.eq_ignore_ascii_case("https")));
         let body_is_empty = body.is_known_empty();
-        let retryable = can_retry_method
-            && body_is_empty
-            && self.retry.max_retries > 0
-            && parts.extensions.get::<ContinuityAttempt>().is_none();
+        let retryable = can_retry_method && body_is_empty && self.retry.max_retries > 0;
         let mut body_opt = Some(body);
 
         // The usual zero/one-retry path only needs a single excluded index.
@@ -2005,18 +2003,23 @@ impl UpstreamRuntime {
         };
 
         let header_timeout = self.response_header_timeout.min(rem_or_timeout()?);
-        let upstream_req = build_upstream_request(
-            orig_parts,
-            body,
-            conn_info,
-            meta,
-            effective_path,
-            self.scheme,
-            negotiated_proto,
-            self.tls.as_ref().map(|t| t.authority_str.as_str()),
-            selected.address(),
-            is_grpc.then_some(header_timeout),
-        )?;
+        let build_request = || {
+            let req = build_upstream_request(
+                orig_parts,
+                body,
+                conn_info,
+                meta,
+                effective_path,
+                self.scheme,
+                negotiated_proto,
+                self.tls.as_ref().map(|t| t.authority_str.as_str()),
+                selected.address(),
+                is_grpc.then_some(header_timeout),
+            )?;
+            let snapshot = capture_final_request_snapshot(orig_parts, &req, negotiated_proto);
+            Ok::<_, AttemptError>((req, snapshot))
+        };
+
         let key = self.make_pool_key(dialed_addr, negotiated_proto);
         match negotiated_proto {
             NegotiatedHttpProto::Http2 => {
@@ -2035,8 +2038,7 @@ impl UpstreamRuntime {
                     None
                 };
                 drop(h2_dial_guard);
-                let post_snap =
-                    capture_final_request_snapshot(orig_parts, &upstream_req, negotiated_proto);
+                let (upstream_req, post_snap) = build_request()?;
                 let raw_resp = match self
                     .execute_h2_request(&mut sender, upstream_req, header_timeout, is_grpc)
                     .await
@@ -2072,8 +2074,7 @@ impl UpstreamRuntime {
                         return Err(err);
                     }
                 };
-                let post_snap =
-                    capture_final_request_snapshot(orig_parts, &upstream_req, negotiated_proto);
+                let (upstream_req, post_snap) = build_request()?;
                 let raw_resp = match self
                     .execute_h1_request(&mut sender, upstream_req, header_timeout)
                     .await
@@ -2398,32 +2399,7 @@ impl UpstreamRuntime {
                     })?;
 
             let info = NegotiatedClientTlsInfo::from_client_connection(tls_stream.get_ref().1);
-            if !self.allowed_spiffe_trust_domains.is_empty() || !self.allowed_spiffe_ids.is_empty()
-            {
-                let spiffe_ok = info.peer_spiffe_id.as_deref().is_some_and(|sid| {
-                    spiffe_id_matches_policy(
-                        sid,
-                        &self.allowed_spiffe_trust_domains,
-                        &self.allowed_spiffe_ids,
-                    )
-                });
-                if spiffe_ok {
-                    metrics.inc_spiffe_verified();
-                } else {
-                    metrics.inc_spiffe_denied();
-                    tracing::warn!(
-                        upstream = %self.id,
-                        addr = %addr,
-                        peer_spiffe_id = ?info.peer_spiffe_id,
-                        "upstream server X.509-SVID SPIFFE identity rejected by policy"
-                    );
-                    return Err(DialError::Other(AttemptError {
-                        status: StatusCode::BAD_GATEWAY,
-                        reason: "upstream server SPIFFE identity rejected by policy",
-                        retryable_failure: false,
-                    }));
-                }
-            }
+            self.authorize_upstream_spiffe(info.peer_spiffe_id.as_deref(), addr, metrics)?;
             if tls.has_client_cert
                 && info.is_post_quantum_kx
                 && info.peer_chain_posture == PeerChainPosture::PurePostQuantum
@@ -2447,6 +2423,40 @@ impl UpstreamRuntime {
         } else {
             Ok(DialedTransport::Plain(tcp))
         }
+    }
+
+    fn authorize_upstream_spiffe(
+        &self,
+        peer_spiffe_id: Option<&str>,
+        addr: SocketAddr,
+        metrics: &ServerMetrics,
+    ) -> Result<(), AttemptError> {
+        if !self.allowed_spiffe_trust_domains.is_empty() || !self.allowed_spiffe_ids.is_empty() {
+            let spiffe_ok = peer_spiffe_id.is_some_and(|sid| {
+                spiffe_id_matches_policy(
+                    sid,
+                    &self.allowed_spiffe_trust_domains,
+                    &self.allowed_spiffe_ids,
+                )
+            });
+            if spiffe_ok {
+                metrics.inc_spiffe_verified();
+            } else {
+                metrics.inc_spiffe_denied();
+                tracing::warn!(
+                    upstream = %self.id,
+                    addr = %addr,
+                    peer_spiffe_id = ?peer_spiffe_id,
+                    "upstream server X.509-SVID SPIFFE identity rejected by policy"
+                );
+                return Err(AttemptError {
+                    status: StatusCode::BAD_GATEWAY,
+                    reason: "upstream server SPIFFE identity rejected by policy",
+                    retryable_failure: false,
+                });
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -3027,17 +3037,6 @@ enum DialedTransport {
     },
 }
 
-enum AttemptOutcome {
-    Response(Response<GateBody>),
-    RetryableStatus(Response<GateBody>),
-}
-
-struct AttemptError {
-    status: StatusCode,
-    reason: &'static str,
-    retryable_failure: bool,
-}
-
 // A dial qualifies for a public notice only when every validated address failed at TCP connect.
 // PROXY framing, TLS rejection and an outer deadline leave reachability unconfirmed.
 enum DialError {
@@ -3049,6 +3048,17 @@ impl From<AttemptError> for DialError {
     fn from(error: AttemptError) -> Self {
         Self::Other(error)
     }
+}
+
+enum AttemptOutcome {
+    Response(Response<GateBody>),
+    RetryableStatus(Response<GateBody>),
+}
+
+struct AttemptError {
+    status: StatusCode,
+    reason: &'static str,
+    retryable_failure: bool,
 }
 
 // Hyper 1.13 doubles the next reservation on a full read, even if the
