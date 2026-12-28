@@ -1349,6 +1349,7 @@ impl Config {
         extra_cert_ids: &HashSet<&str>,
         extra_wasm_ids: &HashSet<&str>,
     ) -> Result<(), Error> {
+        let mut method_rules = crate::method_rules::Rules::default();
         if let Some(admin) = &self.admin {
             admin.validate()?;
         }
@@ -1356,6 +1357,21 @@ impl Config {
         let _ = self.parsed_trusted_proxies()?;
         self.validate_server_section()?;
         self.validate_telemetry()?;
+        for (id, methods) in &self.server.api_access {
+            method_rules.register(
+                id,
+                methods.iter().map(|(method, policy)| {
+                    (
+                        method.as_str(),
+                        crate::method_rules::Roles {
+                            header: Some(policy.role_header.as_str()),
+                            preview: None,
+                            allowed: Some(&policy.roles),
+                        },
+                    )
+                }),
+            )?;
+        }
         self.validate_limits()?;
         self.validate_tls_profiles()?;
         self.validate_acme_providers()?;

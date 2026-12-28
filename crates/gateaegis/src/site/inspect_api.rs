@@ -352,7 +352,14 @@ fn inspect_operation<'a>(
     let operation_id = operation
         .get("operationId")
         .and_then(Value::as_str)
-        .filter(|id| !id.is_empty() && !id.chars().any(char::is_whitespace));
+        .filter(|id| {
+            !id.trim().is_empty()
+                && !id.contains("://")
+                && !id.contains(['?', '#'])
+                && !id
+                    .chars()
+                    .any(|ch| ch.is_control() || (ch.is_whitespace() && ch != ' '))
+        });
     let mut row = OperationRow {
         path,
         method: Some(method),
@@ -484,7 +491,7 @@ fn mark_duplicate_ids(operations: &mut [OperationRow<'_>]) {
     for row in operations {
         if let Some(id) = row.operation_id
             && ids[&id] > 1
-            && row.status != Status::Unsupported
+            && row.status == Status::Protected
         {
             row.status = Status::Ambiguous;
             row.reason = "duplicate_operation_id";

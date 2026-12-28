@@ -208,8 +208,12 @@ fn denied(status: StatusCode, message: &'static str, reason: &'static str) -> Re
 }
 
 pub(crate) fn prevent_shared_caching(response: &mut Response<GateBody>) {
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
     );
+    headers.remove(header::EXPIRES);
+    headers.remove("cdn-cache-control");
+    headers.remove("surrogate-control");
 }

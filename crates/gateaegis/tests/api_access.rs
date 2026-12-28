@@ -14,8 +14,9 @@ use std::{
 
 use bytes::Bytes;
 use gateaegis_core::{
-    Config, ServerBuilder,
+    Config, ExplainRequest, ServerBuilder,
     auth::{base64url_encode, hmac_sha256},
+    diff_configurations, explain_request,
 };
 use http::{Request, Response, StatusCode, header, response::Parts};
 use http_body_util::{BodyExt, Full};
@@ -27,6 +28,9 @@ use tokio::{
     net::{TcpListener, TcpStream},
     time::timeout,
 };
+
+#[path = "api_access/combined.rs"]
+mod combined;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -46,6 +50,9 @@ allowed_methods = ["GET", "POST", "DELETE", "HEAD", "OPTIONS"]
 add_headers = [
     { name = "Allow", value = "OPTIONS", always = true },
     { name = "Cache-Control", value = "public, max-age=600", always = true },
+    { name = "Expires", value = "Thu, 01 Jan 2099 00:00:00 GMT", always = true },
+    { name = "CDN-Cache-Control", value = "public, max-age=600", always = true },
+    { name = "Surrogate-Control", value = "max-age=600", always = true },
 ]
 [routes.action]
 type = "fixed_response"
@@ -63,6 +70,7 @@ roles = ["admin"]
 const JWT_SECRET: &[u8] = b"local test signing key only - 32 bytes or more";
 const ISSUER: &str = "https://issuer.example.test";
 const AUDIENCE: &str = "urn:example:orders";
+const SHARED_CACHE_OVERRIDES: [&str; 3] = ["expires", "cdn-cache-control", "surrogate-control"];
 
 fn jwks() -> String {
     json!({"keys": [{
@@ -125,6 +133,17 @@ async fn send(
         Ok((parts, body.collect().await?.to_bytes()))
     })
     .await?
+}
+
+fn assert_private_response(parts: &Parts) {
+    assert_eq!(parts.headers[header::CACHE_CONTROL], "private, no-store");
+    for header in SHARED_CACHE_OVERRIDES {
+        assert!(
+            !parts.headers.contains_key(header),
+            "{header} on {}",
+            parts.status
+        );
+    }
 }
 
 #[test]
@@ -200,7 +219,7 @@ async fn jwt_checks_claims_and_roles_and_reloads_atomically() -> TestResult {
         )
         .await?;
         assert_eq!(parts.status, expected);
-        assert_eq!(parts.headers[header::CACHE_CONTROL], "private, no-store");
+        assert_private_response(&parts);
         if expected == StatusCode::METHOD_NOT_ALLOWED {
             assert_eq!(parts.headers.get_all(header::ALLOW).iter().count(), 1);
             assert_eq!(parts.headers[header::ALLOW], "GET, POST");
@@ -211,6 +230,7 @@ async fn jwt_checks_claims_and_roles_and_reloads_atomically() -> TestResult {
     }
     let (unauthorized, _) = send(addr, "GET", "/orders", &[("x-verified-role", "admin")]).await?;
     assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
+    assert_private_response(&unauthorized);
     assert!(unauthorized.headers.contains_key(header::WWW_AUTHENTICATE));
     for (role, expected) in [
         (json!("admin"), StatusCode::OK),
@@ -286,6 +306,40 @@ async fn assert_jwt_validation_failures(addr: SocketAddr, valid: &Value, now: u6
     Ok(())
 }
 
+#[tokio::test]
+async fn unlisted_operation_keeps_strict_jwt_validation() -> TestResult {
+    let source = jwt_config();
+    let legacy_route = source
+        .strip_prefix(LISTENER)
+        .and_then(|source| source.strip_suffix(POLICY))
+        .ok_or("expected route fixture")?
+        .replace("id = \"orders\"", "id = \"legacy\"")
+        .replace("path_exact = \"/orders\"", "path_exact = \"/legacy\"");
+    let config = Config::from_toml_str(&format!("{source}{legacy_route}"))?;
+    let handle = ServerBuilder::new(config).build()?.start().await?;
+    let addr = handle.bound_listeners()[0].local_addr;
+    let expiry = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 120;
+    let claims = format!(
+        r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","exp":{expiry},"role":"admin","role":"reader"}}"#
+    );
+    let bearer = format!("Bearer {}", signed_token(&claims, JWT_SECRET));
+    for (method, path, status) in [
+        ("GET", "/orders", StatusCode::UNAUTHORIZED),
+        ("DELETE", "/orders", StatusCode::UNAUTHORIZED),
+        ("PATCH", "/orders", StatusCode::METHOD_NOT_ALLOWED),
+        ("GET", "/legacy", StatusCode::OK),
+    ] {
+        let (response, _) = send(addr, method, path, &[("authorization", &bearer)]).await?;
+        assert_eq!(response.status, status, "{method} {path}");
+        if status == StatusCode::METHOD_NOT_ALLOWED {
+            assert_eq!(response.headers[header::ALLOW], "GET, POST");
+            assert!(!response.headers.contains_key(header::WWW_AUTHENTICATE));
+        }
+    }
+    handle.shutdown_gracefully().await?;
+    Ok(())
+}
+
 async fn local_origin() -> io::Result<(SocketAddr, Arc<AtomicUsize>)> {
     let socket = TcpListener::bind("127.0.0.1:0").await?;
     let addr = socket.local_addr()?;
@@ -345,12 +399,22 @@ fn origin_response(req: &Request<Incoming>) -> Response<Full<Bytes>> {
             header::CACHE_CONTROL,
             http::HeaderValue::from_static("public, max-age=600"),
         );
+        headers.insert(
+            header::EXPIRES,
+            http::HeaderValue::from_static("Thu, 01 Jan 2099 00:00:00 GMT"),
+        );
+        for name in ["cdn-cache-control", "surrogate-control"] {
+            headers.insert(name, http::HeaderValue::from_static("max-age=600"));
+        }
         let verified_role = req
             .headers()
             .get("x-verified-role")
             .map(http::HeaderValue::as_bytes);
         assert_eq!(verified_role, Some(b"reader".as_slice()));
         *response.body_mut() = Full::new(Bytes::from_static(b"origin"));
+        if req.headers().contains_key("x-origin-error") {
+            *response.status_mut() = StatusCode::NOT_FOUND;
+        }
     }
     response
 }
@@ -453,7 +517,7 @@ async fn subrequest_output_is_single_and_only_authorized_requests_reach_origin()
     for target in ["/proxy", "/index.html"] {
         let (accepted, body) = send(addr, "GET", target, &[("x-session", "reader")]).await?;
         assert_eq!(accepted.status, StatusCode::OK);
-        assert_eq!(accepted.headers[header::CACHE_CONTROL], "private, no-store");
+        assert_private_response(&accepted);
         assert_eq!(
             body.as_ref(),
             if target == "/proxy" {
@@ -473,6 +537,16 @@ async fn subrequest_output_is_single_and_only_authorized_requests_reach_origin()
             assert_eq!(denied.status, StatusCode::FORBIDDEN, "{session}");
         }
     }
+    let (upstream_error, body) = send(
+        addr,
+        "GET",
+        "/proxy",
+        &[("x-session", "reader"), ("x-origin-error", "1")],
+    )
+    .await?;
+    assert_eq!(upstream_error.status, StatusCode::NOT_FOUND);
+    assert_eq!(body, Bytes::from_static(b"origin"));
+    assert_private_response(&upstream_error);
     let (unauthenticated, _) =
         send(addr, "GET", "/proxy", &[("x-verified-role", "reader")]).await?;
     assert_eq!(unauthenticated.status, StatusCode::UNAUTHORIZED);
@@ -497,7 +571,7 @@ async fn subrequest_output_is_single_and_only_authorized_requests_reach_origin()
     )
     .await?;
     assert_eq!(upgrade.status, StatusCode::BAD_REQUEST);
-    assert_eq!(forwarded.load(Ordering::Relaxed), 1);
+    assert_eq!(forwarded.load(Ordering::Relaxed), 2);
     handle.shutdown_gracefully().await?;
     Ok(())
 }
@@ -647,5 +721,235 @@ fn openapi_requires_unambiguous_host_and_listener_scope() -> TestResult {
             .success()
     );
 
+    Ok(())
+}
+
+#[test]
+fn openapi_accepts_spaces_and_preserves_duplicate_id_classifications() -> TestResult {
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("gateaegis.toml"),
+        format!(
+            "{}{}",
+            jwt_config(),
+            FIXED_ROUTE.replace("orders", "health")
+        ),
+    )?;
+    fs::write(
+        dir.path().join("api.json"),
+        json!({
+            "openapi": "3.1.0",
+            "paths": {
+                "/orders": {
+                    "get": {"operationId": "List orders"},
+                    "post": {"operationId": "Shared label"},
+                    "delete": {"operationId": "Shared label"},
+                    "options": {"operationId": "Line\ncontrol-marker"}
+                },
+                "/health": {"get": {"operationId": "Shared label"}},
+                "/missing": {"get": {"operationId": "https://service.example.test/?token=secret-marker"}}
+            }
+        }).to_string(),
+    )?;
+    let output = inspect(&dir, &["--strict"])?;
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    let text = String::from_utf8(output.stdout)?;
+    assert!(!text.contains("secret-marker"));
+    assert!(!text.contains("control-marker"));
+    assert_eq!(report["matches"], false);
+    let rows = report["operations"]
+        .as_array()
+        .ok_or("expected operations")?;
+    let row = |path: &str, method: &str| {
+        rows.iter()
+            .find(|row| row["path"] == path && row["method"] == method)
+            .ok_or("operation missing")
+    };
+    let listed = row("/orders", "GET")?;
+    assert_eq!(listed["status"], "protected");
+    assert_eq!(listed["operation_id"], "List orders");
+    let duplicated = row("/orders", "POST")?;
+    assert_eq!(duplicated["status"], "ambiguous");
+    assert_eq!(duplicated["reason"], "duplicate_operation_id");
+    let missing = row("/orders", "DELETE")?;
+    assert_eq!(missing["status"], "missing_policy");
+    assert_eq!(missing["reason"], "method_has_no_policy");
+    let unprotected = row("/health", "GET")?;
+    assert_eq!(unprotected["status"], "unprotected");
+    assert_eq!(unprotected["reason"], "route_has_no_policy");
+    for (path, method) in [("/orders", "OPTIONS"), ("/missing", "GET")] {
+        let invalid = row(path, method)?;
+        assert!(invalid["operation_id"].is_null());
+        assert_eq!(invalid["reason"], "invalid_operation");
+    }
+
+    // Duplicate IDs alone make strict comparison fail even when every method has a policy.
+    fs::write(
+        dir.path().join("api.json"),
+        json!({
+            "openapi": "3.1.0",
+            "paths": {"/orders": {
+                "get": {"operationId": "Shared label"},
+                "post": {"operationId": "Shared label"}
+            }}
+        })
+        .to_string(),
+    )?;
+    let duplicate = inspect(&dir, &["--strict"])?;
+    assert!(!duplicate.status.success());
+    let report: Value = serde_json::from_slice(&duplicate.stdout)?;
+    assert_eq!(report["matches"], false);
+    assert_eq!(report["extra_policies"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn openapi_checks_a_single_server_against_the_selected_scope() -> TestResult {
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("gateaegis.toml"),
+        jwt_config().replace("127.0.0.1:0", "127.0.0.1:18080"),
+    )?;
+    for (url, status, reason) in [
+        ("/", "protected", "explicit_policy"),
+        (
+            "http://api.example.test:18080",
+            "protected",
+            "explicit_policy",
+        ),
+        (
+            "http://api.example.test:18080/base",
+            "unsupported",
+            "unsupported_server_url",
+        ),
+        ("/base", "unsupported", "unsupported_server_url"),
+        (
+            "http://other.example.test:18080/",
+            "ambiguous",
+            "server_outside_scope",
+        ),
+        (
+            "http://api.example.test:18081/",
+            "ambiguous",
+            "server_outside_scope",
+        ),
+        (
+            "https://api.example.test:18080/",
+            "ambiguous",
+            "server_outside_scope",
+        ),
+    ] {
+        fs::write(
+            dir.path().join("api.json"),
+            json!({
+                "openapi": "3.0.3",
+                "servers": [{"url": url}],
+                "paths": {"/orders": {"get": {}, "post": {}}}
+            })
+            .to_string(),
+        )?;
+        let output = inspect(&dir, &["--strict"])?;
+        assert_eq!(output.status.success(), status == "protected", "{url}");
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        let rows = report["operations"]
+            .as_array()
+            .ok_or("expected operations")?;
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["status"], status, "{url}");
+            assert_eq!(row["reason"], reason, "{url}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn config_inspection_reports_method_policy_without_disclosing_roles() -> TestResult {
+    let legacy = Config::from_toml_str(&jwt_config().replace(POLICY, ""))?;
+    let protected = jwt_config().replace("\"reader\"", "\"private-role-fixture\"");
+    let config = Config::from_toml_str(&protected)?;
+    let request = |method: &str| ExplainRequest {
+        listener: Some("edge".into()),
+        host: "api.example.test".into(),
+        path: "/orders".into(),
+        method: method.into(),
+        client_ip: None,
+    };
+
+    let legacy_request = explain_request(&legacy, request("DELETE"))?;
+    assert_eq!(legacy_request.method_allowed, Some(true));
+    assert!(
+        !legacy_request
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("server.api_access"))
+    );
+    let unregistered = explain_request(&config, request("DELETE"))?;
+    assert_eq!(unregistered.method_allowed, Some(false));
+    assert!(
+        unregistered
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("server.api_access"))
+    );
+    assert!(
+        !unregistered
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("allowed_methods"))
+    );
+    let blocked = explain_request(&config, request("PATCH"))?;
+    assert!(
+        blocked
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("allowed_methods"))
+    );
+    let registered = explain_request(&config, request("GET"))?;
+    assert_eq!(registered.method_allowed, Some(true));
+    assert!(
+        registered
+            .route
+            .as_ref()
+            .ok_or("expected route")?
+            .dynamic
+            .iter()
+            .any(|condition| { condition.contains("allowed role from verified authentication") })
+    );
+    assert!(!serde_json::to_string(&registered)?.contains("private-role-fixture"));
+
+    let change = diff_configurations(&legacy, &config, &[])?;
+    assert!(
+        change
+            .changes
+            .iter()
+            .any(|field| field.path.starts_with("server.api_access") && field.redacted)
+    );
+    assert!(!serde_json::to_string(&change)?.contains("private-role-fixture"));
+    let mut no_auth = legacy;
+    no_auth.routes[0].auth_jwt = None;
+    let authentication_change = diff_configurations(&no_auth, &config, &[])?;
+    let authentication = authentication_change
+        .changes
+        .iter()
+        .find(|field| field.path.ends_with(".auth_jwt"))
+        .ok_or("expected authentication change")?;
+    assert_eq!(authentication.new["jwks_json"], "[REDACTED]");
+    assert!(authentication.redacted);
+    assert!(
+        !serde_json::to_string(&authentication_change)?.contains(&base64url_encode(JWT_SECRET))
+    );
+    let next =
+        Config::from_toml_str(&protected.replace("private-role-fixture", "updated-role-fixture"))?;
+    let role_change = diff_configurations(&config, &next, &[])?;
+    assert_eq!(role_change.changes.len(), 1);
+    assert_eq!(
+        role_change.changes[0].path,
+        "server.api_access.orders.GET.roles[0]"
+    );
+    assert!(role_change.changes[0].redacted);
+    assert_eq!(role_change.changes[0].old, "[REDACTED]");
+    assert_eq!(role_change.changes[0].new, "[REDACTED]");
     Ok(())
 }

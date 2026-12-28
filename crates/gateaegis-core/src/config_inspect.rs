@@ -360,7 +360,7 @@ fn explain_request_with_context(
     let route = *context.routes.get(matched.id).ok_or_else(|| {
         Error::ConfigValidation("matched route is absent from configuration".into())
     })?;
-    let method_allowed =
+    let mut method_allowed =
         matched.allowed_methods.is_empty() || matched.allowed_methods.contains(&method);
     for diagnostic in &context.diagnostics {
         if diagnostic.severity == "warning" && diagnostic.route.as_deref() == Some(matched.id) {
@@ -388,6 +388,17 @@ fn explain_request_with_context(
             "method {} is rejected by route allowed_methods",
             method.as_str()
         ));
+    }
+    if let Some(methods) = config.server.api_access.get(matched.id) {
+        if methods.contains_key(method.as_str()) {
+            dynamic.push("API access requires an allowed role from verified authentication".into());
+        } else {
+            method_allowed = false;
+            warnings.push(format!(
+                "method {} is rejected by server.api_access",
+                method.as_str()
+            ));
+        }
     }
     if request.client_ip.is_none()
         && (!config.server.access_rules.is_empty() || !route.access_rules.is_empty())
@@ -1001,6 +1012,10 @@ fn redact_value(value: &Value, path: &str) -> (Value, bool) {
 }
 
 fn sanitize_string(value: &str, path: &str) -> (String, bool) {
+    // Role policies describe identity metadata, and inline JWKS can contain symmetric keys.
+    if path.starts_with("server.api_access.") || path.ends_with(".auth_jwt.jwks_json") {
+        return ("[REDACTED]".into(), true);
+    }
     let mut sanitized = value.to_string();
     let mut changed = false;
 

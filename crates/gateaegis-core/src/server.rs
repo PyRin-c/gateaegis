@@ -4126,13 +4126,19 @@ pub(crate) async fn dispatch_http_request(
             final_args.push_str(parts.uri.query().unwrap_or(""));
 
             if let Some(route) = matched {
+                let mut role_header = None;
                 let m = crate::router::build_matched_route(route, &path_snapshot);
                 if req_accepted_enc.is_none() && m.compression.as_ref().is_some_and(|c| c.enabled) {
                     req_accepted_enc = Some(parse_accepted_encodings(&parts.headers));
                 }
                 let api_methods = snap.config.server.api_access.get(m.id);
                 let api_policy = api_methods.and_then(|methods| methods.get(parts.method.as_str()));
-                let role_header = api_policy.map(|policy| policy.role_header.as_str());
+                if let Some(methods) = api_methods {
+                    // Unlisted methods still authenticate before the operation policy rejects them.
+                    role_header = api_policy
+                        .or_else(|| methods.values().next())
+                        .map(|policy| policy.role_header.as_str());
+                }
                 if api_methods.is_some() && hop != 0 {
                     break 'dispatch (
                         simple_text_response(

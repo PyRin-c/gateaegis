@@ -25,6 +25,7 @@ pub mod h3_server;
 pub mod handler;
 pub mod http_sec;
 pub mod lb;
+mod method_rules;
 pub mod metrics;
 pub mod migrate_nginx;
 pub mod plugin_manager;
