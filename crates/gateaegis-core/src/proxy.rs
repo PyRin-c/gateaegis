@@ -2139,17 +2139,17 @@ impl UpstreamRuntime {
                         return Err(err);
                     }
                 };
+                let header_timeout = if self.http_version == UpstreamHttpVersion::PreferH3 {
+                    header_timeout.min(rem_or_timeout()?)
+                } else {
+                    header_timeout
+                };
                 let lease = if self.proxy_protocol.is_none() {
                     self.store_h2(key, sender.clone())
                 } else {
                     None
                 };
                 drop(h2_dial_guard);
-                let header_timeout = if self.http_version == UpstreamHttpVersion::PreferH3 {
-                    header_timeout.min(rem_or_timeout()?)
-                } else {
-                    header_timeout
-                };
                 let raw_resp = match self
                     .execute_h2_request(&mut sender, upstream_req, header_timeout, is_grpc)
                     .await
