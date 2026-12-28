@@ -40,6 +40,7 @@ use crate::body::{BodyError, GateBody, RequestBody};
 use crate::cache::{
     CaptureFinalRequestHeaders, DoNotCacheResponse, PostFilterRequestSnapshot, RouteAuthenticated,
 };
+use crate::config::Http2TuningConfig;
 use crate::handler::{ConnectionInfo, RequestMeta};
 use crate::lb::{
     CircuitBreaker, CircuitBreakerState, CircuitPermit, EndpointSpec, InFlightGuard,
@@ -61,6 +62,11 @@ pub(crate) struct PreferredEndpointOverride(pub String);
 /// route rules take precedence over default `Host` / `X-Forwarded-*` synthesis.
 #[derive(Clone, Debug)]
 pub(crate) struct ProxyHeaderOverrides(pub Vec<(HeaderName, Option<HeaderValue>)>);
+
+/// Per-request upstream response header timeout override attached via `Request::extensions`
+/// (supports per-route LL-HLS blocking playlist reload wait windows).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProxyTimeoutOverride(pub Duration);
 
 /// RFC 8297 `103 Early Hints` `Link` headers attached via `Response::extensions` (populated from
 /// upstream `103 Early Hints` informational responses and/or declarative route `early_hints`).
@@ -566,6 +572,8 @@ pub struct UpstreamRuntime {
     pub scheme: UpstreamScheme,
     /// Desired upstream HTTP version.
     pub http_version: UpstreamHttpVersion,
+    /// Upstream HTTP/2 flow-control and framing tuning.
+    pub http2: Http2TuningConfig,
     /// Optional TLS/mTLS runtime material.
     pub tls: Option<UpstreamTlsRuntime>,
     /// Outbound DNS rebinding & SSRF policy.
@@ -628,6 +636,8 @@ pub struct UpstreamRuntimeSpec {
     pub scheme: UpstreamScheme,
     /// Desired HTTP version.
     pub http_version: UpstreamHttpVersion,
+    /// Upstream HTTP/2 flow-control and framing tuning.
+    pub http2: Http2TuningConfig,
     /// Optional compiled TLS/mTLS configuration.
     pub tls: Option<UpstreamTlsRuntime>,
     /// SSRF & DNS rebinding defense policy.
@@ -699,6 +709,7 @@ impl UpstreamRuntime {
             id: spec.id,
             scheme: spec.scheme,
             http_version: spec.http_version,
+            http2: spec.http2,
             tls: spec.tls,
             ssrf: spec.ssrf,
             pool: spec.pool,
@@ -1368,10 +1379,22 @@ impl UpstreamRuntime {
         } else {
             None
         };
-        let base_total_timeout = Duration::from_millis(self.retry.total_timeout_ms);
-        let effective_deadline = adaptive_deadline.unwrap_or_else(|| match grpc_deadline {
-            Some(gd) => Instant::now() + gd.min(base_total_timeout),
-            None => Instant::now() + base_total_timeout,
+        let route_header_override = req.extensions().get::<ProxyTimeoutOverride>().map(|o| o.0);
+        let configured_total = Duration::from_millis(self.retry.total_timeout_ms);
+        // Only extend total deadline when a per-route `ProxyTimeoutOverride` (e.g. LL-HLS blocking
+        // playlist reload) explicitly asks for a longer header timeout.
+        let base_total_timeout = match route_header_override {
+            Some(ov) => configured_total.max(ov),
+            None => configured_total,
+        };
+        let effective_deadline = adaptive_deadline.unwrap_or_else(|| {
+            let now = Instant::now();
+            let deadline_dur = match grpc_deadline {
+                Some(gd) => gd.min(base_total_timeout),
+                None => base_total_timeout,
+            };
+            now.checked_add(deadline_dur)
+                .unwrap_or_else(|| now + Duration::from_secs(600))
         });
 
         let client_ip_str = if self.custom_lb.is_some()
@@ -1828,8 +1851,12 @@ impl UpstreamRuntime {
                         .record_outcome(attempt_start.elapsed(), false);
                 })?;
             if let Some(session) = session {
-                let header_deadline =
-                    Instant::now() + self.response_header_timeout.min(rem_or_timeout()?);
+                let header_deadline = Instant::now()
+                    + orig_parts
+                        .extensions
+                        .get::<ProxyTimeoutOverride>()
+                        .map_or(self.response_header_timeout, |o| o.0)
+                        .min(rem_or_timeout()?);
                 let reservation = session.reserve(header_deadline).await.inspect_err(|_| {
                     selected
                         .guard
@@ -1898,7 +1925,11 @@ impl UpstreamRuntime {
             for &cand_addr in addrs.iter() {
                 let h2_key = self.make_pool_key(cand_addr, NegotiatedHttpProto::Http2);
                 if let Some((mut h2_sender, lease)) = self.checkout_h2(&h2_key) {
-                    let header_timeout = self.response_header_timeout.min(rem_or_timeout()?);
+                    let header_timeout = orig_parts
+                        .extensions
+                        .get::<ProxyTimeoutOverride>()
+                        .map_or(self.response_header_timeout, |o| o.0)
+                        .min(rem_or_timeout()?);
                     let upstream_req = build_upstream_request(
                         orig_parts,
                         body,
@@ -1954,7 +1985,11 @@ impl UpstreamRuntime {
             for &cand_addr in addrs.iter() {
                 let h1_key = self.make_pool_key(cand_addr, NegotiatedHttpProto::Http1);
                 if let Some(mut h1_sender) = self.checkout_h1(&h1_key) {
-                    let header_timeout = self.response_header_timeout.min(rem_or_timeout()?);
+                    let header_timeout = orig_parts
+                        .extensions
+                        .get::<ProxyTimeoutOverride>()
+                        .map_or(self.response_header_timeout, |o| o.0)
+                        .min(rem_or_timeout()?);
                     let upstream_req = build_upstream_request(
                         orig_parts,
                         body,
@@ -2020,7 +2055,11 @@ impl UpstreamRuntime {
             };
             if let Some((mut h2_sender, lease)) = self.checkout_h2(&h2_key_for_lock) {
                 drop(guard);
-                let header_timeout = self.response_header_timeout.min(rem_or_timeout()?);
+                let header_timeout = orig_parts
+                    .extensions
+                    .get::<ProxyTimeoutOverride>()
+                    .map_or(self.response_header_timeout, |o| o.0)
+                    .min(rem_or_timeout()?);
                 let upstream_req = build_upstream_request(
                     orig_parts,
                     body,
@@ -2118,7 +2157,11 @@ impl UpstreamRuntime {
             }
         };
 
-        let header_timeout = self.response_header_timeout.min(rem_or_timeout()?);
+        let header_timeout = orig_parts
+            .extensions
+            .get::<ProxyTimeoutOverride>()
+            .map_or(self.response_header_timeout, |o| o.0)
+            .min(rem_or_timeout()?);
         let upstream_req = build_upstream_request(
             orig_parts,
             body,
@@ -2136,7 +2179,7 @@ impl UpstreamRuntime {
         let key = self.make_pool_key(dialed_addr, negotiated_proto);
         match negotiated_proto {
             NegotiatedHttpProto::Http2 => {
-                let handshake = handshake_h2_client(dialed);
+                let handshake = handshake_h2_client(dialed, &self.http2);
                 let sender = if self.http_version == UpstreamHttpVersion::PreferH3 {
                     tokio::time::timeout_at(TokioInstant::from_std(deadline), handshake)
                         .await
@@ -2879,7 +2922,7 @@ impl UpstreamRuntime {
                 false,
             );
         }
-        let Ok(mut sender) = handshake_h2_client(dialed).await else {
+        let Ok(mut sender) = handshake_h2_client(dialed, &self.http2).await else {
             selected
                 .guard
                 .record_outcome(attempt_start.elapsed(), false);
@@ -3098,7 +3141,7 @@ impl UpstreamRuntime {
             .map_or(address, |t| t.authority_str.as_str());
 
         if use_h2 {
-            let Ok(mut sender) = handshake_h2_client(dialed).await else {
+            let Ok(mut sender) = handshake_h2_client(dialed, &self.http2).await else {
                 return false;
             };
             let scheme_str = match self.scheme {
@@ -3372,15 +3415,23 @@ async fn handshake_h1_client(
 
 async fn handshake_h2_client(
     dialed: DialedTransport,
+    tuning: &Http2TuningConfig,
 ) -> Result<hyper::client::conn::http2::SendRequest<RequestBody>, AttemptError> {
     let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
     builder
         .timer(TokioTimer::new())
-        .initial_stream_window_size(256 * 1024)
-        .initial_connection_window_size(1024 * 1024)
+        .max_frame_size(tuning.effective_max_frame_size())
+        .max_send_buf_size(tuning.effective_max_send_buf_size())
         .keep_alive_interval(Duration::from_secs(20))
         .keep_alive_timeout(Duration::from_secs(10))
         .keep_alive_while_idle(false);
+    if tuning.adaptive_window {
+        builder.adaptive_window(true);
+    } else {
+        builder
+            .initial_stream_window_size(tuning.effective_initial_stream_window_size())
+            .initial_connection_window_size(tuning.effective_initial_connection_window_size());
+    }
 
     match dialed {
         DialedTransport::Plain(tcp) => {
@@ -3704,6 +3755,11 @@ fn strip_hop_by_hop_headers_in_place(headers: &mut HeaderMap) {
     }
 }
 
+/// Request/response marker attached by [`UpstreamRuntime`] when the upstream HTTP response
+/// declared a `Trailer` header before hop-by-hop header sanitization stripped it (M11).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeclaredTrailers;
+
 fn translate_upstream_response(
     upstream_resp: Response<hyper::body::Incoming>,
     stream_idle_timeout: Duration,
@@ -3715,6 +3771,7 @@ fn translate_upstream_response(
 ) -> Response<GateBody> {
     let (mut parts, incoming) = upstream_resp.into_parts();
     let captured_early_hints = parts.extensions.remove::<EarlyHintsLinks>();
+    let declared_trailers = parts.headers.contains_key(http::header::TRAILER);
     strip_hop_by_hop_headers_in_place(&mut parts.headers);
 
     // Fast path for empty/already-finished responses (HEAD, 204, Content-Length: 0): drop
@@ -3731,6 +3788,9 @@ fn translate_upstream_response(
         *resp.headers_mut() = parts.headers;
         if let Some(hints) = captured_early_hints {
             resp.extensions_mut().insert(hints);
+        }
+        if declared_trailers {
+            resp.extensions_mut().insert(DeclaredTrailers);
         }
         return resp;
     }
@@ -3753,6 +3813,9 @@ fn translate_upstream_response(
     *resp.headers_mut() = parts.headers;
     if let Some(hints) = captured_early_hints {
         resp.extensions_mut().insert(hints);
+    }
+    if declared_trailers {
+        resp.extensions_mut().insert(DeclaredTrailers);
     }
     resp
 }
@@ -4475,6 +4538,7 @@ mod tests {
             id: "pool".into(),
             scheme: UpstreamScheme::Http,
             http_version: UpstreamHttpVersion::Auto,
+            http2: crate::config::Http2TuningConfig::default(),
             tls: None,
             ssrf: SsrfPolicy::default(),
             pool: Arc::new(UpstreamPool::new(
