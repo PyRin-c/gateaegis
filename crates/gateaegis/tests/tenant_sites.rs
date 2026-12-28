@@ -580,15 +580,20 @@ fn store_parent_link_diagnostic_names_the_rejected_path() {
     #[cfg(windows)]
     {
         // Junctions exercise reparse-point handling without requiring symlink privileges.
-        let mut junction = Command::new("powershell.exe");
-        junction
-            .current_dir(&cli.base)
-            .args(["-NoProfile", "-NonInteractive", "-Command",
-                "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path linked-parent -Target real-parent | Out-Null"]);
+        let mut junction = Command::new("cmd.exe");
+        junction.current_dir(&cli.base).args([
+            "/D",
+            "/C",
+            "mklink",
+            "/J",
+            "linked-parent",
+            "real-parent",
+        ]);
         let output = bounded_output(&mut junction);
         assert!(
             output.status.success(),
-            "{}",
+            "mklink /J failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }
