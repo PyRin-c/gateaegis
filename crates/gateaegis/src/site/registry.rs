@@ -1,7 +1,7 @@
 //! Short, process-scoped transactions for device enrollment and revocation.
 use super::{
     Authority, Password, Result, atomic_write_file, device_authority, fs, load_site,
-    outside_public, p12,
+    outside_public, p12, p12_with_password,
 };
 use gateaegis_core::Config;
 use serde::{Deserialize, Serialize};
@@ -192,11 +192,16 @@ pub(super) fn activation(dir: &Path) {
     }
 }
 
+pub(super) enum DevicePassword<'a> {
+    FileOrPrompt(Option<&'a Path>),
+    Loaded(&'a str),
+}
+
 pub(super) fn edit_device(
     dir: &Path,
     pass: &Password,
     name: String,
-    issue: Option<(&Path, Option<&Path>, bool)>,
+    issue: Option<(&Path, DevicePassword<'_>, bool)>,
 ) -> Result<()> {
     let site = load_site(dir)?;
     if !site.mtls {
@@ -215,7 +220,7 @@ pub(super) fn edit_device(
         }
         Ok(reg)
     };
-    if let Some((path, password_file, replace)) = issue {
+    if let Some((path, password, replace)) = issue {
         let cfg = Config::load_file(&dir.join("gateaegis.toml"))?;
         let path = std::path::absolute(path)?;
         let folder = path
@@ -228,7 +233,10 @@ pub(super) fn edit_device(
         }
         let expected = Registry::check(dir, &name, replace)?;
         let signer = device_authority(dir, pass)?;
-        let (data, record) = p12(&signer, &name, password_file, pass)?;
+        let (data, record) = match password {
+            DevicePassword::FileOrPrompt(file) => p12(&signer, &name, file, pass)?,
+            DevicePassword::Loaded(password) => p12_with_password(&signer, &name, password, pass)?,
+        };
         let mut staged = tempfile::NamedTempFile::new_in(folder)?;
         staged.write_all(&Zeroizing::new(data))?;
         staged.as_file().sync_all()?;

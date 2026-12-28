@@ -30,7 +30,11 @@ impl Password {
         }
     }
 
-    fn get(&self) -> Result<&str> {
+    pub(super) fn source(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub(super) fn get(&self) -> Result<&str> {
         if let Some(value) = self.value.get() {
             return Ok(value);
         }
