@@ -59,7 +59,13 @@ impl Attempt<'_> {
         let attempt_progress = SendProgress::default();
         let mut sender = tokio::time::timeout(
             upstream.connect_timeout.min(remaining(self.deadline)?),
-            handshake(dialed, bound, progress, attempt_progress.clone()),
+            handshake(
+                dialed,
+                &upstream.http2,
+                bound,
+                progress,
+                attempt_progress.clone(),
+            ),
         )
         .await
         .map_err(|_| AttemptError {
@@ -67,8 +73,11 @@ impl Attempt<'_> {
             reason: "dedicated upstream HTTP/2 handshake timed out",
             retryable_failure: !fallback,
         })??;
-        let header_timeout = upstream
-            .response_header_timeout
+        let header_timeout = self
+            .orig_parts
+            .extensions
+            .get::<super::ProxyTimeoutOverride>()
+            .map_or(upstream.response_header_timeout, |o| o.0)
             .min(remaining(self.deadline)?);
         let request = build_upstream_request(
             self.orig_parts,
@@ -134,6 +143,7 @@ fn remaining(deadline: Instant) -> Result<Duration, AttemptError> {
 
 async fn handshake(
     dialed: DialedTransport,
+    tuning: &super::Http2TuningConfig,
     deadline: PublicationDeadline,
     progress: SendProgress,
     attempt_progress: SendProgress,
@@ -153,7 +163,7 @@ async fn handshake(
         header_written: 0,
         started: false,
     };
-    let (sender, conn) = h2_client_builder()
+    let (sender, conn) = h2_client_builder(tuning)
         .initial_max_send_streams(0)
         .handshake(TokioIo::new(io))
         .await

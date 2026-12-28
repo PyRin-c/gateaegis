@@ -28,6 +28,8 @@ pub(super) struct Stream {
     primary: String,
     secondary: String,
     vary: Vec<String>,
+    tags: Vec<String>,
+    leader_start_seq: u64,
     received: u64,
     initial_age: u64,
     ttl: u64,
@@ -53,6 +55,7 @@ impl Writer {
         received: u64,
         initial_age: u64,
         epoch: (u64, u64),
+        leader_start_seq: u64,
     ) -> Option<(Self, Arc<Stream>)> {
         let length = headers
             .get(CONTENT_LENGTH)?
@@ -80,6 +83,8 @@ impl Writer {
             primary: primary.to_owned(),
             secondary: secondary.to_owned(),
             vary: policy.vary_headers.clone(),
+            tags: policy.tags.clone(),
+            leader_start_seq,
             received,
             initial_age,
             ttl: policy.max_age_secs,
@@ -130,11 +135,20 @@ impl Stream {
             || self.primary != primary
             || self.upstream != upstream
             || self.secondary != build_secondary_key(upstream, &self.vary, headers)
-            || self.epoch
-                != (
-                    cache.purge_epoch.load(std::sync::atomic::Ordering::Acquire),
-                    cache.current_ext_epoch(),
-                )
+            || self.epoch.0
+                != cache
+                    .l2
+                    .purge_epoch
+                    .load(std::sync::atomic::Ordering::Acquire)
+            || cache.has_conflicting_ext_op_since(
+                self.epoch.1,
+                upstream,
+                primary,
+                &self.secondary,
+                &self.vary,
+                &self.tags,
+                self.leader_start_seq,
+            )
             || headers.keys().any(|key| {
                 matches!(
                     key.as_str(),

@@ -216,6 +216,43 @@ pub struct SecureLinkConfig {
     pub expired_status: u16,
 }
 
+/// Prefix-scoped signed cookie authorization policy for HLS / MPEG-DASH / VOD streaming delivery
+/// (`CloudFront` Signed Cookies equivalent).
+///
+/// Authorizes an entire URL path prefix (e.g. `/vod/movie123/` or `/live/ch01/`) with a single
+/// constant-time HMAC-SHA256 cookie token `<base64url(prefix|expires[|ip])>.<base64url(mac)>` so
+/// media players can fetch manifests and hundreds of segments without per-URL signing.
+#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedCookieConfig {
+    /// Cookie name carrying the signed streaming token (default `"ga_stream_sig"`).
+    #[serde(default = "default_signed_cookie_name")]
+    pub cookie_name: String,
+    /// Shared HMAC-SHA256 signing secret.
+    pub secret: String,
+    /// When `true`, bind cookie verification to the client's canonical IP address (default `false`).
+    #[serde(default)]
+    pub bind_ip: bool,
+    /// HTTP status code returned for expired tokens (default `410`; missing/invalid return `403`).
+    #[serde(default = "default_expired_status")]
+    pub expired_status: u16,
+}
+
+impl std::fmt::Debug for SignedCookieConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedCookieConfig")
+            .field("cookie_name", &self.cookie_name)
+            .field("secret", &"[REDACTED]")
+            .field("bind_ip", &self.bind_ip)
+            .field("expired_status", &self.expired_status)
+            .finish()
+    }
+}
+
+fn default_signed_cookie_name() -> String {
+    "ga_stream_sig".to_string()
+}
+
 impl Default for SecureLinkConfig {
     fn default() -> Self {
         Self {
@@ -1669,6 +1706,183 @@ pub fn verify_secure_link(
 pub fn compute_secure_link_signature(secret: &[u8], message: &[u8]) -> String {
     let mac = hmac_sha256(secret, message);
     base64url_encode(&mac)
+}
+
+/// Signs a prefix-scoped streaming authorization cookie value compatible with [`SignedCookieConfig`].
+///
+/// Format: `<base64url(path_prefix|expires_unix[|client_ip])>.<base64url(hmac_sha256(secret, payload))>`
+pub fn sign_stream_cookie(
+    secret: &[u8],
+    path_prefix: &str,
+    expires_unix: u64,
+    client_ip: Option<&str>,
+) -> String {
+    let payload = match client_ip {
+        Some(ip) if !ip.is_empty() => format!("{path_prefix}|{expires_unix}|{ip}"),
+        _ => format!("{path_prefix}|{expires_unix}"),
+    };
+    let payload_b64 = base64url_encode(payload.as_bytes());
+    let mac = hmac_sha256(secret, payload.as_bytes());
+    let sig_b64 = base64url_encode(&mac);
+    format!("{payload_b64}.{sig_b64}")
+}
+
+/// Verifies a prefix-scoped signed streaming cookie (`SignedCookieConfig`) using constant-time
+/// HMAC-SHA256 validation, expiration enforcement, optional IP binding, and strict path-segment
+/// prefix matching (so `/vod/1` never matches `/vod/10`).
+/// Verifies a signed streaming cookie on `headers` against `normalized_path` and `client_ip`.
+///
+/// Rejects duplicate cookies of the same name, accepts optional RFC 6265 surrounding double
+/// quotes, verifies HMAC-SHA256 in constant time, and treats `exp_unix` as inclusive
+/// (`now_unix > exp_unix` is expired).
+#[allow(clippy::too_many_lines)]
+pub fn verify_signed_cookie(
+    cfg: &SignedCookieConfig,
+    headers: &HeaderMap,
+    normalized_path: &str,
+    client_ip: &str,
+) -> Result<(), Response<GateBody>> {
+    let mut token: Option<&str> = None;
+    for val in headers.get_all(COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            return Err(auth_error_response(
+                StatusCode::FORBIDDEN,
+                "malformed Cookie header encoding",
+            ));
+        };
+        for pair in raw.split(';') {
+            if let Some((k, v)) = pair.trim().split_once('=')
+                && k.trim() == cfg.cookie_name
+            {
+                if token.is_some() {
+                    return Err(auth_error_response(
+                        StatusCode::FORBIDDEN,
+                        "duplicate signed streaming cookie",
+                    ));
+                }
+                let trimmed = v.trim();
+                let unquoted = trimmed
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(trimmed);
+                token = Some(unquoted);
+            }
+        }
+    }
+    let Some(tok) = token else {
+        return Err(auth_error_response(
+            StatusCode::FORBIDDEN,
+            "missing signed streaming cookie",
+        ));
+    };
+    let Some((payload_b64, sig_b64)) = tok.split_once('.') else {
+        return Err(auth_error_response(
+            StatusCode::FORBIDDEN,
+            "malformed signed streaming cookie",
+        ));
+    };
+    if sig_b64.contains('.') {
+        return Err(auth_error_response(
+            StatusCode::FORBIDDEN,
+            "malformed signed streaming cookie",
+        ));
+    }
+    let Ok(payload_bytes) = base64url_decode(payload_b64) else {
+        return Err(auth_error_response(
+            StatusCode::FORBIDDEN,
+            "invalid signed streaming cookie payload",
+        ));
+    };
+    let Ok(provided_sig) = base64url_decode(sig_b64) else {
+        return Err(auth_error_response(
+            StatusCode::FORBIDDEN,
+            "invalid signed streaming cookie signature",
+        ));
+    };
+    let expected_mac = hmac_sha256(cfg.secret.as_bytes(), &payload_bytes);
+    if !constant_time_eq_bytes(&expected_mac, &provided_sig) {
+        return Err(auth_error_response(
+            StatusCode::FORBIDDEN,
+            "invalid signed streaming cookie signature",
+        ));
+    }
+    let Ok(payload_str) = core::str::from_utf8(&payload_bytes) else {
+        return Err(auth_error_response(
+            StatusCode::FORBIDDEN,
+            "invalid signed streaming cookie encoding",
+        ));
+    };
+    let mut parts = payload_str.split('|');
+    let Some(prefix) = parts.next() else {
+        return Err(auth_error_response(
+            StatusCode::FORBIDDEN,
+            "missing signed streaming cookie prefix",
+        ));
+    };
+    let Some(exp_str) = parts.next() else {
+        return Err(auth_error_response(
+            StatusCode::FORBIDDEN,
+            "missing signed streaming cookie expiration",
+        ));
+    };
+    let bound_ip = parts.next();
+    if parts.next().is_some() {
+        return Err(auth_error_response(
+            StatusCode::FORBIDDEN,
+            "unexpected fields in signed streaming cookie",
+        ));
+    }
+    let Ok(exp_unix) = exp_str.parse::<u64>() else {
+        return Err(auth_error_response(
+            StatusCode::FORBIDDEN,
+            "invalid signed streaming cookie expiration",
+        ));
+    };
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if now_unix > exp_unix {
+        let status = StatusCode::from_u16(cfg.expired_status).unwrap_or(StatusCode::GONE);
+        return Err(auth_error_response(
+            status,
+            "signed streaming cookie expired",
+        ));
+    }
+    if cfg.bind_ip {
+        let Some(expected_ip) = bound_ip else {
+            return Err(auth_error_response(
+                StatusCode::FORBIDDEN,
+                "signed streaming cookie missing IP binding",
+            ));
+        };
+        if !constant_time_eq_bytes(expected_ip.as_bytes(), client_ip.as_bytes()) {
+            return Err(auth_error_response(
+                StatusCode::FORBIDDEN,
+                "signed streaming cookie IP mismatch",
+            ));
+        }
+    }
+    if !signed_cookie_path_matches(normalized_path, prefix) {
+        return Err(auth_error_response(
+            StatusCode::FORBIDDEN,
+            "signed streaming cookie path prefix mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn signed_cookie_path_matches(path: &str, prefix: &str) -> bool {
+    if !prefix.starts_with('/') {
+        return false;
+    }
+    if prefix == "/" || path == prefix {
+        return true;
+    }
+    if prefix.ends_with('/') {
+        return path.starts_with(prefix);
+    }
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 // ================================================================================================

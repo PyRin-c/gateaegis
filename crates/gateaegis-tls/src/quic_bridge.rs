@@ -25,6 +25,7 @@ use quantaegis_rustls::{
     quic_server_config_with_cert_resolver, quic_server_config_with_cert_resolver_and_client_auth,
     verify_quic_connection_policy,
 };
+use quinn_proto::congestion::BbrConfig;
 use quinn_proto::crypto::{
     self, AeadKey, CryptoError, ExportKeyingMaterialError, HandshakeTokenKey, HeaderKey, HmacKey,
     KeyPair, Keys, PacketKey, Session, UnsupportedVersion,
@@ -37,6 +38,7 @@ use rustls::quic::{
     PacketKey as RustlsPacketKey, Secrets, Suite, Version as QuicVersion,
 };
 use rustls::server::WebPkiClientVerifier;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -65,6 +67,91 @@ const RETRY_INTEGRITY_NONCE_DRAFT: [u8; 12] = [
 ];
 
 const TLS_ALERT_HANDSHAKE_FAILURE: u8 = 40;
+
+/// Pure-Rust QUIC congestion control algorithm selector (`quinn-proto`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuicCongestionControl {
+    /// Loss-based CUBIC congestion control (Quinn default).
+    #[default]
+    Cubic,
+    /// Bottleneck Bandwidth and Round-trip propagation time (BBR) congestion control.
+    /// Recommended for video streaming and lossy mobile/Wi-Fi paths to minimize rebuffering
+    /// and bufferbloat.
+    Bbr,
+}
+
+/// Optional QUIC / HTTP/3 transport tuning parameters for high-BDP and video streaming workloads.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuicTransportTuning {
+    /// QUIC congestion control algorithm (`cubic` or `bbr`; default `cubic`).
+    #[serde(default)]
+    pub congestion_control: QuicCongestionControl,
+    /// Optional per-connection send window in bytes (valid range `65_536..=134_217_728`).
+    #[serde(default)]
+    pub send_window: Option<u64>,
+    /// Optional per-connection receive window in bytes (valid range `65_536..=134_217_728`).
+    #[serde(default)]
+    pub receive_window: Option<u64>,
+    /// Optional per-stream receive window in bytes (valid range `65_536..=67_108_864`).
+    #[serde(default)]
+    pub stream_receive_window: Option<u64>,
+    /// Enable QUIC Path MTU Discovery (DPLPMTUD; default `true`).
+    #[serde(default = "default_true")]
+    pub enable_mtu_discovery: bool,
+    /// Optional RFC 9221 QUIC unreliable datagram receive buffer size in bytes (enables QUIC
+    /// datagrams for `WebTransport` / `MoQ` low-latency media frames).
+    #[serde(default)]
+    pub datagram_receive_buffer_size: Option<usize>,
+    /// Optional RFC 9221 QUIC unreliable datagram send buffer size in bytes.
+    #[serde(default)]
+    pub datagram_send_buffer_size: Option<usize>,
+    /// Register native Media over QUIC (`moq-00`) ALPN alongside `h3` on this QUIC listener
+    /// (default `false`).
+    #[serde(default)]
+    pub moq_alpn: bool,
+    /// Allowed `MoQ` namespaces that QUIC clients are authorized to publish to (default empty =
+    /// fail-closed deny all client publishes; use `["*"]` only for trusted internal listeners).
+    #[serde(default)]
+    pub moq_publish_namespaces: Vec<String>,
+    /// Allowed `MoQ` namespaces that QUIC clients are authorized to subscribe to (default empty =
+    /// fail-closed deny all client subscribes; use `["*"]` to allow public subscriptions).
+    #[serde(default)]
+    pub moq_subscribe_namespaces: Vec<String>,
+    /// Require verified client mTLS certificate authentication for `MoQ` publish streams
+    /// (default `false`).
+    #[serde(default)]
+    pub moq_require_mtls_for_publish: bool,
+    /// Optional SPIFFE URI allowlist restricting which authenticated mTLS client identities may
+    /// publish to `MoQ` tracks on this listener (non-empty automatically enforces mTLS + exact
+    /// SPIFFE URI match; H12).
+    #[serde(default)]
+    pub moq_publish_spiffe_ids: Vec<String>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl Default for QuicTransportTuning {
+    fn default() -> Self {
+        Self {
+            congestion_control: QuicCongestionControl::Cubic,
+            send_window: None,
+            receive_window: None,
+            stream_receive_window: None,
+            enable_mtu_discovery: true,
+            datagram_receive_buffer_size: None,
+            datagram_send_buffer_size: None,
+            moq_alpn: false,
+            moq_publish_namespaces: Vec::new(),
+            moq_subscribe_namespaces: Vec::new(),
+            moq_require_mtls_for_publish: false,
+            moq_publish_spiffe_ids: Vec::new(),
+        }
+    }
+}
 
 /// Secret-free negotiated TLS/PQC handshake metadata exposed via `quinn::Connection::handshake_data`.
 #[derive(Clone, Debug)]
@@ -139,6 +226,34 @@ pub fn build_quic_server_config_with_crls(
     idle_timeout: Duration,
     existing_token_key: Option<QuicRetryTokenKey>,
 ) -> Result<(quinn::ServerConfig, QuicRetryTokenKey), Error> {
+    build_quic_server_config_with_options(
+        policy_spec,
+        resolver,
+        client_ca_roots,
+        client_crls,
+        alpn_protocols,
+        max_concurrent_bidi_streams,
+        idle_timeout,
+        existing_token_key,
+        &QuicTransportTuning::default(),
+    )
+}
+
+/// Builds a policy-enforced Pure-Rust [`quinn::ServerConfig`] with optional mutual TLS CA roots,
+/// RFC 5280 X.509 CRLs (`ssl_crl`), and explicit [`QuicTransportTuning`] (e.g. Pure-Rust BBR
+/// congestion control and high-BDP flow-control windows for video streaming).
+#[allow(clippy::too_many_arguments)]
+pub fn build_quic_server_config_with_options(
+    policy_spec: &TlsPolicySpec,
+    resolver: Arc<GateAegisCertResolver>,
+    client_ca_roots: Option<&[CertificateDer<'static>]>,
+    client_crls: &[CertificateRevocationListDer<'static>],
+    alpn_protocols: Vec<Vec<u8>>,
+    max_concurrent_bidi_streams: u32,
+    idle_timeout: Duration,
+    existing_token_key: Option<QuicRetryTokenKey>,
+    tuning: &QuicTransportTuning,
+) -> Result<(quinn::ServerConfig, QuicRetryTokenKey), Error> {
     let policy = policy_spec.to_quic_policy()?;
     let cloned_resolver = Arc::clone(&resolver);
     let dyn_resolver: Arc<dyn rustls::server::ResolvesServerCert> = cloned_resolver;
@@ -195,6 +310,34 @@ pub fn build_quic_server_config_with_crls(
     transport.max_concurrent_uni_streams(VarInt::from_u32(16));
     if let Ok(idle) = quinn::IdleTimeout::try_from(idle_timeout) {
         transport.max_idle_timeout(Some(idle));
+    }
+    if tuning.congestion_control == QuicCongestionControl::Bbr {
+        transport.congestion_controller_factory(Arc::new(BbrConfig::default()));
+    }
+    if let Some(w) = tuning.send_window {
+        transport.send_window(w);
+    }
+    if let Some(w) = tuning.receive_window
+        && let Ok(v) = VarInt::try_from(w)
+    {
+        transport.receive_window(v);
+    }
+    if let Some(w) = tuning.stream_receive_window
+        && let Ok(v) = VarInt::try_from(w)
+    {
+        transport.stream_receive_window(v);
+    }
+    if !tuning.enable_mtu_discovery {
+        transport.mtu_discovery_config(None);
+    }
+    if let Some(dg_rx) = tuning.datagram_receive_buffer_size {
+        transport.datagram_receive_buffer_size(Some(dg_rx));
+    } else if tuning.moq_alpn {
+        // Default 64 KiB datagram receive buffer when MoQ ALPN is enabled.
+        transport.datagram_receive_buffer_size(Some(64 * 1024));
+    }
+    if let Some(dg_tx) = tuning.datagram_send_buffer_size {
+        transport.datagram_send_buffer_size(dg_tx);
     }
     server_cfg.transport_config(Arc::new(transport));
 

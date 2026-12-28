@@ -1995,6 +1995,7 @@ async fn proxy_protocol_v1_v2_inbound_and_outbound_plus_untrusted_rejection() {
                 tcp_fastopen: Some(64),
                 ipv6_only: None,
                 tcp_nodelay: true,
+                ..SocketOptionsConfig::default()
             },
             ..ListenerConfig::default()
         }],

@@ -74,7 +74,7 @@ fn make_entry(pk: &str, body_len: usize) -> Arc<CachedEntry> {
         upstream_id: "origin".to_string(),
         status: 200,
         headers: vec![("content-type".into(), b"text/plain".to_vec())],
-        body: vec![b'A'; body_len],
+        body: bytes::Bytes::from(vec![b'A'; body_len]),
         stored_at_secs: now,
         initial_age_secs: 0,
         max_age_secs: 300,
@@ -98,6 +98,8 @@ fn l1_wtinylfu_protects_hot_entries_and_l2_key_file_persists_across_restarts() {
         disk_max_bytes: 0,
         max_object_bytes: 2048,
         collapsed_forwarding: true,
+        read_while_writer: true,
+        l2_write_policy: gateaegis_core::CacheL2WritePolicy::Always,
         max_vary_variants: 4,
         encrypt_l2_at_rest: false,
         l2_key_file: None,
@@ -153,6 +155,8 @@ fn l1_wtinylfu_protects_hot_entries_and_l2_key_file_persists_across_restarts() {
             disk_max_bytes: 1_048_576,
             max_object_bytes: 4096,
             collapsed_forwarding: true,
+            read_while_writer: true,
+            l2_write_policy: gateaegis_core::CacheL2WritePolicy::Always,
             max_vary_variants: 4,
             encrypt_l2_at_rest: true,
             l2_key_file: Some(key_file.clone()),
@@ -160,7 +164,7 @@ fn l1_wtinylfu_protects_hot_entries_and_l2_key_file_persists_across_restarts() {
         })
         .expect("c1");
         let mut entry = (*make_entry("https://persist.example/secret", 16)).clone();
-        entry.body = b"encrypted-across-restart".to_vec();
+        entry.body = bytes::Bytes::from_static(b"encrypted-across-restart");
         c1.put(
             "https://persist.example/secret",
             "sec-default",
@@ -177,6 +181,8 @@ fn l1_wtinylfu_protects_hot_entries_and_l2_key_file_persists_across_restarts() {
             disk_max_bytes: 1_048_576,
             max_object_bytes: 4096,
             collapsed_forwarding: true,
+            read_while_writer: true,
+            l2_write_policy: gateaegis_core::CacheL2WritePolicy::Always,
             max_vary_variants: 4,
             encrypt_l2_at_rest: true,
             l2_key_file: Some(key_file.clone()),
@@ -186,7 +192,7 @@ fn l1_wtinylfu_protects_hot_entries_and_l2_key_file_persists_across_restarts() {
         let recovered = c2
             .get("https://persist.example/secret", "sec-default")
             .expect("must recover encrypted L2 entry across cold restart");
-        assert_eq!(recovered.body.as_slice(), b"encrypted-across-restart");
+        assert_eq!(recovered.body.as_ref(), b"encrypted-across-restart");
     }
 
     // Cold-start instance #3 with a ROTATED key file MUST purge undecryptable prior files cleanly.
@@ -204,6 +210,8 @@ fn l1_wtinylfu_protects_hot_entries_and_l2_key_file_persists_across_restarts() {
             disk_max_bytes: 1_048_576,
             max_object_bytes: 4096,
             collapsed_forwarding: true,
+            read_while_writer: true,
+            l2_write_policy: gateaegis_core::CacheL2WritePolicy::Always,
             max_vary_variants: 4,
             encrypt_l2_at_rest: true,
             l2_key_file: Some(key_file_2),
@@ -416,6 +424,8 @@ async fn route_cache_rules_and_fastcgi_cache_end_to_end() {
             disk_max_bytes: 0,
             max_object_bytes: 64 * 1024,
             collapsed_forwarding: true,
+            read_while_writer: true,
+            l2_write_policy: gateaegis_core::CacheL2WritePolicy::Always,
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
@@ -453,6 +463,7 @@ async fn route_cache_rules_and_fastcgi_cache_end_to_end() {
             lb_policy: LbPolicyKind::WeightedRr,
             consistent_hash_key: ConsistentHashKey::Path,
             http_version: UpstreamHttpVersion::H1,
+            http2: gateaegis_core::Http2TuningConfig::default(),
             connect_timeout_ms: 2_000,
             response_header_timeout_ms: 5_000,
             stream_idle_timeout_ms: 5_000,
@@ -523,6 +534,7 @@ async fn route_cache_rules_and_fastcgi_cache_end_to_end() {
                     bypass_headers: vec!["x-bypass=1".into()],
                     no_cache_headers: vec!["x-no-cache".into()],
                     key_template: Some("$scheme://$host$uri".into()),
+                    ..RouteCacheRules::default()
                 },
                 action: RouteAction::Proxy {
                     upstream: "origin".into(),
@@ -711,6 +723,7 @@ async fn origin_shield_is_used_only_for_cacheable_get_misses() {
         lb_policy: LbPolicyKind::WeightedRr,
         consistent_hash_key: ConsistentHashKey::Path,
         http_version: UpstreamHttpVersion::H1,
+        http2: gateaegis_core::Http2TuningConfig::default(),
         connect_timeout_ms: 2_000,
         response_header_timeout_ms: 5_000,
         stream_idle_timeout_ms: 5_000,
@@ -751,6 +764,8 @@ async fn origin_shield_is_used_only_for_cacheable_get_misses() {
             disk_max_bytes: 0,
             max_object_bytes: 64 * 1024,
             collapsed_forwarding: true,
+            read_while_writer: true,
+            l2_write_policy: gateaegis_core::CacheL2WritePolicy::Always,
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
@@ -955,6 +970,7 @@ async fn grpc_unified_deadline_aborts_slow_streaming_body() {
             lb_policy: LbPolicyKind::WeightedRr,
             consistent_hash_key: ConsistentHashKey::Path,
             http_version: UpstreamHttpVersion::H2,
+            http2: gateaegis_core::Http2TuningConfig::default(),
             connect_timeout_ms: 2_000,
             response_header_timeout_ms: 5_000,
             stream_idle_timeout_ms: 10_000,

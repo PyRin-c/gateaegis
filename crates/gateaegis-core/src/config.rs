@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use gateaegis_platform::{AdminEndpoint, SocketOptionsConfig};
 use gateaegis_tls::{
-    CertDiagnostic, DiagnosticSeverity, TlsPolicySpec, TlsProfileKind,
+    CertDiagnostic, DiagnosticSeverity, QuicTransportTuning, TlsPolicySpec, TlsProfileKind,
     check_quic_flight_diagnostic, load_certificate_from_files_with_options,
     load_client_identity_from_files, load_crls_from_pem_file, load_trust_roots_from_pem_file,
     validate_spiffe_id, validate_trust_roots,
@@ -27,13 +27,16 @@ use crate::acl::{
 };
 use crate::acme::{AcmeChallengeType, AcmeProviderConfig, acme_cert_paths};
 use crate::adaptive::AdaptiveTrafficConfig;
-use crate::auth::{AuthBasicConfig, AuthJwtConfig, AuthRequestConfig, SecureLinkConfig};
-use crate::cache::RouteCacheRules;
+use crate::auth::{
+    AuthBasicConfig, AuthJwtConfig, AuthRequestConfig, SecureLinkConfig, SignedCookieConfig,
+};
+use crate::cache::{CacheL2WritePolicy, RouteCacheRules};
 use crate::compression::{CompressionConfig, SubFilterConfig};
 use crate::fastcgi::{FastCgiEndpoint, validate_safe_fs_segment};
 use crate::gateway::{MemcachedUpstreamConfig, ScgiUpstreamConfig, UwsgiUpstreamConfig};
 use crate::http_sec::IpNet;
 use crate::lb::{CircuitBreakerConfig, ConsistentHashKey, LbPolicyKind, OutlierDetectionConfig};
+use crate::media::MediaStreamingConfig;
 use crate::proxy::{HealthCheckConfig, RetryPolicyConfig, UpstreamHttpVersion, UpstreamScheme};
 use crate::proxy_protocol::ProxyProtocolVersion;
 use crate::rate_limit::{RateLimitConfig, RateLimitKey};
@@ -41,8 +44,8 @@ use crate::static_files::{AutoIndexFormat, StaticFileMount, StaticMountSpec};
 use crate::stream::{StreamListenerConfig, StreamUpstreamConfig, validate_stream_config};
 use crate::telemetry::TelemetryConfig;
 use crate::traffic::{
-    CompiledStickyCookie, CompiledTrafficEngine, GeoConfig, MapConfig, MirrorConfig,
-    SplitClientsConfig, StickyCookieConfig, ValidReferersConfig,
+    CompiledStickyCookie, CompiledTrafficEngine, CorsConfig, GeoConfig, MapConfig, MirrorConfig,
+    SplitClientsConfig, StickyCookieConfig, ValidReferersConfig, validate_cors_config,
 };
 use crate::wasm_plugin::{WasmPluginConfig, validate_wasm_plugin_config};
 
@@ -229,6 +232,159 @@ impl Default for LimitsConfig {
     }
 }
 
+/// Optional HTTP/2 flow-control and framing tuning for high-BDP and video streaming workloads.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Http2TuningConfig {
+    /// Enable Hyper/h2 automatic BDP-based adaptive flow-control window sizing (default `false`).
+    /// When `true`, Hyper dynamically sizes stream and connection receive windows automatically.
+    #[serde(default)]
+    pub adaptive_window: bool,
+    /// Optional initial per-stream HTTP/2 flow-control window in bytes (`65_535..=33_554_432`;
+    /// default `262_144` when `adaptive_window = false`).
+    #[serde(default)]
+    pub initial_stream_window_size: Option<u32>,
+    /// Optional initial connection-level HTTP/2 flow-control window in bytes
+    /// (`65_535..=134_217_728`; default `1_048_576` when `adaptive_window = false`).
+    #[serde(default)]
+    pub initial_connection_window_size: Option<u32>,
+    /// Optional maximum HTTP/2 DATA frame payload size in bytes (`16_384..=16_777_215`;
+    /// default `16_384`; `32_768..=65_536` recommended for video delivery).
+    #[serde(default)]
+    pub max_frame_size: Option<u32>,
+    /// Optional per-connection HTTP/2 send buffer cap in bytes (`16_384..=16_777_216`;
+    /// default `262_144`).
+    #[serde(default)]
+    pub max_send_buf_size: Option<usize>,
+}
+
+impl Http2TuningConfig {
+    /// Effective initial stream window size (default `256 KiB`).
+    pub const fn effective_initial_stream_window_size(&self) -> u32 {
+        match self.initial_stream_window_size {
+            Some(v) => v,
+            None => 256 * 1024,
+        }
+    }
+
+    /// Effective initial connection window size (default `1 MiB`).
+    pub const fn effective_initial_connection_window_size(&self) -> u32 {
+        match self.initial_connection_window_size {
+            Some(v) => v,
+            None => 1024 * 1024,
+        }
+    }
+
+    /// Effective max HTTP/2 frame size (default `16 KiB`).
+    pub const fn effective_max_frame_size(&self) -> u32 {
+        match self.max_frame_size {
+            Some(v) => v,
+            None => 16_384,
+        }
+    }
+
+    /// Effective HTTP/2 send buffer size (default `256 KiB`).
+    pub const fn effective_max_send_buf_size(&self) -> usize {
+        match self.max_send_buf_size {
+            Some(v) => v,
+            None => 256 * 1024,
+        }
+    }
+
+    /// Validates all configured HTTP/2 transport bounds to prevent memory exhaustion `DoS`.
+    pub fn validate(&self, context: &str) -> Result<(), Error> {
+        if let Some(v) = self.initial_stream_window_size
+            && !(65_535..=33_554_432).contains(&v)
+        {
+            return Err(Error::ConfigValidation(format!(
+                "{context}.http2.initial_stream_window_size must be in 65535..=33554432, got {v}"
+            )));
+        }
+        if let Some(v) = self.initial_connection_window_size
+            && !(65_535..=134_217_728).contains(&v)
+        {
+            return Err(Error::ConfigValidation(format!(
+                "{context}.http2.initial_connection_window_size must be in 65535..=134217728, got {v}"
+            )));
+        }
+        if let Some(v) = self.max_frame_size
+            && !(16_384..=16_777_215).contains(&v)
+        {
+            return Err(Error::ConfigValidation(format!(
+                "{context}.http2.max_frame_size must be in 16384..=16777215, got {v}"
+            )));
+        }
+        if let Some(v) = self.max_send_buf_size
+            && !(16_384..=16_777_216).contains(&v)
+        {
+            return Err(Error::ConfigValidation(format!(
+                "{context}.http2.max_send_buf_size must be in 16384..=16777216, got {v}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn validate_quic_tuning(context: &str, tuning: &QuicTransportTuning) -> Result<(), Error> {
+    if let Some(w) = tuning.send_window
+        && !(65_536..=134_217_728).contains(&w)
+    {
+        return Err(Error::ConfigValidation(format!(
+            "{context}.quic.send_window must be in 65536..=134217728, got {w}"
+        )));
+    }
+    if let Some(w) = tuning.receive_window
+        && !(65_536..=134_217_728).contains(&w)
+    {
+        return Err(Error::ConfigValidation(format!(
+            "{context}.quic.receive_window must be in 65536..=134217728, got {w}"
+        )));
+    }
+    if let Some(w) = tuning.stream_receive_window
+        && !(65_536..=67_108_864).contains(&w)
+    {
+        return Err(Error::ConfigValidation(format!(
+            "{context}.quic.stream_receive_window must be in 65536..=67108864, got {w}"
+        )));
+    }
+    if let Some(dg) = tuning.datagram_receive_buffer_size
+        && !(1_200..=16_777_216).contains(&dg)
+    {
+        return Err(Error::ConfigValidation(format!(
+            "{context}.quic.datagram_receive_buffer_size must be in 1200..=16777216, got {dg}"
+        )));
+    }
+    if let Some(dg) = tuning.datagram_send_buffer_size
+        && !(1_200..=16_777_216).contains(&dg)
+    {
+        return Err(Error::ConfigValidation(format!(
+            "{context}.quic.datagram_send_buffer_size must be in 1200..=16777216, got {dg}"
+        )));
+    }
+    for ns in tuning
+        .moq_publish_namespaces
+        .iter()
+        .chain(tuning.moq_subscribe_namespaces.iter())
+    {
+        if ns.trim().is_empty() || ns.len() > 128 || ns.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(Error::ConfigValidation(format!(
+                "{context}.quic contains invalid MoQ namespace '{ns}'"
+            )));
+        }
+    }
+    for spiffe in &tuning.moq_publish_spiffe_ids {
+        if !spiffe.starts_with("spiffe://")
+            || spiffe.len() > 256
+            || spiffe.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
+            return Err(Error::ConfigValidation(format!(
+                "{context}.quic.moq_publish_spiffe_ids contains invalid SPIFFE ID '{spiffe}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Listener transport protocol.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -284,8 +440,17 @@ pub struct ListenerConfig {
     #[serde(default)]
     pub unix_mode: Option<u32>,
     /// Low-level TCP socket tuning (`SO_REUSEPORT`, `backlog`, `TCP_KEEPALIVE`, `IPV6_V6ONLY`).
+    ///
+    /// Applied when GateAegis binds a fresh TCP listener socket; sockets inherited via systemd
+    /// `LISTEN_FDS` preserve the socket options configured by the service manager.
     #[serde(default)]
     pub socket_options: SocketOptionsConfig,
+    /// Optional HTTP/2 flow-control and framing tuning (`adaptive_window`, window sizes, frame size).
+    #[serde(default)]
+    pub http2: Http2TuningConfig,
+    /// Optional QUIC / HTTP/3 transport tuning (`congestion_control = "bbr"`, flow-control windows).
+    #[serde(default)]
+    pub quic: QuicTransportTuning,
     /// Enable non-destructive TLS `ClientHello` JA4 + PQC capability fingerprinting (HTTPS only).
     #[serde(default)]
     pub enable_ja4: bool,
@@ -308,6 +473,8 @@ impl Default for ListenerConfig {
             unix_bind: None,
             unix_mode: None,
             socket_options: SocketOptionsConfig::default(),
+            http2: Http2TuningConfig::default(),
+            quic: QuicTransportTuning::default(),
             enable_ja4: false,
         }
     }
@@ -512,6 +679,14 @@ pub struct CacheConfig {
     /// Enable non-shared-safe Collapsed Forwarding (default `true`).
     #[serde(default = "default_true")]
     pub collapsed_forwarding: bool,
+    /// Enable Read-While-Writer streaming fan-out so concurrent followers receive video/live chunks
+    /// as soon as they arrive from origin without waiting for EOF (default `true`).
+    #[serde(default = "default_true")]
+    pub read_while_writer: bool,
+    /// Policy governing when cached entries are persisted to L2 disk (`always`, `never`, or
+    /// `min_uses`; default `always`).
+    #[serde(default)]
+    pub l2_write_policy: CacheL2WritePolicy,
     /// Maximum secondary `Vary` variants retained per Primary Key (default `8`).
     #[serde(default = "default_max_vary_variants")]
     pub max_vary_variants: usize,
@@ -593,6 +768,9 @@ pub struct UpstreamConfig {
     /// Desired upstream HTTP version (`h1`, `h2`, or `auto`).
     #[serde(default)]
     pub http_version: UpstreamHttpVersion,
+    /// Optional upstream HTTP/2 flow-control and framing tuning (`adaptive_window`, window sizes).
+    #[serde(default)]
+    pub http2: Http2TuningConfig,
     /// Connection dial timeout in milliseconds (default `2000`).
     #[serde(default = "default_connect_timeout_ms")]
     pub connect_timeout_ms: u64,
@@ -685,6 +863,7 @@ impl Default for UpstreamConfig {
             lb_policy: LbPolicyKind::WeightedRr,
             consistent_hash_key: ConsistentHashKey::ClientIp,
             http_version: UpstreamHttpVersion::Auto,
+            http2: Http2TuningConfig::default(),
             connect_timeout_ms: default_connect_timeout_ms(),
             response_header_timeout_ms: default_response_header_timeout_ms(),
             stream_idle_timeout_ms: default_stream_idle_timeout_ms(),
@@ -857,6 +1036,15 @@ pub struct RouteConfig {
     /// Optional signed expiring URL verification policy (`secure_link`).
     #[serde(default)]
     pub secure_link: Option<SecureLinkConfig>,
+    /// Optional prefix-scoped signed streaming cookie authorization (`signed_cookie`).
+    #[serde(default)]
+    pub signed_cookie: Option<SignedCookieConfig>,
+    /// Optional media-ready CORS & Resource-Timing policy (`cors`).
+    #[serde(default)]
+    pub cors: Option<CorsConfig>,
+    /// Optional media streaming intelligence (`CMCD`/`CMSD`, RFC 9218 priority, MP4 seek).
+    #[serde(default)]
+    pub media: MediaStreamingConfig,
     /// Optional SPIFFE trust domains required on inbound mTLS client X.509-SVID URI SANs
     /// (e.g. `["mesh.internal"]`). Non-empty enforces mTLS client SPIFFE verification (`403`).
     #[serde(default)]
@@ -890,6 +1078,15 @@ pub struct RouteConfig {
     /// requests and responses after core security, ACL, Auth, and Rate-Limit checks.
     #[serde(default)]
     pub wasm_plugins: Vec<String>,
+    /// Optional per-route upstream response header timeout override in milliseconds
+    /// (useful for LL-HLS blocking playlist reloads `_HLS_msn`/`_HLS_part` without lengthening
+    /// timeouts on general API routes).
+    ///
+    /// Valid only on `RouteAction::Proxy` routes and applies to HTTP/1.1, HTTP/2, and gRPC
+    /// proxied requests (WebSocket upgrades continue to use the upstream's default handshake
+    /// timeout, and FastCGI routes use `FastCgiUpstreamConfig.response_timeout_ms`).
+    #[serde(default)]
+    pub response_header_timeout_ms: Option<u64>,
     /// Optional per-route access log override (set `enabled = false` for Nginx `access_log off`).
     #[serde(default)]
     pub access_log: Option<AccessLogConfig>,
@@ -1328,7 +1525,7 @@ impl Config {
 
     /// Performs semantic validation without touching certificate files on disk.
     pub fn validate(&self) -> Result<(), Error> {
-        self.validate_with_in_memory(&HashSet::new(), &HashSet::new())
+        self.validate_with_in_memory_overrides(&HashSet::new(), &HashSet::new(), &HashSet::new())
     }
 
     /// Performs semantic validation while permitting listeners to reference programmatic in-memory
@@ -1338,7 +1535,7 @@ impl Config {
         &self,
         extra_cert_ids: &HashSet<&str>,
     ) -> Result<(), Error> {
-        self.validate_with_in_memory(extra_cert_ids, &HashSet::new())
+        self.validate_with_in_memory_overrides(extra_cert_ids, &HashSet::new(), &HashSet::new())
     }
 
     /// Performs semantic validation while permitting programmatic in-memory certificate IDs and
@@ -1347,6 +1544,18 @@ impl Config {
         &self,
         extra_cert_ids: &HashSet<&str>,
         extra_wasm_ids: &HashSet<&str>,
+    ) -> Result<(), Error> {
+        self.validate_with_in_memory_overrides(extra_cert_ids, extra_wasm_ids, &HashSet::new())
+    }
+
+    /// Performs semantic validation while permitting programmatic in-memory certificates,
+    /// in-memory WASM plugin module IDs, AND in-memory listener client CA bundles (registered via
+    /// [`crate::server::ServerBuilder::with_in_memory_listener_client_ca`]).
+    pub fn validate_with_in_memory_overrides(
+        &self,
+        extra_cert_ids: &HashSet<&str>,
+        extra_wasm_ids: &HashSet<&str>,
+        extra_client_ca_listeners: &HashSet<&str>,
     ) -> Result<(), Error> {
         let mut method_rules = crate::method_rules::Rules::default();
         if let Some(admin) = &self.admin {
@@ -1376,7 +1585,7 @@ impl Config {
         self.validate_acme_providers()?;
         let mut cert_ids = self.validate_certificates()?;
         cert_ids.extend(extra_cert_ids.iter().copied());
-        let listener_ids = self.validate_listeners(&cert_ids)?;
+        let listener_ids = self.validate_listeners(&cert_ids, extra_client_ca_listeners)?;
         let upstream_ids = self.validate_upstreams()?;
         let fastcgi_ids = self.validate_fastcgi_upstreams()?;
         let uwsgi_ids = self.validate_uwsgi_upstreams()?;
@@ -1508,7 +1717,10 @@ impl Config {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn validate_caches_and_rate_limits(&self, upstream_ids: &HashSet<&str>) -> Result<(), Error> {
+        let mut seen_disk_dirs: std::collections::HashMap<PathBuf, String> =
+            std::collections::HashMap::new();
         for (id, cache) in &self.caches {
             if id.trim().is_empty() {
                 return Err(Error::ConfigValidation("cache id must not be empty".into()));
@@ -1556,6 +1768,37 @@ impl Config {
                 if metadata.file_type().is_symlink() || !metadata.is_dir() {
                     return Err(Error::ConfigValidation(format!(
                         "cache '{id}' distributed_purge_dir must be an existing non-symlink directory"
+                    )));
+                }
+            }
+            if let CacheL2WritePolicy::MinUses { min_uses } = cache.l2_write_policy
+                && min_uses == 0
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "cache '{id}' l2_write_policy.min_uses must be >= 1"
+                )));
+            }
+            if let Some(dir) = &cache.disk_dir {
+                // On Windows, Win32 path parsing silently strips trailing ASCII dots and spaces
+                // from path components (so `alias.` and `alias` collide on creation). Reject such
+                // ambiguous segments explicitly during config validation.
+                #[cfg(windows)]
+                for comp in dir.components() {
+                    if let std::path::Component::Normal(seg) = comp {
+                        let s = seg.to_string_lossy();
+                        if s.ends_with('.') || s.ends_with(' ') {
+                            return Err(Error::ConfigValidation(format!(
+                                "cache '{id}' disk_dir '{}' contains a Windows-ambiguous segment ending with '.' or ' '",
+                                dir.display()
+                            )));
+                        }
+                    }
+                }
+                let norm = crate::cache::canonical_dir_key(dir);
+                if let Some(prev_id) = seen_disk_dirs.insert(norm, id.clone()) {
+                    return Err(Error::ConfigValidation(format!(
+                        "caches '{prev_id}' and '{id}' must not share the same disk_dir '{}'",
+                        dir.display()
                     )));
                 }
             }
@@ -1728,7 +1971,11 @@ impl Config {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn validate_listeners(&self, cert_ids: &HashSet<&str>) -> Result<HashSet<&str>, Error> {
+    fn validate_listeners(
+        &self,
+        cert_ids: &HashSet<&str>,
+        extra_client_ca_listeners: &HashSet<&str>,
+    ) -> Result<HashSet<&str>, Error> {
         if self.listeners.is_empty() && self.stream_listeners.is_empty() {
             return Err(Error::ConfigValidation(
                 "at least one listener or stream_listener must be configured".into(),
@@ -1776,6 +2023,35 @@ impl Config {
                     listener.id
                 )));
             }
+
+            if listener.quic.moq_alpn && !listener.enable_http3 {
+                return Err(Error::ConfigValidation(format!(
+                    "listener '{}' sets quic.moq_alpn = true without enable_http3 = true",
+                    listener.id
+                )));
+            }
+            let has_client_ca = listener.client_auth_trust_bundle.is_some()
+                || extra_client_ca_listeners.contains(listener.id.as_str());
+            if listener.quic.moq_require_mtls_for_publish && !has_client_ca {
+                return Err(Error::ConfigValidation(format!(
+                    "listener '{}' sets quic.moq_require_mtls_for_publish = true without client_auth_trust_bundle (or in-memory client CA)",
+                    listener.id
+                )));
+            }
+            if !listener.quic.moq_publish_spiffe_ids.is_empty() && !has_client_ca {
+                return Err(Error::ConfigValidation(format!(
+                    "listener '{}' sets quic.moq_publish_spiffe_ids without client_auth_trust_bundle (or in-memory client CA)",
+                    listener.id
+                )));
+            }
+            listener
+                .socket_options
+                .validate(&format!("listener '{}'", listener.id))
+                .map_err(|err| Error::ConfigValidation(err.to_string()))?;
+            validate_quic_tuning(&format!("listener '{}'", listener.id), &listener.quic)?;
+            listener
+                .http2
+                .validate(&format!("listener '{}'", listener.id))?;
 
             match listener.protocol {
                 ListenerProtocol::Http => {
@@ -1958,6 +2234,7 @@ impl Config {
                     up.id
                 )));
             }
+            up.http2.validate(&format!("upstream '{}'", up.id))?;
             if up.max_ejection_percent > 100 {
                 return Err(Error::ConfigValidation(format!(
                     "upstream '{}' max_ejection_percent must be <= 100",
@@ -2490,6 +2767,68 @@ impl Config {
                     ))
                 })?;
             }
+            if let Some(ms) = route.response_header_timeout_ms {
+                if !matches!(route.action, RouteAction::Proxy { .. }) {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].response_header_timeout_ms is only supported on Proxy routes (FastCGI uses fastcgi_upstreams.response_timeout_ms)"
+                    )));
+                }
+                if !(1..=600_000).contains(&ms) {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].response_header_timeout_ms must be in 1..=600000, got {ms}"
+                    )));
+                }
+            }
+            if !route.cache_rules.ignore_query_params.is_empty()
+                && !route.cache_rules.keep_query_params.is_empty()
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "route[{idx}].cache_rules cannot set both ignore_query_params and keep_query_params"
+                )));
+            }
+            if route.cache_rules.key_template.is_some()
+                && (!route.cache_rules.ignore_query_params.is_empty()
+                    || !route.cache_rules.keep_query_params.is_empty())
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "route[{idx}].cache_rules cannot combine key_template with ignore_query_params or keep_query_params (key_template overrides query normalization)"
+                )));
+            }
+            for param in route
+                .cache_rules
+                .ignore_query_params
+                .iter()
+                .chain(route.cache_rules.keep_query_params.iter())
+            {
+                if param.trim().is_empty() || param.contains('&') || param.contains('=') {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].cache_rules contains invalid query parameter name '{param}'"
+                    )));
+                }
+            }
+            if let Some(slice_size) = route.cache_rules.slice_size
+                && !(64 * 1024..=16 * 1024 * 1024).contains(&slice_size)
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "route[{idx}].cache_rules.slice_size must be in 65536..=16777216, got {slice_size}"
+                )));
+            }
+            if let Some(sc) = &route.signed_cookie {
+                if sc.secret.is_empty() || sc.cookie_name.trim().is_empty() {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].signed_cookie requires non-empty secret and cookie_name"
+                    )));
+                }
+                if !(400..=599).contains(&sc.expired_status) {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].signed_cookie.expired_status must be 400..=599"
+                    )));
+                }
+            }
+            if let Some(cors) = &route.cors {
+                validate_cors_config(&format!("route[{idx}]"), cors)?;
+            }
+            route.media.validate(&format!("route[{idx}]"))?;
             for status_key in route.cache_rules.valid_statuses.keys() {
                 let valid = status_key.eq_ignore_ascii_case("any")
                     || status_key
@@ -3015,6 +3354,57 @@ impl Config {
         for route in &self.routes {
             if let Some(ab) = &route.auth_basic {
                 let _ = crate::auth::CompiledBasicAuth::compile(ab)?;
+            }
+            if !route.cache_rules.ignore_query_params.is_empty() {
+                let has_edge_auth = route.auth_basic.is_some()
+                    || route.auth_jwt.is_some()
+                    || route.auth_request.is_some()
+                    || route.secure_link.is_some()
+                    || route.signed_cookie.is_some();
+                if !has_edge_auth {
+                    const AUTH_PARAM_HINTS: &[&str] = &[
+                        "token",
+                        "sig",
+                        "signature",
+                        "auth",
+                        "expires",
+                        "exp",
+                        "hdnts",
+                        "key",
+                        "policy",
+                        "jwt",
+                    ];
+                    for p in &route.cache_rules.ignore_query_params {
+                        let lower = p.to_ascii_lowercase();
+                        if AUTH_PARAM_HINTS.iter().any(|h| lower == *h) {
+                            diagnostics.push(CertDiagnostic {
+                                severity: DiagnosticSeverity::Warning,
+                                code: "cache_ignore_auth_query_param",
+                                message: format!(
+                                    "route '{}' ignores auth-like query parameter '{p}' in cache keys without edge authentication; upstream authorization will be bypassed on cache HIT",
+                                    route.id.as_deref().unwrap_or("unnamed")
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            if !route.cache_rules.keep_query_params.is_empty() {
+                let has_edge_auth = route.auth_basic.is_some()
+                    || route.auth_jwt.is_some()
+                    || route.auth_request.is_some()
+                    || route.secure_link.is_some()
+                    || route.signed_cookie.is_some();
+                if !has_edge_auth {
+                    diagnostics.push(CertDiagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "cache_keep_query_without_edge_auth",
+                        message: format!(
+                            "route '{}' uses keep_query_params without edge authentication; any auth/token query parameters outside keep_query_params will be omitted from cache keys and bypassed on cache HIT",
+                            route.id.as_deref().unwrap_or("unnamed")
+                        ),
+                    });
+                }
             }
             if let Some(jwt) = &route.auth_jwt {
                 let _ = crate::auth::CompiledJwtAuth::compile(jwt)?;
