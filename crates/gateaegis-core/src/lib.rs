@@ -31,6 +31,7 @@ pub mod pqc_ops;
 pub mod proxy;
 pub mod proxy_protocol;
 pub mod rate_limit;
+pub mod receipts;
 pub mod router;
 pub mod server;
 pub mod ssrf;
@@ -39,6 +40,9 @@ pub mod stream;
 pub mod telemetry;
 pub mod traffic;
 pub mod wasm_plugin;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecisionTag(pub(crate) &'static str);
 
 pub use access_log::{
     AccessLogConfig, AccessLogFormat, AccessLogRecord, AccessLogSink, AccessLogger,

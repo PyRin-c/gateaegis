@@ -24,7 +24,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use gateaegis_platform::AdminEndpoint;
 use gateaegis_tls::fill_os_random;
-use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::service::service_fn;
@@ -41,10 +41,20 @@ use crate::cache::PurgeMode;
 use crate::http_sec::mark_sensitive_headers;
 use crate::lb::{UpstreamMutationOp, UpstreamSummary};
 use crate::metrics::ServerMetrics;
+use crate::receipts::{NUMBER_LEN, Receipt, parse_number};
 use crate::server::{ReloadController, ReloadOutcome};
 
 const ADMIN_MAX_CONCURRENT_CONNS: usize = 16;
 const ADMIN_MAX_BODY_BYTES: usize = 64 * 1024;
+const RECEIPT_LOOKUP_PATH: &str = "/receipts/lookup";
+const RECEIPT_LOOKUP_MAX_BODY_BYTES: usize = NUMBER_LEN + 64;
+const RECEIPT_NOT_FOUND: &str = r#"{"error":"unknown_or_expired"}"#;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptLookupBody {
+    number: String,
+}
 
 /// SHA-256 identity of a single-file configuration for conditional reloads.
 pub fn config_digest(data: &[u8]) -> String {
@@ -532,10 +542,14 @@ async fn handle_admin_request(
         let authorized =
             provided.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
         if !authorized {
-            return admin_json_response(
+            let mut response = admin_json_response(
                 StatusCode::UNAUTHORIZED,
                 r#"{"error":"missing or invalid admin bearer token"}"#,
             );
+            if req.uri().path() == RECEIPT_LOOKUP_PATH {
+                receipt_no_store(&mut response);
+            }
+            return response;
         }
     }
 
@@ -563,9 +577,60 @@ async fn handle_admin_request(
         (&Method::POST, "/upstreams/mutate") => handle_admin_mutate_upstream(ctx, req).await,
         (&Method::POST, "/reload") => handle_admin_reload(ctx, req).await,
         (&Method::POST, "/cache/purge") => handle_admin_purge(ctx, req).await,
+        (&Method::POST, RECEIPT_LOOKUP_PATH) => {
+            let mut response = handle_receipt_lookup(ctx, req).await;
+            receipt_no_store(&mut response);
+            response
+        }
         _ => admin_json_response(
             StatusCode::NOT_FOUND,
             r#"{"error":"unknown admin endpoint"}"#,
+        ),
+    }
+}
+
+fn receipt_no_store(response: &mut Response<Full<Bytes>>) {
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+}
+
+async fn handle_receipt_lookup(
+    ctx: &AdminContext,
+    req: Request<hyper::body::Incoming>,
+) -> Response<Full<Bytes>> {
+    let bad_number = || {
+        admin_json_response(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"expected a JSON number field containing 32 hexadecimal digits"}"#,
+        )
+    };
+    if req.uri().query().is_some() {
+        return bad_number();
+    }
+    let Ok(collected) = Limited::new(req.into_body(), RECEIPT_LOOKUP_MAX_BODY_BYTES)
+        .collect()
+        .await
+    else {
+        return admin_json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            r#"{"error":"receipt lookup body exceeds limit"}"#,
+        );
+    };
+    let Ok(body) = serde_json::from_slice::<ReceiptLookupBody>(&collected.to_bytes()) else {
+        return bad_number();
+    };
+    let Some(number) = parse_number(&body.number) else {
+        return bad_number();
+    };
+    let Some(record) = ctx.controller.receipt(number) else {
+        return admin_json_response(StatusCode::NOT_FOUND, RECEIPT_NOT_FOUND);
+    };
+    match serde_json::to_vec(&record) {
+        Ok(body) => admin_json_response(StatusCode::OK, body),
+        Err(_) => admin_json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"error":"could not encode receipt"}"#,
         ),
     }
 }
@@ -909,6 +974,35 @@ impl AdminClient {
             .map_err(|err| Error::Admin(format!("decoding admin /healthz response: {err}")))
     }
 
+    /// Looks up one receipt through the protected admin endpoint. Expired, evicted,
+    /// retired and unknown numbers all return `None`.
+    pub async fn receipt(&self, number: &str) -> Result<Option<Receipt>, Error> {
+        if parse_number(number).is_none() {
+            return Err(Error::Admin(
+                "expected a receipt number of 32 hexadecimal digits".into(),
+            ));
+        }
+        let body = serde_json::to_vec(&ReceiptLookupBody {
+            number: number.to_owned(),
+        })
+        .map_err(|_| Error::Admin("could not encode receipt lookup".into()))?;
+        let (status, response) = self
+            .send_request_raw(Method::POST, RECEIPT_LOOKUP_PATH, Some(Bytes::from(body)))
+            .await?;
+        if status == StatusCode::NOT_FOUND && response.as_ref() == RECEIPT_NOT_FOUND.as_bytes() {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(Error::Admin(format!(
+                "receipt lookup returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+        serde_json::from_slice(&response)
+            .map(Some)
+            .map_err(|_| Error::Admin("could not decode admin receipt response".into()))
+    }
+
     /// Fetches Prometheus text-format metrics from `GET /metrics`.
     pub async fn metrics(&self) -> Result<String, Error> {
         let body = self.send_request(Method::GET, "/metrics", None).await?;
@@ -1013,6 +1107,24 @@ impl AdminClient {
         path: &str,
         body: Option<Bytes>,
     ) -> Result<Bytes, Error> {
+        let (status, body) = self.send_request_raw(method, path, body).await?;
+        if !status.is_success() {
+            let msg = String::from_utf8_lossy(&body);
+            return Err(Error::Admin(format!(
+                "admin API returned HTTP {}: {}",
+                status.as_u16(),
+                msg.trim()
+            )));
+        }
+        Ok(body)
+    }
+
+    async fn send_request_raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Bytes>,
+    ) -> Result<(StatusCode, Bytes), Error> {
         match &self.endpoint {
             AdminEndpoint::LoopbackToken { bind, token_file } => {
                 if bind.port() == 0 {
@@ -1047,7 +1159,7 @@ async fn send_unix_admin_request(
     method: Method,
     path: &str,
     body: Option<Bytes>,
-) -> Result<Bytes, Error> {
+) -> Result<(StatusCode, Bytes), Error> {
     let stream = tokio::time::timeout(
         ADMIN_CONN_TIMEOUT,
         tokio::net::UnixStream::connect(sock_path),
@@ -1073,7 +1185,7 @@ async fn send_unix_admin_request(
     _method: Method,
     _path: &str,
     _body: Option<Bytes>,
-) -> Result<Bytes, Error> {
+) -> Result<(StatusCode, Bytes), Error> {
     Err(Error::ConfigValidation(format!(
         "admin unix_socket '{}' is only supported on Unix platforms",
         sock_path.display()
@@ -1086,7 +1198,7 @@ async fn send_named_pipe_admin_request(
     method: Method,
     path: &str,
     body: Option<Bytes>,
-) -> Result<Bytes, Error> {
+) -> Result<(StatusCode, Bytes), Error> {
     use tokio::net::windows::named_pipe::ClientOptions;
 
     const ERROR_PIPE_BUSY: i32 = 231;
@@ -1120,7 +1232,7 @@ async fn send_named_pipe_admin_request(
     _method: Method,
     _path: &str,
     _body: Option<Bytes>,
-) -> Result<Bytes, Error> {
+) -> Result<(StatusCode, Bytes), Error> {
     Err(Error::ConfigValidation(format!(
         "admin windows_named_pipe '{name}' is only supported on Windows"
     )))
@@ -1194,7 +1306,7 @@ async fn send_admin_http1<S>(
     path: &str,
     bearer_token: Option<&str>,
     body: Option<Bytes>,
-) -> Result<Bytes, Error>
+) -> Result<(StatusCode, Bytes), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1243,16 +1355,7 @@ where
     .map_err(|_| Error::Admin("timed out reading admin API response body".into()))?
     .map_err(|err| Error::Admin(format!("reading admin API response body: {err}")))?;
 
-    let resp_bytes = collected.to_bytes();
-    if !status.is_success() {
-        let msg = String::from_utf8_lossy(&resp_bytes);
-        return Err(Error::Admin(format!(
-            "admin API returned HTTP {}: {}",
-            status.as_u16(),
-            msg.trim()
-        )));
-    }
-    Ok(resp_bytes)
+    Ok((status, collected.to_bytes()))
 }
 
 #[cfg(test)]
