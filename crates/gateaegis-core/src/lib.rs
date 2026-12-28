@@ -18,6 +18,7 @@ pub mod cache;
 pub mod compression;
 pub mod config;
 pub mod config_inspect;
+pub mod continuity;
 pub mod error;
 pub mod fastcgi;
 pub mod gateway;

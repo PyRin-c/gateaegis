@@ -457,14 +457,49 @@ async fn handle_h3_request_stream(
     // the handler hasn't started polling. Reserve space BEFORE reading from QUIC.
     let (body_tx, body_rx) = mpsc::channel(BODY_CHANNEL_SLOTS);
     let pump_cancel = runtime.force_cancel.clone();
-    tokio::spawn(async move {
-        let receive = receive_h3_body(&body_tx, &mut recv_stream, max_body_bytes);
+    let body_pump = async move {
+        let mut clean_eof = false;
+        let receive = async {
+            clean_eof = receive_h3_body(&body_tx, &mut recv_stream, max_body_bytes).await;
+        };
         if let Some(code) = supervise_h3_body(&body_tx, pump_cancel, receive).await {
             recv_stream.stop_sending(code);
         }
-    });
+        clean_eof
+    };
 
     let (mut parts, ()) = req_head.into_parts();
+    if parts.method == http::Method::GET
+        && parts.uri.query().is_none()
+        && runtime
+            .snapshot
+            .load()
+            .config
+            .server
+            .continuity
+            .values()
+            .any(|rules| rules.get("GET").is_some_and(|rule| rule.notice.is_some()))
+        && parts
+            .headers
+            .iter()
+            .all(|(name, value)| crate::continuity::public_header(name, value))
+    {
+        // A header such as Content-Length: 0 cannot prove that QUIC DATA or trailers
+        // are absent. Check for an already available clean EOF without delaying dispatch.
+        let mut body_pump = Box::pin(body_pump);
+        match core::future::poll_fn(|cx| Poll::Ready(body_pump.as_mut().poll(cx))).await {
+            Poll::Ready(clean_eof) => {
+                if clean_eof && body_rx.is_empty() {
+                    parts.extensions.insert(crate::continuity::H3KnownEmpty);
+                }
+            }
+            Poll::Pending => {
+                tokio::spawn(body_pump);
+            }
+        }
+    } else {
+        tokio::spawn(body_pump);
+    }
     let is_head = parts.method == http::Method::HEAD;
     parts.version = Version::HTTP_3;
     let body = RequestBody::from_body(H3RecvFrameBody { rx: body_rx }, max_body_bytes);
@@ -607,12 +642,12 @@ async fn receive_h3_body(
     tx: &BodySender,
     stream: &mut h3::server::RequestStream<h3_quinn::RecvStream, Bytes>,
     max_body_bytes: usize,
-) {
+) -> bool {
     let mut remaining = max_body_bytes;
     loop {
         let Ok(slot) = tx.reserve().await else {
             stream.stop_sending(h3::error::Code::H3_NO_ERROR);
-            return;
+            return false;
         };
         match stream.recv_data().await {
             Ok(Some(mut buf)) => {
@@ -622,7 +657,7 @@ async fn receive_h3_body(
                     slot.send(Err(BodyError::BodyTooLarge {
                         limit: max_body_bytes,
                     }));
-                    return;
+                    return false;
                 };
                 remaining = next;
                 if len > 0 {
@@ -630,16 +665,18 @@ async fn receive_h3_body(
                 }
             }
             Ok(None) => {
-                if let Ok(Some(trailers)) = stream.recv_trailers().await
-                    && validate_incoming_h3_headers(&trailers)
-                {
-                    slot.send(Ok(Frame::trailers(trailers)));
-                }
-                return;
+                return match stream.recv_trailers().await {
+                    Ok(None) => true,
+                    Ok(Some(trailers)) if validate_incoming_h3_headers(&trailers) => {
+                        slot.send(Ok(Frame::trailers(trailers)));
+                        false
+                    }
+                    _ => false,
+                };
             }
             Err(err) => {
                 slot.send(Err(BodyError::Transport(err.to_string())));
-                return;
+                return false;
             }
         }
     }

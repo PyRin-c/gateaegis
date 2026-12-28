@@ -43,6 +43,7 @@ use crate::cache::{
     CaptureFinalRequestHeaders, DoNotCacheResponse, PostFilterRequestSnapshot, RouteAuthenticated,
 };
 use crate::config::Http2TuningConfig;
+use crate::continuity::Attempt as ContinuityAttempt;
 use crate::handler::{ConnectionInfo, RequestMeta};
 use crate::lb::{
     CircuitBreaker, CircuitBreakerState, CircuitPermit, EndpointSpec, InFlightGuard,
@@ -1445,7 +1446,8 @@ impl UpstreamRuntime {
         };
 
         // Determine whether this request is safely retryable (idempotent method + empty body).
-        let can_retry_method = is_idempotent_method(req.method());
+        let can_retry_method = is_idempotent_method(req.method())
+            && req.extensions().get::<ContinuityAttempt>().is_none();
         let (parts, body) = req.into_parts();
         let header_hash_val = self.extract_consistent_hash_header(&parts.headers);
         let pinned_addr = parts
@@ -2238,7 +2240,15 @@ impl UpstreamRuntime {
                 selected
                     .guard
                     .record_outcome(attempt_start.elapsed(), false);
-                return Err(err);
+                return Err(match err {
+                    DialError::ConnectFailed(err) => {
+                        if let Some(attempt) = orig_parts.extensions.get::<ContinuityAttempt>() {
+                            attempt.connect_failed();
+                        }
+                        err
+                    }
+                    DialError::Other(err) => err,
+                });
             }
         };
 
@@ -2546,7 +2556,7 @@ impl UpstreamRuntime {
         force_h1_alpn: bool,
         proxy_client: Option<(SocketAddr, SocketAddr)>,
         metrics: &ServerMetrics,
-    ) -> Result<(SocketAddr, DialedTransport), AttemptError> {
+    ) -> Result<(SocketAddr, DialedTransport), DialError> {
         // Each address can use its own connect timeout. The outer timer
         // bounds all candidates and phases by the remaining request budget.
         let dial = async {
@@ -2555,15 +2565,16 @@ impl UpstreamRuntime {
                 reason: "upstream TCP connect failed",
                 retryable_failure: true,
             };
+            let mut all_connect_failed = !addrs.is_empty();
             let start = Instant::now();
             for &addr in addrs {
                 let remaining = timeout.saturating_sub(start.elapsed());
                 if remaining.is_zero() {
-                    return Err(AttemptError {
+                    return Err(DialError::Other(AttemptError {
                         status: StatusCode::GATEWAY_TIMEOUT,
                         reason: "upstream dial deadline exceeded",
                         retryable_failure: true,
-                    });
+                    }));
                 }
                 match self
                     .dial_transport(
@@ -2576,23 +2587,29 @@ impl UpstreamRuntime {
                     .await
                 {
                     Ok(t) => return Ok((addr, t)),
-                    Err(err) => {
-                        last_err = err;
-                        if !last_err.retryable_failure {
-                            break;
+                    Err(DialError::ConnectFailed(err)) => last_err = err,
+                    Err(DialError::Other(err)) => {
+                        if !err.retryable_failure {
+                            return Err(DialError::Other(err));
                         }
+                        all_connect_failed = false;
+                        last_err = err;
                     }
                 }
             }
-            Err(last_err)
+            if all_connect_failed {
+                Err(DialError::ConnectFailed(last_err))
+            } else {
+                Err(DialError::Other(last_err))
+            }
         };
         let result = tokio::time::timeout(timeout, dial)
             .await
-            .unwrap_or(Err(AttemptError {
+            .unwrap_or(Err(DialError::Other(AttemptError {
                 status: StatusCode::GATEWAY_TIMEOUT,
                 reason: "upstream dial deadline exceeded",
                 retryable_failure: true,
-            }));
+            })));
         if result.is_err() {
             self.dns_cache.invalidate(endpoint_str);
         }
@@ -2607,7 +2624,7 @@ impl UpstreamRuntime {
         force_h1_alpn: bool,
         proxy_client: Option<(SocketAddr, SocketAddr)>,
         metrics: &ServerMetrics,
-    ) -> Result<DialedTransport, AttemptError> {
+    ) -> Result<DialedTransport, DialError> {
         // One address gets one deadline across TCP, optional PROXY and TLS.
         let deadline = TokioInstant::now()
             .checked_add(timeout)
@@ -2618,17 +2635,28 @@ impl UpstreamRuntime {
             })?;
         let mut tcp = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
             .await
-            .map_err(|_| AttemptError {
+            .map_err(|_| DialError::ConnectFailed(AttemptError {
                 status: StatusCode::GATEWAY_TIMEOUT,
                 reason: "upstream TCP connect timed out",
                 retryable_failure: true,
-            })?
+            }))?
             .map_err(|err| {
                 tracing::debug!(upstream = %self.id, addr = %addr, error = %err, "upstream TCP connect failed");
-                AttemptError {
+                let failure = AttemptError {
                     status: StatusCode::BAD_GATEWAY,
                     reason: "upstream TCP connect failed",
                     retryable_failure: true,
+                };
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::HostUnreachable
+                        | std::io::ErrorKind::NetworkUnreachable
+                ) {
+                    DialError::ConnectFailed(failure)
+                } else {
+                    DialError::Other(failure)
                 }
             })?;
         let _ = tcp.set_nodelay(true);
@@ -3317,6 +3345,19 @@ enum DialedTransport {
         stream: Box<tokio_rustls::client::TlsStream<TcpStream>>,
         alpn: Option<String>,
     },
+}
+
+// A dial qualifies for a public notice only when every validated address failed at TCP connect.
+// PROXY framing, TLS rejection and an outer deadline leave reachability unconfirmed.
+enum DialError {
+    ConnectFailed(AttemptError),
+    Other(AttemptError),
+}
+
+impl From<AttemptError> for DialError {
+    fn from(error: AttemptError) -> Self {
+        Self::Other(error)
+    }
 }
 
 enum AttemptOutcome {
@@ -5343,10 +5384,10 @@ mod tests {
             .await;
         assert!(matches!(
             result,
-            Err(AttemptError {
+            Err(DialError::Other(AttemptError {
                 status: StatusCode::GATEWAY_TIMEOUT,
                 ..
-            })
+            }))
         ));
         let result = rt
             .dial_any_validated(
@@ -5359,6 +5400,84 @@ mod tests {
             )
             .await;
         assert!(matches!(result,Ok((addr,_)) if addr==ready));
+    }
+
+    #[tokio::test]
+    async fn a_tcp_connect_failure_after_a_tls_timeout_is_not_definite_unreachability() {
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("stalled endpoint");
+        let stalled_addr = stalled.local_addr().expect("stalled");
+        let refused = tokio::net::TcpSocket::new_v4().expect("socket");
+        refused
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("reserve port");
+
+        let challenge = crate::AcmeChallengeStore::new();
+        challenge
+            .install_tls_alpn01("origin.test", "local test key authorization")
+            .expect("test root");
+        let root = challenge
+            .tls_alpn_registry()
+            .lookup("origin.test")
+            .expect("test certificate");
+        let config = crate::Config::from_toml_str(&format!(
+            r#"
+[tls_profiles.origin]
+[[listeners]]
+id = "local"
+bind = "127.0.0.1:0"
+protocol = "http"
+[[upstreams]]
+id = "test"
+scheme = "https"
+tls_profile = "origin"
+sni_server_name = "origin.test"
+http_version = "h1"
+connect_timeout_ms = 200
+endpoints = [{{addr = "{stalled_addr}"}}]
+"#,
+        ))
+        .expect("config");
+        let server = crate::ServerBuilder::new(config)
+            .with_in_memory_upstream_roots("test", root.cert.clone())
+            .build()
+            .expect("build server");
+        let rt = server.upstream_for_test("test").expect("upstream");
+
+        // The first listening socket completes TCP but never sends a TLS response.
+        let result = rt
+            .dial_any_validated(
+                "test",
+                &[stalled_addr, refused.local_addr().expect("refused")],
+                Duration::from_secs(2),
+                false,
+                None,
+                &ServerMetrics::default(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(DialError::Other(AttemptError {
+                reason: "upstream TCP connect failed" | "upstream TCP connect timed out",
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn send_progress_is_shared_even_without_a_header_snapshot() {
+        let mut req = Request::new(RequestBody::empty(0));
+        let observer = SendProgress::track(req.extensions_mut());
+        let (mut parts, _) = req.into_parts();
+        assert!(!observer.started());
+
+        let upstream = Request::new(RequestBody::empty(0));
+        assert!(
+            capture_final_request_snapshot(&parts, &upstream, NegotiatedHttpProto::Http1).is_none()
+        );
+        assert!(observer.started());
+        assert!(SendProgress::track(&mut parts.extensions).started());
     }
 
     #[tokio::test]
