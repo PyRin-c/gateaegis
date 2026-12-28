@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Generate a target-specific CycloneDX 1.6 inventory of the locked release graph."""
+"""Generate a target-specific CycloneDX 1.6 inventory of release files and dependencies."""
 
 import argparse
 import hashlib
 import json
 import re
+import stat
 import subprocess
 import sys
+import tarfile
 import tomllib
 import uuid
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +22,22 @@ TARGETS = json.loads((ROOT / ".github/release-targets.json").read_text(encoding=
 ARCHIVES = {row["target"]: row["archive"] for row in TARGETS}
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 PACKAGE = re.compile(r"(\d+)\|([\w-]+) v(\S+?)(?: \(.*\))?\|([^|]*)")
+INFERENCE_FILES = frozenset({
+    "scripts/inference_bench.py",
+    "scripts/inference_compare.py",
+    "scripts/inference_mock_cluster.py",
+    "scripts/inference_scheduling_mock.py",
+    "scripts/inference_sse_probe.py",
+    "scripts/inference_manifest.py",
+    "examples/gateaegis.inference.toml",
+    "examples/gateaegis.inference-routing.toml",
+    "examples/gateaegis.inference-estimated.toml",
+    "examples/inference_kv_adapter.py",
+    "docs/inference.md",
+    "docs/inference_ja.md",
+    "docs/inference-routing.md",
+    "docs/inference-routing_ja.md",
+})
 Package = tuple[str, str]
 
 
@@ -64,19 +84,76 @@ def component(key: Package, package: dict, license_text: str) -> dict:
     return item
 
 
+def archive_file_components(archive: BinaryIO, name: str, kind: str) -> list[dict]:
+    """Hash the distributed regular files without extracting them to the filesystem."""
+    root = name.removesuffix(f".{kind}")
+    hashes: dict[str, str] = {}
+
+    def add(member: str, size: int, stream: BinaryIO) -> None:
+        prefix, _, relative = member.partition("/")
+        if (
+            prefix != root or not relative or relative in hashes
+            or any(part in ("", ".", "..") for part in relative.split("/"))
+            or "\\" in relative or ":" in relative
+        ):
+            raise ValueError(f"invalid or duplicate archive member: {member}")
+        if size == 0 and relative in INFERENCE_FILES:
+            raise ValueError(f"empty inference release file: {relative}")
+        hashes[relative] = hashlib.file_digest(stream, "sha256").hexdigest()
+
+    if kind == "zip":
+        with zipfile.ZipFile(archive) as package:
+            for entry in package.infolist():
+                name = entry.filename.replace("\\", "/")
+                mode = stat.S_IFMT(entry.external_attr >> 16)
+                if name.endswith("/") and mode in (0, stat.S_IFDIR):
+                    continue
+                if mode not in (0, stat.S_IFREG):
+                    raise ValueError(f"expected a regular archive member: {name}")
+                with package.open(entry) as stream:
+                    add(name, entry.file_size, stream)
+    else:
+        with tarfile.open(fileobj=archive, mode="r:gz") as package:
+            for entry in package:
+                if entry.isdir():
+                    continue
+                if not entry.isfile():
+                    raise ValueError(f"expected a regular archive member: {entry.name}")
+                stream = package.extractfile(entry)
+                if stream is None:
+                    raise ValueError(f"archive member has no data stream: {entry.name}")
+                with stream:
+                    add(entry.name, entry.size, stream)
+
+    missing = INFERENCE_FILES - hashes.keys()
+    if missing:
+        raise ValueError(f"release archive is missing inference files: {', '.join(sorted(missing))}")
+    return [
+        {
+            "type": "file",
+            "bom-ref": f"file:{quote(name, safe='/')}",
+            "name": name,
+            "hashes": [{"alg": "SHA-256", "content": digest}],
+        }
+        for name, digest in sorted(hashes.items())
+    ]
+
+
 def build_bom(*, target: str, archive: Path, lock_path: Path, tree_output: str) -> dict:
     root, graph, licenses = parse_tree(tree_output)
     if target not in ARCHIVES or archive.name != f"gateaegis-v{root[1]}-{target}.{ARCHIVES[target]}":
         raise ValueError(f"archive does not match package version and target: {archive.name}")
     if archive.is_symlink() or not archive.is_file() or not archive.stat().st_size:
         raise ValueError(f"expected a nonempty archive: {archive.name}")
-    with archive.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     with lock_path.open("rb") as file:
         packages = tomllib.load(file)["package"]
     lock = {(pkg["name"], pkg["version"]): pkg for pkg in packages}
     if len(lock) != len(packages) or graph.keys() - lock.keys():
         raise ValueError("Cargo.lock does not uniquely identify each resolved package")
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        stream.seek(0)
+        files = archive_file_components(stream, archive.name, ARCHIVES[target])
 
     app = component(root, lock[root], licenses[root])
     app["type"] = "application"
@@ -95,7 +172,10 @@ def build_bom(*, target: str, archive: Path, lock_path: Path, tree_output: str) 
             "component": app,
             "properties": [{"name": "gateaegis:cargo-graph", "value": "default features, normal and build edges"}],
         },
-        "components": [component(key, lock[key], licenses[key]) for key in sorted(graph) if key != root],
+        "components": [
+            *(component(key, lock[key], licenses[key]) for key in sorted(graph) if key != root),
+            *files,
+        ],
         "dependencies": [
             {"ref": purl(key), "dependsOn": sorted(map(purl, graph[key]))} for key in sorted(graph)
         ],
@@ -128,5 +208,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         generate(target=args.target, archive=args.archive, output=args.output, repo_root=ROOT)
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (
+        OSError, ValueError, KeyError, subprocess.CalledProcessError, zipfile.BadZipFile, tarfile.TarError,
+    ) as error:
         sys.exit(f"release SBOM generation failed: {error}")

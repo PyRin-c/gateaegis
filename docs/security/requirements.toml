@@ -99,3 +99,61 @@ tests = [
 evidence = "Verify the release workflow's SBOM and attestation against a published tag before treating this requirement as passed."
 scope = "published release artifacts"
 verification = "release-workflow"
+
+[[requirements]]
+id = "SEC-008"
+implementation = [
+  "crates/gateaegis-core/src/inference/config.rs",
+  "crates/gateaegis-core/src/inference/gateway.rs",
+  "crates/gateaegis-core/src/inference/kv.rs",
+  "crates/gateaegis-core/src/inference/policy.rs",
+  "crates/gateaegis-core/src/inference/quota.rs",
+  "crates/gateaegis-core/src/inference/quota/remote.rs",
+  "crates/gateaegis-core/src/inference/quota/shared.rs",
+  "crates/gateaegis-core/src/inference/scheduler.rs",
+  "crates/gateaegis-core/src/inference/routing.rs",
+  "crates/gateaegis-core/src/inference/routing/service.rs",
+  "crates/gateaegis-core/src/inference/telemetry.rs",
+  "crates/gateaegis-core/src/inference/telemetry/prometheus.rs",
+  "crates/gateaegis-core/src/lb.rs",
+  "crates/gateaegis-core/src/proxy.rs",
+  "crates/gateaegis-core/src/inference/stream.rs",
+  "crates/gateaegis-core/src/server.rs",
+]
+title = "Inference admission and stream lifetime"
+status = "implemented"
+control = "Configured inference routes authorize the model, bound requests and reservations, restrict worker selection during telemetry failures, scope optional KV estimates to the request, tenant, deployment and worker process, and release active upstream work on termination."
+tests = [
+  "crates/gateaegis-core/tests/inference_kv.rs::tokenizer_locality_stays_bound_to_trusted_identity_fresh_epoch_and_available_capacity",
+  "crates/gateaegis-core/src/inference/kv.rs::inference::kv::tests::malformed_or_ambiguous_hints_preserve_only_the_exact_count",
+  "crates/gateaegis-core/src/inference/routing/service.rs::inference::routing::service::tests::pending_work_does_not_decay_and_overrun_releases_without_a_ghost",
+  "crates/gateaegis-core/tests/inference_routing.rs::estimated_enforce_prefers_faster_service_and_returns_to_p2c_when_stale",
+  "crates/gateaegis-core/tests/inference_routing.rs::estimated_observe_keeps_p2c_dispatch_and_records_recommendation",
+  "crates/gateaegis-core/tests/inference_routing.rs::enforce_uses_load_and_falls_back_for_invalid_telemetry",
+  "crates/gateaegis-core/tests/inference_routing.rs::concurrent_short_streams_spread_work_between_scrapes_and_release_local_load",
+  "crates/gateaegis-core/src/inference/routing.rs::inference::routing::tests::scrape_reconciles_only_dispatches_before_cutoff_and_keeps_late_work_live",
+  "crates/gateaegis-core/src/lb.rs::lb::tests::ranked_p2c_bounds_the_authorized_tier_without_truncating",
+  "crates/gateaegis-core/tests/inference_routing.rs::wrong_model_quarantine_survives_reload_until_a_valid_scrape",
+  "crates/gateaegis-core/src/inference/config.rs::inference::config::tests::routed_engine_cannot_expose_metrics_through_an_origin_shield",
+  "crates/gateaegis-core/src/server.rs::server::inference_exposure_tests::handler_upstream_preserves_the_inference_boundary",
+  "crates/gateaegis-core/src/inference/config.rs::inference::config::tests::routing_requires_distinct_static_sockets_and_p2c",
+  "crates/gateaegis-core/tests/inference_routing.rs::reload_replaces_pollers_without_interrupting_stream_or_admission",
+  "crates/gateaegis-core/src/inference/telemetry/prometheus.rs::inference::telemetry::prometheus::tests::invalidates_missing_malformed_or_ambiguous_series",
+  "crates/gateaegis-core/src/inference/telemetry/prometheus.rs::inference::telemetry::prometheus::tests::detects_new_process_engine_change_and_per_engine_counter_reset",
+  "crates/gateaegis-core/src/inference/routing.rs::inference::routing::tests::mismatched_and_replaced_peers_cannot_receive_fallback",
+  "crates/gateaegis-core/src/inference/policy.rs::inference::policy::tests::checks_endpoint_specific_controls_and_reserves_all_choices",
+  "crates/gateaegis-core/src/inference/config.rs::inference::config::tests::rejects_unverified_or_colliding_tenant_headers",
+  "crates/gateaegis-core/tests/inference_gateway.rs::inference_rejects_before_dispatch_and_retains_quota_on_reload",
+  "crates/gateaegis-core/tests/inference_gateway.rs::inference_remote_quota_is_shared_and_fails_closed_without_ack",
+  "crates/gateaegis-core/tests/inference_gateway.rs::inference_sse_delivers_early_tokens_and_accounts_usage",
+  "crates/gateaegis-core/tests/inference_gateway.rs::inference_sheds_overload_and_releases_slot_after_header_timeout",
+  "crates/gateaegis-core/src/inference/scheduler.rs::inference::scheduler::tests::rotates_tenants_and_preserves_each_tenants_fifo",
+  "crates/gateaegis-core/tests/inference_gateway.rs::inference_stream_timeout_and_disconnect_cancel_upstream",
+  "crates/gateaegis-core/src/inference/policy.rs::inference::policy::tests::rejects_ambiguity_and_unrecognized_workload_controls",
+  "crates/gateaegis-core/src/inference/quota.rs::inference::quota::tests::quota_reservation_refunds_before_dispatch_and_settles_measured_usage",
+  "crates/gateaegis-core/src/inference/stream/tests.rs::inference::stream::tests::drop_cancels_a_silent_upstream_or_a_full_pump",
+  "crates/gateaegis-core/src/inference/stream/tests.rs::inference::stream::tests::first_output_deadline_ignores_role_and_pings",
+]
+evidence = "cargo test --workspace --all-targets --locked"
+scope = "Gateway behavior with synthetic payloads. Engine-side GPU release needs separate deployment evidence."
+verification = "cargo-tests"

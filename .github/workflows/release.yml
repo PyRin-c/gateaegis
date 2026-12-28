@@ -158,11 +158,14 @@ jobs:
           set -euo pipefail
           PKG_NAME="gateaegis-${TAG}-${TARGET}"
           STAGE="dist/${PKG_NAME}"
-          mkdir -p "${STAGE}/examples"
+          mkdir -p "${STAGE}"/{examples,scripts,docs}
           cp "target/${TARGET}/release/gateaegis" "${STAGE}/gateaegis"
           chmod 0755 "${STAGE}/gateaegis"
           cp LICENSE crates/gateaegis/LICENSE-webpki-roots README.md README_ja.md "${STAGE}/"
-          cp examples/gateaegis.quickstart.toml examples/gateaegis.production.toml "${STAGE}/examples/"
+          cp examples/gateaegis.{quickstart,production,inference,inference-routing,inference-estimated}.toml "${STAGE}/examples/"
+          cp examples/inference_kv_adapter.py "${STAGE}/examples/"
+          cp scripts/inference_{bench,compare,mock_cluster,scheduling_mock,sse_probe,manifest}.py "${STAGE}/scripts/"
+          cp docs/inference{,_ja,-routing,-routing_ja}.md "${STAGE}/docs/"
           tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
           ls -lh "dist/${PKG_NAME}.tar.gz"
 
@@ -176,10 +179,19 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $pkgName = "gateaegis-$env:TAG-$env:TARGET"
           $stage = "dist\$pkgName"
-          New-Item -ItemType Directory -Force -Path "$stage\examples" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage\examples", "$stage\scripts", "$stage\docs" | Out-Null
           Copy-Item "target\$env:TARGET\release\gateaegis.exe" "$stage\gateaegis.exe"
           Copy-Item LICENSE, crates\gateaegis\LICENSE-webpki-roots, README.md, README_ja.md "$stage\"
-          Copy-Item examples\gateaegis.quickstart.toml, examples\gateaegis.production.toml "$stage\examples\"
+          $examples = 'quickstart', 'production', 'inference', 'inference-routing', 'inference-estimated' |
+            ForEach-Object { "examples\gateaegis.$_.toml" }
+          Copy-Item -LiteralPath $examples -Destination "$stage\examples\"
+          Copy-Item -LiteralPath examples\inference_kv_adapter.py -Destination "$stage\examples\"
+          $tools = 'bench', 'compare', 'mock_cluster', 'scheduling_mock', 'sse_probe', 'manifest' |
+            ForEach-Object { "scripts\inference_$_.py" }
+          Copy-Item -LiteralPath $tools -Destination "$stage\scripts\"
+          $docs = 'inference', 'inference_ja', 'inference-routing', 'inference-routing_ja' |
+            ForEach-Object { "docs\$_.md" }
+          Copy-Item -LiteralPath $docs -Destination "$stage\docs\"
           Compress-Archive -Path $stage -DestinationPath "dist\$pkgName.zip" -CompressionLevel Optimal
           Get-Item "dist\$pkgName.zip" | Format-Table Name, Length
 

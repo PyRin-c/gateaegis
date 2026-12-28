@@ -7,6 +7,12 @@
 ## [Unreleased]
 
 ### 追加
+- 推論先の選択に直近の配分と完了を即時反映し、指標の古さによる配分の偏りを抑えました。現行版と旧版の実行ファイルを指定し、P2C を含む 3 条件を比較できます。
+- [vLLM ワーカーの選択](docs/inference-routing_ja.md)を追加しました。候補の比較だけを行うモード、負荷情報の非同期取得、取得障害時の P2C への切り替え、再読み込みをまたぐモデルの分離に対応します。
+- [推定完了時間によるワーカー選択](examples/gateaegis.inference-estimated.toml)を任意で有効にできます。入力処理と出力生成の速度を別々に更新し、先行要求の残り時間とテナントごとの KV 再利用見込みを比較します。
+- SSE の比較試験で負荷別の SLO と GPU 台数を指定し、要求別の結果やワーカー交代時の挙動を記録できます。配布ファイルごとのハッシュを SBOM に追加し、配備先固有の推論用ファイルを検証するツールも同梱します。
+- テキスト版の Chat Completions、Responses、Messages、Embeddings に対応する[推論ゲートウェイ設定](docs/inference_ja.md)を追加しました。テナント別のモデル認可、入力・生成上限、待ち行列の順番制御に加え、外部のトークン計数、生成停止、共有予算サービスを利用できます。
+- 推論の完了・遅延指標、模擬 SSE 配信試験、負荷ベンチマークを追加しました。リクエストの説明と NGINX 移行診断でも推論向けの設定を確認できます。
 - セキュリティ要件台帳と、コミット・個別テスト結果・Policy B の結果を記録する OS 別の CI レポートを追加しました。
 - ターゲットごとに CycloneDX 1.6 の SBOM を生成し、タグのプッシュ時にビルド来歴と SBOM の証明を発行して公開前に検証します。
 - **VOD・超低遅延ライブ動画ストリーミング最適化および静止 L2 キャッシュ（`gateaegis-core::cache`, `media`, `mp4`, `moq`, `auth`, `traffic`, `static_files`, `server`, `gateaegis-tls`）**:
@@ -25,6 +31,7 @@
   - Rust の構造体リテラル構築では新規フィールドの指定が必要です（`CacheConfig` は `Default` 未実装のため `read_while_writer: true`, `l2_write_policy: CacheL2WritePolicy::Always` を明示指定、`UpstreamRuntimeSpec` には `http2: Http2TuningConfig::default()` を追加、`HierarchicalCacheSpec` / `ListenerConfig` / `UpstreamConfig` は `..HierarchicalCacheSpec::default()` / `..ListenerConfig::default()` / `..UpstreamConfig::default()` が利用可能です）。
 
 ### 修正
+- 通常のプロキシルートでも、`text/event-stream` の動的圧縮と本文置換を省略し、途中のイベントが終端まで保留される問題を修正しました。
 - ループバック管理 API のバインドに失敗した場合に、既存のトークンファイルを維持するようにしました。
 - Rust の `Debug` 出力で、認証と Cookie に関わるヘッダーの値を重複分も含めてマスクします。転送時の値と順序は維持します。
 

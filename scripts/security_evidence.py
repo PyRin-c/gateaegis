@@ -28,7 +28,7 @@ def load_requirements(path: Path = REQUIREMENTS) -> list[dict]:
         data = tomllib.load(file)
     records = data["requirements"]
     expected = {f"SEC-{n:03}": "cargo-tests" for n in range(1, 6)}
-    expected.update({"SEC-006": "policy-script", "SEC-007": "release-workflow"})
+    expected.update({"SEC-006": "policy-script", "SEC-007": "release-workflow", "SEC-008": "cargo-tests"})
     if data["schema_version"] != 1 or len({r["id"] for r in records}) != len(records):
         raise ValueError("invalid register version or duplicate requirement")
     for record in records:

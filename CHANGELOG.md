@@ -7,6 +7,12 @@ All notable changes to **GateAegis** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Inference routing now accounts for live assignments and completions between scrapes, with bounded corrections for engine pressure. The comparison tool can run a previous executable alongside the new build and P2C.
+- [vLLM worker routing](docs/inference-routing.md) with observation before activation, bounded background collection, P2C fallback, and model isolation across reloads.
+- [Optional completion-time scheduling](examples/gateaegis.inference-estimated.toml) learns worker prefill and decode costs separately, tracks remaining work and accepts tenant-scoped KV reuse estimates from a trusted tokenizer.
+- Paired SSE comparisons with per-workload SLOs, GPU counts, raw samples and worker replacement exercises. Release SBOMs now include file digests. A deployment manifest tool checks site-specific inference assets.
+- [Inference gateway profiles](docs/inference.md) for text Chat Completions, Responses, Messages and Embeddings. Profiles authorize tenant models, cap request and generation costs, schedule queued tenants in rotation, and support external token counting, cancellation and shared budget services.
+- Inference completion and timing metrics, a synthetic SSE delivery probe, a load benchmark and inference guidance in request explanations and NGINX migration reports.
 - A security requirements register and per-OS CI reports with commit, mapped test outcomes and Policy B results.
 - Target-specific CycloneDX 1.6 inventories and tag-only GitHub attestations for build provenance and SBOMs, verified before publication.
 - **VOD & Ultra-Low-Latency Live Video Streaming Optimizations (`gateaegis-core::cache`, `media`, `mp4`, `moq`, `auth`, `traffic`, `static_files`, `server`, `gateaegis-tls`)**:
@@ -25,6 +31,7 @@ All notable changes to **GateAegis** are documented in this file.
   - Direct Rust struct literals must now supply the new fields (`CacheConfig` does not implement `Default` — add `read_while_writer: true` and `l2_write_policy: CacheL2WritePolicy::Always`; `UpstreamRuntimeSpec` added `http2: Http2TuningConfig::default()`; `HierarchicalCacheSpec`, `ListenerConfig`, and `UpstreamConfig` implement `Default` so `..HierarchicalCacheSpec::default()` / `..ListenerConfig::default()` / `..UpstreamConfig::default()` remain valid).
 
 ### Fixed
+- Ordinary proxy responses marked `text/event-stream` now skip dynamic compression and body substitution so early events can reach the client before EOF.
 - Preserve the current loopback admin token file when the new listener cannot bind.
 - Mask credential and cookie header values in Rust `Debug` output, including repeated headers. Forwarding preserves their bytes and order.
 

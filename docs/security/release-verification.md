@@ -35,6 +35,8 @@ The first verification checks the archive, its SBOM and the checksum manifest ag
 
 ## Scope and operation
 
+For releases that include the inference tools, the SBOM also lists the SHA-256 of each regular archive member as a file component, including the example policies, guides and Python scripts. Deployment-specific tokenizers, templates, pricing tables, model mappings, plugins and policies belong in a [separately verified inventory](../inference-routing.md). The release attestation does not cover files added or edited on site.
+
 - Each `<archive>.cdx.json` inventories the default-feature `gateaegis` Cargo graph for that target, including normal and build dependencies. Versions, Cargo-declared licenses and dependency edges come from the locked graph. Registry hashes cover crate downloads. The application hash covers the complete release archive. The inventory excludes development-only dependencies, the compiler and OS libraries. A build dependency can appear even when it contributes no runtime code.
 - A manual release run builds the archive/SBOM pairs, checks their names, targets, versions and digests, and uploads the unsigned `verified-release` workflow artifact for seven days. Only a matching tag push that passes CI can sign and publish. The signing jobs use GitHub OIDC and [artifact attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations). Verify the result before relying on its origin. A valid signature cannot establish the correctness of the software.
 - Maintainers can reproduce one inventory using Python 3.11+ in the matching source checkout with the exact artifact. The UUID and generation timestamp vary with each run. To verify published signatures, keep the original SBOM.
