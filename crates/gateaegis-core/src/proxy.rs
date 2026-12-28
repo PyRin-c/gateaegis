@@ -3486,13 +3486,27 @@ fn build_upstream_request(
     Ok(req)
 }
 
+/// Shared by observers of a single proxy request, including its retry attempts.
+#[derive(Clone, Default)]
+pub(crate) struct SendProgress(Arc<core::sync::atomic::AtomicBool>);
+
+impl SendProgress {
+    pub(crate) fn track(extensions: &mut http::Extensions) -> Self {
+        extensions.get_or_insert_default::<Self>().clone()
+    }
+
+    pub(crate) fn started(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 fn capture_final_request_snapshot(
     orig_parts: &http::request::Parts,
     upstream_req: &Request<RequestBody>,
     proto: NegotiatedHttpProto,
 ) -> Option<PostFilterRequestSnapshot> {
-    if let Some(attempt) = orig_parts.extensions.get::<ContinuityAttempt>() {
-        attempt.before_send();
+    if let Some(progress) = orig_parts.extensions.get::<SendProgress>() {
+        progress.0.store(true, Ordering::Release);
     }
     orig_parts.extensions.get::<CaptureFinalRequestHeaders>()?;
     let mut headers = upstream_req.headers().clone();
@@ -5006,6 +5020,82 @@ mod tests {
             )
             .await;
         assert!(matches!(result,Ok((addr,_)) if addr==ready));
+    }
+
+    #[tokio::test]
+    async fn a_tcp_connect_failure_after_a_tls_timeout_is_not_definite_unreachability() {
+        let challenge = crate::AcmeChallengeStore::new();
+        challenge
+            .install_tls_alpn01("origin.test", "local test key authorization")
+            .expect("test root");
+        let root = challenge
+            .tls_alpn_registry()
+            .lookup("origin.test")
+            .expect("test certificate");
+        let (client, fingerprint) = gateaegis_tls::build_tcp_client_config(
+            &gateaegis_tls::TlsPolicySpec::default(),
+            &root.cert,
+            None,
+            vec![b"http/1.1".to_vec()],
+        )
+        .expect("TLS client");
+        let client = Arc::new(client);
+        let mut rt = runtime();
+        let runtime = Arc::get_mut(&mut rt).expect("runtime");
+        runtime.connect_timeout = Duration::from_millis(200);
+        runtime.scheme = UpstreamScheme::Https;
+        runtime.tls = Some(UpstreamTlsRuntime {
+            client_config: Arc::clone(&client),
+            h1_client_config: client,
+            sni: gateaegis_tls::parse_sni_server_name("origin.test").expect("SNI"),
+            authority_str: "origin.test".into(),
+            fingerprint,
+            has_client_cert: false,
+        });
+
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("stalled endpoint");
+        let refused = tokio::net::TcpSocket::new_v4().expect("socket");
+        refused
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("reserve port");
+        // The first listening socket completes TCP but never sends a TLS response.
+        let result = rt
+            .dial_any_validated(
+                "test",
+                &[
+                    stalled.local_addr().expect("stalled"),
+                    refused.local_addr().expect("refused"),
+                ],
+                Duration::from_secs(2),
+                false,
+                None,
+                &ServerMetrics::default(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(DialError::Other(AttemptError {
+                reason: "upstream TCP connect failed" | "upstream TCP connect timed out",
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn send_progress_is_shared_even_without_a_header_snapshot() {
+        let mut req = Request::new(RequestBody::empty(0));
+        let observer = SendProgress::track(req.extensions_mut());
+        let (mut parts, _) = req.into_parts();
+        assert!(!observer.started());
+
+        let upstream = Request::new(RequestBody::empty(0));
+        assert!(
+            capture_final_request_snapshot(&parts, &upstream, NegotiatedHttpProto::Http1).is_none()
+        );
+        assert!(observer.started());
+        assert!(SendProgress::track(&mut parts.extensions).started());
     }
 
     #[tokio::test]

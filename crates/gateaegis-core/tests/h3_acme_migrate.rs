@@ -98,6 +98,129 @@ fn self_signed_ed25519(
     (cert.der().clone(), key.pkcs8())
 }
 
+#[tokio::test]
+async fn http3_public_notice_requires_known_empty_request() {
+    let origin = tokio::net::TcpSocket::new_v4().expect("origin socket");
+    origin
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("reserve origin without listening");
+    let origin_addr = origin.local_addr().expect("origin address");
+    let policy = TlsPolicySpec::default();
+    let (cert, key) = self_signed_ed25519("h3.example", 402);
+    let loaded =
+        load_certificate_from_der("h3-site", vec![cert.clone()], key, &policy).expect("load cert");
+    let config: Config = toml::from_str(&format!(
+        r#"
+[server.continuity.public.GET]
+notice = "A public notice"
+notice_until = "2099-01-01T00:00:00Z"
+[tls_profiles.public]
+[[listeners]]
+id = "local"
+protocol = "https"
+tls_profile = "public"
+bind = "127.0.0.1:0"
+enable_http3 = true
+[[upstreams]]
+id = "origin"
+endpoints = [{{addr="{origin_addr}"}}]
+allow_private_ips = true
+connect_timeout_ms = 100
+passive_unhealthy_threshold = 0
+[[routes]]
+id = "public"
+listener = "local"
+host = "h3.example"
+path_exact = "/public"
+action = {{type="proxy", upstream="origin"}}
+"#,
+    ))
+    .expect("config");
+    let handle = ServerBuilder::new(config)
+        .with_in_memory_certificate("h3-site", vec!["h3.example".into()], loaded)
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = handle.bound_listeners()[0]
+        .quic_local_addr
+        .expect("QUIC address");
+    let (client, _) = build_quic_client_config(&policy, &[cert], None, vec![b"h3".to_vec()])
+        .expect("QUIC client config");
+    let mut endpoint = quinn::Endpoint::new(
+        build_quic_endpoint_config().expect("endpoint config"),
+        None,
+        std::net::UdpSocket::bind("127.0.0.1:0").expect("client UDP"),
+        Arc::new(quinn::TokioRuntime),
+    )
+    .expect("endpoint");
+    endpoint.set_default_client_config(client);
+    let connection = endpoint
+        .connect(addr, "h3.example")
+        .expect("connect")
+        .await
+        .expect("handshake");
+    let (mut driver, mut client) = h3::client::new(h3_quinn::Connection::new(connection))
+        .await
+        .expect("HTTP/3 client");
+    tokio::spawn(async move {
+        let _ = core::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    for kind in ["empty", "open", "data", "trailers", "referer"] {
+        let mut req = Request::builder()
+            .uri("https://h3.example/public")
+            .header("te", "trailers");
+        if kind == "open" {
+            req = req.header("content-length", "0");
+        } else if kind == "referer" {
+            req = req.header("referer", "https://h3.example/account");
+        }
+        let mut stream = client
+            .send_request(req.body(()).expect("request"))
+            .await
+            .expect("send");
+        if kind == "data" {
+            stream
+                .send_data(Bytes::from_static(b"data"))
+                .await
+                .expect("data");
+        } else if kind == "trailers" {
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("x-user-id", HeaderValue::from_static("private"));
+            stream.send_trailers(trailers).await.expect("trailers");
+        }
+        if kind != "open" {
+            stream.finish().await.expect("finish");
+        }
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(5), stream.recv_response())
+                .await
+                .expect("response deadline")
+                .expect("response");
+        if kind == "empty" {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["x-gateaegis-notice"], "1");
+        } else {
+            assert!(
+                matches!(
+                    response.status(),
+                    StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+                ),
+                "{kind}"
+            );
+            assert!(
+                !response.headers().contains_key("x-gateaegis-notice"),
+                "{kind}"
+            );
+        }
+        while stream.recv_data().await.expect("response body").is_some() {}
+    }
+    endpoint.close(quinn::VarInt::from_u32(0), b"done");
+    handle.shutdown_gracefully().await.expect("shutdown");
+}
+
 fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

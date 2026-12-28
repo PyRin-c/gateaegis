@@ -4879,6 +4879,9 @@ pub(crate) async fn dispatch_http_request(
                                 );
                             let attempt = crate::continuity::Attempt::default();
                             req.extensions_mut().insert(attempt.clone());
+                            let progress = crate::proxy::SendProgress::track(req.extensions_mut());
+                            let grpc_content_type =
+                                crate::continuity::grpc_content_type(req.headers());
                             match up
                                 .proxy_request_or_fail(
                                     conn_info,
@@ -4890,16 +4893,29 @@ pub(crate) async fn dispatch_http_request(
                                 .await
                             {
                                 Ok(response) => {
-                                    attempt.headers_received();
+                                    if progress.started()
+                                        && response
+                                            .extensions()
+                                            .get::<crate::DecisionTag>()
+                                            .is_none()
+                                    {
+                                        attempt.headers_received();
+                                    }
                                     response
                                 }
-                                Err((_, fallback)) => attempt.on_failure(
-                                    rule,
-                                    &req_method,
-                                    public,
-                                    time::OffsetDateTime::now_utc(),
-                                    fallback,
-                                ),
+                                Err(failure) => {
+                                    if progress.started() {
+                                        attempt.possibly_sent();
+                                    }
+                                    attempt.on_failure(
+                                        rule,
+                                        &req_method,
+                                        public,
+                                        time::OffsetDateTime::now_utc(),
+                                        failure,
+                                        grpc_content_type,
+                                    )
+                                }
                             }
                         } else if let Some(handler) = &runtime.handler {
                             let metrics = Arc::clone(&runtime.metrics);
@@ -6051,7 +6067,7 @@ pub(crate) async fn dispatch_http_request(
 
     // 7a. RFC 8297 `103 Early Hints` Link propagation (wire-level 103 emitted by HTTP/3 + Link
     //     preload headers attached on 2xx responses across H1/H2/H3).
-    if resp.status().is_success() && !route_early_hints.is_empty() {
+    if !continuity_generated && resp.status().is_success() && !route_early_hints.is_empty() {
         let mut combined = resp
             .extensions()
             .get::<EarlyHintsLinks>()

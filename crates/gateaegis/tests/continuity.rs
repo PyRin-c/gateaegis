@@ -19,7 +19,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpSocket, TcpStream},
     task::JoinHandle,
 };
@@ -136,6 +136,17 @@ async fn origin(hits: Arc<AtomicUsize>, h2: bool) -> (SocketAddr, JoinHandle<()>
                     if parts.uri.path().ends_with("/drop") {
                         return Err(io::Error::other("origin closed after reading request"));
                     }
+                    if parts.uri.path().ends_with("/stall") {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    if parts.uri.path().ends_with("/grpc-response") {
+                        return Ok(Response::builder()
+                            .header(header::CONTENT_TYPE, "application/grpc")
+                            .header("grpc-status", "7")
+                            .header("grpc-message", "origin denied")
+                            .body(Full::new(Bytes::new()))
+                            .expect("origin grpc response"));
+                    }
                     // Make the response slower than the configured hedge delay.
                     tokio::time::sleep(Duration::from_millis(60)).await;
                     Ok(Response::builder()
@@ -219,6 +230,16 @@ rewrites = [
     assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(body, "The public page is temporarily unavailable.");
 
+    let (parts, _) = request(
+        addr,
+        "GET",
+        "/op",
+        &[("priority", "u=0, i"), ("te", "trailers")],
+        b"",
+    )
+    .await;
+    assert_eq!(parts.headers["x-gateaegis-notice"], "1");
+
     for headers in [
         vec![("authorization", "Bearer user-token")],
         vec![("cookie", "session=private")],
@@ -226,6 +247,11 @@ rewrites = [
         vec![("x-user-id", "example-user"), ("connection", "x-user-id")],
         vec![("x-forwarded-client-cert", "test-client-cert")],
         vec![("accept", "application/json, */*")],
+        vec![("referer", "https://public.test/account")],
+        vec![("forwarded", "for=192.0.2.1")],
+        vec![("x-forwarded-for", "192.0.2.1")],
+        vec![("priority", "token=secret")],
+        vec![("te", "gzip, trailers")],
     ] {
         let (parts, body) = request(addr, "GET", "/op", &headers, b"").await;
         assert_connect_failure(&parts, &body);
@@ -444,6 +470,142 @@ async fn lost_response_to_a_mutation_is_reported_without_retries() {
     }
 }
 
+#[tokio::test]
+async fn grpc_mutation_failure_preserves_result_status_and_media_type() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (endpoint, task) = origin(Arc::clone(&hits), false).await;
+    let source = config_text(
+        &[endpoint],
+        "[server.continuity.public.POST]",
+        r#"
+add_headers = [{name="grpc-status", value="0", overwrite=true}]
+early_hints = ["</asset>; rel=preload"]
+"#,
+    )
+    .replace(
+        "http_version = \"h1\"",
+        "http_version = \"h1\"\nresponse_header_timeout_ms = 200",
+    );
+    let server = start(ServerBuilder::new(
+        Config::from_toml_str(&source).expect("config"),
+    ))
+    .await;
+    let addr = server.bound_listeners()[0].local_addr;
+    for (media_type, path) in [
+        ("application/grpc", "/op/drop"),
+        ("application/grpc+proto", "/op/stall"),
+        ("application/grpc-web+proto", "/op/drop"),
+        ("application/grpc-web-text+proto", "/op/stall"),
+    ] {
+        let (parts, body) =
+            request(addr, "POST", path, &[("content-type", media_type)], b"data").await;
+        assert_no_notice(&parts, &body, StatusCode::OK);
+        assert_eq!(parts.headers[header::CONTENT_TYPE], media_type);
+        assert_eq!(parts.headers["grpc-status"], "2");
+        assert_eq!(
+            parts.headers["grpc-message"],
+            "Check the result before resubmitting."
+        );
+        assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
+        assert!(!parts.headers.contains_key(header::LINK));
+        assert!(body.is_empty());
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    assert_eq!(server.metrics().snapshot().upstream_retries, 0);
+    server.shutdown_gracefully().await.expect("shutdown");
+
+    let source = source.replace(
+        r#"add_headers = [{name="grpc-status", value="0", overwrite=true}]"#,
+        "",
+    );
+    let config = Config::from_toml_str(&source).expect("config");
+    let server = start(ServerBuilder::new(config.clone())).await;
+    let addr = server.bound_listeners()[0].local_addr;
+    let (parts, body) = request(
+        addr,
+        "POST",
+        "/op/grpc-response",
+        &[("content-type", "application/grpc")],
+        b"",
+    )
+    .await;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert_eq!(parts.headers["grpc-status"], "7");
+    assert_eq!(parts.headers["grpc-message"], "origin denied");
+    assert!(body.is_empty());
+    server.shutdown_gracefully().await.expect("shutdown");
+
+    let mut blocked = config;
+    blocked.upstreams[0].allow_private_ips = false;
+    let server = start(ServerBuilder::new(blocked)).await;
+    let addr = server.bound_listeners()[0].local_addr;
+    let (parts, body) = request(
+        addr,
+        "POST",
+        "/op/drop",
+        &[("content-type", "application/grpc")],
+        b"",
+    )
+    .await;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert_eq!(parts.headers["grpc-status"], "14");
+    assert_eq!(parts.headers["grpc-message"], "upstream request failed");
+    assert!(body.is_empty());
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
+    server.shutdown_gracefully().await.expect("shutdown");
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_mutation_on_a_reused_connection_is_counted_once() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin");
+    let endpoint = origin.local_addr().expect("origin address");
+    let read_request = |request: String, method: &str| {
+        assert!(request.starts_with(method), "{request}");
+        assert!(request.ends_with("\r\n\r\n"), "{request}");
+    };
+    let peer = tokio::spawn(async move {
+        let (stream, _) = origin.accept().await.expect("accept");
+        let mut stream = BufReader::new(stream);
+        for method in ["GET /op/", "DELETE /op/"] {
+            let mut request = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(stream.read_line(&mut line).await.expect("request line"), 0);
+                request.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            read_request(request, method);
+            if method.starts_with("GET") {
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    .await
+                    .expect("response");
+            }
+        }
+    });
+    let source = config_text(&[endpoint], "[server.continuity.public.DELETE]", "");
+    let server = start(ServerBuilder::new(
+        Config::from_toml_str(&source).expect("config"),
+    ))
+    .await;
+    let addr = server.bound_listeners()[0].local_addr;
+    assert_eq!(
+        request(addr, "GET", "/op/warm", &[], b"").await.0.status,
+        StatusCode::NO_CONTENT
+    );
+    let (parts, body) = request(addr, "DELETE", "/op/drop", &[], b"").await;
+    assert_eq!(parts.status, StatusCode::BAD_GATEWAY);
+    let problem: serde_json::Value = serde_json::from_slice(&body).expect("problem JSON");
+    assert_eq!(problem["code"], "result_unknown");
+    peer.await
+        .expect("both requests arrived on the same connection");
+    assert_eq!(server.metrics().snapshot().upstream_retries, 0);
+    server.shutdown_gracefully().await.expect("shutdown");
+}
+
 #[test]
 fn continuity_configuration_rejects_unsupported_combinations() {
     let endpoint = SocketAddr::from(([127, 0, 0, 1], 23456));
@@ -498,4 +660,61 @@ fn continuity_configuration_rejects_unsupported_combinations() {
             .to_string()
             .contains("server.continuity.public")
     );
+    let error = parse(NOTICE, "propagate_pqc_headers = true").expect_err("incompatible notice");
+    assert!(
+        error
+            .to_string()
+            .contains("public notice is incompatible with propagate_pqc_headers")
+    );
+    parse(
+        "[server.continuity.public.POST]",
+        "propagate_pqc_headers = true",
+    )
+    .expect("continuity without a notice");
+}
+
+#[test]
+fn public_notice_requires_a_tcp_upstream_version() {
+    let endpoint = SocketAddr::from(([127, 0, 0, 1], 23456));
+    let parse = |version: &str, rules: &str| {
+        let source = format!(
+            "[tls_profiles.origin]\n{}",
+            config_text(&[endpoint], rules, "")
+        );
+        Config::from_toml_str(&source.replace(
+            "http_version = \"h1\"",
+            &format!("http_version = \"{version}\"\nscheme = \"https\"\nsni_server_name = \"origin.test\"\ntls_profile = \"origin\""),
+        ))
+    };
+    for version in ["h1", "h2", "auto"] {
+        parse(version, NOTICE).expect("TCP upstream supports public notices");
+    }
+    for version in ["h3", "prefer_h3"] {
+        let error = parse(version, NOTICE).expect_err("only TCP may have a public notice");
+        match error {
+            // The standalone parser rejects unimplemented protocol values at deserialization.
+            gateaegis_core::Error::ConfigParse(message) => {
+                assert!(
+                    message.contains("http_version")
+                        && message.contains(&format!("unknown variant `{version}`")),
+                    "{message}"
+                );
+            }
+            gateaegis_core::Error::ConfigValidation(message) => {
+                assert!(
+                    message.contains("server.continuity.public")
+                        && message.contains(
+                            "public notice requires an upstream http_version of h1, h2, or auto"
+                        ),
+                    "{message}"
+                );
+                parse(version, "[server.continuity.public.POST]")
+                    .expect("HTTP/3 continuity is available without a notice");
+            }
+            other => assert!(
+                matches!(other, gateaegis_core::Error::ConfigValidation(_)),
+                "{other}"
+            ),
+        }
+    }
 }

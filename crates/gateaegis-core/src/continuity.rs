@@ -17,17 +17,22 @@ use crate::{
     body::{GateBody, RequestBody},
     config::{Config, RouteAction},
     handler::ConnectionInfo,
+    proxy::UpstreamHttpVersion,
 };
 
 /// Continuity rules keyed by explicit route ID and exact HTTP method.
 pub type ContinuityConfig = BTreeMap<String, BTreeMap<String, ContinuityRule>>;
 
 /// A configured operation forwards at most one upstream HTTP request.
+/// A mutation with an uncertain result returns problem details for HTTP or status UNKNOWN
+/// for gRPC and gRPC-Web.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContinuityRule {
     /// Public plain text for anonymous, bodyless GET when the origin cannot be reached.
-    /// Set this only on routes whose content and paths are public.
+    /// Requires an H1, H2, or auto upstream and a route whose content and paths are public.
+    /// Requests with credentials, a query, a referrer, or forwarding headers are excluded.
+    /// An HTTP/3 client request must have reached a clean end without body data or trailers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
     /// Exclusive expiry of the public notice as an RFC 3339 timestamp.
@@ -48,8 +53,14 @@ pub(crate) fn validate(config: &Config) -> Result<(), Error> {
             .next()
             .filter(|_| routes.next().is_none() && !id.trim().is_empty())
             .ok_or_else(|| error("requires a unique, explicit route ID"))?;
-        if !matches!(route.action, RouteAction::Proxy { cache: None, .. })
-            || route.upstream_var.is_some()
+        let RouteAction::Proxy {
+            upstream,
+            cache: None,
+        } = &route.action
+        else {
+            return Err(error("requires an uncached fixed-upstream proxy"));
+        };
+        if route.upstream_var.is_some()
             || route.mirror.is_some()
             || route
                 .rewrites
@@ -79,6 +90,24 @@ pub(crate) fn validate(config: &Config) -> Result<(), Error> {
             }
             if rule.notice.is_none() && rule.notice_until.is_none() {
                 continue;
+            }
+            if route.propagate_pqc_headers {
+                return Err(error(
+                    "public notice is incompatible with propagate_pqc_headers",
+                ));
+            }
+            if config.upstreams.iter().any(|up| {
+                &up.id == upstream
+                    && !matches!(
+                        up.http_version,
+                        UpstreamHttpVersion::H1
+                            | UpstreamHttpVersion::H2
+                            | UpstreamHttpVersion::Auto
+                    )
+            }) {
+                return Err(error(
+                    "public notice requires an upstream http_version of h1, h2, or auto",
+                ));
             }
             let public = route.auth_basic.is_none()
                 && route.auth_request.is_none()
@@ -148,6 +177,18 @@ pub(crate) fn public_header(name: &HeaderName, value: &HeaderValue) -> bool {
                     || item.trim().eq_ignore_ascii_case("close")
             })
         }),
+        "priority" => value.to_str().is_ok_and(|value| {
+            value.split(',').all(|item| {
+                matches!(
+                    item.trim().as_bytes(),
+                    b"i" | b"i=?0" | b"i=?1" | [b'u', b'=', b'0'..=b'7']
+                )
+            })
+        }),
+        "te" => value
+            .as_bytes()
+            .trim_ascii()
+            .eq_ignore_ascii_case(b"trailers"),
         "accept-encoding"
         | "accept-language"
         | "cache-control"
@@ -170,7 +211,7 @@ pub(crate) fn public_header(name: &HeaderName, value: &HeaderValue) -> bool {
 /// Inspect the original wire request before sanitization, authentication and routing.
 pub(crate) fn public_request(req: &Request<RequestBody>, conn: &ConnectionInfo) -> bool {
     *req.method() == Method::GET
-        && req.body().is_known_empty()
+        && (req.body().is_known_empty() || req.extensions().get::<H3KnownEmpty>().is_some())
         && req.uri().query().is_none()
         && req
             .uri()
@@ -184,6 +225,22 @@ pub(crate) fn public_request(req: &Request<RequestBody>, conn: &ConnectionInfo) 
             .headers()
             .iter()
             .all(|(name, value)| public_header(name, value))
+}
+
+/// The HTTP/3 receiver observed a clean EOF with no DATA payload or trailers.
+#[derive(Clone)]
+pub(crate) struct H3KnownEmpty;
+
+pub(crate) fn grpc_content_type(headers: &HeaderMap) -> Option<HeaderValue> {
+    let value = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let media_type = value.split(';').next()?.trim();
+    let base = media_type.split('+').next()?;
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "application/grpc" | "application/grpc-web" | "application/grpc-web-text"
+    )
+    .then(|| HeaderValue::from_str(media_type).ok())
+    .flatten()
 }
 
 pub(crate) fn is_upgrade(headers: &HeaderMap) -> bool {
@@ -219,12 +276,15 @@ impl Attempt {
         self.advance(Phase::BeforeSend, Phase::ConnectFailed);
     }
 
-    pub(crate) fn before_send(&self) {
-        self.advance(Phase::BeforeSend, Phase::PossiblySent);
+    pub(crate) fn possibly_sent(&self) {
+        let mut phase = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if *phase != Phase::HeadersReceived {
+            *phase = Phase::PossiblySent;
+        }
     }
 
     pub(crate) fn headers_received(&self) {
-        self.advance(Phase::PossiblySent, Phase::HeadersReceived);
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Phase::HeadersReceived;
     }
 
     fn advance(&self, from: Phase, to: Phase) {
@@ -240,11 +300,12 @@ impl Attempt {
         method: &Method,
         public: bool,
         now: OffsetDateTime,
-        mut fallback: Response<GateBody>,
+        (status, mut fallback): (StatusCode, Response<GateBody>),
+        grpc_content_type: Option<HeaderValue>,
     ) -> Response<GateBody> {
         if fallback.extensions().get::<DecisionTag>().is_some()
             || !matches!(
-                fallback.status(),
+                status,
                 StatusCode::BAD_GATEWAY
                     | StatusCode::GATEWAY_TIMEOUT
                     | StatusCode::SERVICE_UNAVAILABLE
@@ -258,7 +319,7 @@ impl Attempt {
                 if let Some(notice) = &rule.notice {
                     let mut response = generated_response(
                         StatusCode::SERVICE_UNAVAILABLE,
-                        "text/plain; charset=utf-8",
+                        HeaderValue::from_static("text/plain; charset=utf-8"),
                         Bytes::copy_from_slice(notice.as_bytes()),
                         "public_notice",
                     );
@@ -274,9 +335,12 @@ impl Attempt {
                     Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
                 ) =>
             {
+                if let Some(content_type) = grpc_content_type {
+                    return grpc_result_unknown(content_type);
+                }
                 return generated_response(
-                    fallback.status(),
-                    "application/problem+json",
+                    status,
+                    HeaderValue::from_static("application/problem+json"),
                     Bytes::from_static(br#"{"code":"result_unknown","detail":"Check the result before resubmitting."}"#),
                     "result_unknown",
                 );
@@ -291,7 +355,7 @@ impl Attempt {
 
 fn generated_response(
     status: StatusCode,
-    content_type: &'static str,
+    content_type: HeaderValue,
     body: Bytes,
     reason: &'static str,
 ) -> Response<GateBody> {
@@ -299,11 +363,24 @@ fn generated_response(
     *response.status_mut() = status;
     response.extensions_mut().insert(DecisionTag(reason));
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CONTENT_TYPE, content_type);
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+fn grpc_result_unknown(content_type: HeaderValue) -> Response<GateBody> {
+    // Both gRPC and gRPC-Web support a trailers-only response with status in the header block.
+    let mut response =
+        generated_response(StatusCode::OK, content_type, Bytes::new(), "result_unknown");
+    let headers = response.headers_mut();
+    headers.insert("grpc-status", HeaderValue::from_static("2"));
+    headers.insert(
+        "grpc-message",
+        HeaderValue::from_static("Check the result before resubmitting."),
     );
     response
 }
@@ -343,7 +420,14 @@ mod tests {
         ] {
             let mut fallback = Response::new(GateBody::empty());
             *fallback.status_mut() = StatusCode::BAD_GATEWAY;
-            let response = attempt.on_failure(&rule, &Method::GET, true, now, fallback);
+            let response = attempt.on_failure(
+                &rule,
+                &Method::GET,
+                true,
+                now,
+                (fallback.status(), fallback),
+                None,
+            );
             assert_eq!(response.status(), status);
             assert_eq!(
                 response.extensions().get::<DecisionTag>(),
@@ -366,7 +450,8 @@ mod tests {
                 &Method::DELETE,
                 false,
                 OffsetDateTime::UNIX_EPOCH,
-                fallback,
+                (status, fallback),
+                None,
             )
         };
         let tag =
@@ -380,7 +465,7 @@ mod tests {
             tag(classify(StatusCode::BAD_GATEWAY, None)),
             Some(DecisionTag("unavailable"))
         );
-        attempt.before_send();
+        attempt.possibly_sent();
         attempt.connect_failed();
         assert_eq!(
             tag(classify(StatusCode::BAD_GATEWAY, None)),
