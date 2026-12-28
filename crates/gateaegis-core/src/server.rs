@@ -7377,6 +7377,13 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutIo<T> {
 }
 
 #[cfg(test)]
+impl Server {
+    pub(crate) fn upstream_for_test(&self, id: &str) -> Option<Arc<UpstreamRuntime>> {
+        self.snapshot.load().upstreams.get(id).cloned()
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::expect_used)]
 mod accept_tests {
     use super::{Config, ServerBuilder};

@@ -5024,6 +5024,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_tcp_connect_failure_after_a_tls_timeout_is_not_definite_unreachability() {
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("stalled endpoint");
+        let stalled_addr = stalled.local_addr().expect("stalled");
+        let refused = tokio::net::TcpSocket::new_v4().expect("socket");
+        refused
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("reserve port");
+
         let challenge = crate::AcmeChallengeStore::new();
         challenge
             .install_tls_alpn01("origin.test", "local test key authorization")
@@ -5032,42 +5041,35 @@ mod tests {
             .tls_alpn_registry()
             .lookup("origin.test")
             .expect("test certificate");
-        let (client, fingerprint) = gateaegis_tls::build_tcp_client_config(
-            &gateaegis_tls::TlsPolicySpec::default(),
-            &root.cert,
-            None,
-            vec![b"http/1.1".to_vec()],
-        )
-        .expect("TLS client");
-        let client = Arc::new(client);
-        let mut rt = runtime();
-        let runtime = Arc::get_mut(&mut rt).expect("runtime");
-        runtime.connect_timeout = Duration::from_millis(200);
-        runtime.scheme = UpstreamScheme::Https;
-        runtime.tls = Some(UpstreamTlsRuntime {
-            client_config: Arc::clone(&client),
-            h1_client_config: client,
-            sni: gateaegis_tls::parse_sni_server_name("origin.test").expect("SNI"),
-            authority_str: "origin.test".into(),
-            fingerprint,
-            has_client_cert: false,
-        });
+        let config = crate::Config::from_toml_str(&format!(
+            r#"
+[tls_profiles.origin]
+[[listeners]]
+id = "local"
+bind = "127.0.0.1:0"
+protocol = "http"
+[[upstreams]]
+id = "test"
+scheme = "https"
+tls_profile = "origin"
+sni_server_name = "origin.test"
+http_version = "h1"
+connect_timeout_ms = 200
+endpoints = [{{addr = "{stalled_addr}"}}]
+"#,
+        ))
+        .expect("config");
+        let server = crate::ServerBuilder::new(config)
+            .with_in_memory_upstream_roots("test", root.cert.clone())
+            .build()
+            .expect("build server");
+        let rt = server.upstream_for_test("test").expect("upstream");
 
-        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("stalled endpoint");
-        let refused = tokio::net::TcpSocket::new_v4().expect("socket");
-        refused
-            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .expect("reserve port");
         // The first listening socket completes TCP but never sends a TLS response.
         let result = rt
             .dial_any_validated(
                 "test",
-                &[
-                    stalled.local_addr().expect("stalled"),
-                    refused.local_addr().expect("refused"),
-                ],
+                &[stalled_addr, refused.local_addr().expect("refused")],
                 Duration::from_secs(2),
                 false,
                 None,
