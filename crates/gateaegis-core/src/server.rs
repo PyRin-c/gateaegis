@@ -8703,7 +8703,10 @@ fn spawn_bounded_cmcd_prefetch(
                         let sh = shutdown.clone();
                         async move {
                             up_req.extensions_mut().insert(CaptureFinalRequestHeaders);
-                            up.proxy_request(&conn, &meta, up_req, &metrics, sh).await
+                            let mut resp =
+                                up.proxy_request(&conn, &meta, up_req, &metrics, sh).await;
+                            resp.headers_mut().remove(receipts::HEADER);
+                            resp
                         }
                     },
                 )

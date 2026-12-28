@@ -7,9 +7,9 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{net::TcpSocket, task::JoinHandle, time::timeout};
 
 use super::{
-    AdminClient, AdminEndpoint, Arc, BodyExt, Bytes, Config, Duration, Full, HeaderMap,
-    LOCAL_CONFIG, Method, Notify, Path, Request, Response, ServerBuilder, SocketAddr, StatusCode,
-    TcpListener, TokioIo, Value, cli, http, json, number, path_value, service_fn,
+    AdminClient, AdminEndpoint, Arc, BodyExt, Bytes, Config, Duration, FORGED_NUMBER, Full, HEADER,
+    HeaderMap, LOCAL_CONFIG, Method, Notify, Path, Request, Response, ServerBuilder, SocketAddr,
+    StatusCode, TcpListener, TokioIo, Value, cli, http, json, number, path_value, service_fn,
 };
 
 fn config_source(dir: &Path, route_ids: &str, routes: &str) -> String {
@@ -97,6 +97,145 @@ where
             });
         }
     })
+}
+
+#[tokio::test]
+async fn cmcd_prefetch_discards_receipt_before_l2_storage() {
+    check_cmcd_prefetch_receipt(false).await;
+}
+
+#[tokio::test]
+async fn cmcd_prefetch_through_shield_discards_receipt_before_l2_storage() {
+    check_cmcd_prefetch_receipt(true).await;
+}
+
+async fn check_cmcd_prefetch_receipt(use_shield: bool) {
+    let origin = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("origin listener");
+    let shield = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("shield listener");
+    let origin_addr = origin.local_addr().expect("origin address");
+    let shield_addr = shield.local_addr().expect("shield address");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let disk_dir = dir.path().join("l2");
+    let disk_path = path_value(&disk_dir);
+    let shield_setting = if use_shield {
+        r#"origin_shield_upstream = "shield""#
+    } else {
+        ""
+    };
+    let source = config_source(
+        dir.path(),
+        "'media'",
+        &format!(
+            r#"
+[caches.media]
+disk_dir = {disk_path}
+disk_max_bytes = 1048576
+max_object_bytes = 65536
+encrypt_l2_at_rest = false
+{shield_setting}
+
+[[upstreams]]
+id = "origin"
+allow_private_ips = true
+endpoints = [{{addr = "{origin_addr}"}}]
+
+[[upstreams]]
+id = "shield"
+allow_private_ips = true
+endpoints = [{{addr = "{shield_addr}"}}]
+
+[[routes]]
+id = "media"
+listener = "http"
+host = "*"
+path_prefix = "/media/"
+action = {{type = "proxy", upstream = "origin", cache = "media"}}
+
+[routes.media]
+cmcd_enabled = true
+cmcd_prefetch_next_object = true
+"#
+        ),
+    );
+
+    let origin_body: &[u8] = b"prefetched from origin";
+    let shield_body: &[u8] = b"prefetched from shield";
+    let serve_segment = |listener, next_body: &'static [u8]| {
+        serve(listener, false, move |req| async move {
+            let mut response = Response::builder()
+                .header("content-type", "video/iso.segment")
+                .header("cache-control", "public, max-age=300");
+            let body = if req.uri().path() == "/media/next.m4s" {
+                response = response.header(HEADER, FORGED_NUMBER);
+                next_body
+            } else {
+                b"current segment"
+            };
+            Ok(response
+                .body(Full::new(Bytes::from_static(body)))
+                .expect("segment response"))
+        })
+    };
+    let origin_task = serve_segment(origin, origin_body);
+    let shield_task = serve_segment(shield, shield_body);
+    let (server, addr) = start(Config::from_toml_str(&source).expect("media config")).await;
+
+    let (status, _, body) = http(
+        addr,
+        Method::GET,
+        "/media/current.m4s",
+        &[("cmcd-request", r#"nor="next.m4s""#)],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "current segment");
+
+    // No client requests the next segment. Its committed L2 file can only come from prefetch.
+    let next_body = if use_shield { shield_body } else { origin_body };
+    let persisted = wait_for_l2_segment(&disk_dir, next_body).await;
+    assert_eq!(&persisted[..4], b"GAP3", "expected a plaintext L2 file");
+    let metadata_len =
+        u32::from_be_bytes(persisted[12..16].try_into().expect("L2 metadata length")) as usize;
+    let metadata: Value =
+        serde_json::from_slice(&persisted[16..16 + metadata_len]).expect("L2 metadata");
+    let headers = metadata["headers"].as_array().expect("persisted headers");
+    assert!(headers.iter().any(|header| header[0] == "content-type"));
+    let forged = json!(FORGED_NUMBER.as_bytes());
+    assert!(
+        headers
+            .iter()
+            .all(|header| header[0] != HEADER && header[1] != forged),
+        "prefetch retained an upstream receipt in L2"
+    );
+
+    server.shutdown_gracefully().await.expect("shutdown server");
+    origin_task.abort();
+    shield_task.abort();
+}
+
+async fn wait_for_l2_segment(dir: &Path, body: &[u8]) -> Vec<u8> {
+    timeout(Duration::from_secs(10), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            poll.tick().await;
+            for entry in std::fs::read_dir(dir).expect("L2 directory") {
+                let path = entry.expect("L2 directory entry").path();
+                if path.extension().is_some_and(|ext| ext == "cache") {
+                    let bytes = std::fs::read(path).expect("read committed L2 entry");
+                    if bytes.ends_with(body) {
+                        return bytes;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("prefetched segment committed to L2")
 }
 
 #[tokio::test]
