@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod fleet;
+mod receipt;
 mod site;
 
 #[cfg(all(feature = "idle-trim", target_os = "linux", target_env = "gnu"))]
@@ -33,7 +34,7 @@ use serde::Deserialize;
 use serde_json::to_string_pretty;
 use tracing_subscriber::EnvFilter;
 
-/// Minimal configuration extractor used by `reload`, `status`, and `cache purge` so an
+/// Minimal configuration extractor used by administrative commands so an
 /// in-progress syntax/route edit in `gateaegis.toml` never blocks talking to a healthy running
 /// server's `[admin]` control plane.
 #[derive(Deserialize)]
@@ -104,6 +105,8 @@ enum Commands {
         #[arg(long)]
         raw_metrics: bool,
     },
+    /// Look up an expiring inquiry number through the local admin endpoint.
+    Receipt(receipt::Args),
     /// Manage hierarchical L1/L2 HTTP caches via the isolated administrative control plane.
     Cache {
         #[command(subcommand)]
@@ -461,6 +464,7 @@ async fn main() -> ExitCode {
             config,
             raw_metrics,
         } => run_status(&config, raw_metrics).await,
+        Commands::Receipt(args) => receipt::run(args).await,
         Commands::Cache { action } => match action {
             CacheAction::Purge {
                 config,

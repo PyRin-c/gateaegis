@@ -170,6 +170,9 @@ pub struct ServerConfigSection {
     /// Global default MIME type when extension is unknown (Nginx `default_type`).
     #[serde(default)]
     pub default_type: Option<String>,
+    /// Optional support receipts for selected, explicitly named routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipts: Option<crate::receipts::ReceiptsConfig>,
 }
 
 impl Default for ServerConfigSection {
@@ -187,6 +190,7 @@ impl Default for ServerConfigSection {
             compression: CompressionConfig::default(),
             mime_types: BTreeMap::new(),
             default_type: None,
+            receipts: None,
         }
     }
 }
@@ -1654,6 +1658,9 @@ impl Config {
             validate_access_log("server.access_log", log)?;
         }
         validate_compression("server.compression", &self.server.compression)?;
+        if let Some(receipts) = &self.server.receipts {
+            receipts.validate(&self.routes)?;
+        }
         Ok(())
     }
 

@@ -16799,7 +16799,7 @@ struct CacheControlDirectives {
 
 /// Splits RFC 9111 `Cache-Control` directives on commas outside quoted strings so parameterized
 /// directives like `private="Set-Cookie, X-User"` are never bypassed (C-2).
-fn split_cc_outside_quotes(input: &str) -> Vec<&str> {
+pub(crate) fn split_cc_outside_quotes(input: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut in_quotes = false;
     let mut escaped = false;

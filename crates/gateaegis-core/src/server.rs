@@ -108,6 +108,7 @@ use crate::publication;
 use crate::rate_limit::{
     RateLimitConfig, RateLimiter, extract_rate_limit_client_ip, rate_limit_exceeded_response,
 };
+use crate::receipts::{self, Receipt, ReceiptPhase, ReceiptReason, Receipts};
 use crate::router::{RouteTable, build_https_redirect};
 use crate::ssrf::SsrfPolicy;
 use crate::static_files::{StaticFileMount, StaticMountSpec, TryFilesResolution};
@@ -1036,6 +1037,7 @@ pub(crate) struct DataPlaneSnapshot {
     pub(crate) rate_limiters: Arc<HashMap<String, (RateLimitConfig, Arc<RateLimiter>)>>,
     pub(crate) conn_limiters: Arc<HashMap<String, (ConnLimitConfig, Arc<ConnLimiter>)>>,
     pub(crate) wasm_plugins: Arc<HashMap<String, Arc<WasmPluginRuntime>>>,
+    receipts: Option<Arc<Receipts>>,
 }
 
 impl DataPlaneSnapshot {
@@ -1392,6 +1394,7 @@ fn build_data_plane_snapshot(
     Ok(DataPlaneSnapshot {
         cache_scopes,
         generation,
+        receipts: config.server.receipts.as_ref().map(Receipts::new),
         config: Arc::new(config),
         listener_tls,
         trusted_proxies,
@@ -1723,7 +1726,14 @@ impl<'a> RequestCache<'a> {
             self.rules,
             req,
             shutdown,
-            fetch,
+            move |req| {
+                let response = fetch(req);
+                async move {
+                    let mut response = response.await;
+                    response.headers_mut().remove(receipts::HEADER);
+                    response
+                }
+            },
         ))
         .await
     }
@@ -2466,6 +2476,10 @@ impl ReloadController {
             .collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
+    }
+
+    pub(crate) fn receipt(&self, number: u128) -> Option<Receipt> {
+        self.snapshot.load().receipts.as_ref()?.lookup(number)
     }
 
     /// Applies an atomic live upstream mutation (`add`/`remove`/`update`) without reloading.
@@ -3215,6 +3229,9 @@ impl ReloadController {
             next_snap.register_live_try_files_mounts();
             stream_plane_ref.store(Arc::new(next_stream_plane));
             let _ = stream_reload_tx_ref.send(next_gen);
+            if let Some(receipts) = &snapshot_ref.load().receipts {
+                receipts.retire();
+            }
             snapshot_ref.store(Arc::new(next_snap));
             published_gen_for_task.store(next_gen, Ordering::Release);
             for (ep, qcfg) in quic_updates {
@@ -5149,6 +5166,7 @@ pub(crate) async fn dispatch_http_request(
     let original_upgrade =
         !continuity_config.is_empty() && crate::continuity::is_upgrade(raw_req.headers());
     let (mut parts, body) = raw_req.into_parts();
+    parts.headers.remove(receipts::HEADER);
     if parts.uri.path() != initial_normalized_path {
         match rewrite_uri_path(&parts.uri, &initial_normalized_path) {
             Ok(canonical_uri) => parts.uri = canonical_uri,
@@ -5303,6 +5321,7 @@ pub(crate) async fn dispatch_http_request(
             api_cors_preflight,
             &vars,
         );
+        resp.headers_mut().remove(receipts::HEADER);
         return attach_access_log_only(
             {
                 if !snap.config.server.publication.is_empty()
@@ -5353,6 +5372,7 @@ pub(crate) async fn dispatch_http_request(
             None
         };
     let mut current_path = initial_normalized_path;
+    let mut receipt_phase = ReceiptPhase::NotSent;
     let mut final_args = String::new();
     let mut body_opt = Some(body);
     let mut conn_permit: Option<ConnPermit> = None;
@@ -5391,6 +5411,7 @@ pub(crate) async fn dispatch_http_request(
             if hop != 0 {
                 final_req_headers.clear();
                 wasm_response_eligible = false;
+                receipt_phase = ReceiptPhase::NotSent;
             }
             final_custom_vars.clear();
             route_limit_rate_override = None;
@@ -5525,6 +5546,10 @@ pub(crate) async fn dispatch_http_request(
                         .join(", ");
                     if let Ok(hv) = HeaderValue::from_str(&allow_list) {
                         r.headers_mut().insert(http::header::ALLOW, hv);
+                    }
+                    if snap.receipts.is_some() {
+                        r.extensions_mut()
+                            .insert(crate::DecisionTag("method_denied"));
                     }
                     break 'dispatch (r, Some(route));
                 }
@@ -6006,6 +6031,18 @@ pub(crate) async fn dispatch_http_request(
                 wasm_response_eligible = true;
 
                 // 5f. Built-in immediate actions (`RedirectHttps`, `Redirect`, `FixedResponse`).
+                receipt_phase = match m.action {
+                    RouteAction::FastCgi { .. }
+                    | RouteAction::Uwsgi { .. }
+                    | RouteAction::Scgi { .. }
+                    | RouteAction::Memcached { .. } => ReceiptPhase::Unknown,
+                    RouteAction::Default | RouteAction::StaticFiles { .. }
+                        if runtime.handler.is_some() =>
+                    {
+                        ReceiptPhase::Unknown
+                    }
+                    _ => ReceiptPhase::NotSent,
+                };
                 match m.action {
                     RouteAction::RedirectHttps { status } => {
                         let r = if host.is_empty() {
@@ -6352,6 +6389,9 @@ pub(crate) async fn dispatch_http_request(
                         if !m.proxy_set_headers.is_empty() {
                             let mut overrides = Vec::with_capacity(m.proxy_set_headers.len());
                             for (k, tmpl) in m.proxy_set_headers {
+                                if k.eq_ignore_ascii_case(receipts::HEADER) {
+                                    continue;
+                                }
                                 if let Ok(hname) =
                                     http::header::HeaderName::from_bytes(k.as_bytes())
                                 {
@@ -6406,6 +6446,16 @@ pub(crate) async fn dispatch_http_request(
                             }
                         });
 
+                        let receipt_progress = (cache.is_none()
+                            && runtime.handler.is_none()
+                            && parts.method != Method::CONNECT
+                            && !parts.headers.contains_key(http::header::UPGRADE)
+                            && snap
+                                .receipts
+                                .as_ref()
+                                .is_some_and(|book| book.route(m.id).is_some()))
+                        .then(|| crate::proxy::SendProgress::track(&mut parts.extensions));
+                        receipt_phase = ReceiptPhase::Unknown;
                         let req = Request::from_parts(
                             parts,
                             body_opt.take().unwrap_or_else(|| RequestBody::empty(0)),
@@ -6673,7 +6723,10 @@ pub(crate) async fn dispatch_http_request(
                                                                     )
                                                                     .await
                                                                 {
-                                                                    Ok(resp) => resp,
+                                                                    Ok(mut resp) => {
+                                                                        resp.headers_mut().remove(receipts::HEADER);
+                                                                        resp
+                                                                    }
                                                                     Err((st, mut fallback)) => {
                                                                         if let Ok(mut g) =
                                                                             fslot.lock()
@@ -6882,6 +6935,18 @@ pub(crate) async fn dispatch_http_request(
                             );
                         }
 
+                        if let Some(progress) = receipt_progress {
+                            // A deadline or fallback can produce a response without upstream headers.
+                            receipt_phase = if !progress.started() {
+                                ReceiptPhase::NotSent
+                            } else if r.extensions().get::<DoNotCacheResponse>().is_some()
+                                || r.extensions().get::<crate::DecisionTag>().is_some()
+                            {
+                                ReceiptPhase::Unknown
+                            } else {
+                                ReceiptPhase::ResponseHeaders
+                            };
+                        }
                         break 'dispatch (r, Some(route));
                     }
                     RouteAction::FastCgi {
@@ -7725,6 +7790,7 @@ pub(crate) async fn dispatch_http_request(
 
     // Only the final route applies to the outgoing response. Borrow its
     // immutable settings from the same snapshot even across async filters.
+    resp.headers_mut().remove(receipts::HEADER);
     let final_route_id = response_route.map(|r| r.id.as_str());
     let api_protected =
         final_route_id.is_some_and(|id| snap.config.server.api_access.contains_key(id));
@@ -7732,6 +7798,13 @@ pub(crate) async fn dispatch_http_request(
         resp = simple_text_response(StatusCode::BAD_GATEWAY, "upstream upgrade on protected API");
     }
     let route_add_headers = response_route.map_or(&[][..], |r| r.add_headers.as_slice());
+    let receipt = snap.receipts.as_deref().and_then(|book| {
+        Some((
+            book,
+            book.route(final_route_id?)?,
+            ReceiptReason::decision(&resp),
+        ))
+    });
     let route_add_trailers = response_route.map_or(&[][..], |r| r.add_trailers.as_slice());
     let route_early_hints = response_route.map_or(&[][..], |r| r.early_hints.as_slice());
     let route_sub_filter = response_route
@@ -7970,7 +8043,7 @@ pub(crate) async fn dispatch_http_request(
         let mut trailer_names = Vec::new();
         let default_ok = is_add_header_default_status(resp.status());
         for rule in route_add_trailers {
-            if !rule.always && !default_ok {
+            if (!rule.always && !default_ok) || rule.name.eq_ignore_ascii_case(receipts::HEADER) {
                 continue;
             }
             if let Ok(name) = http::header::HeaderName::from_bytes(rule.name.as_bytes()) {
@@ -8026,6 +8099,10 @@ pub(crate) async fn dispatch_http_request(
     }
     // Response rules and filters may have appended cookies since the last hook.
     mark_sensitive_headers(resp.headers_mut());
+    resp.headers_mut().remove(receipts::HEADER);
+    if let Some((book, route, decision)) = receipt {
+        book.issue(route, &req_method, decision, receipt_phase, &mut resp);
+    }
     let cache_byte_metric: Option<(Arc<ServerMetrics>, CacheByteAccounting)> =
         resp.extensions_mut()
             .remove::<CacheByteAccounting>()
@@ -9251,7 +9328,10 @@ fn spawn_bounded_cmcd_prefetch(
                         let sh = shutdown.clone();
                         async move {
                             up_req.extensions_mut().insert(CaptureFinalRequestHeaders);
-                            up.proxy_request(&conn, &meta, up_req, &metrics, sh).await
+                            let mut resp =
+                                up.proxy_request(&conn, &meta, up_req, &metrics, sh).await;
+                            resp.headers_mut().remove(receipts::HEADER);
+                            resp
                         }
                     },
                 )

@@ -38,6 +38,7 @@ pub mod proxy;
 pub mod proxy_protocol;
 pub mod publication;
 pub mod rate_limit;
+pub mod receipts;
 pub mod router;
 pub mod server;
 pub mod ssrf;
