@@ -190,6 +190,7 @@ async fn public_notice_requires_original_anonymous_get_and_expires_on_reload() {
         r#"
 proxy_set_headers = { authorization = "", cookie = "", x-api-key = "", x-user-id = "" }
 proxy_hide_headers = ["x-gateaegis-notice", "content-type"]
+add_headers = [{name="Cache-Control", value="no-cache", always=true, overwrite=true}]
 rewrites = [
     {pattern="^/op/wrapped$", replacement="/op?api=local", flag="break"},
     {pattern="^/op$", replacement="/origin?", flag="break"},
@@ -251,6 +252,7 @@ rewrites = [
         .expect("reload");
     let (parts, body) = request(addr, "GET", "/op", &[], b"").await;
     assert_connect_failure(&parts, &body);
+    assert_eq!(parts.headers[header::CACHE_CONTROL], "no-cache");
     server.shutdown_gracefully().await.expect("shutdown");
 }
 

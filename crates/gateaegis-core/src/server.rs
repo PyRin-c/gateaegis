@@ -5931,13 +5931,15 @@ pub(crate) async fn dispatch_http_request(
     let final_route_id = response_route.map(|r| r.id.as_str());
     let route_add_headers = response_route.map_or(&[][..], |r| r.add_headers.as_slice());
     let route_add_trailers = response_route.map_or(&[][..], |r| r.add_trailers.as_slice());
-    let route_expires = response_route.and_then(|r| r.expires.as_ref());
     let route_early_hints = response_route.map_or(&[][..], |r| r.early_hints.as_slice());
     let route_sub_filter = response_route
         .map(|r| &r.sub_filter)
         .filter(|s| !s.is_empty());
     // Keep continuity's fixed body and control headers intact through response filters.
     let continuity_generated = crate::continuity::is_generated(&resp);
+    let route_expires = response_route
+        .filter(|_| !continuity_generated)
+        .and_then(|r| r.expires.as_ref());
     let final_vars = RequestVars {
         scheme: scheme_str,
         host: &host,
@@ -6030,12 +6032,14 @@ pub(crate) async fn dispatch_http_request(
     }
 
     // 7. Declarative response headers (`add_header`: route overrides server when non-empty) & `expires`.
-    let effective_add_headers: &[AddHeaderConfig] = if route_add_headers.is_empty() {
+    let effective_add_headers: &[AddHeaderConfig] = if continuity_generated {
+        &[]
+    } else if route_add_headers.is_empty() {
         &snap.config.server.add_headers
     } else {
         route_add_headers
     };
-    if !continuity_generated && (!effective_add_headers.is_empty() || route_expires.is_some()) {
+    if !effective_add_headers.is_empty() || route_expires.is_some() {
         apply_response_header_mutations(
             resp.status(),
             resp.headers_mut(),
