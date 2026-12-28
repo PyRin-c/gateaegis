@@ -5031,13 +5031,20 @@ pub(crate) async fn dispatch_http_request(
 
     // 4b. Global IP/CIDR ACL check (`server.access_rules`).
     if !snap.global_access_list.is_empty() && !snap.global_access_list.is_allowed(client_ip) {
+        let api_access = &snap.config.server.api_access;
+        let protected_api_route = if api_access.is_empty() {
+            None
+        } else {
+            snap.route_table
+                .match_compiled(&conn_info.listener_id, &host, &initial_normalized_path)
+                .filter(|route| api_access.contains_key(route.id.as_str()))
+        };
         let api_cors_preflight = api_preflight_requested
-            && snap
-                .route_table
-                .match_request(&conn_info.listener_id, &host, &initial_normalized_path)
-                .is_some_and(|m| {
-                    m.cors.is_some() && snap.config.server.api_access.contains_key(m.id)
-                });
+            && protected_api_route.is_some_and(|route| {
+                crate::router::build_matched_route(route, &initial_normalized_path)
+                    .cors
+                    .is_some()
+            });
         let mut resp = simple_text_response(StatusCode::FORBIDDEN, "access denied");
         let vars = RequestVars {
             scheme: scheme_str,
@@ -5074,6 +5081,7 @@ pub(crate) async fn dispatch_http_request(
         apply_global_acl_response_headers(
             &mut resp,
             &snap.config.server.add_headers,
+            protected_api_route.is_some(),
             api_cors_preflight,
             &vars,
         );
@@ -9699,6 +9707,7 @@ fn attach_access_log_with_trace(
 fn apply_global_acl_response_headers(
     response: &mut Response<GateBody>,
     rules: &[AddHeaderConfig],
+    api_protected: bool,
     api_cors_preflight: bool,
     vars: &RequestVars<'_>,
 ) {
@@ -9709,7 +9718,7 @@ fn apply_global_acl_response_headers(
         None,
         vars,
     );
-    if api_cors_preflight {
+    if api_protected {
         crate::api_access::prevent_shared_caching(response);
     }
 }

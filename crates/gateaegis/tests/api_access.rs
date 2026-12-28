@@ -1151,6 +1151,78 @@ async fn preflight_observes_protected_route_and_server_acls() -> TestResult {
 }
 
 #[tokio::test]
+async fn global_acl_denials_are_private_for_protected_api_operations() -> TestResult {
+    let upstream = TcpListener::bind("127.0.0.1:0").await?;
+    let mut config = Config::from_toml_str(&subrequest_config(upstream.local_addr()?, "\".\""))?;
+    config
+        .routes
+        .retain(|route| route.id.as_deref() == Some("origin"));
+    config.server.api_access.retain(|id, _| id == "origin");
+    let mut legacy = config.routes[0].clone();
+    legacy.id = Some("legacy".into());
+    legacy.path_exact = Some("/legacy".into());
+    config.routes.push(legacy);
+    config.server.access_rules.push(IpAccessRule {
+        action: AccessAction::Deny,
+        cidr: "all".into(),
+    });
+    let overrides = [
+        ("expires", "Thu, 01 Jan 2099 00:00:00 GMT"),
+        ("cdn-cache-control", "public, max-age=600"),
+        ("surrogate-control", "max-age=600"),
+    ];
+    config.server.add_headers.extend([
+        response_header("Cache-Control", "public, max-age=600"),
+        AddHeaderConfig {
+            overwrite: false,
+            ..response_header("Cache-Control", "s-maxage=900")
+        },
+    ]);
+    config
+        .server
+        .add_headers
+        .extend(overrides.map(|(name, value)| response_header(name, value)));
+
+    let handle = ServerBuilder::new(config).build()?.start().await?;
+    let addr = handle.bound_listeners()[0].local_addr;
+    for method in ["GET", "POST", "OPTIONS"] {
+        let (response, _) = send(addr, method, "/proxy", &[]).await?;
+        assert_eq!(response.status, StatusCode::FORBIDDEN, "{method}");
+        assert_private_response(&response);
+        assert_eq!(
+            response
+                .headers
+                .get_all(header::CACHE_CONTROL)
+                .iter()
+                .count(),
+            1
+        );
+        assert!(!response.headers.contains_key(header::WWW_AUTHENTICATE));
+
+        let (legacy, _) = send(addr, method, "/legacy", &[]).await?;
+        assert_eq!(legacy.status, StatusCode::FORBIDDEN, "{method}");
+        let cache_control: Vec<_> = legacy
+            .headers
+            .get_all(header::CACHE_CONTROL)
+            .iter()
+            .map(http::HeaderValue::to_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(cache_control, ["public, max-age=600", "s-maxage=900"]);
+        for (name, value) in overrides {
+            assert_eq!(legacy.headers[name], value);
+        }
+    }
+    // The same socket is configured for the auth subrequest and the API upstream.
+    assert!(
+        timeout(Duration::from_millis(25), upstream.accept())
+            .await
+            .is_err()
+    );
+    handle.shutdown_gracefully().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn wildcard_cors_still_requires_a_valid_single_origin() -> TestResult {
     let source = cors_jwt_config("allow_origins = [\"*\"]\nallow_methods = [\"GET\"]\n").replace(
         "allowed_methods = [\"GET\", \"POST\", \"DELETE\", \"HEAD\", \"OPTIONS\"]",
