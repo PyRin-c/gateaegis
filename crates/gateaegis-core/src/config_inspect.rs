@@ -360,7 +360,7 @@ fn explain_request_with_context(
     let route = *context.routes.get(matched.id).ok_or_else(|| {
         Error::ConfigValidation("matched route is absent from configuration".into())
     })?;
-    let method_allowed =
+    let mut method_allowed =
         matched.allowed_methods.is_empty() || matched.allowed_methods.contains(&method);
     for diagnostic in &context.diagnostics {
         if diagnostic.severity == "warning" && diagnostic.route.as_deref() == Some(matched.id) {
@@ -383,7 +383,23 @@ fn explain_request_with_context(
     let mut dynamic = rewrite_dynamic;
     let action = action_summary(&route.action);
     append_dynamic_controls(route, &mut dynamic);
-    if !method_allowed {
+    if let Some(methods) = config.server.publication.get(matched.id) {
+        if let Some(window) = methods.get(method.as_str()) {
+            if window.starts_at.is_some() || window.ends_at.is_some() || window.retire_at.is_some()
+            {
+                dynamic.push("publication window depends on request time".into());
+            }
+            if window.preview_role.is_some() {
+                dynamic.push("publication preview requires a verified role before opening".into());
+            }
+        } else {
+            method_allowed = false;
+            warnings.push(format!(
+                "method {method} is rejected by the publication policy"
+            ));
+        }
+    }
+    if !matched.allowed_methods.is_empty() && !matched.allowed_methods.contains(&method) {
         warnings.push(format!(
             "method {} is rejected by route allowed_methods",
             method.as_str()
@@ -1056,6 +1072,8 @@ fn is_sensitive_segment(segment: &str) -> bool {
         || segment == "headers"
         || segment == "body"
         || segment == "value"
+        || segment == "preview_role"
+        || segment == "jwks_json"
 }
 
 fn diff_category(path: &str) -> &'static str {

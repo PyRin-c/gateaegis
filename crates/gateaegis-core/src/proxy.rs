@@ -3,6 +3,8 @@
 //! gRPC trailers & `grpc-timeout` support, WebSocket (RFC 6455 & RFC 8441) tunneling,
 //! active/passive health checking, SSRF defense, and Pure-Rust PQC mTLS (`quantaegis-rustls`).
 
+mod publication_h2;
+
 use core::fmt::Write as _;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -49,6 +51,7 @@ use crate::lb::{
 };
 use crate::metrics::ServerMetrics;
 use crate::proxy_protocol::{ProxyProtocolVersion, encode_proxy_protocol_header};
+use crate::publication::{Deadline as PublicationDeadline, Rejection as PublicationRejection};
 use crate::ssrf::{SsrfPolicy, ValidatedDnsCache};
 use crate::traffic::{CompiledStickyCookie, attach_sticky_cookie_if_needed, resolve_dns_srv};
 
@@ -1166,6 +1169,21 @@ impl UpstreamRuntime {
         internal_http_subrequest: bool,
     ) -> Result<Response<GateBody>, StatusCode> {
         metrics.inc_upstream_request();
+        let publication = req
+            .extensions()
+            .get::<PublicationDeadline>()
+            .and_then(|deadline| {
+                req.extensions()
+                    .get::<SendProgress>()
+                    .map(|progress| (*deadline, progress.clone()))
+            });
+        let expired_unsent = || {
+            let (deadline, progress) = publication.as_ref()?;
+            if progress.started() {
+                return None;
+            }
+            deadline.expired_at(time::OffsetDateTime::now_utc())
+        };
         let adaptive_started = Instant::now();
         let adaptive_deadline = self
             .adaptive
@@ -1193,10 +1211,16 @@ impl UpstreamRuntime {
             match controller.admit(priority, deadline).await {
                 Ok(permit) => Some(permit),
                 Err(AdaptiveRejectReason::QueueFull) => {
+                    if let Some(why) = expired_unsent() {
+                        return Ok(why.response());
+                    }
                     metrics.inc_upstream_error();
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
                 }
                 Err(AdaptiveRejectReason::Deadline) => {
+                    if let Some(why) = expired_unsent() {
+                        return Ok(why.response());
+                    }
                     metrics.inc_upstream_error();
                     return Err(StatusCode::GATEWAY_TIMEOUT);
                 }
@@ -1208,6 +1232,12 @@ impl UpstreamRuntime {
             if let Ok(permit) = cb.try_acquire() {
                 Some(permit)
             } else {
+                if let Some(why) = expired_unsent() {
+                    if let Some(permit) = adaptive_permit.as_mut() {
+                        permit.cancel();
+                    }
+                    return Ok(why.response());
+                }
                 metrics.inc_upstream_circuit_breaker_rejected();
                 metrics.inc_upstream_error();
                 if let Some(permit) = adaptive_permit.as_mut() {
@@ -1264,6 +1294,12 @@ impl UpstreamRuntime {
                 Ok(resp)
             }
             Err(status) => {
+                if let Some(why) = expired_unsent() {
+                    if let Some(permit) = adaptive_permit.as_mut() {
+                        permit.cancel();
+                    }
+                    return Ok(why.response());
+                }
                 if let Some(permit) = adaptive_permit.as_mut() {
                     permit.record_outcome(adaptive_started.elapsed(), false);
                 }
@@ -1408,6 +1444,14 @@ impl UpstreamRuntime {
             1
         };
         let mut last_retryable_resp: Option<Response<GateBody>> = None;
+        let mut last_attempt_failure = None;
+        let has_publication_deadline = parts.extensions.get::<PublicationDeadline>().is_some();
+        let sent = || {
+            parts
+                .extensions
+                .get::<SendProgress>()
+                .is_some_and(SendProgress::started)
+        };
         let mut hedges_used = 0u8;
 
         for attempt in 0..max_attempts {
@@ -1421,6 +1465,12 @@ impl UpstreamRuntime {
                 break;
             }
             if attempt > 0 {
+                if let Some(why) = PublicationDeadline::expired(&parts.extensions) {
+                    return last_retryable_resp.map_or_else(
+                        || Err(last_attempt_failure.unwrap_or_else(|| why.status())),
+                        Ok,
+                    );
+                }
                 // Verify an alternative endpoint, remaining deadline, AND retry budget BEFORE
                 // discarding any real upstream 5xx response (G10).
                 let remaining = effective_deadline.saturating_duration_since(Instant::now());
@@ -1443,9 +1493,12 @@ impl UpstreamRuntime {
                     metrics.inc_upstream_error();
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
                 };
-                // Retry is confirmed: drop the previous 5xx response cleanly before sleeping.
-                drop(last_retryable_resp.take());
-                metrics.inc_upstream_retry();
+                // A publication retry can still be stopped before any bytes reach the upstream.
+                // Retain the previous response until the next attempt supplies an outcome.
+                if !has_publication_deadline {
+                    drop(last_retryable_resp.take());
+                    metrics.inc_upstream_retry();
+                }
                 let backoff_ms = self
                     .retry
                     .backoff_base_ms
@@ -1459,6 +1512,12 @@ impl UpstreamRuntime {
                     return Err(StatusCode::GATEWAY_TIMEOUT);
                 }
                 tokio::time::sleep(sleep_dur.min(rem_sleep)).await;
+                if let Some(why) = PublicationDeadline::expired(&parts.extensions) {
+                    return last_retryable_resp.map_or_else(
+                        || Err(last_attempt_failure.unwrap_or_else(|| why.status())),
+                        Ok,
+                    );
+                }
 
                 if attempt + 1 < max_attempts {
                     if attempt == 1 {
@@ -1482,6 +1541,9 @@ impl UpstreamRuntime {
                     return Err(StatusCode::GATEWAY_TIMEOUT);
                 }
                 let will_retry_on_5xx = retryable && attempt + 1 < max_attempts;
+                if has_publication_deadline {
+                    metrics.inc_upstream_retry();
+                }
                 match self
                     .send_single_attempt(
                         selected_next,
@@ -1516,16 +1578,25 @@ impl UpstreamRuntime {
                     Ok(AttemptOutcome::RetryableStatus(resp)) => {
                         last_retryable_resp = Some(resp);
                     }
-                    Err(AttemptError {
-                        status,
-                        retryable_failure,
-                        ..
-                    }) => {
+                    Err(err) => {
+                        if let Some(why) = err
+                            .publication_rejection()
+                            .or_else(|| PublicationDeadline::expired(&parts.extensions))
+                        {
+                            if sent() {
+                                return last_retryable_resp.map_or_else(
+                                    || Err(last_attempt_failure.unwrap_or(err.status)),
+                                    Ok,
+                                );
+                            }
+                            return Err(why.status());
+                        }
                         metrics.inc_upstream_error();
-                        if retryable && retryable_failure && attempt + 1 < max_attempts {
+                        if retryable && err.retryable_failure && attempt + 1 < max_attempts {
+                            last_attempt_failure = Some(err.status);
                             continue;
                         }
-                        return Err(status);
+                        return Err(err.status);
                     }
                 }
                 continue;
@@ -1567,6 +1638,7 @@ impl UpstreamRuntime {
                     && body_is_empty
                     && !is_grpc
                     && can_retry_method
+                    && !has_publication_deadline
             });
             let attempt_res = if !can_hedge {
                 self.send_single_attempt(
@@ -1609,7 +1681,9 @@ impl UpstreamRuntime {
                     result = &mut primary => result,
                     () = tokio::time::sleep(delay) => {
                         let excluded = [selected_index];
-                        if let Some(hedge_selected) = self.select_upstream_target(None, &sel_key, &excluded) {
+                        if PublicationDeadline::expired(&parts.extensions).is_none()
+                            && let Some(hedge_selected) = self.select_upstream_target(None, &sel_key, &excluded)
+                        {
                             if let Ok(mut hedge_permit) = controller.try_admit(priority) {
                                 if self.retry_budget.try_consume_retry() {
                                     hedges_used = hedges_used.saturating_add(1);
@@ -1697,16 +1771,19 @@ impl UpstreamRuntime {
                 Ok(AttemptOutcome::RetryableStatus(resp)) => {
                     last_retryable_resp = Some(resp);
                 }
-                Err(AttemptError {
-                    status,
-                    retryable_failure,
-                    ..
-                }) => {
+                Err(err) => {
+                    if let Some(why) = err
+                        .publication_rejection()
+                        .or_else(|| PublicationDeadline::expired(&parts.extensions))
+                    {
+                        return Err(if sent() { err.status } else { why.status() });
+                    }
                     metrics.inc_upstream_error();
-                    if retryable && retryable_failure && attempt + 1 < max_attempts {
+                    if retryable && err.retryable_failure && attempt + 1 < max_attempts {
+                        last_attempt_failure = Some(err.status);
                         continue;
                     }
-                    return Err(status);
+                    return Err(err.status);
                 }
             }
         }
@@ -1734,6 +1811,25 @@ impl UpstreamRuntime {
         metrics: &ServerMetrics,
         shutdown: watch::Receiver<bool>,
     ) -> Result<AttemptOutcome, AttemptError> {
+        if let Some(why) = PublicationDeadline::expired(&orig_parts.extensions) {
+            return Err(why.into());
+        }
+        let publication_deadline = orig_parts.extensions.get::<PublicationDeadline>().copied();
+        let h2_only = self.http_version == UpstreamHttpVersion::H2;
+        let fallback = !h2_only
+            && !matches!(
+                self.http_version,
+                UpstreamHttpVersion::H1 | UpstreamHttpVersion::Auto
+            );
+        let stream_deadline = (is_grpc || fallback).then_some(deadline);
+        let publication_stream_deadline = stream_deadline;
+        let checkout_shared_h2 = |key: &PoolKey| {
+            if publication_deadline.is_none() {
+                self.checkout_h2(key)
+            } else {
+                None
+            }
+        };
         let rem_or_timeout = || -> Result<Duration, AttemptError> {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
@@ -1808,7 +1904,7 @@ impl UpstreamRuntime {
         {
             for &cand_addr in addrs.iter() {
                 let h2_key = self.make_pool_key(cand_addr, NegotiatedHttpProto::Http2);
-                if let Some((mut h2_sender, lease)) = self.checkout_h2(&h2_key) {
+                if let Some((mut h2_sender, lease)) = checkout_shared_h2(&h2_key) {
                     let header_timeout = orig_parts
                         .extensions
                         .get::<ProxyTimeoutOverride>()
@@ -1919,78 +2015,94 @@ impl UpstreamRuntime {
             }
         }
 
+        let publication_attempt = || publication_h2::Attempt {
+            upstream: self,
+            orig_parts,
+            conn_info,
+            meta,
+            effective_path,
+            deadline,
+            stream_deadline: publication_stream_deadline,
+            started_at: attempt_start,
+            will_retry_on_5xx,
+            is_grpc,
+            metrics,
+            shutdown: shutdown.clone(),
+        };
+        // Dedicated publication connections neither need the shared dial lock nor reuse its sender.
+        let h2_only = h2_only && publication_deadline.is_none();
+
         // 3. Single-flight guard for cold-start H2 handshakes bounded by remaining deadline (G8).
         if self.proxy_protocol.is_none() {
             self.maintenance.start(self, Self::sweep_pools);
         }
-        let h2_dial_guard =
-            if self.proxy_protocol.is_none() && self.http_version == UpstreamHttpVersion::H2 {
-                let h2_key_for_lock = self.make_pool_key(addrs[0], NegotiatedHttpProto::Http2);
-                let lock = self.h2_dial_lock(&h2_key_for_lock);
-                let lock_budget = self.connect_timeout.min(rem_or_timeout()?);
-                let Ok(guard) = tokio::time::timeout(lock_budget, lock.lock_owned()).await else {
-                    selected
-                        .guard
-                        .record_outcome(attempt_start.elapsed(), false);
-                    return Err(AttemptError {
-                        status: StatusCode::GATEWAY_TIMEOUT,
-                        reason: "timed out waiting for upstream H2 dial lock",
-                        retryable_failure: true,
-                    });
-                };
-                if let Some((mut h2_sender, lease)) = self.checkout_h2(&h2_key_for_lock) {
-                    drop(guard);
-                    let header_timeout = orig_parts
-                        .extensions
-                        .get::<ProxyTimeoutOverride>()
-                        .map_or(self.response_header_timeout, |o| o.0)
-                        .min(rem_or_timeout()?);
-                    let upstream_req = build_upstream_request(
-                        orig_parts,
-                        body,
-                        conn_info,
-                        meta,
-                        effective_path,
-                        self.scheme,
-                        NegotiatedHttpProto::Http2,
-                        self.tls.as_ref().map(|t| t.authority_str.as_str()),
-                        selected.address(),
-                        is_grpc.then_some(header_timeout),
-                    )?;
-                    let post_snap = capture_final_request_snapshot(
-                        orig_parts,
-                        &upstream_req,
-                        NegotiatedHttpProto::Http2,
-                    );
-                    let raw_resp = match self
-                        .execute_h2_request(&mut h2_sender, upstream_req, header_timeout, is_grpc)
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(err) => {
-                            selected
-                                .guard
-                                .record_outcome(attempt_start.elapsed(), false);
-                            return Err(err);
-                        }
-                    };
-                    return Ok(self.finalize_upstream_response(
-                        raw_resp,
-                        selected.guard,
-                        conn_permit,
-                        Some(lease),
-                        attempt_start,
-                        will_retry_on_5xx,
-                        is_grpc.then_some(deadline),
-                        post_snap,
-                        metrics,
-                        shutdown,
-                    ));
-                }
-                Some(guard)
-            } else {
-                None
+        let h2_dial_guard = if h2_only && self.proxy_protocol.is_none() {
+            let h2_key_for_lock = self.make_pool_key(addrs[0], NegotiatedHttpProto::Http2);
+            let lock = self.h2_dial_lock(&h2_key_for_lock);
+            let lock_budget = self.connect_timeout.min(rem_or_timeout()?);
+            let Ok(guard) = tokio::time::timeout(lock_budget, lock.lock_owned()).await else {
+                selected
+                    .guard
+                    .record_outcome(attempt_start.elapsed(), false);
+                return Err(AttemptError {
+                    status: StatusCode::GATEWAY_TIMEOUT,
+                    reason: "timed out waiting for upstream H2 dial lock",
+                    retryable_failure: true,
+                });
             };
+            if let Some((mut h2_sender, lease)) = self.checkout_h2(&h2_key_for_lock) {
+                drop(guard);
+                let header_timeout = orig_parts
+                    .extensions
+                    .get::<ProxyTimeoutOverride>()
+                    .map_or(self.response_header_timeout, |o| o.0)
+                    .min(rem_or_timeout()?);
+                let upstream_req = build_upstream_request(
+                    orig_parts,
+                    body,
+                    conn_info,
+                    meta,
+                    effective_path,
+                    self.scheme,
+                    NegotiatedHttpProto::Http2,
+                    self.tls.as_ref().map(|t| t.authority_str.as_str()),
+                    selected.address(),
+                    is_grpc.then_some(header_timeout),
+                )?;
+                let post_snap = capture_final_request_snapshot(
+                    orig_parts,
+                    &upstream_req,
+                    NegotiatedHttpProto::Http2,
+                );
+                let raw_resp = match self
+                    .execute_h2_request(&mut h2_sender, upstream_req, header_timeout, is_grpc)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        selected
+                            .guard
+                            .record_outcome(attempt_start.elapsed(), false);
+                        return Err(err);
+                    }
+                };
+                return Ok(self.finalize_upstream_response(
+                    raw_resp,
+                    selected.guard,
+                    conn_permit,
+                    Some(lease),
+                    attempt_start,
+                    will_retry_on_5xx,
+                    stream_deadline,
+                    post_snap,
+                    metrics,
+                    shutdown,
+                ));
+            }
+            Some(guard)
+        } else {
+            None
+        };
 
         // 4. Dial fresh connection across validated resolved addresses under remaining deadline.
         let dial_timeout = rem_or_timeout()?;
@@ -2027,24 +2139,34 @@ impl UpstreamRuntime {
             }
         };
 
+        if negotiated_proto == NegotiatedHttpProto::Http2
+            && let Some(publication_bound) = publication_deadline
+        {
+            return publication_attempt()
+                .send(publication_bound, selected, body, conn_permit, dialed)
+                .await;
+        }
         let header_timeout = orig_parts
             .extensions
             .get::<ProxyTimeoutOverride>()
             .map_or(self.response_header_timeout, |o| o.0)
             .min(rem_or_timeout()?);
-        let upstream_req = build_upstream_request(
-            orig_parts,
-            body,
-            conn_info,
-            meta,
-            effective_path,
-            self.scheme,
-            negotiated_proto,
-            self.tls.as_ref().map(|t| t.authority_str.as_str()),
-            selected.address(),
-            is_grpc.then_some(header_timeout),
-        )?;
-        let post_snap = capture_final_request_snapshot(orig_parts, &upstream_req, negotiated_proto);
+        let build_request = || {
+            let req = build_upstream_request(
+                orig_parts,
+                body,
+                conn_info,
+                meta,
+                effective_path,
+                self.scheme,
+                negotiated_proto,
+                self.tls.as_ref().map(|t| t.authority_str.as_str()),
+                selected.address(),
+                is_grpc.then_some(header_timeout),
+            )?;
+            let snapshot = capture_final_request_snapshot(orig_parts, &req, negotiated_proto);
+            Ok::<_, AttemptError>((req, snapshot))
+        };
 
         let key = self.make_pool_key(dialed_addr, negotiated_proto);
         match negotiated_proto {
@@ -2064,6 +2186,7 @@ impl UpstreamRuntime {
                     None
                 };
                 drop(h2_dial_guard);
+                let (upstream_req, post_snap) = build_request()?;
                 let raw_resp = match self
                     .execute_h2_request(&mut sender, upstream_req, header_timeout, is_grpc)
                     .await
@@ -2099,6 +2222,7 @@ impl UpstreamRuntime {
                         return Err(err);
                     }
                 };
+                let (upstream_req, post_snap) = build_request()?;
                 let raw_resp = match self
                     .execute_h1_request(&mut sender, upstream_req, header_timeout)
                     .await
@@ -3045,6 +3169,27 @@ struct AttemptError {
     retryable_failure: bool,
 }
 
+impl From<PublicationRejection> for AttemptError {
+    fn from(why: PublicationRejection) -> Self {
+        Self {
+            status: why.status(),
+            reason: why.reason(),
+            retryable_failure: false,
+        }
+    }
+}
+
+impl AttemptError {
+    fn publication_rejection(&self) -> Option<PublicationRejection> {
+        match (self.status, self.reason) {
+            (StatusCode::NOT_FOUND, "not_started") => Some(PublicationRejection::NotStarted),
+            (StatusCode::GONE, "closed") => Some(PublicationRejection::Closed),
+            (StatusCode::NOT_FOUND, "retired") => Some(PublicationRejection::Retired),
+            _ => None,
+        }
+    }
+}
+
 // Hyper 1.13 doubles the next reservation on a full read, even if the
 // connection will then sit idle. Stay just below the growth threshold for
 // short responses. Large streams benefit from the normal adaptive reads.
@@ -3256,21 +3401,7 @@ async fn handshake_h2_client(
     dialed: DialedTransport,
     tuning: &Http2TuningConfig,
 ) -> Result<hyper::client::conn::http2::SendRequest<RequestBody>, AttemptError> {
-    let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
-    builder
-        .timer(TokioTimer::new())
-        .max_frame_size(tuning.effective_max_frame_size())
-        .max_send_buf_size(tuning.effective_max_send_buf_size())
-        .keep_alive_interval(Duration::from_secs(20))
-        .keep_alive_timeout(Duration::from_secs(10))
-        .keep_alive_while_idle(false);
-    if tuning.adaptive_window {
-        builder.adaptive_window(true);
-    } else {
-        builder
-            .initial_stream_window_size(tuning.effective_initial_stream_window_size())
-            .initial_connection_window_size(tuning.effective_initial_connection_window_size());
-    }
+    let builder = h2_client_builder(tuning);
 
     match dialed {
         DialedTransport::Plain(tcp) => {
@@ -3303,6 +3434,27 @@ async fn handshake_h2_client(
             Ok(sender)
         }
     }
+}
+
+fn h2_client_builder(
+    tuning: &Http2TuningConfig,
+) -> hyper::client::conn::http2::Builder<TokioExecutor> {
+    let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+    builder
+        .timer(TokioTimer::new())
+        .max_frame_size(tuning.effective_max_frame_size())
+        .max_send_buf_size(tuning.effective_max_send_buf_size())
+        .keep_alive_interval(Duration::from_secs(20))
+        .keep_alive_timeout(Duration::from_secs(10))
+        .keep_alive_while_idle(false);
+    if tuning.adaptive_window {
+        builder.adaptive_window(true);
+    } else {
+        builder
+            .initial_stream_window_size(tuning.effective_initial_stream_window_size())
+            .initial_connection_window_size(tuning.effective_initial_connection_window_size());
+    }
+    builder
 }
 
 async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
@@ -3475,7 +3627,24 @@ fn build_upstream_request(
                 .insert(HeaderName::from_static("grpc-timeout"), val);
         }
     }
+    if let Some(why) = PublicationDeadline::expired(&orig.extensions) {
+        return Err(why.into());
+    }
     Ok(req)
+}
+
+/// Shared by observers of a single proxy request, including its retry attempts.
+#[derive(Clone, Default)]
+pub(crate) struct SendProgress(Arc<core::sync::atomic::AtomicBool>);
+
+impl SendProgress {
+    pub(crate) fn track(extensions: &mut http::Extensions) -> Self {
+        extensions.get_or_insert_default::<Self>().clone()
+    }
+
+    pub(crate) fn started(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 fn capture_final_request_snapshot(
@@ -3483,6 +3652,9 @@ fn capture_final_request_snapshot(
     upstream_req: &Request<RequestBody>,
     proto: NegotiatedHttpProto,
 ) -> Option<PostFilterRequestSnapshot> {
+    if let Some(progress) = orig_parts.extensions.get::<SendProgress>() {
+        progress.0.store(true, Ordering::Release);
+    }
     orig_parts.extensions.get::<CaptureFinalRequestHeaders>()?;
     let mut headers = upstream_req.headers().clone();
     if proto == NegotiatedHttpProto::Http2

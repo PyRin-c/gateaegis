@@ -25,6 +25,7 @@ pub mod handler;
 pub mod http_sec;
 pub mod lb;
 pub mod media;
+mod method_rules;
 pub mod metrics;
 pub mod migrate_nginx;
 pub mod moq;
@@ -33,6 +34,7 @@ pub mod plugin_manager;
 pub mod pqc_ops;
 pub mod proxy;
 pub mod proxy_protocol;
+pub mod publication;
 pub mod rate_limit;
 pub mod router;
 pub mod server;
@@ -42,6 +44,9 @@ pub mod stream;
 pub mod telemetry;
 pub mod traffic;
 pub mod wasm_plugin;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecisionTag(pub(crate) &'static str);
 
 pub use access_log::{
     AccessLogConfig, AccessLogFormat, AccessLogRecord, AccessLogSink, AccessLogger,

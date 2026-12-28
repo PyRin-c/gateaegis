@@ -60,8 +60,8 @@ use crate::acme::{
 };
 use crate::admin::{BoundAdmin, start_admin_server};
 use crate::auth::{
-    CompiledBasicAuth, CompiledJwtAuth, evaluate_auth_request, verify_secure_link,
-    verify_signed_cookie,
+    CompiledBasicAuth, CompiledJwtAuth, evaluate_auth_request_with_role as evaluate_auth_request,
+    verify_secure_link, verify_signed_cookie,
 };
 use crate::body::{GateBody, RequestBody};
 use crate::cache::{
@@ -104,6 +104,7 @@ use crate::proxy::{
     UpstreamScheme, UpstreamTlsRuntime,
 };
 use crate::proxy_protocol::{ProxyProtocolError, ProxyProtocolHeader, read_tcp_proxy_header};
+use crate::publication;
 use crate::rate_limit::{
     RateLimitConfig, RateLimiter, extract_rate_limit_client_ip, rate_limit_exceeded_response,
 };
@@ -5070,7 +5071,23 @@ pub(crate) async fn dispatch_http_request(
             &vars,
         );
         return attach_access_log_only(
-            resp,
+            {
+                if !snap.config.server.publication.is_empty()
+                    && let Some(route) = snap.route_table.match_compiled(
+                        &conn_info.listener_id,
+                        &host,
+                        &initial_normalized_path,
+                    )
+                    && snap
+                        .config
+                        .server
+                        .publication
+                        .contains_key(route.id.as_str())
+                {
+                    publication::prevent_storage(resp.headers_mut());
+                }
+                resp
+            },
             snap.global_access_logger.as_ref(),
             conn_info,
             None,
@@ -5129,6 +5146,8 @@ pub(crate) async fn dispatch_http_request(
     let mut final_req_headers = http::HeaderMap::new();
     let mut error_page_headers_fallback: Option<http::HeaderMap> = None;
     let mut wasm_response_eligible = false;
+    let mut publication_preview = false;
+    let mut publication_method_denied = false;
 
     let (mut resp, response_route) = 'dispatch: {
         for hop in 0..=MAX_INTERNAL_REDIRECTS {
@@ -5150,7 +5169,15 @@ pub(crate) async fn dispatch_http_request(
             final_args.push_str(parts.uri.query().unwrap_or(""));
 
             if let Some(route) = matched {
+                let mut role_header = None;
                 let m = crate::router::build_matched_route(route, &path_snapshot);
+                let publication_methods = snap.config.server.publication.get(m.id);
+                if let Some(name) = publication_methods
+                    .and_then(|methods| methods.get(parts.method.as_str()))
+                    .and_then(|window| window.role_header.as_deref())
+                {
+                    role_header = Some(name);
+                }
                 if req_accepted_enc.is_none() && m.compression.as_ref().is_some_and(|c| c.enabled) {
                     req_accepted_enc = Some(parse_accepted_encodings(&parts.headers));
                 }
@@ -5212,6 +5239,10 @@ pub(crate) async fn dispatch_http_request(
 
                 // 5b. Route-level HTTP method restriction (`limit_except` / `allowed_methods`).
                 if !m.allowed_methods.is_empty() && !m.allowed_methods.contains(&parts.method) {
+                    if publication_methods.is_some() {
+                        publication_method_denied = true;
+                        break 'dispatch (publication::method_denied(), Some(route));
+                    }
                     let mut r =
                         simple_text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
                     let allow_list: String = m
@@ -5281,12 +5312,13 @@ pub(crate) async fn dispatch_http_request(
                         .jwks_upstream_id()
                         .and_then(|id| snap.upstreams.get(id));
                     if let Err(unauth) = jwt_auth
-                        .verify_request(
+                        .verify_request_with_role(
                             &mut parts.headers,
                             remote_jwks_up,
                             conn_info,
                             &runtime.metrics,
                             shutdown.clone(),
+                            role_header,
                         )
                         .await
                     {
@@ -5305,6 +5337,7 @@ pub(crate) async fn dispatch_http_request(
                             auth_up,
                             conn_info,
                             &mut parts.headers,
+                            role_header,
                             &parts.method,
                             &host,
                             &orig_request_uri,
@@ -5378,6 +5411,14 @@ pub(crate) async fn dispatch_http_request(
                         route_priority = Some(prio);
                     }
                 }
+
+                // Evaluate against verified headers before request variables are expanded. Apply
+                // the result after the remaining route constraints, before taking any action.
+                let publication_decision = publication_methods.map(|methods| {
+                    methods.get(parts.method.as_str()).map(|window| {
+                        window.decide(&parts.headers, time::OffsetDateTime::now_utc())
+                    })
+                });
 
                 // H2: Evaluate request variables & traffic classification (`geo`/`map`/
                 // `split_clients`) AFTER authentication so `$http_<auth_header>` observes ONLY
@@ -5513,6 +5554,41 @@ pub(crate) async fn dispatch_http_request(
                             ),
                             Some(route),
                         );
+                    }
+                }
+
+                if let Some(decision) = publication_decision {
+                    let Some(decision) = decision else {
+                        publication_method_denied = true;
+                        break 'dispatch (publication::method_denied(), Some(route));
+                    };
+                    let admission = match decision {
+                        Ok(admission) => admission,
+                        Err(why) => break 'dispatch (why.response(), Some(route)),
+                    };
+                    let uses_custom_handler = runtime.handler.is_some()
+                        && matches!(
+                            m.action,
+                            RouteAction::StaticFiles { .. } | RouteAction::Proxy { .. }
+                        );
+                    if hop != 0
+                        || uses_custom_handler
+                        || parts.headers.contains_key(http::header::UPGRADE)
+                    {
+                        break 'dispatch (
+                            simple_text_response(
+                                StatusCode::FORBIDDEN,
+                                "publication does not support internal redirects, custom handlers or upgrades",
+                            ),
+                            Some(route),
+                        );
+                    }
+                    publication_preview = admission.preview;
+                    if matches!(m.action, RouteAction::Proxy { .. })
+                        && let Some(deadline) = admission.deadline
+                    {
+                        parts.extensions.insert(deadline);
+                        crate::proxy::SendProgress::track(&mut parts.extensions);
                     }
                 }
 
@@ -7517,6 +7593,14 @@ pub(crate) async fn dispatch_http_request(
         resp = Response::from_parts(rp, rb.with_rate_limit(rate, effective_limit_after));
     }
 
+    if let Some(methods) = final_route_id.and_then(|id| snap.config.server.publication.get(id)) {
+        publication::finalize(
+            &mut resp,
+            publication_preview,
+            publication_method_denied.then_some(methods),
+        );
+    }
+
     // 10. Structured `access_log`, latency & TTFB histograms, cache hit/miss & byte-ratio
     //     metrics (exclusively from GateAegis's internal `CacheByteAccounting`, never spoofable
     //     upstream `X-Cache` headers), W3C OTLP span export, and RAII `ConnPermit`.
@@ -8929,6 +9013,12 @@ async fn maybe_apply_error_page(
             else {
                 return orig_resp;
             };
+            if snap.config.server.publication.contains_key(m.id) {
+                return simple_text_response(
+                    StatusCode::FORBIDDEN,
+                    "publication does not support internal error-page targets",
+                );
+            }
 
             // Security boundary (H1): enforce ALL target route security policies on internal
             // `error_page` redirects — IP ACL, method restriction, `valid_referers`, `auth_basic`,
@@ -9039,6 +9129,7 @@ async fn maybe_apply_error_page(
                         auth_up,
                         conn_info,
                         &mut clean_headers,
+                        None,
                         &effective_method,
                         host,
                         &norm,

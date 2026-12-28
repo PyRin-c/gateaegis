@@ -132,6 +132,9 @@ pub struct Config {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfigSection {
+    /// Publication windows by explicit route ID and exact HTTP method.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub publication: crate::publication::Publication,
     /// Maximum graceful drain timeout in milliseconds during shutdown.
     #[serde(default = "default_graceful_shutdown_timeout_ms")]
     pub graceful_shutdown_timeout_ms: u64,
@@ -165,6 +168,7 @@ pub struct ServerConfigSection {
 impl Default for ServerConfigSection {
     fn default() -> Self {
         Self {
+            publication: BTreeMap::new(),
             graceful_shutdown_timeout_ms: default_graceful_shutdown_timeout_ms(),
             trusted_proxies: Vec::new(),
             access_log: None,
@@ -1553,12 +1557,28 @@ impl Config {
         extra_wasm_ids: &HashSet<&str>,
         extra_client_ca_listeners: &HashSet<&str>,
     ) -> Result<(), Error> {
+        let mut method_rules = crate::method_rules::Rules::default();
         if let Some(admin) = &self.admin {
             admin.validate()?;
         }
 
         let _ = self.parsed_trusted_proxies()?;
         self.validate_server_section()?;
+        for (id, methods) in &self.server.publication {
+            method_rules.register(
+                id,
+                methods.iter().map(|(method, policy)| {
+                    (
+                        method.as_str(),
+                        crate::method_rules::Roles {
+                            header: policy.role_header.as_deref(),
+                            preview: policy.preview_role.as_deref(),
+                            allowed: None,
+                        },
+                    )
+                }),
+            )?;
+        }
         self.validate_telemetry()?;
         self.validate_limits()?;
         self.validate_tls_profiles()?;
@@ -1600,6 +1620,7 @@ impl Config {
     }
 
     fn validate_server_section(&self) -> Result<(), Error> {
+        crate::publication::validate(self)?;
         let _ = CompiledAccessList::compile(&self.server.access_rules)?;
         validate_add_headers("server.add_headers", &self.server.add_headers)?;
         validate_error_pages("server.error_pages", &self.server.error_pages)?;
