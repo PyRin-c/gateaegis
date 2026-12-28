@@ -154,6 +154,8 @@ pub struct ServerMetrics {
     cache_misses: AtomicU64,
     cache_revalidated: AtomicU64,
     cache_bypass: AtomicU64,
+    cache_hit_bytes: AtomicU64,
+    cache_miss_bytes: AtomicU64,
     auth_allowed: AtomicU64,
     auth_denied: AtomicU64,
     spiffe_verified: AtomicU64,
@@ -168,6 +170,7 @@ pub struct ServerMetrics {
     wasm_traps: AtomicU64,
     wasm_short_circuits: AtomicU64,
     http_request_duration: LatencyHistogram,
+    http_ttfb: LatencyHistogram,
     upstream_request_duration: LatencyHistogram,
     tls_handshake_duration: LatencyHistogram,
 }
@@ -251,6 +254,18 @@ pub struct MetricsSnapshot {
     pub cache_revalidated: u64,
     /// Total RFC 9111 HTTP cache bypasses (`X-Cache: BYPASS`).
     pub cache_bypass: u64,
+    /// Total response body bytes polled from GateAegis's response body stream for cached
+    /// responses (`HIT`, `STALE`, or `REVALIDATED`).
+    ///
+    /// **Measurement boundary (M20)**: Measured at `GateBody::poll_frame` (downstream hand-off,
+    /// before transport socket write / client ACK). For transformed slice responses (compression
+    /// or `sub_filter`), total transformed wire bytes are conserved and attributed proportionally
+    /// using the pre-transform HIT/MISS byte ratio.
+    pub cache_hit_bytes: u64,
+    /// Total response body bytes polled from GateAegis's response body stream after cache `MISS`
+    /// or `BYPASS` (same downstream body-poll boundary and proportional attribution as
+    /// `cache_hit_bytes`).
+    pub cache_miss_bytes: u64,
     /// Total edge authentication checks passed.
     pub auth_allowed: u64,
     /// Total edge authentication checks denied.
@@ -279,6 +294,11 @@ pub struct MetricsSnapshot {
     pub wasm_short_circuits: u64,
     /// Total observations recorded in the HTTP request latency histogram.
     pub http_latency_count: u64,
+    /// Total observations recorded in the HTTP Time-to-First-Byte (TTFB) histogram.
+    ///
+    /// **Measurement boundary (M20)**: Recorded when routed response headers are finalized for
+    /// downstream transmission (excludes pre-route early protocol/header rejection responses).
+    pub http_ttfb_count: u64,
 }
 
 impl ServerMetrics {
@@ -337,6 +357,12 @@ impl ServerMetrics {
     #[inline]
     pub fn observe_http_request_duration(&self, dur: Duration) {
         self.http_request_duration.observe(dur);
+    }
+
+    /// Records HTTP Time-to-First-Byte (TTFB — request receipt until response headers are ready).
+    #[inline]
+    pub fn observe_http_ttfb(&self, dur: Duration) {
+        self.http_ttfb.observe(dur);
     }
 
     /// Records an upstream proxy round-trip duration in the lock-free histogram.
@@ -410,6 +436,35 @@ impl ServerMetrics {
                 self.cache_bypass.fetch_add(1, Ordering::Relaxed);
             }
             _ => {}
+        }
+    }
+
+    /// Records transmitted response body bytes classified by cache hit vs miss/bypass for
+    /// video streaming Byte Hit Ratio telemetry.
+    pub fn record_cache_bytes(&self, x_cache: &str, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        match x_cache {
+            "HIT" | "STALE" | "REVALIDATED" => {
+                self.cache_hit_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+            "MISS" | "BYPASS" => {
+                self.cache_miss_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    /// Directly adds delivered cache-hit and cache-miss byte counts (used by sliced responses
+    /// that mix HIT and MISS slices within a single HTTP response, H15).
+    pub fn record_cache_split_bytes(&self, hit_bytes: u64, miss_bytes: u64) {
+        if hit_bytes > 0 {
+            self.cache_hit_bytes.fetch_add(hit_bytes, Ordering::Relaxed);
+        }
+        if miss_bytes > 0 {
+            self.cache_miss_bytes
+                .fetch_add(miss_bytes, Ordering::Relaxed);
         }
     }
 
@@ -601,6 +656,8 @@ impl ServerMetrics {
             cache_misses: self.cache_misses.load(Ordering::Relaxed),
             cache_revalidated: self.cache_revalidated.load(Ordering::Relaxed),
             cache_bypass: self.cache_bypass.load(Ordering::Relaxed),
+            cache_hit_bytes: self.cache_hit_bytes.load(Ordering::Relaxed),
+            cache_miss_bytes: self.cache_miss_bytes.load(Ordering::Relaxed),
             auth_allowed: self.auth_allowed.load(Ordering::Relaxed),
             auth_denied: self.auth_denied.load(Ordering::Relaxed),
             spiffe_verified: self.spiffe_verified.load(Ordering::Relaxed),
@@ -615,6 +672,7 @@ impl ServerMetrics {
             wasm_traps: self.wasm_traps.load(Ordering::Relaxed),
             wasm_short_circuits: self.wasm_short_circuits.load(Ordering::Relaxed),
             http_latency_count: self.http_request_duration.count(),
+            http_ttfb_count: self.http_ttfb.count(),
         }
     }
 
@@ -770,6 +828,14 @@ impl ServerMetrics {
             "gateaegis_cache_requests_total{{result=\"bypass\"}} {}",
             s.cache_bypass
         );
+        let _ = writeln!(out, "# TYPE gateaegis_cache_hit_bytes_total counter");
+        let _ = writeln!(out, "gateaegis_cache_hit_bytes_total {}", s.cache_hit_bytes);
+        let _ = writeln!(out, "# TYPE gateaegis_cache_miss_bytes_total counter");
+        let _ = writeln!(
+            out,
+            "gateaegis_cache_miss_bytes_total {}",
+            s.cache_miss_bytes
+        );
         let _ = writeln!(out, "# TYPE gateaegis_auth_checks_total counter");
         let _ = writeln!(
             out,
@@ -916,6 +982,8 @@ impl ServerMetrics {
 
         self.http_request_duration
             .render(&mut out, "gateaegis_http_request_duration_seconds");
+        self.http_ttfb
+            .render(&mut out, "gateaegis_http_ttfb_seconds");
         self.upstream_request_duration
             .render(&mut out, "gateaegis_upstream_request_duration_seconds");
         self.tls_handshake_duration

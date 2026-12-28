@@ -328,7 +328,7 @@ fn parse_port(port_str: &str) -> Result<u16, RequestRejection> {
     Ok(port)
 }
 
-fn parse_authority(raw: &str) -> Result<(String, Option<u16>), RequestRejection> {
+pub(crate) fn parse_authority(raw: &str) -> Result<(String, Option<u16>), RequestRejection> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed

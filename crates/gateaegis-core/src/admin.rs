@@ -710,18 +710,11 @@ async fn handle_admin_purge(
         }
     };
 
-    let controller = Arc::clone(&ctx.controller);
-    let Ok(result) = tokio::task::spawn_blocking(move || {
-        controller.purge_cache(&parsed.cache, &parsed.mode, &parsed.key)
-    })
-    .await
-    else {
-        return admin_json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            r#"{"error":"cache purge interrupted"}"#,
-        );
-    };
-    match result {
+    match ctx
+        .controller
+        .purge_cache_async(&parsed.cache, &parsed.mode, &parsed.key)
+        .await
+    {
         Ok(purged) => {
             let body = serde_json::to_string(&PurgeResponse { purged })
                 .unwrap_or_else(|_| r#"{"purged":0}"#.to_string());

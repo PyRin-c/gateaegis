@@ -654,7 +654,7 @@ def main() -> int:
 
                     # Exercise a dedicated cache key: MISS -> HIT -> exact purge (>= 1) -> MISS.
                     probe_path = f"/cache/purge-probe-{reload_gen}"
-                    probe_key = f"http://localhost:{http_port}{probe_path}"
+                    probe_key = f"http://localhost{probe_path}"
                     try:
                         s1, h1, b1 = http_get_with_headers(http_port, probe_path)
                         s2, h2, b2 = http_get_with_headers(http_port, probe_path)

@@ -9,10 +9,20 @@
 ### 追加
 - セキュリティ要件台帳と、コミット・個別テスト結果・Policy B の結果を記録する OS 別の CI レポートを追加しました。
 - ターゲットごとに CycloneDX 1.6 の SBOM を生成し、タグのプッシュ時にビルド来歴と SBOM の証明を発行して公開前に検証します。
+- **VOD・超低遅延ライブ動画ストリーミング最適化および静止 L2 キャッシュ（`gateaegis-core::cache`, `media`, `mp4`, `moq`, `auth`, `traffic`, `static_files`, `server`, `gateaegis-tls`）**:
+  - **トランスポート & HTTP チューニング**: QUIC BBR 輻輳制御・QUIC データグラムバッファ調整および TCP リスナーソケットバッファ調整（`SO_SNDBUF`/`SO_RCVBUF`）、HTTP/2 適応フロー制御ウィンドウおよびフレーム調整（`Http2TuningConfig`）、静的配信・帯域制限の大型チャンク転送、LL-HLS / LL-DASH ブロッキングリロード向けルート単位 `response_header_timeout_ms` 上書き、メディア／字幕既定 MIME、および HLS マニフェスト動的圧縮を追加。
+  - **VOD・ライブキャッシュ最適化**: `Bytes` ベースのゼロコピー L1 応答、クエリ正規化（`ignore_query_params` / `keep_query_params`）、ボディ poll 境界基準のキャッシュバイトヒット率（圧縮応答は比率推定配分）＆ヘッダー準備完了までの TTFB ヒストグラム、強 `ETag` / `Content-Range` 一貫性検証＋1スライス先読み付き VOD バイト範囲スライスキャッシュ（`slice_size`）、有界テール背圧付き Read-While-Writer（RWW）ライブチャンクファンアウト、チャンク化平文 `GAP3` および ChaCha20-Poly1305 AEAD 暗号化 `GAE3` L2 による部分 Range 直接読取、および L2 書き込みポリシー（`Always` / `MinUses` / `Never`）を追加。
+  - **静止 L2 キャッシュステートマシン**: 起動・ホットリロード・終了処理を通じた単一リコンサイル（`QuiescentIoGate` + `reconcile_l2_blocking`）、公開前耐久性ゲートと Fail-Closed 劣化通知（`reload_config_detailed`）、および `ExternalStorageCoordinator`・`CachePolicyDecision` フックとの統合を実装。
+  - **メディアセキュリティ・インテリジェンス・MoQ**: プレフィックス範囲の HMAC-SHA256 署名ストリーミング Cookie（`signed_cookie`、任意 IP バインドおよび `RouteAuthenticated` 付与による RWW/SWR の無条件抑止と `public`/`s-maxage` 以外の共有キャッシュ防止）、メディア向け CORS / `Timing-Allow-Origin` プリセット、CTA-5004 CMCD 解析（動的ビットレートペーシング＆有界 `nor` 先読み）、CTA-5006 CMSD ヘッダー、RFC 9218 `Priority` 導出、Pure Safe Rust ISO BMFF / MP4 キーフレーム疑似ストリーミング（`?start=` / `?end=`）、および名前空間／mTLS／SPIFFE 認可付き Media over QUIC（`moq-00` ALPN）Pub-Sub リレーを追加。
+  - **ファジング & ベンチマーク**: MP4・CMCD・RFC 9218・署名 Cookie・クエリ正規化を網羅する 12 番目の `cargo-fuzz` ターゲット（`fuzz/fuzz_targets/media_parsers.rs`）および 8 シナリオのリリースベンチマーク例（`crates/gateaegis-core/examples/video_streaming_bench.rs`）を追加。
 
 ### 変更
 - `deny.toml` にある全ネイティブターゲットと各配布バイナリについて、Cargo が解決した依存パッケージと有効な機能を検査します。
 - 配布アーカイブの一覧を検査し、指定ファイルのアップロード直前に SHA-256 を再照合します。
+- **Rust ライブラリ利用者向け API 移行メモ（TOML 設定は `serde` 既定値により後方互換）**:
+  - ゼロコピー L1 配信のため `CachedEntry::body` の型を `Vec<u8>` から `bytes::Bytes` へ変更しました（直接生成時は `Bytes::from(vec)` を使用してください）。
+  - TOML 省略時の `serde` 既定値: `CacheConfig.read_while_writer` は `true`、`CacheConfig.l2_write_policy` は `CacheL2WritePolicy::Always`、`ListenerConfig.http2` / `UpstreamConfig.http2` は `Http2TuningConfig::default()`、`ListenerConfig.quic` は `QuicTransportTuning::default()` です。
+  - Rust の構造体リテラル構築では新規フィールドの指定が必要です（`CacheConfig` は `Default` 未実装のため `read_while_writer: true`, `l2_write_policy: CacheL2WritePolicy::Always` を明示指定、`UpstreamRuntimeSpec` には `http2: Http2TuningConfig::default()` を追加、`HierarchicalCacheSpec` / `ListenerConfig` / `UpstreamConfig` は `..HierarchicalCacheSpec::default()` / `..ListenerConfig::default()` / `..UpstreamConfig::default()` が利用可能です）。
 
 ### 修正
 - ループバック管理 API のバインドに失敗した場合に、既存のトークンファイルを維持するようにしました。
