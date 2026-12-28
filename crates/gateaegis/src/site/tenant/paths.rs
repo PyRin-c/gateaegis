@@ -11,18 +11,31 @@ fn plain_metadata(path: &Path) -> Result<Option<Metadata>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    reject_links(path, &metadata)?;
+    Ok(Some(metadata))
+}
+
+fn reject_links(path: &Path, metadata: &Metadata) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         // FILE_ATTRIBUTE_REPARSE_POINT also covers junctions and mount points.
         if metadata.file_attributes() & 0x400 != 0 {
-            return Err("reparse points are forbidden in tenant paths".into());
+            return Err(format!(
+                "reparse points are forbidden in tenant paths: {}",
+                path.display()
+            )
+            .into());
         }
     }
     if metadata.is_symlink() {
-        return Err("symbolic links are forbidden in tenant paths".into());
+        return Err(format!(
+            "symbolic links are forbidden in tenant paths: {}",
+            path.display()
+        )
+        .into());
     }
-    Ok(Some(metadata))
+    Ok(())
 }
 
 pub(super) fn missing(path: &Path) -> Result<bool> {
@@ -43,28 +56,66 @@ pub(super) fn ensure_dir(path: &Path) -> Result<()> {
     dir(path)
 }
 
+fn require_regular_file(path: &Path, metadata: &Metadata) -> Result<()> {
+    if !metadata.is_file() {
+        return Err(format!("expected a regular file at {}", path.display()).into());
+    }
+    Ok(())
+}
+
+pub(super) fn regular_file(path: &Path) -> Result<bool> {
+    let Some(metadata) = plain_metadata(path)? else {
+        return Ok(false);
+    };
+    require_regular_file(path, &metadata)?;
+    Ok(true)
+}
+
+#[cfg(any(unix, windows))]
+fn require_single_link(path: &Path, single_link: bool) -> Result<()> {
+    if !single_link {
+        return Err(format!(
+            "hard links are forbidden in tenant paths: {}",
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub(super) fn validate_file_handle(path: &Path, file: &File) -> Result<()> {
+    let metadata = file.metadata()?;
+    reject_links(path, &metadata)?;
+    require_regular_file(path, &metadata)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        require_single_link(path, metadata.nlink() == 1)?;
+    }
+    #[cfg(windows)]
+    {
+        use cap_primitives::fs::{_WindowsByHandle, Metadata};
+        // Use the handle query from the existing capability filesystem backend.
+        require_single_link(
+            path,
+            Metadata::from_file(file)?.number_of_links() == Some(1),
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn file(path: &Path) -> Result<bool> {
     let Some(metadata) = plain_metadata(path)? else {
         return Ok(false);
     };
-    if !metadata.is_file() {
-        return Err(format!("expected a regular file at {}", path.display()).into());
-    }
+    require_regular_file(path, &metadata)?;
     #[cfg(unix)]
-    let single_link = {
+    {
         use std::os::unix::fs::MetadataExt;
-        metadata.nlink() == 1
-    };
-    #[cfg(windows)]
-    let single_link = {
-        use cap_primitives::fs::{_WindowsByHandle, Metadata};
-        // Use the handle query from the existing capability filesystem backend.
-        Metadata::from_file(&File::open(path)?)?.number_of_links() == Some(1)
-    };
-    #[cfg(any(unix, windows))]
-    if !single_link {
-        return Err("hard links are forbidden in tenant paths".into());
+        require_single_link(path, metadata.nlink() == 1)?;
     }
+    #[cfg(windows)]
+    validate_file_handle(path, &File::open(path)?)?;
     Ok(true)
 }
 

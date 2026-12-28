@@ -100,10 +100,14 @@ impl<'a> Catalog<'a> {
     pub(super) fn open(root: &'a Path) -> Result<Self> {
         let lock_path = root.join(LOCK_FILE);
         let data_path = root.join(DATA_FILE);
-        if !paths::file(&lock_path)? {
+        if !paths::regular_file(&lock_path)
+            .map_err(|error| format!("cannot lock {}: {error}", lock_path.display()))?
+        {
             return Err("tenant store is not initialized".into());
         }
-        let lock = registry::exclusive(&lock_path)?;
+        // On Windows a separate file open can fail before the lock attempt supplies its context.
+        let lock = registry::exclusive_existing(&lock_path)?;
+        paths::validate_file_handle(&lock_path, &lock)?;
         if !paths::file(&data_path)? {
             return Err("tenant store is not initialized".into());
         }

@@ -35,17 +35,36 @@ impl Device {
 type Devices = BTreeMap<String, Device>;
 
 pub(super) fn exclusive(path: &Path) -> Result<fs::File> {
+    lock(path, true)
+}
+
+pub(super) fn exclusive_existing(path: &Path) -> Result<fs::File> {
+    lock(path, false)
+}
+
+fn lock(path: &Path, create: bool) -> Result<fs::File> {
     let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(0);
+        if !create {
+            // FILE_FLAG_OPEN_REPARSE_POINT: inspect the entry itself on the lock handle.
+            options.custom_flags(0x0020_0000);
+        }
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
+        if !create {
+            options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
+        }
     }
     let file = options
         .open(path)

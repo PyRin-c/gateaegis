@@ -61,18 +61,16 @@ impl Cli {
             .unwrap();
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    fn site_command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_gateaegis"));
         cmd.current_dir(&self.base)
-            .args([
-                "site",
-                "--ca-password-file",
-                "store/passwords/ca",
-                "tenant",
-                "--store",
-                "store",
-            ])
-            .args(args);
+            .args(["site", "--ca-password-file", "store/passwords/ca"]);
+        cmd
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = self.site_command();
+        cmd.args(["tenant", "--store", "store"]).args(args);
         cmd
     }
 
@@ -129,6 +127,25 @@ fn checked(args: &[&str], output: &Output, success: bool) -> String {
     } else {
         stderr.into_owned()
     }
+}
+
+fn bounded_output(command: &mut Command) -> Output {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("command did not exit within 10 seconds: {command:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
 }
 
 fn create_args<'a>(owner: &'a str, site: &'a str, bind: &'a str, hosts: &'a str) -> Vec<&'a str> {
@@ -407,6 +424,186 @@ fn concurrent_creation_and_interrupted_retirement_can_be_retried() {
     cli.run(&retire("acme", "shop", &created.generation), false);
     assert!(created.dir.join("offline/sites/root.key").exists());
     assert!(created.dir.join("site/server.pem").exists());
+}
+
+#[test]
+fn standalone_commands_leave_managed_site_and_catalog_untouched() {
+    let cli = Cli::new();
+    let created = cli.create("acme", "shop", "127.0.0.1:0", "standalone.test", false);
+    let catalog = cli.path("catalog.json");
+    let site = created.dir.join("site");
+    let watched = [
+        catalog,
+        site.join("gateaegis.toml"),
+        site.join("site.json"),
+        site.join("server.pem"),
+    ];
+    let before = watched.each_ref().map(|path| fs::read(path).unwrap());
+    let site_arg = site.to_str().unwrap();
+    for args in [
+        &["serve", "--dir", site_arg][..],
+        &[
+            "retire",
+            "--dir",
+            site_arg,
+            "--owner",
+            "acme",
+            "--generation",
+            &created.generation,
+        ][..],
+    ] {
+        let output = bounded_output(cli.site_command().args(args));
+        let err = checked(args, &output, false);
+        assert_eq!(output.stdout, [] as [u8; 0]);
+        assert!(
+            err.contains("use the tenant command for this managed site"),
+            "{err}"
+        );
+        assert_eq!(
+            watched.each_ref().map(|path| fs::read(path).unwrap()),
+            before
+        );
+        for file in ["retired.toml", "renew.lock"] {
+            assert!(!site.join(file).exists(), "{file}");
+        }
+    }
+}
+
+#[test]
+fn reassigning_a_host_to_a_different_site_id_revokes_only_its_owners_grants() {
+    let cli = Cli::new();
+    let created = cli.create("acme", "shop", "127.0.0.1:0", "reuse.test", false);
+    let acme = access(&cli.grant("acme", "viewer"));
+    let beta = access(&cli.grant("beta", "viewer"));
+    let owners = cli.run(&["owners"], true);
+    assert_eq!(owners.lines().collect::<Vec<_>>(), ["acme", "beta"]);
+    let list = |owner, file, expected| {
+        cli.run(&["list", "--owner", owner, "--access-file", file], expected)
+    };
+    cli.run(&retire("acme", "shop", &created.generation), true);
+    assert!(list("acme", &acme, true).contains("retired reuse.test"));
+    let replacement = cli.create("acme", "replacement", "127.0.0.1:0", "REUSE.TEST.", false);
+    assert_ne!(replacement.generation, created.generation);
+    assert!(list("acme", &acme, false).contains("tenant access denied"));
+    assert_eq!(list("beta", &beta, true), "");
+    let fresh = access(&cli.grant("acme", "viewer"));
+    let new_sites = list("acme", &fresh, true);
+    assert!(new_sites.contains(&format!(
+        "replacement {} active reuse.test",
+        replacement.generation
+    )));
+    assert!(new_sites.contains(&format!("shop {} retired reuse.test", created.generation)));
+    assert_eq!(cli.run(&["owners"], true), owners);
+}
+
+#[test]
+fn publication_size_boundary_preserves_the_existing_file() {
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+    let cli = Cli::new();
+    let created = cli.create("acme", "shop", "127.0.0.1:0", "size.test", false);
+    let file = access(&cli.grant("acme", "operator"));
+    let mut args = target("publish", "acme", "shop", &created.generation, &file);
+    args.extend(["--path", "index.html"]);
+    let input = cli.base.join("content-input");
+    let publish = |bytes: &[u8], success| {
+        fs::write(&input, bytes).unwrap();
+        let output = cli
+            .command(&args)
+            .stdin(fs::File::open(&input).unwrap())
+            .output()
+            .unwrap();
+        checked(&args, &output, success)
+    };
+    let allowed = vec![b'a'; MAX_BYTES];
+    assert!(publish(&allowed, true).contains("Published index.html"));
+    let public = created.dir.join("public/index.html");
+    assert!(
+        fs::read(&public).unwrap() == allowed,
+        "published bytes differ"
+    );
+    assert!(publish(&vec![b'b'; MAX_BYTES + 1], false).contains("publication exceeds 16 MiB"));
+    assert!(
+        fs::read(&public).unwrap() == allowed,
+        "oversize publication changed the existing file"
+    );
+}
+
+#[test]
+fn catalog_reports_lock_contention_and_rejects_a_linked_lock_file() {
+    let cli = Cli::new();
+    let path = cli.path("catalog.lock");
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let held = options.open(&path).unwrap();
+    #[cfg(unix)]
+    fs2::FileExt::try_lock_exclusive(&held).unwrap();
+    let register = ["register", "--owner", "gamma"];
+    let error = cli.run(&register, false);
+    assert!(
+        error.contains(&format!("cannot lock {}", path.display())),
+        "{error}"
+    );
+    drop(held);
+    assert_eq!(
+        cli.run(&["owners"], true).lines().collect::<Vec<_>>(),
+        ["acme", "beta"]
+    );
+
+    let alias = cli.base.join("lock-alias");
+    fs::hard_link(&path, &alias).unwrap();
+    let error = cli.run(&register, false);
+    assert!(
+        error.contains("hard links") && error.contains(path.to_str().unwrap()),
+        "{error}"
+    );
+    fs::remove_file(alias).unwrap();
+    cli.run(&register, true);
+    assert_eq!(
+        cli.run(&["owners"], true).lines().collect::<Vec<_>>(),
+        ["acme", "beta", "gamma"]
+    );
+}
+
+#[test]
+fn store_parent_link_diagnostic_names_the_rejected_path() {
+    let cli = Cli::new();
+    let real = cli.base.join("real-parent");
+    let link = cli.base.join("linked-parent");
+    fs::create_dir(&real).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    #[cfg(windows)]
+    {
+        // Junctions exercise reparse-point handling without requiring symlink privileges.
+        let mut junction = Command::new("powershell.exe");
+        junction
+            .current_dir(&cli.base)
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path linked-parent -Target real-parent | Out-Null"]);
+        let output = bounded_output(&mut junction);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let args = ["tenant", "--store", "linked-parent/new-store", "init"];
+    let output = bounded_output(cli.site_command().args(args));
+    let error = checked(&args, &output, false);
+    #[cfg(unix)]
+    assert!(error.contains("symbolic links"), "{error}");
+    #[cfg(windows)]
+    assert!(error.contains("reparse points"), "{error}");
+    assert!(
+        error.contains(link.to_str().unwrap().trim_start_matches(r"\\?\")),
+        "{error}"
+    );
+    assert!(!real.join("new-store").exists());
 }
 
 #[test]
