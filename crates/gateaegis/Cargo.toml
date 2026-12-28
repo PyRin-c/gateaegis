@@ -13,17 +13,44 @@ description = "Standalone high-performance Pure-Rust PQC web server, reverse pro
 idle-trim = ["gateaegis-platform/idle-trim", "gateaegis-core/idle-trim"]
 
 [dependencies]
+bytes.workspace = true
 clap.workspace = true
 fs2 = "0.4.3"
 gateaegis-core.workspace = true
 gateaegis-platform.workspace = true
 gateaegis-tls.workspace = true
+hex = "0.4"
+hmac = "0.13"
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+base64ct = { version = "1", features = ["alloc"] }
+rustls-pki-types.workspace = true
+webpki-roots = "1"
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
+tokio-rustls.workspace = true
+x509-parser = { version = "0.18", default-features = false }
+pkcs12 = { version = "0.2.0-rc.0", default-features = false, features = ["kdf"] }
+pkcs8 = { version = "0.11", features = ["encryption", "std"] }
+png = "0.18"
+quircs = "0.10"
+qrcode = { version = "0.15", default-features = false, features = ["std", "svg"] }
+x509-cert = { version = "0.3", default-features = false }
+rpassword = "7"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+time.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tempfile = "3"
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [lints]
 workspace = true

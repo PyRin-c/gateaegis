@@ -161,7 +161,7 @@ jobs:
           mkdir -p "${STAGE}/examples"
           cp "target/${TARGET}/release/gateaegis" "${STAGE}/gateaegis"
           chmod 0755 "${STAGE}/gateaegis"
-          cp LICENSE README.md README_ja.md "${STAGE}/"
+          cp LICENSE crates/gateaegis/LICENSE-webpki-roots README.md README_ja.md "${STAGE}/"
           cp examples/gateaegis.quickstart.toml examples/gateaegis.production.toml "${STAGE}/examples/"
           tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
           ls -lh "dist/${PKG_NAME}.tar.gz"
@@ -178,7 +178,7 @@ jobs:
           $stage = "dist\$pkgName"
           New-Item -ItemType Directory -Force -Path "$stage\examples" | Out-Null
           Copy-Item "target\$env:TARGET\release\gateaegis.exe" "$stage\gateaegis.exe"
-          Copy-Item LICENSE, README.md, README_ja.md "$stage\"
+          Copy-Item LICENSE, crates\gateaegis\LICENSE-webpki-roots, README.md, README_ja.md "$stage\"
           Copy-Item examples\gateaegis.quickstart.toml, examples\gateaegis.production.toml "$stage\examples\"
           Compress-Archive -Path $stage -DestinationPath "dist\$pkgName.zip" -CompressionLevel Optimal
           Get-Item "dist\$pkgName.zip" | Format-Table Name, Length
@@ -387,7 +387,7 @@ jobs:
               | macOS (Intel) | `x86_64-apple-darwin` | `gateaegis-{tag}-x86_64-apple-darwin.tar.gz` |
               | Windows (`x86_64`, MSVC) | `x86_64-pc-windows-msvc` | `gateaegis-{tag}-x86_64-pc-windows-msvc.zip` |
 
-              Each archive includes `gateaegis` (`gateaegis.exe` on Windows), `LICENSE`, `README.md`, `README_ja.md`, and `examples/gateaegis.{{quickstart,production}}.toml`.
+              Each archive includes `gateaegis` (`gateaegis.exe` on Windows), `LICENSE`, `LICENSE-webpki-roots`, `README.md`, `README_ja.md`, and `examples/gateaegis.{{quickstart,production}}.toml`.
 
               Each archive has a matching `.cdx.json` Cargo dependency inventory. See the
               [verification guide](https://github.com/PyRin-c/gateaegis/blob/{tag}/docs/security/release-verification.md)

@@ -146,6 +146,13 @@ pub struct TlsPolicySpec {
 }
 
 impl TlsPolicySpec {
+    /// Signature verifiers for checking certificate paths under this listener's TLS policy.
+    pub fn certificate_verifiers(
+        &self,
+    ) -> Result<rustls::crypto::WebPkiSupportedAlgorithms, Error> {
+        Ok(provider_with_policy(&self.to_tcp_policy()?)?.signature_verification_algorithms)
+    }
+
     /// Converts this specification into a validated TCP-TLS [`TlsPolicy`].
     pub fn to_tcp_policy(&self) -> Result<TlsPolicy, Error> {
         let mut policy = match self.policy {
@@ -767,7 +774,7 @@ fn split_spki_alg_and_public_key(spki_der: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((alg_inner, raw_pk))
 }
 
-/// Validates and normalizes an SNI DNS server name (exact hostname or single-label wildcard
+/// Validates a bracketed IPv6 HTTP authority host or a DNS server name (exact or wildcard
 /// `*.example.com` where the parent contains at least two labels).
 ///
 /// Rejects empty names, whitespace/control characters, leading/consecutive dots, TLD wildcards
@@ -785,6 +792,12 @@ fn lowercase_ascii(value: &str) -> Cow<'_, str> {
 }
 
 fn normalized_server_name(raw: &str) -> Result<Cow<'_, str>, Error> {
+    if let Some(literal) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let ip = literal
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| Error::InvalidPolicy("invalid IPv6 host".into()))?;
+        return Ok(Cow::Owned(format!("[{ip}]")));
+    }
     if raw.is_empty()
         || raw
             .bytes()
