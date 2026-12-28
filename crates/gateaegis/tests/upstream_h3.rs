@@ -203,6 +203,7 @@ struct Seen {
 struct Origin {
     seen: Arc<Mutex<Vec<Seen>>>,
     stream_dropped: Arc<Notify>,
+    header_delay: Duration,
 }
 
 impl ProxyHandler for Origin {
@@ -217,6 +218,9 @@ impl ProxyHandler for Origin {
         req: Request<RequestBody>,
     ) -> Pin<Box<dyn Future<Output = Response<GateBody>> + Send + 'a>> {
         Box::pin(async move {
+            if req.uri().path() == "/delayed" {
+                sleep(self.header_delay).await;
+            }
             let (parts, body) = req.into_parts();
             let Ok(body) = body.collect().await else {
                 return Response::builder()
@@ -785,4 +789,124 @@ async fn cancelled_quic_handshake_and_fallback_without_h2_alpn_do_not_submit_req
     );
     timeout(BUDGET, upstream).await.unwrap().unwrap();
     proxy.shutdown_gracefully().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_prefer_h3_requests_share_the_handshake_timeout() {
+    let files = OriginFiles::new();
+    let handler = Origin::default();
+    let (origin, silent_udp) = loop {
+        let origin = files.start(&handler, false, None).await;
+        if let Ok(udp) = UdpSocket::bind(origin.bound_listeners()[0].local_addr) {
+            break (origin, udp);
+        }
+        origin.shutdown_gracefully().await.unwrap();
+    };
+    let mut config = files.proxy_config(silent_udp.local_addr().unwrap(), "prefer_h3");
+    config.upstreams[0].max_connections_per_endpoint = 8;
+    config.upstreams[0].retry.total_timeout_ms = 4600;
+    let proxy = start_proxy(config).await;
+    let statuses = tokio::join!(
+        send(&proxy, &files, Method::GET, "/read-one"),
+        send(&proxy, &files, Method::GET, "/read-two"),
+        send(&proxy, &files, Method::POST, "/write-one"),
+        send(&proxy, &files, Method::POST, "/write-two"),
+    );
+    assert_eq!(
+        statuses,
+        (
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK
+        )
+    );
+    {
+        let seen = handler.seen.lock().unwrap();
+        let mut actual: Vec<_> = seen.iter().map(|r| (r.path.as_str(), &r.method)).collect();
+        actual.sort_unstable_by_key(|(path, _)| *path);
+        assert_eq!(
+            actual,
+            [
+                ("/read-one", &Method::GET),
+                ("/read-two", &Method::GET),
+                ("/write-one", &Method::POST),
+                ("/write-two", &Method::POST),
+            ]
+        );
+        assert!(seen.iter().all(|req| req.version == Version::HTTP_2));
+    }
+    assert_eq!(proxy.metrics().snapshot().upstream_retries, 0);
+    proxy.shutdown_gracefully().await.unwrap();
+    origin.shutdown_gracefully().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_certificate_mismatch_rejects_every_request() {
+    let files = OriginFiles::new();
+    let handler = Origin::default();
+    let origin = files.start(&handler, true, None).await;
+    let mut config = files.proxy_config(origin.bound_listeners()[0].local_addr, "prefer_h3");
+    config.upstreams[0].max_connections_per_endpoint = 8;
+    config.upstreams[0].trust_bundle = Some(files.untrusted_roots());
+    let proxy = start_proxy(config).await;
+    let statuses = tokio::join!(
+        send(&proxy, &files, Method::GET, "/first"),
+        send(&proxy, &files, Method::POST, "/second"),
+        send(&proxy, &files, Method::GET, "/third"),
+        send(&proxy, &files, Method::POST, "/fourth"),
+    );
+    let rejected = StatusCode::BAD_GATEWAY;
+    assert_eq!(statuses, (rejected, rejected, rejected, rejected));
+    assert!(handler.seen.lock().unwrap().is_empty());
+    let accepted = origin.metrics().snapshot().connections_accepted;
+    assert!(
+        (1..=4).contains(&accepted),
+        "unexpected upstream dials: {accepted}"
+    );
+    proxy.shutdown_gracefully().await.unwrap();
+    origin.shutdown_gracefully().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "exercises a real 33-second interval without origin traffic"]
+async fn h3_waits_past_default_quic_idle_for_delayed_headers() {
+    let mut files = OriginFiles::new();
+    files.origin.limits.idle_timeout_ms = 90_000;
+    let handler = Origin {
+        header_delay: Duration::from_secs(33),
+        ..Origin::default()
+    };
+    let origin = files.start(&handler, true, None).await;
+    let addr = origin.bound_listeners()[0].local_addr;
+    let start = async |mode: &str| {
+        let mut config = files.proxy_config(addr, mode);
+        config.limits.idle_timeout_ms = 90_000;
+        let upstream = &mut config.upstreams[0];
+        upstream.response_header_timeout_ms = 50_000;
+        upstream.stream_idle_timeout_ms = 60_000;
+        upstream.retry.total_timeout_ms = 65_000;
+        start_proxy(config).await
+    };
+    let (h3, h2) = tokio::join!(start("h3"), start("h2"));
+    let delayed = async |proxy: &ServerHandle| {
+        let mut client = front_client(proxy, &files).await;
+        let response = client
+            .send_request(request(Method::GET, "/delayed", GateBody::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "origin-response"
+        );
+    };
+    timeout(Duration::from_secs(55), async {
+        tokio::join!(delayed(&h3), delayed(&h2));
+    })
+    .await
+    .unwrap();
+    h3.shutdown_gracefully().await.unwrap();
+    h2.shutdown_gracefully().await.unwrap();
+    origin.shutdown_gracefully().await.unwrap();
 }

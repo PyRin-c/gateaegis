@@ -1,15 +1,22 @@
 //! Authenticated HTTP/3 upstream connections owned by a single runtime generation.
 
+#[cfg(test)]
+mod tests;
+
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::future::poll_fn;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
 use gateaegis_tls::PeerChainPosture;
 use h3::client::{RequestStream, SendRequest};
-use h3::error::Code;
+use h3::error::{Code, StreamError};
+use h3::quic::{self, OpenStreams as _, RecvStream as _, SendStream as _};
 use http::header::{CONTENT_LENGTH, LINK};
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body::Frame;
@@ -43,11 +50,73 @@ fn timeout(reason: &'static str) -> AttemptError {
     failure(StatusCode::GATEWAY_TIMEOUT, reason)
 }
 
-type Slot = tokio::sync::Mutex<Option<Arc<Session>>>;
+type DialResult = Result<Option<Arc<Session>>, AttemptError>;
+
+#[derive(Default)]
+struct Slot {
+    state: Mutex<SlotState>,
+}
+
+#[derive(Default)]
+struct SlotState {
+    session: Option<Arc<Session>>,
+    dialing: Option<watch::Receiver<Option<DialResult>>>,
+}
+
+struct Dial<'a> {
+    slot: &'a Slot,
+    result: watch::Sender<Option<DialResult>>,
+}
+
+impl Dial<'_> {
+    fn finish(self, result: DialResult) -> DialResult {
+        if let Ok(Some(session)) = &result {
+            self.slot.lock().session = Some(Arc::clone(session));
+        }
+        self.result.send_replace(Some(result.clone()));
+        result
+    }
+}
+
+impl Drop for Dial<'_> {
+    fn drop(&mut self) {
+        self.slot.lock().dialing = None;
+        // Dropping the sender without a result wakes waiters on cancellation.
+    }
+}
+
+enum Checkout<'a> {
+    Ready(Arc<Session>),
+    Wait(watch::Receiver<Option<DialResult>>),
+    Dial(Dial<'a>),
+}
+
+impl Slot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SlotState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn checkout(&self) -> Checkout<'_> {
+        let mut state = self.lock();
+        if let Some(session) = state.session.as_ref().filter(|s| s.accepting_requests()) {
+            return Checkout::Ready(session.checkout());
+        }
+        if let Some(result) = &state.dialing {
+            return Checkout::Wait(result.clone());
+        }
+        state.session.take();
+        let (result, receiver) = watch::channel(None);
+        state.dialing = Some(receiver);
+        Checkout::Dial(Dial { slot: self, result })
+    }
+}
 
 pub(super) struct Pool {
     slots: Mutex<HashMap<SocketAddr, Arc<Slot>>>,
     connections: Arc<Semaphore>,
+    endpoints: Mutex<[Option<quinn::Endpoint>; 2]>,
 }
 
 impl Default for Pool {
@@ -55,6 +124,7 @@ impl Default for Pool {
         Self {
             slots: Mutex::default(),
             connections: Arc::new(Semaphore::new(MAX_SESSIONS)),
+            endpoints: Mutex::default(),
         }
     }
 }
@@ -87,11 +157,11 @@ impl Pool {
 
     fn idle_slot(slot: &Arc<Slot>, evict: impl FnOnce(&Session) -> bool) -> bool {
         Arc::strong_count(slot) == 1
-            && slot.try_lock().is_ok_and(|entry| {
-                entry
-                    .as_ref()
-                    .is_none_or(|session| Arc::strong_count(session) == 1 && evict(session))
-            })
+            && slot
+                .lock()
+                .session
+                .as_ref()
+                .is_none_or(|session| Arc::strong_count(session) == 1 && evict(session))
     }
 
     pub(super) fn sweep(&self, now: Instant, ttl: Duration) {
@@ -127,8 +197,11 @@ impl Pool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for addr in addresses {
                 if let Some(slot) = slots.get(addr)
-                    && let Ok(entry) = slot.try_lock()
-                    && let Some(session) = entry.as_ref().filter(|s| s.accepting_requests())
+                    && let Some(session) = slot
+                        .lock()
+                        .session
+                        .as_ref()
+                        .filter(|s| s.accepting_requests())
                 {
                     return Ok(Some(session.checkout()));
                 }
@@ -136,60 +209,9 @@ impl Pool {
         }
 
         for &addr in addresses {
-            let now = Instant::now();
-            let budget = deadline
-                .saturating_duration_since(now)
-                .min(up.connect_timeout);
-            let expires = TokioInstant::from_std(now + budget);
-            let slot = self.slot(addr)?;
-            let mut entry = tokio::time::timeout_at(expires, slot.lock())
-                .await
-                .map_err(|_| timeout("upstream HTTP/3 connection slot timed out"))?;
-            if let Some(session) = entry.as_ref().filter(|s| s.accepting_requests()) {
-                return Ok(Some(session.checkout()));
+            if let Some(session) = self.prepare_address(up, addr, deadline, metrics).await? {
+                return Ok(Some(session));
             }
-            entry.take();
-            let permit = Arc::clone(&self.connections)
-                .try_acquire_owned()
-                .map_err(|_| {
-                    failure(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "upstream HTTP/3 connection limit reached",
-                    )
-                })?;
-            if expires <= TokioInstant::now() {
-                return Err(timeout("upstream HTTP/3 connection deadline exceeded"));
-            }
-            // Only this phase can permit fallback. H3 setup runs after authentication.
-            let Some((endpoint, connection)) = connect(up, addr, expires, metrics).await? else {
-                if Instant::now() >= deadline {
-                    break;
-                }
-                continue;
-            };
-            let mut builder = h3::client::builder();
-            builder
-                .max_field_section_size(MAX_RESPONSE_HEADER_BYTES)
-                .send_grease(false);
-            let (mut driver, sender) = tokio::time::timeout_at(
-                expires,
-                builder.build(h3_quinn::Connection::new(connection.clone())),
-            )
-            .await
-            .map_err(|_| timeout("upstream HTTP/3 setup timed out"))?
-            .map_err(|_| unavailable("upstream HTTP/3 setup failed"))?;
-            let driver = tokio::spawn(async move { driver.wait_idle().await });
-            let session = Arc::new(Session {
-                _endpoint: endpoint,
-                _permit: permit,
-                connection,
-                driver,
-                sender: Mutex::new(sender),
-                draining: AtomicBool::new(false),
-                last_used: Mutex::new(Instant::now()),
-            });
-            *entry = Some(Arc::clone(&session));
-            return Ok(Some(session));
         }
 
         if !addresses.is_empty()
@@ -200,6 +222,95 @@ impl Pool {
         }
         Err(timeout("upstream QUIC handshake timed out"))
     }
+
+    async fn prepare_address(
+        &self,
+        up: &UpstreamRuntime,
+        addr: SocketAddr,
+        deadline: Instant,
+        metrics: &ServerMetrics,
+    ) -> DialResult {
+        let slot = self.slot(addr)?;
+        let request_deadline = TokioInstant::from_std(deadline);
+        let expired = || timeout("upstream HTTP/3 connection deadline exceeded");
+        loop {
+            if TokioInstant::now() >= request_deadline {
+                return Err(expired());
+            }
+            match slot.checkout() {
+                Checkout::Ready(session) => return Ok(Some(session)),
+                Checkout::Wait(mut result) => {
+                    let known =
+                        tokio::time::timeout_at(request_deadline, result.wait_for(Option::is_some))
+                            .await
+                            .map_err(|_| expired())?;
+                    if let Ok(known) = known
+                        && let Some(result) = known.as_ref()
+                    {
+                        return result.clone();
+                    }
+                    // The dialing request was cancelled. No timeout was confirmed.
+                }
+                Checkout::Dial(dial) => {
+                    let result =
+                        tokio::time::timeout_at(request_deadline, self.dial(up, addr, metrics))
+                            .await
+                            .map_err(|_| expired())?;
+                    return dial.finish(result);
+                }
+            }
+        }
+    }
+
+    async fn dial(
+        &self,
+        up: &UpstreamRuntime,
+        addr: SocketAddr,
+        metrics: &ServerMetrics,
+    ) -> DialResult {
+        let permit = Arc::clone(&self.connections)
+            .try_acquire_owned()
+            .map_err(|_| {
+                failure(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "upstream HTTP/3 connection limit reached",
+                )
+            })?;
+        let endpoint = self.endpoint(addr)?;
+        let expires = TokioInstant::now()
+            .checked_add(up.connect_timeout)
+            .ok_or_else(|| timeout("upstream HTTP/3 connection deadline out of range"))?;
+        // Only an observed QUIC handshake timeout can make a request eligible for fallback.
+        let Some(connection) = connect(up, &endpoint, addr, expires, metrics).await? else {
+            return Ok(None);
+        };
+        Session::start(endpoint, connection, permit, expires)
+            .await
+            .map(Some)
+    }
+
+    fn endpoint(&self, addr: SocketAddr) -> Result<quinn::Endpoint, AttemptError> {
+        let mut endpoints = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = &mut endpoints[usize::from(addr.is_ipv6())];
+        if let Some(endpoint) = entry {
+            return Ok(endpoint.clone());
+        }
+        let bind = if addr.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = UdpSocket::bind(bind).map_err(|_| unavailable("upstream UDP bind failed"))?;
+        let config = gateaegis_tls::build_quic_endpoint_config()
+            .map_err(|_| unavailable("upstream QUIC endpoint setup failed"))?;
+        let endpoint = quinn::Endpoint::new(config, None, socket, Arc::new(quinn::TokioRuntime))
+            .map_err(|_| unavailable("upstream QUIC endpoint setup failed"))?;
+        *entry = Some(endpoint.clone());
+        Ok(endpoint)
+    }
 }
 
 pub(super) struct Session {
@@ -207,12 +318,43 @@ pub(super) struct Session {
     _permit: OwnedSemaphorePermit,
     connection: quinn::Connection,
     driver: tokio::task::JoinHandle<h3::error::ConnectionError>,
-    sender: Mutex<SendRequest<h3_quinn::OpenStreams, Bytes>>,
+    sender: Mutex<SendRequest<ReservedRequests<h3_quinn::OpenStreams>, Bytes>>,
+    opener: h3_quinn::OpenStreams,
     draining: AtomicBool,
     last_used: Mutex<Instant>,
 }
 
 impl Session {
+    async fn start(
+        endpoint: quinn::Endpoint,
+        connection: quinn::Connection,
+        permit: OwnedSemaphorePermit,
+        expires: TokioInstant,
+    ) -> Result<Arc<Self>, AttemptError> {
+        let transport = h3_quinn::Connection::new(connection.clone());
+        let opener = quic::Connection::<Bytes>::opener(&transport);
+        let mut builder = h3::client::builder();
+        builder
+            .max_field_section_size(MAX_RESPONSE_HEADER_BYTES)
+            .send_grease(false);
+        let (mut driver, sender) =
+            tokio::time::timeout_at(expires, builder.build(ReservedRequests(transport)))
+                .await
+                .map_err(|_| timeout("upstream HTTP/3 setup timed out"))?
+                .map_err(|_| unavailable("upstream HTTP/3 setup failed"))?;
+        let driver = tokio::spawn(async move { driver.wait_idle().await });
+        Ok(Arc::new(Self {
+            _endpoint: endpoint,
+            _permit: permit,
+            connection,
+            driver,
+            sender: Mutex::new(sender),
+            opener,
+            draining: AtomicBool::new(false),
+            last_used: Mutex::new(Instant::now()),
+        }))
+    }
+
     fn accepting_requests(&self) -> bool {
         !self.draining.load(Ordering::Relaxed)
             && !self.driver.is_finished()
@@ -225,6 +367,24 @@ impl Session {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
         Arc::clone(self)
+    }
+
+    pub(super) async fn reserve(
+        self: Arc<Self>,
+        deadline: Instant,
+    ) -> Result<RequestSlot, AttemptError> {
+        let mut opener = self.opener.clone();
+        let stream = tokio::time::timeout_at(
+            TokioInstant::from_std(deadline),
+            poll_fn(|cx| opener.poll_open_bidi(cx)),
+        )
+        .await
+        .map_err(|_| timeout("upstream HTTP/3 request stream slot timed out"))?
+        .map_err(|_| unavailable("upstream HTTP/3 request stream unavailable"))?;
+        Ok(RequestSlot {
+            session: self,
+            stream: ReservedStream(Some(stream)),
+        })
     }
 }
 
@@ -239,34 +399,21 @@ impl Drop for Session {
 
 async fn connect(
     up: &UpstreamRuntime,
+    endpoint: &quinn::Endpoint,
     addr: SocketAddr,
     expires: TokioInstant,
     metrics: &ServerMetrics,
-) -> Result<Option<(quinn::Endpoint, quinn::Connection)>, AttemptError> {
+) -> Result<Option<quinn::Connection>, AttemptError> {
     let config_error = || unavailable("missing upstream QUIC TLS configuration");
     let tls = up.tls.as_ref().ok_or_else(config_error)?;
     let config = tls.quic_client_config.as_ref().ok_or_else(config_error)?;
-    let bind = if addr.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let socket = UdpSocket::bind(bind).map_err(|_| unavailable("upstream UDP bind failed"))?;
-    let config_endpoint = gateaegis_tls::build_quic_endpoint_config()
-        .map_err(|_| unavailable("upstream QUIC endpoint setup failed"))?;
-    let endpoint =
-        quinn::Endpoint::new(config_endpoint, None, socket, Arc::new(quinn::TokioRuntime))
-            .map_err(|_| unavailable("upstream QUIC endpoint setup failed"))?;
     let connecting = endpoint
         .connect_with(config.clone(), addr, &tls.sni.to_str())
         .map_err(|_| unavailable("upstream QUIC connection setup failed"))?;
     // Await full TLS completion. The TLS config disables early data and this path never uses 0-RTT.
     let connection = match tokio::time::timeout_at(expires, connecting).await {
         Ok(Ok(connection)) => connection,
-        Err(_) | Ok(Err(quinn::ConnectionError::TimedOut)) => {
-            endpoint.close(0u32.into(), b"handshake timed out");
-            return Ok(None);
-        }
+        Err(_) | Ok(Err(quinn::ConnectionError::TimedOut)) => return Ok(None),
         Ok(Err(err)) => {
             tracing::debug!(upstream = %up.id, %addr, error = %err, "upstream QUIC handshake failed");
             return Err(unavailable("upstream QUIC handshake failed"));
@@ -295,7 +442,124 @@ async fn connect(
         peer_posture = ?info.peer_chain_posture,
         "established upstream QUIC connection"
     );
-    Ok(Some((endpoint, connection)))
+    Ok(Some(connection))
+}
+
+pub(super) struct RequestSlot {
+    session: Arc<Session>,
+    stream: ReservedStream,
+}
+
+type RequestStreamPair = RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+
+impl RequestSlot {
+    async fn send(
+        self,
+        request: Request<()>,
+        deadline: TokioInstant,
+    ) -> Result<(Arc<Session>, RequestStreamPair), AttemptError> {
+        let Self { session, stream } = self;
+        let mut sender = session
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let timed_out = || timeout("upstream HTTP/3 request headers timed out");
+        if TokioInstant::now() >= deadline {
+            return Err(timed_out());
+        }
+        let stream = tokio::time::timeout_at(
+            deadline,
+            REQUEST_STREAM.scope(RefCell::new(stream), sender.send_request(request)),
+        )
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|err| {
+            // A peer GOAWAY can make the H3 sender unusable before QUIC closes.
+            // Existing streams keep their leases and can still finish.
+            session.draining.store(true, Ordering::Relaxed);
+            tracing::debug!(error = %err, "upstream HTTP/3 request stream failed");
+            unavailable("upstream HTTP/3 request stream failed")
+        })?;
+        Ok((session, stream))
+    }
+}
+
+struct ReservedStream(Option<h3_quinn::BidiStream<Bytes>>);
+
+impl Drop for ReservedStream {
+    fn drop(&mut self) {
+        if let Some(stream) = &mut self.0 {
+            stream.reset(Code::H3_REQUEST_CANCELLED.value());
+            stream.stop_sending(Code::H3_REQUEST_CANCELLED.value());
+        }
+    }
+}
+
+tokio::task_local! {
+    static REQUEST_STREAM: RefCell<ReservedStream>;
+}
+
+// h3 normally acquires stream credit from inside send_request. Supply the credit
+// already acquired by reserve so the request hook runs immediately before submission.
+#[derive(Clone)]
+struct ReservedRequests<T>(T);
+
+impl<T> quic::OpenStreams<Bytes> for ReservedRequests<T>
+where
+    T: quic::OpenStreams<Bytes, BidiStream = h3_quinn::BidiStream<Bytes>>,
+{
+    type BidiStream = T::BidiStream;
+    type SendStream = T::SendStream;
+
+    fn poll_open_bidi(
+        &mut self,
+        _: &mut Context<'_>,
+    ) -> Poll<Result<Self::BidiStream, quic::StreamErrorIncoming>> {
+        let stream = REQUEST_STREAM
+            .try_with(|stream| stream.borrow_mut().0.take())
+            .ok()
+            .flatten();
+        Poll::Ready(stream.ok_or_else(|| {
+            quic::StreamErrorIncoming::Unknown(
+                std::io::Error::other("missing reserved HTTP/3 request stream").into(),
+            )
+        }))
+    }
+
+    fn poll_open_send(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Self::SendStream, quic::StreamErrorIncoming>> {
+        self.0.poll_open_send(cx)
+    }
+
+    fn close(&mut self, code: Code, reason: &[u8]) {
+        self.0.close(code, reason);
+    }
+}
+
+impl quic::Connection<Bytes> for ReservedRequests<h3_quinn::Connection> {
+    type RecvStream = h3_quinn::RecvStream;
+    type OpenStreams = ReservedRequests<h3_quinn::OpenStreams>;
+
+    fn poll_accept_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Self::RecvStream, quic::ConnectionErrorIncoming>> {
+        quic::Connection::<Bytes>::poll_accept_recv(&mut self.0, cx)
+    }
+
+    fn poll_accept_bidi(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Self::BidiStream, quic::ConnectionErrorIncoming>> {
+        self.0.poll_accept_bidi(cx)
+    }
+
+    fn opener(&self) -> Self::OpenStreams {
+        ReservedRequests(quic::Connection::<Bytes>::opener(&self.0))
+    }
 }
 
 struct ReceiveStream {
@@ -326,9 +590,9 @@ impl Drop for SendStream {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn exchange(
-    session: Arc<Session>,
+    reservation: RequestSlot,
     req: Request<RequestBody>,
-    header_timeout: Duration,
+    header_deadline: Instant,
     idle: Duration,
     deadline: Instant,
     mut guard: InFlightGuard,
@@ -340,30 +604,13 @@ pub(super) async fn exchange(
     let (parts, body) = req.into_parts();
     let capture_hints = parts.extensions.get::<CaptureEarlyHints>().is_some();
     let head = parts.method == Method::HEAD;
-    let mut sender = session
-        .sender
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let header_deadline = TokioInstant::from_std(deadline.min(Instant::now() + header_timeout));
+    let header_deadline = TokioInstant::from_std(header_deadline);
     let header_error = || timeout("upstream HTTP/3 response headers timed out");
     let mut record_failure = |_: &AttemptError| guard.record_outcome(start.elapsed(), false);
-    let stream = tokio::time::timeout_at(
-        header_deadline,
-        sender.send_request(Request::from_parts(parts, ())),
-    )
-    .await
-    .map_err(|_| header_error())
-    .and_then(|result| {
-        result.map_err(|err| {
-            // A peer GOAWAY can make the H3 sender unusable before QUIC closes.
-            // Existing streams keep their leases and can still finish.
-            session.draining.store(true, Ordering::Relaxed);
-            tracing::debug!(error = %err, "upstream HTTP/3 request stream failed");
-            unavailable("upstream HTTP/3 request stream failed")
-        })
-    })
-    .inspect_err(&mut record_failure)?;
+    let (session, stream) = reservation
+        .send(Request::from_parts(parts, ()), header_deadline)
+        .await
+        .inspect_err(&mut record_failure)?;
 
     let (request_stream, response_stream) = stream.split();
     let mut upload = Box::pin(send_body(
@@ -436,12 +683,38 @@ pub(super) async fn exchange(
 
 async fn send_body(
     mut stream: SendStream,
-    mut body: RequestBody,
+    body: RequestBody,
     idle: Duration,
 ) -> Result<(), AttemptError> {
-    let timed_out = || timeout("upstream HTTP/3 request body timed out");
-    let stream_error = |_| unavailable("upstream HTTP/3 request body failed");
-    let send = &mut stream.inner;
+    match upload_frames(&mut stream.inner, body, idle).await {
+        Ok(())
+        | Err(UploadError::Wire(StreamError::RemoteTerminate {
+            code: Code::H3_NO_ERROR,
+            ..
+        })) => {
+            // The peer can finish its response after asking us to stop uploading.
+            stream.finished = true;
+            Ok(())
+        }
+        Err(UploadError::Wire(err)) => {
+            tracing::debug!(error = %err, "upstream HTTP/3 request body failed");
+            Err(unavailable("upstream HTTP/3 request body failed"))
+        }
+        Err(UploadError::Request(err)) => Err(err),
+    }
+}
+
+enum UploadError {
+    Wire(StreamError),
+    Request(AttemptError),
+}
+
+async fn upload_frames(
+    send: &mut RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+    mut body: RequestBody,
+    idle: Duration,
+) -> Result<(), UploadError> {
+    let timed_out = || UploadError::Request(timeout("upstream HTTP/3 request body timed out"));
     while let Some(frame) = tokio::time::timeout(idle, body.frame())
         .await
         .map_err(|_| timed_out())?
@@ -452,20 +725,23 @@ async fn send_body(
                 BodyError::Timeout => StatusCode::REQUEST_TIMEOUT,
                 _ => StatusCode::BAD_REQUEST,
             };
-            failure(status, "upstream HTTP/3 request body rejected")
+            UploadError::Request(failure(status, "upstream HTTP/3 request body rejected"))
         })?;
         match frame.into_data() {
-            Ok(data) => tokio::time::timeout(idle, send.send_data(data))
+            Ok(data) if !data.is_empty() => tokio::time::timeout(idle, send.send_data(data))
                 .await
                 .map_err(|_| timed_out())?
-                .map_err(stream_error)?,
+                .map_err(UploadError::Wire)?,
+            Ok(_) => (),
             Err(frame) => {
                 if let Ok(mut trailers) = frame.into_trailers() {
                     strip_hop_by_hop_headers_in_place(&mut trailers);
-                    tokio::time::timeout(idle, send.send_trailers(trailers))
-                        .await
-                        .map_err(|_| timed_out())?
-                        .map_err(stream_error)?;
+                    if !trailers.is_empty() {
+                        tokio::time::timeout(idle, send.send_trailers(trailers))
+                            .await
+                            .map_err(|_| timed_out())?
+                            .map_err(UploadError::Wire)?;
+                    }
                     break;
                 }
             }
@@ -474,9 +750,7 @@ async fn send_body(
     tokio::time::timeout(idle, send.finish())
         .await
         .map_err(|_| timed_out())?
-        .map_err(stream_error)?;
-    stream.finished = true;
-    Ok(())
+        .map_err(UploadError::Wire)
 }
 
 async fn receive_headers(
@@ -542,6 +816,9 @@ async fn receive_body(
             .map_err(|_| BodyError::Timeout)?
             .map_err(|_| BodyError::Transport("upstream HTTP/3 response body failed".into()))?;
         let Some(mut chunk) = data else { break };
+        if !chunk.has_remaining() {
+            continue;
+        }
         if let Some(bytes) = remaining {
             *bytes = bytes
                 .checked_sub(chunk.remaining() as u64)
@@ -559,7 +836,9 @@ async fn receive_body(
         .map_err(|_| BodyError::Transport("upstream HTTP/3 response trailers failed".into()))?
     {
         strip_hop_by_hop_headers_in_place(&mut trailers);
-        pipe.reserve().await?.send(Ok(Frame::trailers(trailers)));
+        if !trailers.is_empty() {
+            pipe.reserve().await?.send(Ok(Frame::trailers(trailers)));
+        }
     }
     stream.finished = true;
     Ok(())

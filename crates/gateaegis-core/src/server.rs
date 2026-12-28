@@ -1541,12 +1541,23 @@ fn build_upstream_runtimes(
                         Arc::new(h1)
                     };
                 let quic_client_config = if up.http_version.uses_quic() {
-                    let (quic, _) = gateaegis_tls::build_quic_client_config(
+                    let (mut quic, _) = gateaegis_tls::build_quic_client_config(
                         profile,
                         roots,
                         client_id.as_ref(),
                         vec![b"h3".to_vec()],
                     )?;
+                    // Advertise an idle timeout at least as long as each application
+                    // budget. The peer can negotiate a shorter transport timeout.
+                    let idle_ms = up
+                        .stream_idle_timeout_ms
+                        .max(up.response_header_timeout_ms)
+                        .max(up.connect_timeout_ms)
+                        .max(up.retry.total_timeout_ms);
+                    let mut transport = quinn::TransportConfig::default();
+                    let idle = quinn::VarInt::from_u64(idle_ms).unwrap_or(quinn::VarInt::MAX);
+                    transport.max_idle_timeout(Some(idle.into()));
+                    quic.transport_config(Arc::new(transport));
                     Some(quic)
                 } else {
                     None

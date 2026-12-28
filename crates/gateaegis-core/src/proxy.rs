@@ -1822,12 +1822,30 @@ impl UpstreamRuntime {
                 .prepare(self, &addrs, deadline, metrics)
                 .await
                 .inspect_err(|_| {
+                    self.dns_cache.invalidate(selected.address());
                     selected
                         .guard
                         .record_outcome(attempt_start.elapsed(), false);
                 })?;
             if let Some(session) = session {
-                let header_timeout = self.response_header_timeout.min(rem_or_timeout()?);
+                let header_deadline =
+                    Instant::now() + self.response_header_timeout.min(rem_or_timeout()?);
+                let reservation = session.reserve(header_deadline).await.inspect_err(|_| {
+                    selected
+                        .guard
+                        .record_outcome(attempt_start.elapsed(), false);
+                })?;
+                let header_timeout = header_deadline.saturating_duration_since(Instant::now());
+                if header_timeout.is_zero() {
+                    selected
+                        .guard
+                        .record_outcome(attempt_start.elapsed(), false);
+                    return Err(AttemptError {
+                        status: StatusCode::GATEWAY_TIMEOUT,
+                        reason: "upstream HTTP/3 response headers timed out",
+                        retryable_failure: false,
+                    });
+                }
                 let upstream_req = build_upstream_request(
                     orig_parts,
                     body,
@@ -1846,9 +1864,9 @@ impl UpstreamRuntime {
                     NegotiatedHttpProto::Http3,
                 );
                 let mut response = h3_client::exchange(
-                    session,
+                    reservation,
                     upstream_req,
-                    header_timeout,
+                    header_deadline,
                     self.stream_idle_timeout,
                     deadline,
                     selected.guard,
@@ -3138,6 +3156,7 @@ enum AttemptOutcome {
     RetryableStatus(Response<GateBody>),
 }
 
+#[derive(Clone, Copy, Debug)]
 struct AttemptError {
     status: StatusCode,
     reason: &'static str,
