@@ -7492,7 +7492,7 @@ pub(crate) async fn dispatch_http_request(
     }
 
     // 7e. Media streaming response intelligence (CTA-5006 CMSD & RFC 9218 Priority).
-    if let Some(media_cfg) = &route_media {
+    if !continuity_generated && let Some(media_cfg) = &route_media {
         apply_cmsd_headers(
             media_cfg,
             resp.status(),

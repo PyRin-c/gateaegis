@@ -557,6 +557,84 @@ early_hints = ["</asset>; rel=preload"]
 }
 
 #[tokio::test]
+async fn continuity_responses_skip_media_headers() {
+    const PLAYER: &str = "https://player.test";
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (endpoint, task) = origin(Arc::clone(&hits), false).await;
+    let source = config_text(
+        &[endpoint],
+        &format!("{NOTICE}\n[server.continuity.public.POST]"),
+        r#"
+media = { rfc9218_priority = true, cmsd_enabled = true, cmsd_server_name = "test-media", cmsd_max_bitrate_kbps = 1400 }
+cors = { allow_origins = ["https://player.test"] }
+"#,
+    );
+    let mut config = Config::from_toml_str(&source).expect("media and continuity config");
+    let server = start(ServerBuilder::new(config.clone())).await;
+    let addr = server.bound_listeners()[0].local_addr;
+    let grpc_headers = [
+        ("content-type", "application/grpc"),
+        ("origin", PLAYER),
+        ("priority", "u=1, i"),
+    ];
+    let (parts, _) = request(addr, "POST", "/op/grpc-response", &grpc_headers, b"").await;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert_eq!(parts.headers["grpc-status"], "7");
+    assert_eq!(parts.headers["priority"], "u=1, i");
+    assert_eq!(parts.headers["cmsd-static"], r#"n="test-media""#);
+    assert_eq!(parts.headers["cmsd-dynamic"], "mb=1400");
+    assert_eq!(parts.headers["access-control-allow-origin"], PLAYER);
+    assert_eq!(parts.headers["timing-allow-origin"], PLAYER);
+
+    for (content_type, status) in [
+        ("application/grpc", StatusCode::OK),
+        ("application/octet-stream", StatusCode::BAD_GATEWAY),
+    ] {
+        let headers = [
+            ("content-type", content_type),
+            ("origin", PLAYER),
+            ("priority", "u=1, i"),
+        ];
+        let (parts, body) = request(addr, "POST", "/op/drop", &headers, b"data").await;
+        assert_eq!(parts.status, status);
+        if status == StatusCode::OK {
+            assert_eq!(parts.headers["grpc-status"], "2");
+            assert!(body.is_empty());
+        } else {
+            let problem: serde_json::Value = serde_json::from_slice(&body).expect("problem JSON");
+            assert_eq!(problem["code"], "result_unknown");
+        }
+        for name in ["priority", "cmsd-static", "cmsd-dynamic"] {
+            assert!(!parts.headers.contains_key(name), "{content_type}: {name}");
+        }
+        assert_eq!(parts.headers["access-control-allow-origin"], PLAYER);
+        assert_eq!(parts.headers["timing-allow-origin"], PLAYER);
+    }
+
+    let unavailable = TcpSocket::new_v4().expect("origin socket");
+    unavailable
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("reserve origin without listening");
+    config.upstreams[0].endpoints[0].addr = unavailable
+        .local_addr()
+        .expect("origin address")
+        .to_string();
+    config.upstreams[0].connect_timeout_ms = 100;
+    server.reload_config(config, false).await.expect("reload");
+    // Origin-bearing requests are ineligible for the public notice.
+    let (parts, body) = request(addr, "GET", "/op", &[("priority", "u=1, i")], b"").await;
+    assert_eq!(parts.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(parts.headers["x-gateaegis-notice"], "1");
+    assert_eq!(body, "The public page is temporarily unavailable.");
+    for name in ["priority", "cmsd-static", "cmsd-dynamic"] {
+        assert!(!parts.headers.contains_key(name), "public notice: {name}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    server.shutdown_gracefully().await.expect("shutdown");
+    task.abort();
+}
+
+#[tokio::test]
 async fn a_mutation_on_a_reused_connection_is_counted_once() {
     let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin");
     let endpoint = origin.local_addr().expect("origin address");
@@ -671,6 +749,22 @@ fn continuity_configuration_rejects_unsupported_combinations() {
         "propagate_pqc_headers = true",
     )
     .expect("continuity without a notice");
+}
+
+#[test]
+fn signed_cookie_allows_mutation_continuity_without_a_public_notice() {
+    let endpoint = SocketAddr::from(([127, 0, 0, 1], 23456));
+    let fields = r#"signed_cookie = { secret = "local-test-signing-key" }"#;
+    let with_notice = config_text(&[endpoint], NOTICE, fields);
+    let error = Config::from_toml_str(&with_notice).expect_err("notice requires a public route");
+    assert!(
+        error.to_string().contains("server.continuity.public")
+            && error.to_string().contains("require a public GET"),
+        "{error}"
+    );
+
+    let without_notice = config_text(&[endpoint], "[server.continuity.public.POST]", fields);
+    Config::from_toml_str(&without_notice).expect("signed-cookie mutation without a notice");
 }
 
 #[test]
