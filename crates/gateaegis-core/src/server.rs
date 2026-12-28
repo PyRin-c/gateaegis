@@ -409,6 +409,7 @@ impl ServerBuilder {
             self.config,
             1,
             cache_scope_id,
+            self.handler.is_some(),
             &in_memory,
             Arc::new(listener_tls_map),
             wasm_plugins,
@@ -1156,6 +1157,7 @@ fn build_data_plane_snapshot(
     config: Config,
     generation: u64,
     cache_scope_id: u64,
+    has_proxy_handler: bool,
     in_memory: &InMemoryTlsOverrides,
     listener_tls: Arc<HashMap<String, Arc<LiveListenerTls>>>,
     wasm_plugins: Arc<HashMap<String, Arc<WasmPluginRuntime>>>,
@@ -1208,6 +1210,7 @@ fn build_data_plane_snapshot(
     let upstreams = Arc::new(build_upstream_runtimes(
         &config,
         generation,
+        has_proxy_handler,
         &in_memory.upstream_roots,
         &in_memory.upstream_identities,
         &in_memory.custom_lbs,
@@ -1844,16 +1847,185 @@ fn compute_scgi_cache_fingerprint(
     hex
 }
 
+fn quic_route_header_timeouts(config: &Config, has_proxy_handler: bool) -> HashMap<&str, u64> {
+    let mut timeouts: HashMap<_, _> = config
+        .upstreams
+        .iter()
+        .filter(|up| up.http_version.uses_quic())
+        .map(|up| (up.id.as_str(), 0_u64))
+        .collect();
+    if timeouts.is_empty() {
+        return timeouts;
+    }
+
+    let mut dynamic_timeout = 0;
+    for route in &config.routes {
+        let (Some(ms), RouteAction::Proxy { upstream, cache }) =
+            (route.response_header_timeout_ms, &route.action)
+        else {
+            continue;
+        };
+        // Programmable peer selection can choose any configured upstream.
+        if has_proxy_handler {
+            dynamic_timeout = dynamic_timeout.max(ms);
+            continue;
+        }
+        let mut record = |id: &str| {
+            if let Some(value) = timeouts.get_mut(id) {
+                *value = (*value).max(ms);
+            }
+        };
+        record(upstream);
+        if let Some(shield) = cache
+            .as_ref()
+            .and_then(|id| config.caches.get(id))
+            .and_then(|cfg| cfg.origin_shield_upstream.as_deref())
+        {
+            record(shield);
+        }
+
+        let Some(var) = route.upstream_var.as_deref().map(str::trim) else {
+            continue;
+        };
+        let var = var.strip_prefix('$').unwrap_or(var);
+        // Use the same precedence as traffic variable evaluation. Map outputs
+        // can contain request variables and then may choose any upstream.
+        if let Some(split) = config.split_clients.get(var) {
+            for bucket in &split.buckets {
+                record(&bucket.value);
+            }
+        } else if let Some(map) = config.maps.get(var) {
+            for value in std::iter::once(&map.default).chain(map.entries.iter().map(|e| &e.value)) {
+                if value.contains('$') {
+                    dynamic_timeout = dynamic_timeout.max(ms);
+                    break;
+                }
+                record(value);
+            }
+        } else if let Some(geo) = config.geos.get(var) {
+            record(&geo.default);
+            for entry in &geo.entries {
+                record(&entry.value);
+            }
+        } else if route.media.cmcd_enabled
+            && matches!(
+                var,
+                "cmcd_br"
+                    | "cmcd_bl"
+                    | "cmcd_bs"
+                    | "cmcd_su"
+                    | "cmcd_mtp"
+                    | "cmcd_nor"
+                    | "cmcd_ot"
+                    | "cmcd_sid"
+            )
+        {
+            dynamic_timeout = dynamic_timeout.max(ms);
+        } else if route.media.rfc9218_priority {
+            let choices = match var {
+                "priority_u" => &["0", "1", "2", "3", "4", "5", "6", "7"][..],
+                "priority_i" => &["0", "1"][..],
+                _ => &[],
+            };
+            for choice in choices {
+                record(choice);
+            }
+        }
+    }
+    for value in timeouts.values_mut() {
+        *value = (*value).max(dynamic_timeout);
+    }
+    timeouts
+}
+
+#[cfg(test)]
+mod quic_route_timeout_tests {
+    use super::{Config, UpstreamConfig, UpstreamHttpVersion, quic_route_header_timeouts};
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn quic_route_timeouts_cover_only_possible_upstreams() {
+        let mut config: Config = toml::from_str(
+            r#"
+            [maps.destination]
+            source = "$http_x_release"
+            default = "fallback"
+            entries = [{pattern = "canary", value = "picked"}]
+
+            [caches.media]
+            origin_shield_upstream = "shield"
+
+            [[routes]]
+            listener = "edge"
+            host = "site.test"
+            path_prefix = "/fixed"
+            response_header_timeout_ms = 1200
+            [routes.action]
+            type = "proxy"
+            upstream = "fixed"
+
+            [[routes]]
+            listener = "edge"
+            host = "site.test"
+            path_prefix = "/media"
+            upstream_var = " $destination "
+            response_header_timeout_ms = 2400
+            [routes.action]
+            type = "proxy"
+            upstream = "fallback"
+            cache = "media"
+
+            [[routes]]
+            listener = "edge"
+            host = "site.test"
+            path_prefix = "/h2"
+            response_header_timeout_ms = 5000
+            [routes.action]
+            type = "proxy"
+            upstream = "h2"
+            "#,
+        )
+        .unwrap();
+        config.upstreams = ["fixed", "fallback", "picked", "shield", "unused", "h2"]
+            .into_iter()
+            .map(|id| UpstreamConfig {
+                id: id.to_owned(),
+                http_version: if id == "h2" {
+                    UpstreamHttpVersion::H2
+                } else {
+                    UpstreamHttpVersion::H3
+                },
+                ..UpstreamConfig::default()
+            })
+            .collect();
+        let timeouts = quic_route_header_timeouts(&config, false);
+        assert_eq!(timeouts["fixed"], 1200);
+        for id in ["fallback", "picked", "shield"] {
+            assert_eq!(timeouts[id], 2400);
+        }
+        assert_eq!(timeouts["unused"], 0);
+        assert!(!timeouts.contains_key("h2"));
+
+        // Hook-selected upstreams and request-dependent map outputs cannot
+        // be limited to the literal targets in the route.
+        assert_eq!(quic_route_header_timeouts(&config, true)["unused"], 5000);
+        config.maps.get_mut("destination").unwrap().default = "$http_x_backend".into();
+        assert_eq!(quic_route_header_timeouts(&config, false)["unused"], 2400);
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn build_upstream_runtimes(
     config: &Config,
     generation: u64,
+    has_proxy_handler: bool,
     in_mem_roots: &HashMap<String, Vec<CertificateDer<'static>>>,
     in_mem_identities: &HashMap<String, (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
     custom_lbs: &HashMap<String, Arc<dyn LoadBalancer>>,
     prev_upstreams: Option<PrevUpstreams<'_>>,
 ) -> Result<HashMap<String, Arc<UpstreamRuntime>>, Error> {
     let mut map = HashMap::with_capacity(config.upstreams.len());
+    let route_header_timeouts = quic_route_header_timeouts(config, has_proxy_handler);
     // Ordered reloads need no secondary index. Build it at most once
     // if a cluster moved, so reversing the list cannot cause N² scans.
     let mut old_by_id = None;
@@ -1918,25 +2090,57 @@ fn build_upstream_runtimes(
 
                 let alpn = match up.http_version {
                     UpstreamHttpVersion::H1 => vec![b"http/1.1".to_vec()],
-                    UpstreamHttpVersion::H2 => vec![b"h2".to_vec()],
+                    UpstreamHttpVersion::H2
+                    | UpstreamHttpVersion::H3
+                    | UpstreamHttpVersion::PreferH3 => vec![b"h2".to_vec()],
                     UpstreamHttpVersion::Auto => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
                 };
                 let has_client_cert = client_id.is_some();
                 let (client_cfg, fingerprint) =
                     build_tcp_client_config(profile, roots, client_id.as_ref(), alpn)?;
                 let client_config = Arc::new(client_cfg);
-                let h1_client_config = if up.http_version == UpstreamHttpVersion::H1 {
-                    Arc::clone(&client_config)
-                } else {
-                    let (h1, _) = build_tcp_client_config(
+                let h1_client_config =
+                    if up.http_version == UpstreamHttpVersion::H1 || up.http_version.uses_quic() {
+                        Arc::clone(&client_config)
+                    } else {
+                        let (h1, _) = build_tcp_client_config(
+                            profile,
+                            roots,
+                            client_id.as_ref(),
+                            vec![b"http/1.1".to_vec()],
+                        )?;
+                        Arc::new(h1)
+                    };
+                let quic_client_config = if up.http_version.uses_quic() {
+                    let (mut quic, _) = gateaegis_tls::build_quic_client_config(
                         profile,
                         roots,
                         client_id.as_ref(),
-                        vec![b"http/1.1".to_vec()],
+                        vec![b"h3".to_vec()],
                     )?;
-                    Arc::new(h1)
+                    // Advertise an idle timeout at least as long as each application
+                    // budget. The peer can negotiate a shorter transport timeout.
+                    let idle_ms = up
+                        .stream_idle_timeout_ms
+                        .max(up.response_header_timeout_ms)
+                        .max(up.connect_timeout_ms)
+                        .max(up.retry.total_timeout_ms)
+                        .max(
+                            route_header_timeouts
+                                .get(up.id.as_str())
+                                .copied()
+                                .unwrap_or(0),
+                        );
+                    let mut transport = quinn::TransportConfig::default();
+                    let idle = quinn::VarInt::from_u64(idle_ms).unwrap_or(quinn::VarInt::MAX);
+                    transport.max_idle_timeout(Some(idle.into()));
+                    quic.transport_config(Arc::new(transport));
+                    Some(quic)
+                } else {
+                    None
                 };
                 Some(UpstreamTlsRuntime {
+                    quic_client_config,
                     client_config,
                     h1_client_config,
                     sni,
@@ -2168,6 +2372,7 @@ pub struct ReloadController {
     stream_plane: Arc<ArcSwap<StreamDataPlane>>,
     stream_reload_tx: watch::Sender<u64>,
     cache_scope_id: u64,
+    has_proxy_handler: bool,
     quic_endpoints: HashMap<String, quinn::Endpoint>,
     listener_topology: HashMap<String, (SocketAddr, ListenerProtocol, bool)>,
     stream_topology: HashMap<String, (SocketAddr, StreamProtocol)>,
@@ -2542,6 +2747,7 @@ impl ReloadController {
         let prev_snap_bg = Arc::clone(&prev_snap);
         let prev_stream_bg = self.stream_plane.load_full();
         let cache_scope_id = self.cache_scope_id;
+        let has_proxy_handler = self.has_proxy_handler;
         let (next_snap, next_stream_plane, tls_preserved, tls_rebuilt, pending_quic_updates) =
             tokio::task::spawn_blocking(move || -> Result<_, Error> {
                 if !already_validated {
@@ -2626,6 +2832,7 @@ impl ReloadController {
                     next_config,
                     next_gen,
                     cache_scope_id,
+                    has_proxy_handler,
                     &in_memory_bg,
                     Arc::new(next_listener_tls),
                     wasm_plugins,
@@ -3886,6 +4093,7 @@ impl Server {
             stream_plane: Arc::clone(&self.stream_plane),
             stream_reload_tx,
             cache_scope_id: self.cache_scope_id,
+            has_proxy_handler: self.handler.is_some(),
             quic_endpoints,
             listener_topology: self.listener_topology,
             stream_topology: self.stream_topology,

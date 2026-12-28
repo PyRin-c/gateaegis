@@ -55,6 +55,8 @@ use crate::publication::{Deadline as PublicationDeadline, Rejection as Publicati
 use crate::ssrf::{SsrfPolicy, ValidatedDnsCache};
 use crate::traffic::{CompiledStickyCookie, attach_sticky_cookie_if_needed, resolve_dns_srv};
 
+mod h3_client;
+
 /// Per-request preferred endpoint override attached by [`crate::ProxyHandler::upstream_peer`].
 #[derive(Clone, Debug)]
 pub(crate) struct PreferredEndpointOverride(pub String);
@@ -98,15 +100,26 @@ pub enum UpstreamHttpVersion {
     H1,
     /// HTTP/2 only (h2 over TLS ALPN, or h2c prior-knowledge over HTTP).
     H2,
+    /// Require HTTP/3 over QUIC for an HTTPS upstream.
+    H3,
+    /// Prefer HTTP/3, with a single TLS+h2 fallback on a QUIC handshake timeout.
+    PreferH3,
     /// Negotiate via TLS ALPN (`h2` preferred over `http/1.1`); HTTP/1.1 for plaintext.
     #[default]
     Auto,
+}
+
+impl UpstreamHttpVersion {
+    pub(crate) const fn uses_quic(self) -> bool {
+        matches!(self, Self::H3 | Self::PreferH3)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum NegotiatedHttpProto {
     Http1,
     Http2,
+    Http3,
 }
 
 /// Retry and retry-budget parameters protecting upstreams from retry amplification storms.
@@ -187,6 +200,8 @@ const fn default_hc_unhealthy_threshold() -> u32 {
 /// Compiled upstream TLS/mTLS runtime material.
 #[derive(Clone)]
 pub struct UpstreamTlsRuntime {
+    /// Policy-enforced HTTP/3 client configuration for QUIC-enabled clusters.
+    pub quic_client_config: Option<quinn::ClientConfig>,
     /// Policy-enforced `quantaegis-rustls` client configuration with cluster ALPN (`h2`/`http/1.1`).
     pub client_config: Arc<ClientConfig>,
     /// Dedicated HTTP/1.1-only `ClientConfig` (`alpn = ["http/1.1"]`) for RFC 6455 WebSocket dials
@@ -558,7 +573,7 @@ pub struct UpstreamRuntime {
     pub id: String,
     /// Scheme (`http` or `https`).
     pub scheme: UpstreamScheme,
-    /// Desired upstream HTTP version (`h1`, `h2`, or `auto`).
+    /// Desired upstream HTTP version.
     pub http_version: UpstreamHttpVersion,
     /// Upstream HTTP/2 flow-control and framing tuning.
     pub http2: Http2TuningConfig,
@@ -613,6 +628,7 @@ pub struct UpstreamRuntime {
     h2_pool: Mutex<HashMap<PoolKey, H2PoolEntry>>,
     /// Per-key single-flight dial mutexes preventing cold-start H2 thundering-herd handshakes.
     h2_dial_locks: Mutex<HashMap<PoolKey, Arc<tokio::sync::Mutex<()>>>>,
+    h3_pool: Option<h3_client::Pool>,
 }
 
 /// Builder inputs for constructing an [`UpstreamRuntime`].
@@ -726,6 +742,7 @@ impl UpstreamRuntime {
             h1_pool: Mutex::new(H1Pool::default()),
             h2_pool: Mutex::new(HashMap::new()),
             h2_dial_locks: Mutex::new(HashMap::new()),
+            h3_pool: spec.http_version.uses_quic().then(h3_client::Pool::default),
         }
     }
 
@@ -1059,6 +1076,9 @@ impl UpstreamRuntime {
                 pool.queues.shrink_to_fit();
             }
         }
+        if let Some(pool) = &self.h3_pool {
+            pool.sweep(now, ttl);
+        }
         if let Ok(mut map) = self.h2_pool.lock() {
             map.retain(|_, entry| !entry.expired(now, ttl));
             if map.is_empty() {
@@ -1249,17 +1269,26 @@ impl UpstreamRuntime {
             None
         };
         // Keep the per-attempt state out of every HTTP dispatcher future.
-        let res = Box::pin(self.proxy_request_admitted(
+        let admitted = Box::pin(self.proxy_request_admitted(
             conn_info,
             meta,
             req,
             metrics,
-            shutdown,
+            shutdown.clone(),
             internal_http_subrequest,
             &mut cb_permit,
             adaptive_deadline,
-        ))
-        .await;
+        ));
+        let res = if self.http_version.uses_quic() {
+            let mut shutdown = shutdown;
+            tokio::select! {
+                biased;
+                () = wait_shutdown(&mut shutdown) => Err(StatusCode::SERVICE_UNAVAILABLE),
+                result = admitted => result,
+            }
+        } else {
+            admitted.await
+        };
         match res {
             Ok(mut resp) => {
                 let adaptive_success = resp.status().as_u16() < 500;
@@ -1339,7 +1368,15 @@ impl UpstreamRuntime {
             std::borrow::Cow::Owned(req.uri().path().to_string())
         };
 
-        if !internal_http_subrequest {
+        if self.http_version.uses_quic() {
+            if req.method() == Method::CONNECT
+                || req.headers().contains_key(UPGRADE)
+                || connection_requests_upgrade(req.headers())
+            {
+                metrics.inc_upstream_error();
+                return Err(StatusCode::NOT_IMPLEMENTED);
+            }
+        } else if !internal_http_subrequest {
             // Detect WebSocket Upgrade (RFC 6455 HTTP/1.1 or RFC 8441 HTTP/2 Extended CONNECT).
             // Pass `&mut cb_permit` so any pre-upgrade failure leaves the permit intact for
             // `proxy_request_inner` to record circuit-breaker outcomes uniformly, while successful
@@ -1432,7 +1469,12 @@ impl UpstreamRuntime {
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|v| v.eq_ignore_ascii_case("https")));
         let body_is_empty = body.is_known_empty();
-        let retryable = can_retry_method && body_is_empty && self.retry.max_retries > 0;
+        // A QUIC attempt and its optional unsent TLS fallback share one exchange.
+        // Neither retries nor adaptive hedging may replay it.
+        let retryable = can_retry_method
+            && body_is_empty
+            && self.retry.max_retries > 0
+            && !self.http_version.uses_quic();
         let mut body_opt = Some(body);
 
         // The usual zero/one-retry path only needs a single excluded index.
@@ -1893,14 +1935,88 @@ impl UpstreamRuntime {
             }
         };
 
+        if let Some(pool) = &self.h3_pool {
+            self.maintenance.start(self, Self::sweep_pools);
+            let session = pool
+                .prepare(self, &addrs, deadline, metrics)
+                .await
+                .inspect_err(|_| {
+                    self.dns_cache.invalidate(selected.address());
+                    selected
+                        .guard
+                        .record_outcome(attempt_start.elapsed(), false);
+                })?;
+            if let Some(session) = session {
+                let header_deadline = Instant::now()
+                    + orig_parts
+                        .extensions
+                        .get::<ProxyTimeoutOverride>()
+                        .map_or(self.response_header_timeout, |o| o.0)
+                        .min(rem_or_timeout()?);
+                let reservation = session.reserve(header_deadline).await.inspect_err(|_| {
+                    selected
+                        .guard
+                        .record_outcome(attempt_start.elapsed(), false);
+                })?;
+                let header_timeout = header_deadline.saturating_duration_since(Instant::now());
+                if header_timeout.is_zero() {
+                    selected
+                        .guard
+                        .record_outcome(attempt_start.elapsed(), false);
+                    return Err(AttemptError {
+                        status: StatusCode::GATEWAY_TIMEOUT,
+                        reason: "upstream HTTP/3 response headers timed out",
+                        retryable_failure: false,
+                    });
+                }
+                let upstream_req = build_upstream_request(
+                    orig_parts,
+                    body,
+                    conn_info,
+                    meta,
+                    effective_path,
+                    self.scheme,
+                    NegotiatedHttpProto::Http3,
+                    self.tls.as_ref().map(|t| t.authority_str.as_str()),
+                    selected.address(),
+                    is_grpc.then_some(header_timeout),
+                )?;
+                let post_snap = capture_final_request_snapshot(
+                    orig_parts,
+                    &upstream_req,
+                    NegotiatedHttpProto::Http3,
+                );
+                let mut response = h3_client::exchange(
+                    reservation,
+                    upstream_req,
+                    header_deadline,
+                    self.stream_idle_timeout,
+                    deadline,
+                    selected.guard,
+                    conn_permit,
+                    attempt_start,
+                    metrics,
+                    shutdown,
+                )
+                .await?;
+                if let Some(snap) = post_snap {
+                    response.extensions_mut().insert(snap);
+                }
+                return Ok(AttemptOutcome::Response(response));
+            }
+        }
+
+        // QUIC reaches this point only after an eligible prefer_h3 handshake timeout.
+        let h2_only = matches!(
+            self.http_version,
+            UpstreamHttpVersion::H2 | UpstreamHttpVersion::PreferH3
+        );
+        let stream_deadline = (is_grpc || self.http_version.uses_quic()).then_some(deadline);
         // 1. Try pooled HTTP/2 connection across ALL validated resolved addresses (G12).
         //    Skip cross-client connection reuse when outbound PROXY protocol is enabled so every
         //    dialed upstream connection attributes the exact client IP.
         if self.proxy_protocol.is_none()
-            && matches!(
-                self.http_version,
-                UpstreamHttpVersion::H2 | UpstreamHttpVersion::Auto
-            )
+            && (h2_only || self.http_version == UpstreamHttpVersion::Auto)
         {
             for &cand_addr in addrs.iter() {
                 let h2_key = self.make_pool_key(cand_addr, NegotiatedHttpProto::Http2);
@@ -1946,7 +2062,7 @@ impl UpstreamRuntime {
                         Some(lease),
                         attempt_start,
                         will_retry_on_5xx,
-                        is_grpc.then_some(deadline),
+                        stream_deadline,
                         post_snap,
                         metrics,
                         shutdown,
@@ -2128,6 +2244,21 @@ impl UpstreamRuntime {
 
         let negotiated_proto = match (&dialed, self.http_version) {
             (_, UpstreamHttpVersion::H2) => NegotiatedHttpProto::Http2,
+            (DialedTransport::Tls { alpn, .. }, UpstreamHttpVersion::PreferH3)
+                if alpn.as_deref() == Some("h2") =>
+            {
+                NegotiatedHttpProto::Http2
+            }
+            (_, UpstreamHttpVersion::H3 | UpstreamHttpVersion::PreferH3) => {
+                selected
+                    .guard
+                    .record_outcome(attempt_start.elapsed(), false);
+                return Err(AttemptError {
+                    status: StatusCode::BAD_GATEWAY,
+                    reason: "HTTP/3 fallback requires negotiated TLS h2",
+                    retryable_failure: false,
+                });
+            }
             (_, UpstreamHttpVersion::H1)
             | (DialedTransport::Plain(_), UpstreamHttpVersion::Auto) => NegotiatedHttpProto::Http1,
             (DialedTransport::Tls { alpn, .. }, UpstreamHttpVersion::Auto) => {
@@ -2171,7 +2302,19 @@ impl UpstreamRuntime {
         let key = self.make_pool_key(dialed_addr, negotiated_proto);
         match negotiated_proto {
             NegotiatedHttpProto::Http2 => {
-                let mut sender = match handshake_h2_client(dialed, &self.http2).await {
+                let handshake = handshake_h2_client(dialed, &self.http2);
+                let sender = if self.http_version == UpstreamHttpVersion::PreferH3 {
+                    tokio::time::timeout_at(TokioInstant::from_std(deadline), handshake)
+                        .await
+                        .unwrap_or(Err(AttemptError {
+                            status: StatusCode::GATEWAY_TIMEOUT,
+                            reason: "upstream fallback HTTP/2 handshake timed out",
+                            retryable_failure: false,
+                        }))
+                } else {
+                    handshake.await
+                };
+                let mut sender = match sender {
                     Ok(s) => s,
                     Err(err) => {
                         selected
@@ -2179,6 +2322,11 @@ impl UpstreamRuntime {
                             .record_outcome(attempt_start.elapsed(), false);
                         return Err(err);
                     }
+                };
+                let header_timeout = if self.http_version == UpstreamHttpVersion::PreferH3 {
+                    header_timeout.min(rem_or_timeout()?)
+                } else {
+                    header_timeout
                 };
                 let lease = if self.proxy_protocol.is_none() {
                     self.store_h2(key, sender.clone())
@@ -2206,7 +2354,7 @@ impl UpstreamRuntime {
                     lease,
                     attempt_start,
                     will_retry_on_5xx,
-                    is_grpc.then_some(deadline),
+                    stream_deadline,
                     post_snap,
                     metrics,
                     shutdown,
@@ -2252,6 +2400,7 @@ impl UpstreamRuntime {
                     shutdown,
                 ))
             }
+            NegotiatedHttpProto::Http3 => unreachable!("HTTP/3 is sent over QUIC"),
         }
     }
 
@@ -2529,32 +2678,7 @@ impl UpstreamRuntime {
                     })?;
 
             let info = NegotiatedClientTlsInfo::from_client_connection(tls_stream.get_ref().1);
-            if !self.allowed_spiffe_trust_domains.is_empty() || !self.allowed_spiffe_ids.is_empty()
-            {
-                let spiffe_ok = info.peer_spiffe_id.as_deref().is_some_and(|sid| {
-                    spiffe_id_matches_policy(
-                        sid,
-                        &self.allowed_spiffe_trust_domains,
-                        &self.allowed_spiffe_ids,
-                    )
-                });
-                if spiffe_ok {
-                    metrics.inc_spiffe_verified();
-                } else {
-                    metrics.inc_spiffe_denied();
-                    tracing::warn!(
-                        upstream = %self.id,
-                        addr = %addr,
-                        peer_spiffe_id = ?info.peer_spiffe_id,
-                        "upstream server X.509-SVID SPIFFE identity rejected by policy"
-                    );
-                    return Err(AttemptError {
-                        status: StatusCode::BAD_GATEWAY,
-                        reason: "upstream server SPIFFE identity rejected by policy",
-                        retryable_failure: false,
-                    });
-                }
-            }
+            self.authorize_upstream_spiffe(info.peer_spiffe_id.as_deref(), addr, metrics)?;
             if tls.has_client_cert
                 && info.is_post_quantum_kx
                 && info.peer_chain_posture == PeerChainPosture::PurePostQuantum
@@ -2578,6 +2702,40 @@ impl UpstreamRuntime {
         } else {
             Ok(DialedTransport::Plain(tcp))
         }
+    }
+
+    fn authorize_upstream_spiffe(
+        &self,
+        peer_spiffe_id: Option<&str>,
+        addr: SocketAddr,
+        metrics: &ServerMetrics,
+    ) -> Result<(), AttemptError> {
+        if !self.allowed_spiffe_trust_domains.is_empty() || !self.allowed_spiffe_ids.is_empty() {
+            let spiffe_ok = peer_spiffe_id.is_some_and(|sid| {
+                spiffe_id_matches_policy(
+                    sid,
+                    &self.allowed_spiffe_trust_domains,
+                    &self.allowed_spiffe_ids,
+                )
+            });
+            if spiffe_ok {
+                metrics.inc_spiffe_verified();
+            } else {
+                metrics.inc_spiffe_denied();
+                tracing::warn!(
+                    upstream = %self.id,
+                    addr = %addr,
+                    peer_spiffe_id = ?peer_spiffe_id,
+                    "upstream server X.509-SVID SPIFFE identity rejected by policy"
+                );
+                return Err(AttemptError {
+                    status: StatusCode::BAD_GATEWAY,
+                    reason: "upstream server SPIFFE identity rejected by policy",
+                    retryable_failure: false,
+                });
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -3008,6 +3166,9 @@ impl UpstreamRuntime {
         metrics: Arc<ServerMetrics>,
         mut shutdown: watch::Receiver<bool>,
     ) {
+        if self.http_version.uses_quic() {
+            return;
+        }
         let interval = Duration::from_millis(hc.interval_ms.max(100));
         let probe_timeout = Duration::from_millis(hc.timeout_ms.max(50));
         let mut ticker = tokio::time::interval(interval);
@@ -3163,6 +3324,7 @@ enum AttemptOutcome {
     RetryableStatus(Response<GateBody>),
 }
 
+#[derive(Clone, Copy, Debug)]
 struct AttemptError {
     status: StatusCode,
     reason: &'static str,
@@ -3551,7 +3713,7 @@ fn build_upstream_request(
                 })?
             }
         }
-        NegotiatedHttpProto::Http2 => {
+        NegotiatedHttpProto::Http2 | NegotiatedHttpProto::Http3 => {
             let pq = match orig.uri.query() {
                 Some(q) => format!("{effective_path}?{q}"),
                 None => effective_path.to_string(),
@@ -3567,7 +3729,7 @@ fn build_upstream_request(
                 .build()
                 .map_err(|_| AttemptError {
                     status: StatusCode::BAD_REQUEST,
-                    reason: "failed to construct upstream HTTP/2 URI",
+                    reason: "failed to construct upstream HTTP URI",
                     retryable_failure: false,
                 })?
         }
@@ -3579,6 +3741,7 @@ fn build_upstream_request(
     *req.version_mut() = match proto {
         NegotiatedHttpProto::Http1 => Version::HTTP_11,
         NegotiatedHttpProto::Http2 => Version::HTTP_2,
+        NegotiatedHttpProto::Http3 => Version::HTTP_3,
     };
     if orig.extensions.get::<CaptureEarlyHints>().is_some() {
         req.extensions_mut().insert(CaptureEarlyHints);
@@ -3587,7 +3750,7 @@ fn build_upstream_request(
     copy_end_to_end_headers(
         &orig.headers,
         req.headers_mut(),
-        proto == NegotiatedHttpProto::Http2,
+        proto != NegotiatedHttpProto::Http1,
     );
 
     if proto == NegotiatedHttpProto::Http1 {
@@ -3595,15 +3758,15 @@ fn build_upstream_request(
             req.headers_mut().insert(HOST, val);
         }
     } else {
-        // RFC 9113 §8.3.1: HTTP/2 uses `:authority`; strip redundant Host to avoid conflicts.
+        // HTTP/2 and HTTP/3 use `:authority`. Strip redundant Host to avoid conflicts.
         req.headers_mut().remove(HOST);
     }
 
     append_forwarding_headers(req.headers_mut(), conn_info, meta);
     if let Some(overrides) = orig.extensions.get::<ProxyHeaderOverrides>() {
         for (name, val_opt) in &overrides.0 {
-            if *name == HOST && proto == NegotiatedHttpProto::Http2 {
-                // HTTP/2 carries the overridden authority in `:authority` above.
+            if *name == HOST && proto != NegotiatedHttpProto::Http1 {
+                // HTTP/2 and HTTP/3 carry the overridden authority in `:authority` above.
                 continue;
             }
             match val_opt {
@@ -3614,6 +3777,17 @@ fn build_upstream_request(
                     req.headers_mut().remove(name);
                 }
             }
+        }
+    }
+    if proto == NegotiatedHttpProto::Http3 {
+        let accepts_trailers = req
+            .headers()
+            .get(TE)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"trailers"));
+        strip_hop_by_hop_headers_in_place(req.headers_mut());
+        if accepts_trailers {
+            req.headers_mut()
+                .insert(TE, HeaderValue::from_static("trailers"));
         }
     }
     // Also cover values supplied by upstream request filters and proxy_set_header.
@@ -3657,7 +3831,7 @@ fn capture_final_request_snapshot(
     }
     orig_parts.extensions.get::<CaptureFinalRequestHeaders>()?;
     let mut headers = upstream_req.headers().clone();
-    if proto == NegotiatedHttpProto::Http2
+    if proto != NegotiatedHttpProto::Http1
         && !headers.contains_key(HOST)
         && let Some(auth) = upstream_req.uri().authority()
         && let Ok(val) = HeaderValue::from_str(auth.as_str())
@@ -4032,10 +4206,7 @@ impl HttpBody for UpstreamResponseBody {
     }
 }
 
-fn attach_captured_early_hints(
-    resp: &mut Response<hyper::body::Incoming>,
-    captured: &Mutex<Vec<HeaderValue>>,
-) {
+fn attach_captured_early_hints<B>(resp: &mut Response<B>, captured: &Mutex<Vec<HeaderValue>>) {
     if !resp.status().is_success() {
         return;
     }
@@ -4044,7 +4215,11 @@ fn attach_captured_early_hints(
     } else {
         Vec::new()
     };
-    if links.is_empty() {
+    apply_early_hints(resp, links);
+}
+
+fn apply_early_hints<B>(resp: &mut Response<B>, links: Vec<HeaderValue>) {
+    if links.is_empty() || !resp.status().is_success() {
         return;
     }
     for link in &links {
@@ -4209,16 +4384,20 @@ fn is_h1_websocket_upgrade<B>(req: &Request<B>) -> bool {
     if req.version() == Version::HTTP_2 || req.method() != Method::GET {
         return false;
     }
-    let has_upgrade_conn = req.headers().get_all(CONNECTION).iter().any(|v| {
-        v.as_bytes()
-            .split(|&b| b == b',')
-            .any(|t| trim_ascii_ows(t).eq_ignore_ascii_case(b"upgrade"))
-    });
+    let has_upgrade_conn = connection_requests_upgrade(req.headers());
     let is_ws = req
         .headers()
         .get(UPGRADE)
         .is_some_and(|v| trim_ascii_ows(v.as_bytes()).eq_ignore_ascii_case(b"websocket"));
     has_upgrade_conn && is_ws
+}
+
+fn connection_requests_upgrade(headers: &HeaderMap) -> bool {
+    headers.get_all(CONNECTION).iter().any(|v| {
+        v.as_bytes()
+            .split(|&b| b == b',')
+            .any(|t| trim_ascii_ows(t).eq_ignore_ascii_case(b"upgrade"))
+    })
 }
 
 fn is_h2_extended_connect_websocket<B>(req: &Request<B>) -> bool {

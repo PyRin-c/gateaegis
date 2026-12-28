@@ -765,7 +765,7 @@ pub struct UpstreamConfig {
     /// Consistent-hash key extractor (used when `lb_policy = "consistent_hash"`).
     #[serde(default)]
     pub consistent_hash_key: ConsistentHashKey,
-    /// Desired upstream HTTP version (`h1`, `h2`, or `auto`).
+    /// Desired upstream HTTP version (`h1`, `h2`, `auto`, `h3`, or `prefer_h3`).
     #[serde(default)]
     pub http_version: UpstreamHttpVersion,
     /// Optional upstream HTTP/2 flow-control and framing tuning (`adaptive_window`, window sizes).
@@ -2135,6 +2135,23 @@ impl Config {
     fn validate_upstreams(&self) -> Result<HashSet<&str>, Error> {
         let mut ids = HashSet::with_capacity(self.upstreams.len());
         for up in &self.upstreams {
+            if up.http_version.uses_quic() {
+                let incompatible = if up.scheme != UpstreamScheme::Https {
+                    Some("requires scheme = \"https\"")
+                } else if up.proxy_protocol.is_some() {
+                    Some("does not support outbound PROXY protocol")
+                } else if up.health_check.is_some() {
+                    Some("does not support TCP-based active health checks")
+                } else {
+                    None
+                };
+                if let Some(reason) = incompatible {
+                    return Err(Error::ConfigValidation(format!(
+                        "upstream '{}' HTTP/3 {reason}",
+                        up.id
+                    )));
+                }
+            }
             if up.id.trim().is_empty() {
                 return Err(Error::ConfigValidation(
                     "upstream id must not be empty".into(),
@@ -2316,6 +2333,16 @@ impl Config {
                         "HTTPS upstream '{}' references unknown tls_profile '{profile_name}'",
                         up.id
                     )));
+                }
+                if up.http_version.uses_quic() {
+                    self.tls_profiles[profile_name]
+                        .to_quic_policy()
+                        .map_err(|err| {
+                            Error::ConfigValidation(format!(
+                                "upstream '{}' HTTP/3 TLS profile: {err}",
+                                up.id
+                            ))
+                        })?;
                 }
                 let Some(sni) = &up.sni_server_name else {
                     return Err(Error::ConfigValidation(format!(

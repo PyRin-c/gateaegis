@@ -75,6 +75,9 @@ enum Commands {
         config: PathBuf,
     },
     /// Validate configuration syntax, semantics, TLS policies, and certificate diagnostics.
+    #[command(
+        after_help = "For HTTPS upstreams, set http_version = \"h3\" to require HTTP/3 or \"prefer_h3\" to allow one TLS+h2 fallback on a QUIC handshake timeout. Configure the upstream TLS profile, SNI, trust bundle, and allowed destinations as for HTTPS. Use HTTP/3 upstreams without outbound PROXY protocol, active health checks, or upgrades."
+    )]
     Check {
         /// Path to `gateaegis.toml`.
         #[arg(short, long)]
