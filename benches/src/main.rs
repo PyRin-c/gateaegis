@@ -846,6 +846,8 @@ async fn bench_l1_cache_hit() -> BenchStats {
             disk_max_bytes: 0,
             max_object_bytes: 1024 * 1024,
             collapsed_forwarding: true,
+            read_while_writer: true,
+            l2_write_policy: gateaegis_core::cache::CacheL2WritePolicy::Always,
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,

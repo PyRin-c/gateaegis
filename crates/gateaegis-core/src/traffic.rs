@@ -16,8 +16,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use gateaegis_tls::fill_os_random;
-use http::header::{COOKIE, HeaderValue, REFERER, SET_COOKIE};
-use http::{HeaderMap, StatusCode};
+use http::header::{COOKIE, HeaderName, HeaderValue, ORIGIN, REFERER, SET_COOKIE, VARY};
+use http::{HeaderMap, Method, Response, StatusCode};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
@@ -288,7 +288,7 @@ impl CompiledTrafficEngine {
         client_ip: IpAddr,
         base_vars: &RequestVars<'_>,
     ) -> BTreeMap<String, String> {
-        let mut out = BTreeMap::new();
+        let mut out = base_vars.custom_vars.cloned().unwrap_or_default();
         if self.is_empty() {
             return out;
         }
@@ -1149,6 +1149,310 @@ fn read_dns_name(pkt: &[u8], start: usize) -> Result<(String, usize), Error> {
     }
 
     Ok((name, end_pos))
+}
+
+// ================================================================================================
+// 6. Media-Ready CORS Policy & Preflight Responder (`cors`)
+// ================================================================================================
+
+/// Declarative CORS & Resource-Timing policy tuned for cross-origin browser video players
+/// (HLS.js, dash.js, Shaka Player, Video.js) with safe `Range`/`CMCD`/`CMSD` header presets.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorsConfig {
+    /// Allowed origins (`["*"]` or explicit origin strings such as `"https://player.example"`).
+    pub allow_origins: Vec<String>,
+    /// Allowed HTTP methods announced on `OPTIONS` preflight (default `["GET", "HEAD", "OPTIONS"]`).
+    #[serde(default = "default_cors_methods")]
+    pub allow_methods: Vec<String>,
+    /// Allowed request headers announced on `OPTIONS` preflight (includes `Range`, `If-Range`,
+    /// `CMCD-*` by default).
+    #[serde(default = "default_cors_allow_headers")]
+    pub allow_headers: Vec<String>,
+    /// Response headers exposed to browser JavaScript players (includes `Content-Range`,
+    /// `Accept-Ranges`, `ETag`, `Age`, `X-Cache`, `CMSD-*` by default).
+    #[serde(default = "default_cors_expose_headers")]
+    pub expose_headers: Vec<String>,
+    /// Emit `Access-Control-Allow-Credentials: true` (default `false`; forbidden when
+    /// `allow_origins` contains `"*"` per Fetch spec).
+    #[serde(default)]
+    pub allow_credentials: bool,
+    /// `Access-Control-Max-Age` preflight cache duration in seconds (default `86400`).
+    #[serde(default = "default_cors_max_age")]
+    pub max_age_secs: u64,
+    /// Emit `Timing-Allow-Origin` matching the allowed origin for player `QoE` Resource Timing
+    /// telemetry (default `true`).
+    #[serde(default = "default_cors_true")]
+    pub timing_allow_origin: bool,
+}
+
+fn default_cors_methods() -> Vec<String> {
+    vec!["GET".into(), "HEAD".into(), "OPTIONS".into()]
+}
+
+fn default_cors_allow_headers() -> Vec<String> {
+    vec![
+        "Range".into(),
+        "If-Range".into(),
+        "If-None-Match".into(),
+        "Origin".into(),
+        "Accept".into(),
+        "Authorization".into(),
+        "CMCD-Object".into(),
+        "CMCD-Request".into(),
+        "CMCD-Session".into(),
+        "CMCD-Status".into(),
+    ]
+}
+
+fn default_cors_expose_headers() -> Vec<String> {
+    vec![
+        "Content-Length".into(),
+        "Content-Range".into(),
+        "Accept-Ranges".into(),
+        "ETag".into(),
+        "Age".into(),
+        "X-Cache".into(),
+        "CMSD-Static".into(),
+        "CMSD-Dynamic".into(),
+    ]
+}
+
+const fn default_cors_max_age() -> u64 {
+    86_400
+}
+
+const fn default_cors_true() -> bool {
+    true
+}
+
+/// Validates a declarative [`CorsConfig`] against Fetch-spec security invariants.
+pub fn validate_cors_config(context: &str, cfg: &CorsConfig) -> Result<(), Error> {
+    if cfg.allow_origins.is_empty() {
+        return Err(Error::ConfigValidation(format!(
+            "{context}.cors.allow_origins must not be empty"
+        )));
+    }
+    for origin in &cfg.allow_origins {
+        let trimmed = origin.trim();
+        if trimmed.is_empty() || HeaderValue::from_str(trimmed).is_err() {
+            return Err(Error::ConfigValidation(format!(
+                "{context}.cors.allow_origins contains invalid origin '{origin}'"
+            )));
+        }
+        if cfg.allow_credentials && trimmed == "*" {
+            return Err(Error::ConfigValidation(format!(
+                "{context}.cors cannot combine allow_credentials = true with wildcard allow_origins = [\"*\"]"
+            )));
+        }
+        if cfg.allow_credentials && trimmed.eq_ignore_ascii_case("null") {
+            return Err(Error::ConfigValidation(format!(
+                "{context}.cors cannot combine allow_credentials = true with opaque origin \"null\""
+            )));
+        }
+    }
+    // L8: Validate `allow_methods` and `allow_headers` syntax at config validation time so
+    // invalid tokens fail fast instead of being silently dropped at preflight response time.
+    for method in &cfg.allow_methods {
+        let trimmed = method.trim();
+        if trimmed.is_empty()
+            || trimmed.contains(',')
+            || Method::from_bytes(trimmed.as_bytes()).is_err()
+        {
+            return Err(Error::ConfigValidation(format!(
+                "{context}.cors.allow_methods contains invalid HTTP method '{method}'"
+            )));
+        }
+    }
+    if !cfg.allow_methods.is_empty()
+        && HeaderValue::from_str(&cfg.allow_methods.join(", ")).is_err()
+    {
+        return Err(Error::ConfigValidation(format!(
+            "{context}.cors.allow_methods cannot be formatted as an HTTP header value"
+        )));
+    }
+    for hdr in &cfg.allow_headers {
+        let trimmed = hdr.trim();
+        if trimmed.is_empty() || trimmed.contains(',') {
+            return Err(Error::ConfigValidation(format!(
+                "{context}.cors.allow_headers contains invalid HTTP header name '{hdr}'"
+            )));
+        }
+        if trimmed == "*" {
+            if cfg.allow_credentials {
+                return Err(Error::ConfigValidation(format!(
+                    "{context}.cors cannot combine allow_credentials = true with wildcard allow_headers = [\"*\"]"
+                )));
+            }
+            continue;
+        }
+        if HeaderName::from_bytes(trimmed.as_bytes()).is_err() {
+            return Err(Error::ConfigValidation(format!(
+                "{context}.cors.allow_headers contains invalid HTTP header name '{hdr}'"
+            )));
+        }
+    }
+    if !cfg.allow_headers.is_empty()
+        && HeaderValue::from_str(&cfg.allow_headers.join(", ")).is_err()
+    {
+        return Err(Error::ConfigValidation(format!(
+            "{context}.cors.allow_headers cannot be formatted as an HTTP header value"
+        )));
+    }
+    Ok(())
+}
+
+fn is_dynamic_cors(cfg: &CorsConfig) -> bool {
+    let pure_wildcard = !cfg.allow_credentials && cfg.allow_origins.iter().any(|o| o.trim() == "*");
+    !pure_wildcard
+}
+
+fn resolve_cors_origin<'a>(
+    cfg: &'a CorsConfig,
+    req_origin: Option<&'a str>,
+) -> Option<(&'a str, bool)> {
+    let wildcard = cfg.allow_origins.iter().any(|o| o.trim() == "*");
+    if let Some(origin) = req_origin {
+        if wildcard && !cfg.allow_credentials {
+            return Some(("*", false));
+        }
+        if cfg
+            .allow_origins
+            .iter()
+            .any(|allowed| allowed.trim().eq_ignore_ascii_case(origin.trim()))
+        {
+            return Some((origin.trim(), true));
+        }
+        return None;
+    }
+    if wildcard && !cfg.allow_credentials {
+        return Some(("*", false));
+    }
+    None
+}
+
+fn append_vary_origin(headers: &mut HeaderMap) {
+    let has_origin = headers.get_all(VARY).iter().any(|v| {
+        v.to_str().is_ok_and(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("origin") || tok.trim() == "*")
+        })
+    });
+    if !has_origin {
+        headers.append(VARY, HeaderValue::from_static("Origin"));
+    }
+}
+
+/// Handles an `OPTIONS` CORS preflight request (`Origin` + `Access-Control-Request-Method`),
+/// returning `Some(204 No Content)` with preflight headers when the origin is permitted.
+pub fn maybe_handle_cors_preflight(
+    cfg: &CorsConfig,
+    method: &Method,
+    req_headers: &HeaderMap,
+) -> Option<Response<crate::body::GateBody>> {
+    if *method != Method::OPTIONS {
+        return None;
+    }
+    let req_origin = req_headers.get(ORIGIN).and_then(|v| v.to_str().ok())?;
+    req_headers.get("access-control-request-method")?;
+
+    let Some((allowed_origin, reflected)) = resolve_cors_origin(cfg, Some(req_origin)) else {
+        let mut denied = Response::new(crate::body::GateBody::empty());
+        *denied.status_mut() = StatusCode::FORBIDDEN;
+        if is_dynamic_cors(cfg) {
+            append_vary_origin(denied.headers_mut());
+        }
+        return Some(denied);
+    };
+
+    let mut resp = Response::new(crate::body::GateBody::empty());
+    *resp.status_mut() = StatusCode::NO_CONTENT;
+    if let Ok(ov) = HeaderValue::from_str(allowed_origin) {
+        resp.headers_mut().insert(
+            HeaderName::from_static("access-control-allow-origin"),
+            ov.clone(),
+        );
+        if cfg.timing_allow_origin {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("timing-allow-origin"), ov);
+        }
+    }
+    if !cfg.allow_methods.is_empty()
+        && let Ok(mv) = HeaderValue::from_str(&cfg.allow_methods.join(", "))
+    {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("access-control-allow-methods"), mv);
+    }
+    if !cfg.allow_headers.is_empty()
+        && let Ok(hv) = HeaderValue::from_str(&cfg.allow_headers.join(", "))
+    {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("access-control-allow-headers"), hv);
+    }
+    if cfg.allow_credentials {
+        resp.headers_mut().insert(
+            HeaderName::from_static("access-control-allow-credentials"),
+            HeaderValue::from_static("true"),
+        );
+    }
+    if let Ok(ma) = HeaderValue::from_str(&cfg.max_age_secs.to_string()) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("access-control-max-age"), ma);
+    }
+    if reflected {
+        append_vary_origin(resp.headers_mut());
+    }
+    Some(resp)
+}
+
+/// Applies configured CORS and `Timing-Allow-Origin` response headers on actual (non-preflight)
+/// responses for matching origins.
+///
+/// Always strips upstream CORS/TAO headers managed by this route first so a misconfigured upstream
+/// cannot bypass the route's allowlist, and unconditionally merges `Vary: Origin` for dynamic
+/// origin allowlists (even when `Origin` is absent or denied) per the Fetch specification.
+pub fn apply_cors_headers(
+    cfg: &CorsConfig,
+    req_origin: Option<&str>,
+    resp_headers: &mut HeaderMap,
+) {
+    resp_headers.remove("access-control-allow-origin");
+    resp_headers.remove("access-control-allow-credentials");
+    resp_headers.remove("access-control-expose-headers");
+    // H4: Always strip upstream `Timing-Allow-Origin` unconditionally so denied/non-matching
+    // origins never leak upstream timing permissions even when `timing_allow_origin = false`.
+    resp_headers.remove("timing-allow-origin");
+    let dynamic = is_dynamic_cors(cfg);
+    if dynamic {
+        append_vary_origin(resp_headers);
+    }
+
+    let Some((allowed_origin, reflected)) = resolve_cors_origin(cfg, req_origin) else {
+        return;
+    };
+    if let Ok(ov) = HeaderValue::from_str(allowed_origin) {
+        resp_headers.insert(
+            HeaderName::from_static("access-control-allow-origin"),
+            ov.clone(),
+        );
+        if cfg.timing_allow_origin {
+            resp_headers.insert(HeaderName::from_static("timing-allow-origin"), ov);
+        }
+    }
+    if cfg.allow_credentials {
+        resp_headers.insert(
+            HeaderName::from_static("access-control-allow-credentials"),
+            HeaderValue::from_static("true"),
+        );
+    }
+    if !cfg.expose_headers.is_empty()
+        && let Ok(ev) = HeaderValue::from_str(&cfg.expose_headers.join(", "))
+    {
+        resp_headers.insert(HeaderName::from_static("access-control-expose-headers"), ev);
+    }
+    if reflected && !dynamic {
+        append_vary_origin(resp_headers);
+    }
 }
 
 #[cfg(test)]

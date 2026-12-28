@@ -502,6 +502,8 @@ pub fn is_compressible_content_type(content_type: &str, custom_types: &[String])
             "application/rss+xml",
             "application/atom+xml",
             "application/wasm",
+            "application/vnd.apple.mpegurl",
+            "application/x-mpegurl",
             "image/svg+xml",
         ]
         .iter()
