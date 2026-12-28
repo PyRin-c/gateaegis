@@ -61,7 +61,7 @@ use crate::acme::{
 use crate::admin::{BoundAdmin, start_admin_server};
 use crate::api_access;
 use crate::auth::{
-    CompiledBasicAuth, CompiledJwtAuth, evaluate_auth_request, evaluate_auth_request_with_role,
+    CompiledBasicAuth, CompiledJwtAuth, evaluate_auth_request_with_role as evaluate_auth_request,
     verify_secure_link,
 };
 use crate::body::{GateBody, RequestBody};
@@ -4127,6 +4127,9 @@ pub(crate) async fn dispatch_http_request(
 
             if let Some(route) = matched {
                 let m = crate::router::build_matched_route(route, &path_snapshot);
+                if req_accepted_enc.is_none() && m.compression.as_ref().is_some_and(|c| c.enabled) {
+                    req_accepted_enc = Some(parse_accepted_encodings(&parts.headers));
+                }
                 let api_methods = snap.config.server.api_access.get(m.id);
                 let api_policy = api_methods.and_then(|methods| methods.get(parts.method.as_str()));
                 let role_header = api_policy.map(|policy| policy.role_header.as_str());
@@ -4138,9 +4141,6 @@ pub(crate) async fn dispatch_http_request(
                         ),
                         Some(route),
                     );
-                }
-                if req_accepted_enc.is_none() && m.compression.as_ref().is_some_and(|c| c.enabled) {
-                    req_accepted_enc = Some(parse_accepted_encodings(&parts.headers));
                 }
                 // H2: Strip ALL configured auth output headers BEFORE running auth or capturing
                 // request headers/variables so untrusted client input can NEVER spoof verified
@@ -4183,11 +4183,16 @@ pub(crate) async fn dispatch_http_request(
                     );
                 }
 
+                // A protected route advertises only its policy methods on an early rejection.
+                if let Some(methods) = api_methods
+                    && !m.allowed_methods.is_empty()
+                    && !m.allowed_methods.contains(&parts.method)
+                {
+                    break 'dispatch (api_access::method_denied(methods), Some(route));
+                }
+
                 // 5b. Route-level HTTP method restriction (`limit_except` / `allowed_methods`).
                 if !m.allowed_methods.is_empty() && !m.allowed_methods.contains(&parts.method) {
-                    if let Some(methods) = api_methods {
-                        break 'dispatch (api_access::method_denied(methods), Some(route));
-                    }
                     let mut r =
                         simple_text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
                     let allow_list: String = m
@@ -4274,18 +4279,18 @@ pub(crate) async fn dispatch_http_request(
                 // 5b-3. Route-level External Subrequest Auth (`auth_request`).
                 if let Some(ar_cfg) = m.auth_request {
                     let ar_res = if let Some(auth_up) = snap.upstreams.get(&ar_cfg.upstream) {
-                        evaluate_auth_request_with_role(
+                        evaluate_auth_request(
                             ar_cfg,
                             auth_up,
                             conn_info,
                             &mut parts.headers,
+                            role_header,
                             &parts.method,
                             &host,
                             &orig_request_uri,
                             from_trusted_proxy,
                             &runtime.metrics,
                             shutdown.clone(),
-                            role_header,
                         )
                         .await
                     } else {
@@ -6496,17 +6501,17 @@ async fn maybe_apply_error_page(
             else {
                 return orig_resp;
             };
+
+            // Security boundary (H1): enforce ALL target route security policies on internal
+            // `error_page` redirects — IP ACL, method restriction, `valid_referers`, `auth_basic`,
+            // `auth_jwt`, `auth_request`, `secure_link`, and `rate_limit` — so a protected target
+            // route can NEVER be accessed via an error-page internal redirect!
             if snap.config.server.api_access.contains_key(m.id) {
                 return simple_text_response(
                     StatusCode::FORBIDDEN,
                     "error page targets protected API",
                 );
             }
-
-            // Security boundary (H1): enforce ALL target route security policies on internal
-            // `error_page` redirects — IP ACL, method restriction, `valid_referers`, `auth_basic`,
-            // `auth_jwt`, `auth_request`, `secure_link`, and `rate_limit` — so a protected target
-            // route can NEVER be accessed via an error-page internal redirect!
             if !m.access_list.is_empty() && !m.access_list.is_allowed(client_ip) {
                 return simple_text_response(StatusCode::FORBIDDEN, "access denied");
             }
@@ -6612,6 +6617,7 @@ async fn maybe_apply_error_page(
                         auth_up,
                         conn_info,
                         &mut clean_headers,
+                        None,
                         &effective_method,
                         host,
                         &norm,

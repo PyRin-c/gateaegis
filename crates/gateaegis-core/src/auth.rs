@@ -625,13 +625,13 @@ pub async fn evaluate_auth_request(
         upstream,
         conn_info,
         client_headers,
+        None,
         orig_method,
         orig_host,
         orig_request_uri,
         from_trusted_proxy,
         metrics,
         shutdown,
-        None,
     )
     .await
 }
@@ -642,13 +642,13 @@ pub(crate) async fn evaluate_auth_request_with_role(
     upstream: &Arc<UpstreamRuntime>,
     conn_info: &ConnectionInfo,
     client_headers: &mut HeaderMap,
+    role_header: Option<&str>,
     orig_method: &Method,
     orig_host: &str,
     orig_request_uri: &str,
     from_trusted_proxy: bool,
     metrics: &ServerMetrics,
     shutdown: watch::Receiver<bool>,
-    role_header: Option<&str>,
 ) -> Result<(), Response<GateBody>> {
     // Strip any client-spoofed target headers BEFORE calling the auth subrequest.
     let copy_names: Vec<HeaderName> = cfg
@@ -730,11 +730,13 @@ pub(crate) async fn evaluate_auth_request_with_role(
     let status = auth_resp.status();
     if status.is_success() {
         for name in &copy_names {
-            let mut values = auth_resp.headers().get_all(name).iter();
-            if let Some(val) = values.next()
-                && (!role_header.is_some_and(|role| name.as_str().eq_ignore_ascii_case(role))
-                    || values.next().is_none())
+            // A role is usable only if the auth service returned one field value.
+            if role_header.is_some_and(|role| name.as_str().eq_ignore_ascii_case(role))
+                && auth_resp.headers().get_all(name).iter().nth(1).is_some()
             {
+                continue;
+            }
+            if let Some(val) = auth_resp.headers().get(name) {
                 client_headers.insert(name.clone(), val.clone());
             }
         }
