@@ -417,7 +417,10 @@ async fn empty_data_and_sanitized_empty_trailers_are_not_forwarded() {
         assert!(peer.recv_data().await.unwrap().is_none());
         assert!(peer.recv_trailers().await.unwrap().is_none());
         peer.send_response(Response::new(())).await.unwrap();
+        peer.send_data(Bytes::new()).await.unwrap();
         peer.send_data(Bytes::from_static(b"a")).await.unwrap();
+        peer.send_data(Bytes::new()).await.unwrap();
+        peer.send_data(Bytes::new()).await.unwrap();
         peer.send_data(Bytes::from_static(b"b")).await.unwrap();
         peer.send_data(Bytes::new()).await.unwrap();
         let mut trailers = HeaderMap::new();
@@ -427,6 +430,215 @@ async fn empty_data_and_sanitized_empty_trailers_are_not_forwarded() {
     };
     tokio::time::timeout(WAIT, async {
         tokio::join!(outgoing, incoming);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn upstream_empty_data_preserves_body_and_trailers_with_or_without_content_length() {
+    let (root, cert) = test_identity();
+    let origin = bind_origin(&cert, 4);
+    let proxy = start_gateway(
+        gateway_config(origin.local_addr().unwrap()),
+        root.clone(),
+        cert,
+    )
+    .await;
+    let (finished, hold) = tokio::sync::oneshot::channel();
+    let upstream = tokio::spawn(async move {
+        let mut server = accept_origin(&origin).await;
+        for known_length in [false, true] {
+            let (_, mut peer) = server
+                .accept()
+                .await
+                .unwrap()
+                .unwrap()
+                .resolve_request()
+                .await
+                .unwrap();
+            let mut response = Response::new(());
+            if known_length {
+                response
+                    .headers_mut()
+                    .insert(CONTENT_LENGTH, "2".parse().unwrap());
+            }
+            peer.send_response(response).await.unwrap();
+            for data in [b"".as_slice(), b"a", b"", b"", b"b", b""] {
+                peer.send_data(Bytes::from_static(data)).await.unwrap();
+            }
+            let mut trailers = HeaderMap::new();
+            trailers.insert("x-result", "complete".parse().unwrap());
+            peer.send_trailers(trailers).await.unwrap();
+            peer.finish().await.unwrap();
+        }
+        // Keep the connection alive until the downstream finishes reading it.
+        hold.await.unwrap();
+    });
+    tokio::time::timeout(WAIT, async {
+        let front = connect_client(proxy.bound_listeners()[0].quic_local_addr.unwrap(), root).await;
+        for known_length in [false, true] {
+            let mut stream = submit(
+                Arc::clone(&front)
+                    .reserve(Instant::now() + WAIT)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            stream.finish().await.unwrap();
+            let response = stream.recv_response().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers().contains_key(CONTENT_LENGTH),
+                known_length
+            );
+            let mut bytes = Vec::new();
+            while let Some(mut data) = stream.recv_data().await.unwrap() {
+                assert!(data.has_remaining());
+                let size = data.remaining();
+                bytes.extend_from_slice(&data.copy_to_bytes(size));
+            }
+            assert_eq!(bytes, b"ab");
+            let trailers = stream.recv_trailers().await.unwrap().unwrap();
+            assert_eq!(trailers["x-result"], "complete");
+        }
+        finished.send(()).unwrap();
+        drop(front);
+        proxy.shutdown_gracefully().await.unwrap();
+        upstream.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn empty_data_before_final_headers_remains_a_protocol_error() {
+    let (_endpoint, mut server, session) = pair(1).await;
+    tokio::time::timeout(WAIT, async {
+        let reserved = Arc::clone(&session)
+            .reserve(Instant::now() + WAIT)
+            .await
+            .unwrap();
+        let (_, recv) = submit(reserved).await.split();
+        let (_, mut peer) = server
+            .accept()
+            .await
+            .unwrap()
+            .unwrap()
+            .resolve_request()
+            .await
+            .unwrap();
+        peer.send_response(
+            Response::builder()
+                .status(StatusCode::EARLY_HINTS)
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        peer.send_data(Bytes::new()).await.unwrap();
+        peer.send_response(Response::new(())).await.unwrap();
+        peer.finish().await.unwrap();
+        let mut stream = ReceiveStream {
+            inner: recv,
+            finished: false,
+        };
+        assert_eq!(
+            receive_headers(&mut stream, false)
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_GATEWAY
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn data_after_trailers_remains_a_protocol_error_even_when_empty() {
+    for data in [Bytes::new(), Bytes::from_static(b"invalid")] {
+        let (_endpoint, mut server, session) = pair(1).await;
+        tokio::time::timeout(WAIT, async {
+            let reserved = Arc::clone(&session)
+                .reserve(Instant::now() + WAIT)
+                .await
+                .unwrap();
+            let (_, recv) = submit(reserved).await.split();
+            let (_, mut peer) = server
+                .accept()
+                .await
+                .unwrap()
+                .unwrap()
+                .resolve_request()
+                .await
+                .unwrap();
+            peer.send_response(Response::new(())).await.unwrap();
+            peer.send_data(Bytes::from_static(b"a")).await.unwrap();
+            let mut trailers = HeaderMap::new();
+            trailers.insert("x-result", "complete".parse().unwrap());
+            peer.send_trailers(trailers).await.unwrap();
+            peer.send_data(data).await.unwrap();
+            peer.finish().await.unwrap();
+            let mut stream = ReceiveStream {
+                inner: recv,
+                finished: false,
+            };
+            receive_headers(&mut stream, false).await.unwrap();
+            let (pipe, mut body) = ResponsePipe::with_read_ahead(1);
+            let error = receive_body(&mut stream, &pipe, WAIT, &mut None)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, BodyError::Transport(_)));
+            drop(pipe);
+            assert_eq!(
+                body.frame().await.unwrap().unwrap().into_data().unwrap(),
+                "a"
+            );
+            assert!(body.frame().await.is_none());
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn empty_data_does_not_extend_the_response_body_idle_deadline() {
+    let (_endpoint, mut server, session) = pair(1).await;
+    tokio::time::timeout(WAIT, async {
+        let reserved = Arc::clone(&session)
+            .reserve(Instant::now() + WAIT)
+            .await
+            .unwrap();
+        let (_, recv) = submit(reserved).await.split();
+        let (_, mut peer) = server
+            .accept()
+            .await
+            .unwrap()
+            .unwrap()
+            .resolve_request()
+            .await
+            .unwrap();
+        peer.send_response(Response::new(())).await.unwrap();
+        let feed = async {
+            while peer.send_data(Bytes::new()).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let read = async {
+            let mut stream = ReceiveStream {
+                inner: recv,
+                finished: false,
+            };
+            receive_headers(&mut stream, false).await.unwrap();
+            let (pipe, mut body) = ResponsePipe::with_read_ahead(1);
+            let idle = Duration::from_millis(60);
+            let result = receive_body(&mut stream, &pipe, idle, &mut None).await;
+            assert!(matches!(result, Err(BodyError::Timeout)));
+            drop(pipe);
+            assert!(body.frame().await.is_none());
+        };
+        tokio::join!(feed, read);
     })
     .await
     .unwrap();

@@ -1,5 +1,6 @@
 //! Authenticated HTTP/3 upstream connections owned by a single runtime generation.
 
+mod response_frames;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +31,8 @@ use super::{
     strip_hop_by_hop_headers_in_place,
 };
 use crate::body::ResponsePipe;
+
+use self::response_frames::{DISCARD_EMPTY_DATA, ResponseBidi, ResponseRecv};
 
 const MAX_SESSIONS: usize = 64;
 const MAX_RESPONSE_HEADER_BYTES: u64 = 64 * 1024;
@@ -450,7 +453,7 @@ pub(super) struct RequestSlot {
     stream: ReservedStream,
 }
 
-type RequestStreamPair = RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+type RequestStreamPair = RequestStream<ResponseBidi, Bytes>;
 
 impl RequestSlot {
     async fn send(
@@ -509,7 +512,7 @@ impl<T> quic::OpenStreams<Bytes> for ReservedRequests<T>
 where
     T: quic::OpenStreams<Bytes, BidiStream = h3_quinn::BidiStream<Bytes>>,
 {
-    type BidiStream = T::BidiStream;
+    type BidiStream = ResponseBidi;
     type SendStream = T::SendStream;
 
     fn poll_open_bidi(
@@ -519,7 +522,8 @@ where
         let stream = REQUEST_STREAM
             .try_with(|stream| stream.borrow_mut().0.take())
             .ok()
-            .flatten();
+            .flatten()
+            .map(|stream| ResponseBidi::new(stream, true));
         Poll::Ready(stream.ok_or_else(|| {
             quic::StreamErrorIncoming::Unknown(
                 std::io::Error::other("missing reserved HTTP/3 request stream").into(),
@@ -554,7 +558,8 @@ impl quic::Connection<Bytes> for ReservedRequests<h3_quinn::Connection> {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::BidiStream, quic::ConnectionErrorIncoming>> {
-        self.0.poll_accept_bidi(cx)
+        quic::Connection::<Bytes>::poll_accept_bidi(&mut self.0, cx)
+            .map_ok(|stream| ResponseBidi::new(stream, false))
     }
 
     fn opener(&self) -> Self::OpenStreams {
@@ -563,7 +568,7 @@ impl quic::Connection<Bytes> for ReservedRequests<h3_quinn::Connection> {
 }
 
 struct ReceiveStream {
-    inner: RequestStream<h3_quinn::RecvStream, Bytes>,
+    inner: RequestStream<ResponseRecv, Bytes>,
     finished: bool,
 }
 
@@ -811,7 +816,7 @@ async fn receive_body(
     let length_error = || BodyError::Transport("upstream HTTP/3 Content-Length mismatch".into());
     loop {
         let slot = pipe.reserve().await?;
-        let data = tokio::time::timeout(idle, recv.recv_data())
+        let data = tokio::time::timeout(idle, DISCARD_EMPTY_DATA.scope((), recv.recv_data()))
             .await
             .map_err(|_| BodyError::Timeout)?
             .map_err(|_| BodyError::Transport("upstream HTTP/3 response body failed".into()))?;
