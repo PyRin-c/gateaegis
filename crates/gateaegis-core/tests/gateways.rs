@@ -271,6 +271,8 @@ async fn uwsgi_gateway_e2e_chunked_headers_cache_ssrf_and_reload() {
             disk_max_bytes: 1024 * 1024,
             max_object_bytes: 256 * 1024,
             collapsed_forwarding: true,
+            read_while_writer: true,
+            l2_write_policy: gateaegis_core::cache::CacheL2WritePolicy::Always,
             max_vary_variants: 8,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
@@ -464,6 +466,8 @@ async fn scgi_gateway_e2e_netstring_cgi_and_http_responses_and_cache() {
             disk_max_bytes: 1024 * 1024,
             max_object_bytes: 256 * 1024,
             collapsed_forwarding: true,
+            read_while_writer: true,
+            l2_write_policy: gateaegis_core::cache::CacheL2WritePolicy::Always,
             max_vary_variants: 8,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
@@ -1498,6 +1502,8 @@ async fn gateway_incomplete_responses_return_502_and_synthetic_errors_bypass_val
             disk_max_bytes: 1024 * 1024,
             max_object_bytes: 65_536,
             collapsed_forwarding: false,
+            read_while_writer: false,
+            l2_write_policy: gateaegis_core::cache::CacheL2WritePolicy::Always,
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
@@ -2294,6 +2300,8 @@ async fn cached_uwsgi_and_scgi_isolate_handler_rewritten_host_a_b_a() {
             disk_max_bytes: 1024 * 1024,
             max_object_bytes: 65_536,
             collapsed_forwarding: false,
+            read_while_writer: false,
+            l2_write_policy: gateaegis_core::cache::CacheL2WritePolicy::Always,
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
@@ -2383,4 +2391,541 @@ async fn cached_uwsgi_and_scgi_isolate_handler_rewritten_host_a_b_a() {
     handle.shutdown_gracefully().await.expect("shutdown");
     uwsgi_task.abort();
     scgi_task.abort();
+}
+
+#[tokio::test]
+async fn uwsgi_and_scgi_unsafe_methods_invalidate_cross_route_location_caches() {
+    let movie_hits = Arc::new(AtomicUsize::new(0));
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin_listener.local_addr().expect("addr");
+    let movie_hits_c = Arc::clone(&movie_hits);
+    let origin_task = tokio::spawn(async move {
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        loop {
+            let Ok((stream, _)) = origin_listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&movie_hits_c);
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        let body = format!("movie-v{n}");
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/plain")
+                                .header("cache-control", "public, max-age=120")
+                                .body(Full::new(Bytes::from(body)))
+                                .expect("resp"),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let uwsgi_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind uwsgi");
+    let uwsgi_addr = uwsgi_listener.local_addr().expect("addr");
+    let uwsgi_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = uwsgi_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _ = read_uwsgi_request(&mut sock).await;
+                let resp =
+                    "HTTP/1.1 201 Created\r\nLocation: /movie\r\nContent-Length: 2\r\n\r\nok";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let scgi_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind scgi");
+    let scgi_addr = scgi_listener.local_addr().expect("addr");
+    let scgi_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = scgi_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _ = read_scgi_request(&mut sock).await;
+                let resp = "HTTP/1.1 201 Created\r\nContent-Location: /movie\r\nContent-Length: 2\r\n\r\nok";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut cfg = Config {
+        listeners: vec![http_listener_cfg()],
+        upstreams: vec![UpstreamConfig {
+            id: "media_origin".to_string(),
+            endpoints: vec![UpstreamEndpointConfig {
+                addr: origin_addr.to_string(),
+                weight: 1,
+                backup: false,
+                down: false,
+                slow_start_ms: 0,
+            }],
+            allowed_cidrs: vec!["127.0.0.1/32".to_string()],
+            ..UpstreamConfig::default()
+        }],
+        uwsgi_upstreams: vec![UwsgiUpstreamConfig {
+            id: "u_edit".to_string(),
+            endpoint: format!("tcp:{uwsgi_addr}"),
+            allow_private_ips: false,
+            allowed_cidrs: vec!["127.0.0.1/32".to_string()],
+            connect_timeout_ms: 1_000,
+            response_timeout_ms: 2_000,
+            max_connections: 8,
+            max_response_header_bytes: 16_384,
+            max_response_body_bytes: 65_536,
+        }],
+        scgi_upstreams: vec![ScgiUpstreamConfig {
+            id: "s_edit".to_string(),
+            endpoint: format!("tcp:{scgi_addr}"),
+            allow_private_ips: false,
+            allowed_cidrs: vec!["127.0.0.1/32".to_string()],
+            connect_timeout_ms: 1_000,
+            response_timeout_ms: 2_000,
+            max_connections: 8,
+            max_response_header_bytes: 16_384,
+            max_response_body_bytes: 65_536,
+        }],
+        routes: vec![
+            RouteConfig {
+                id: Some("movie".to_string()),
+                listener: "http".to_string(),
+                host: "gw.example".to_string(),
+                path_prefix: Some("/movie".to_string()),
+                action: RouteAction::Proxy {
+                    upstream: "media_origin".to_string(),
+                    cache: Some("cache_b".to_string()),
+                },
+                ..RouteConfig::default()
+            },
+            RouteConfig {
+                id: Some("uwsgi_edit".to_string()),
+                listener: "http".to_string(),
+                host: "gw.example".to_string(),
+                path_prefix: Some("/uwsgi-edit".to_string()),
+                action: RouteAction::Uwsgi {
+                    upstream: "u_edit".to_string(),
+                    modifier1: 0,
+                    modifier2: 0,
+                    params: BTreeMap::new(),
+                    cache: None,
+                },
+                ..RouteConfig::default()
+            },
+            RouteConfig {
+                id: Some("scgi_edit".to_string()),
+                listener: "http".to_string(),
+                host: "gw.example".to_string(),
+                path_prefix: Some("/scgi-edit".to_string()),
+                action: RouteAction::Scgi {
+                    upstream: "s_edit".to_string(),
+                    params: BTreeMap::new(),
+                    cache: None,
+                },
+                ..RouteConfig::default()
+            },
+        ],
+        ..Config::default()
+    };
+    cfg.caches.insert(
+        "cache_b".to_string(),
+        CacheConfig {
+            memory_max_bytes: 1024 * 1024,
+            disk_dir: None,
+            disk_max_bytes: 0,
+            max_object_bytes: 256 * 1024,
+            collapsed_forwarding: true,
+            read_while_writer: false,
+            l2_write_policy: gateaegis_core::cache::CacheL2WritePolicy::Never,
+            max_vary_variants: 4,
+            encrypt_l2_at_rest: false,
+            l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
+        },
+    );
+
+    let handle = ServerBuilder::new(cfg)
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = handle.bound_listeners()[0].local_addr;
+
+    // 1. Prime GET /movie into cache_b -> v1 (MISS then HIT).
+    let (st1, hdr1, b1) = send_h1(
+        addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/movie")
+            .header(HOST, "gw.example")
+            .body(Full::new(Bytes::new()))
+            .expect("req1"),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(
+        hdr1.get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    assert_eq!(b1.as_ref(), b"movie-v1");
+
+    let (st1h, hdr1h, b1h) = send_h1(
+        addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/movie")
+            .header(HOST, "gw.example")
+            .body(Full::new(Bytes::new()))
+            .expect("req1h"),
+    )
+    .await;
+    assert_eq!(st1h, StatusCode::OK);
+    assert_eq!(
+        hdr1h.get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    assert_eq!(b1h.as_ref(), b"movie-v1");
+
+    // 2. Uncached uWSGI POST /uwsgi-edit returns 201 + Location: /movie -> invalidates cache_b!
+    let (stu, _, _) = send_h1(
+        addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/uwsgi-edit")
+            .header(HOST, "gw.example")
+            .body(Full::new(Bytes::from_static(b"update")))
+            .expect("uwsgi post"),
+    )
+    .await;
+    assert_eq!(stu, StatusCode::CREATED);
+
+    let (st2, hdr2, b2) = send_h1(
+        addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/movie")
+            .header(HOST, "gw.example")
+            .body(Full::new(Bytes::new()))
+            .expect("req2"),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(
+        hdr2.get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    assert_eq!(b2.as_ref(), b"movie-v2");
+
+    // 3. Uncached SCGI POST /scgi-edit returns 201 + Content-Location: /movie -> invalidates cache_b!
+    let (sts, _, _) = send_h1(
+        addr,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/scgi-edit")
+            .header(HOST, "gw.example")
+            .body(Full::new(Bytes::from_static(b"update2")))
+            .expect("scgi post"),
+    )
+    .await;
+    assert_eq!(sts, StatusCode::CREATED);
+
+    let (st3, hdr3, b3) = send_h1(
+        addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/movie")
+            .header(HOST, "gw.example")
+            .body(Full::new(Bytes::new()))
+            .expect("req3"),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::OK);
+    assert_eq!(
+        hdr3.get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    assert_eq!(b3.as_ref(), b"movie-v3");
+
+    handle.shutdown_gracefully().await.expect("shutdown");
+    origin_task.abort();
+    uwsgi_task.abort();
+    scgi_task.abort();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn uwsgi_and_scgi_break_key_template_location_invalidation() {
+    let u_ver = Arc::new(AtomicUsize::new(1));
+    let s_ver = Arc::new(AtomicUsize::new(1));
+
+    let u_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind uwsgi");
+    let u_addr = u_listener.local_addr().expect("addr");
+    let u_ver_srv = Arc::clone(&u_ver);
+    let s_ver_from_u = Arc::clone(&s_ver);
+    let u_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = u_listener.accept().await else {
+                break;
+            };
+            let uv = Arc::clone(&u_ver_srv);
+            let sv = Arc::clone(&s_ver_from_u);
+            tokio::spawn(async move {
+                let (_, _, vars, _) = read_uwsgi_request(&mut sock).await;
+                let method = vars.get("REQUEST_METHOD").map_or("", String::as_str);
+                let resp = if method == "PUT" {
+                    sv.fetch_add(1, Ordering::AcqRel);
+                    "HTTP/1.1 200 OK\r\nLocation: /s/item\r\nContent-Length: 2\r\n\r\nok"
+                        .to_string()
+                } else {
+                    let v = uv.load(Ordering::Acquire);
+                    let body = format!("uwsgi-v{v}");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let s_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind scgi");
+    let s_addr = s_listener.local_addr().expect("addr");
+    let s_ver_srv = Arc::clone(&s_ver);
+    let u_ver_from_s = Arc::clone(&u_ver);
+    let s_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = s_listener.accept().await else {
+                break;
+            };
+            let sv = Arc::clone(&s_ver_srv);
+            let uv = Arc::clone(&u_ver_from_s);
+            tokio::spawn(async move {
+                let (pairs, _) = read_scgi_request(&mut sock).await;
+                let map: BTreeMap<_, _> = pairs.into_iter().collect();
+                let method = map.get("REQUEST_METHOD").map_or("", String::as_str);
+                let resp = if method == "PUT" {
+                    uv.fetch_add(1, Ordering::AcqRel);
+                    "Status: 200 OK\r\nLocation: /u/item\r\nContent-Length: 2\r\n\r\nok".to_string()
+                } else {
+                    let v = sv.load(Ordering::Acquire);
+                    let body = format!("scgi-v{v}");
+                    format!(
+                        "Status: 200 OK\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut cfg = Config {
+        listeners: vec![http_listener_cfg()],
+        uwsgi_upstreams: vec![UwsgiUpstreamConfig {
+            id: "u".into(),
+            endpoint: format!("tcp:{u_addr}"),
+            allow_private_ips: false,
+            allowed_cidrs: vec!["127.0.0.1/32".into()],
+            connect_timeout_ms: 1_000,
+            response_timeout_ms: 2_000,
+            max_connections: 4,
+            max_response_header_bytes: 16_384,
+            max_response_body_bytes: 65_536,
+        }],
+        scgi_upstreams: vec![ScgiUpstreamConfig {
+            id: "s".into(),
+            endpoint: format!("tcp:{s_addr}"),
+            allow_private_ips: false,
+            allowed_cidrs: vec!["127.0.0.1/32".into()],
+            connect_timeout_ms: 1_000,
+            response_timeout_ms: 2_000,
+            max_connections: 4,
+            max_response_header_bytes: 16_384,
+            max_response_body_bytes: 65_536,
+        }],
+        routes: vec![
+            RouteConfig {
+                id: Some("u_cached".into()),
+                listener: "http".into(),
+                host: "gw.example".into(),
+                path_prefix: Some("/u/".into()),
+                rewrites: vec![gateaegis_core::acl::RewriteRuleConfig {
+                    pattern: "^/u/(.*)$".into(),
+                    replacement: "/gw-u/$1".into(),
+                    flag: gateaegis_core::acl::RewriteFlag::Break,
+                }],
+                cache_rules: gateaegis_core::cache::RouteCacheRules {
+                    key_template: Some("cache=$uri".into()),
+                    ..gateaegis_core::cache::RouteCacheRules::default()
+                },
+                action: RouteAction::Uwsgi {
+                    upstream: "u".into(),
+                    modifier1: 0,
+                    modifier2: 0,
+                    params: BTreeMap::new(),
+                    cache: Some("gw_cache".into()),
+                },
+                ..RouteConfig::default()
+            },
+            RouteConfig {
+                id: Some("s_cached".into()),
+                listener: "http".into(),
+                host: "gw.example".into(),
+                path_prefix: Some("/s/".into()),
+                rewrites: vec![gateaegis_core::acl::RewriteRuleConfig {
+                    pattern: "^/s/(.*)$".into(),
+                    replacement: "/gw-s/$1".into(),
+                    flag: gateaegis_core::acl::RewriteFlag::Break,
+                }],
+                cache_rules: gateaegis_core::cache::RouteCacheRules {
+                    key_template: Some("cache=$uri".into()),
+                    ..gateaegis_core::cache::RouteCacheRules::default()
+                },
+                action: RouteAction::Scgi {
+                    upstream: "s".into(),
+                    params: BTreeMap::new(),
+                    cache: Some("gw_cache".into()),
+                },
+                ..RouteConfig::default()
+            },
+        ],
+        ..Config::default()
+    };
+    cfg.caches.insert(
+        "gw_cache".into(),
+        CacheConfig {
+            memory_max_bytes: 256 * 1024,
+            disk_dir: None,
+            disk_max_bytes: 0,
+            max_object_bytes: 64 * 1024,
+            collapsed_forwarding: true,
+            read_while_writer: false,
+            l2_write_policy: gateaegis_core::cache::CacheL2WritePolicy::Never,
+            max_vary_variants: 4,
+            encrypt_l2_at_rest: false,
+            l2_key_file: None,
+            origin_shield_upstream: None,
+            distributed_purge_dir: None,
+        },
+    );
+
+    let handle = ServerBuilder::new(cfg)
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = handle.bound_listeners()[0].local_addr;
+
+    // Warm uWSGI `/u/item` and SCGI `/s/item`.
+    let (_, uwsgi_hdr_initial, uwsgi_body_initial) = send_h1(
+        addr,
+        Request::builder()
+            .uri("/u/item")
+            .header(HOST, "gw.example")
+            .body(Full::new(Bytes::new()))
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(
+        uwsgi_hdr_initial
+            .get("x-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    assert_eq!(uwsgi_body_initial.as_ref(), b"uwsgi-v1");
+
+    let (_, scgi_hdr_initial, scgi_body_initial) = send_h1(
+        addr,
+        Request::builder()
+            .uri("/s/item")
+            .header(HOST, "gw.example")
+            .body(Full::new(Bytes::new()))
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(
+        scgi_hdr_initial
+            .get("x-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    assert_eq!(scgi_body_initial.as_ref(), b"scgi-v1");
+
+    // SCGI PUT `/s/publish` returns `Location: /u/item` -> invalidates uWSGI post-break `$uri` key!
+    let (scgi_put_status, _, _) = send_h1(
+        addr,
+        Request::builder()
+            .method(Method::PUT)
+            .uri("/s/publish")
+            .header(HOST, "gw.example")
+            .body(Full::new(Bytes::new()))
+            .expect("put"),
+    )
+    .await;
+    assert_eq!(scgi_put_status, StatusCode::OK);
+
+    let (_, uwsgi_hdr_after, uwsgi_body_after) = send_h1(
+        addr,
+        Request::builder()
+            .uri("/u/item")
+            .header(HOST, "gw.example")
+            .body(Full::new(Bytes::new()))
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(
+        uwsgi_hdr_after.get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("MISS"),
+        "SCGI Location must invalidate uWSGI break + key_template=$uri cache entry"
+    );
+    assert_eq!(uwsgi_body_after.as_ref(), b"uwsgi-v2");
+
+    // uWSGI PUT `/u/publish` returns `Location: /s/item` -> invalidates SCGI post-break `$uri` key!
+    let (uwsgi_put_status, _, _) = send_h1(
+        addr,
+        Request::builder()
+            .method(Method::PUT)
+            .uri("/u/publish")
+            .header(HOST, "gw.example")
+            .body(Full::new(Bytes::new()))
+            .expect("put"),
+    )
+    .await;
+    assert_eq!(uwsgi_put_status, StatusCode::OK);
+
+    let (_, scgi_hdr_after, scgi_body_after) = send_h1(
+        addr,
+        Request::builder()
+            .uri("/s/item")
+            .header(HOST, "gw.example")
+            .body(Full::new(Bytes::new()))
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(
+        scgi_hdr_after.get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("MISS"),
+        "uWSGI Location must invalidate SCGI break + key_template=$uri cache entry"
+    );
+    assert_eq!(scgi_body_after.as_ref(), b"scgi-v2");
+
+    handle.shutdown_gracefully().await.expect("shutdown");
+    u_task.abort();
+    s_task.abort();
 }

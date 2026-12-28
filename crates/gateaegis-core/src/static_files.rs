@@ -42,6 +42,16 @@ use crate::compression::{
 use crate::fastcgi::validate_safe_fs_segment;
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+const LARGE_STREAM_CHUNK_SIZE: usize = 256 * 1024;
+const LARGE_STREAM_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+/// Process-wide live byte budget (`128 MiB`) held across in-flight trimmed MP4 response lifetimes
+/// until the final `Bytes` slice/clone is dropped, preventing slow clients from pinning unbounded
+/// trimmed MP4 buffers in memory after trim workers exit.
+const MAX_MP4_LIVE_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
+/// Single-request MP4 pseudo-streaming file size ceiling (`MAX_MP4_LIVE_RESPONSE_BYTES / 3`,
+/// ~42.67 MiB) so a standalone file that passes this check can reserve its initial `3x`
+/// working-memory budget without permanently failing with a transient `503`.
+const MAX_MP4_PSEUDO_STREAM_BYTES: u64 = (MAX_MP4_LIVE_RESPONSE_BYTES as u64) / 3;
 const MIN_DYNAMIC_COMPRESS_BYTES: u64 = 256;
 const MAX_DYNAMIC_COMPRESS_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MULTIPART_RANGES: usize = 16;
@@ -95,6 +105,39 @@ pub enum TryFilesResolution {
     },
 }
 
+/// Process-wide concurrency cap for blocking MP4 pseudo-streaming trim workers so hot reloads
+/// and multiple static mounts cannot multiply simultaneous 64 MiB MP4 reads (N5).
+fn global_mp4_trim_permits() -> &'static Arc<tokio::sync::Semaphore> {
+    static PERMITS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    PERMITS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
+}
+
+/// Owns a trimmed MP4 payload together with its live-memory budget permit so the permit stays
+/// held for the exact lifetime of the backing `Bytes` allocation (including clones/slices) even
+/// after the enclosing `GateBody` has been polled to EOF or dropped.
+struct BudgetedMp4Bytes {
+    data: Vec<u8>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for BudgetedMp4Bytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+enum Mp4TrimOutcome {
+    Trimmed(Vec<u8>, tokio::sync::OwnedSemaphorePermit),
+    PermanentTooLarge,
+    TransientBudgetExhausted,
+    Mp4(crate::mp4::Mp4Error),
+}
+
+fn global_mp4_live_bytes_budget() -> &'static Arc<tokio::sync::Semaphore> {
+    static BUDGET: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    BUDGET.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_MP4_LIVE_RESPONSE_BYTES)))
+}
+
 /// Pre-opened `cap-std` directory mount for serving static assets safely.
 pub struct StaticFileMount {
     dir: Arc<Dir>,
@@ -142,6 +185,54 @@ impl StaticFileMount {
         })
     }
 
+    /// Synchronous counterpart of [`Self::resolve_try_files`] for callers already running on a
+    /// blocking thread pool (such as distributed purge polling).
+    pub(crate) fn resolve_try_files_sync(
+        &self,
+        forwarded_path: &str,
+        query: Option<&str>,
+        entries: &[String],
+    ) -> TryFilesResolution {
+        if entries.is_empty() {
+            return TryFilesResolution::ServeStatic(forwarded_path.to_string());
+        }
+        resolve_try_files_blocking(&self.dir, &self.index, forwarded_path, query, entries)
+    }
+
+    /// Computes the fallback internal redirect `(path, query)` of a `try_files` list without
+    /// touching the local filesystem, returning `None` if no entry can produce an
+    /// [`TryFilesResolution::InternalRedirect`] (for example when `try_files` is empty, short-
+    /// circuits with `=status`, or ends with `$uri`/`$uri/` or a self-referential path).
+    pub(crate) fn try_files_fallback_redirect(
+        forwarded_path: &str,
+        query: Option<&str>,
+        entries: &[String],
+    ) -> Option<(String, Option<String>)> {
+        let last = entries.last()?.trim();
+        if entries.iter().any(|raw| raw.trim().starts_with('='))
+            || last == "$uri"
+            || last == "$uri/"
+        {
+            return None;
+        }
+        let expanded = last
+            .replace("$uri", forwarded_path)
+            .replace("$args", query.unwrap_or(""));
+        let (target_path, target_query) = match expanded.split_once('?') {
+            Some((p, q)) => (p, (!q.is_empty()).then(|| q.to_string())),
+            None => (expanded.as_str(), query.map(str::to_string)),
+        };
+        let clean_path = if target_path.starts_with('/') {
+            target_path.to_string()
+        } else {
+            format!("/{target_path}")
+        };
+        if clean_path == forwarded_path {
+            return None;
+        }
+        Some((clean_path, target_query))
+    }
+
     /// Evaluates Nginx-style `try_files` candidates in order against this capability-confined root.
     pub async fn resolve_try_files(
         &self,
@@ -175,12 +266,26 @@ impl StaticFileMount {
     }
 
     /// Serves a `GET` or `HEAD` static file request from this capability-confined root.
-    #[allow(clippy::too_many_lines)]
     pub async fn serve(
         &self,
         forwarded_path: &str,
         method: &Method,
         req_headers: &HeaderMap,
+    ) -> Response<GateBody> {
+        self.serve_with_query(forwarded_path, None, method, req_headers, false)
+            .await
+    }
+
+    /// Serves a `GET` or `HEAD` static file request with optional query string and Pure Safe Rust
+    /// MP4 pseudo-streaming (`?start=` / `?end=`) support.
+    #[allow(clippy::too_many_lines)]
+    pub async fn serve_with_query(
+        &self,
+        forwarded_path: &str,
+        query: Option<&str>,
+        method: &Method,
+        req_headers: &HeaderMap,
+        mp4_pseudo_streaming: bool,
     ) -> Response<GateBody> {
         if *method != Method::GET && *method != Method::HEAD {
             let mut resp =
@@ -196,12 +301,28 @@ impl StaticFileMount {
 
         // RFC 9110 §14.2: Range requests apply only to `GET`, never `HEAD`.
         let is_range_request = *method == Method::GET && req_headers.contains_key(RANGE);
+        let mime_preview = self.resolve_mime_type(&rel_path);
+        // M19: Parse MP4 seek query BEFORE deciding precompressed lookup or file-size fallback so
+        // `?start=` / `?end=` never silently serves an untrimmed full or precompressed MP4 file!
+        let parsed_mp4_seek = if mp4_pseudo_streaming && mime_preview == "video/mp4" {
+            match crate::mp4::parse_mp4_seek_query_strict(query) {
+                Ok(pair) => Some(pair),
+                Err(_) => {
+                    return static_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid MP4 seek query parameter",
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        let has_mp4_seek = parsed_mp4_seek.is_some_and(|(s, e)| s.is_some() || e.is_some());
         let accepted = parse_accepted_encodings(req_headers);
         let dir = Arc::clone(&self.dir);
-        // Never open a precompressed `.br`/`.gz`/`.zst` sibling when serving `Range` requests
-        // so byte ranges slice uncompressed identity bytes cleanly (H-5).
-        let allow_precompressed = self.precompressed && !is_range_request;
-        let mime = self.resolve_mime_type(&rel_path);
+        // Never open a precompressed `.br`/`.gz`/`.zst` sibling when serving `Range` or MP4 seek
+        // requests so byte ranges and MP4 box parsing operate on uncompressed identity bytes (H-5, M19).
+        let allow_precompressed = self.precompressed && !is_range_request && !has_mp4_seek;
 
         let open_res = tokio::task::spawn_blocking(move || {
             open_file_or_precompressed(&dir, &rel_path, allow_precompressed, accepted)
@@ -225,6 +346,266 @@ impl StaticFileMount {
             }
         };
 
+        let mime = mime_preview;
+
+        // Pure Safe Rust MP4 pseudo-streaming (`?start=` / `?end=`): trim `moov` + `mdat` to the
+        // nearest preceding keyframe when enabled on `.mp4`/`.m4v` files within bounded memory,
+        // bounded concurrent workers, and bounded live response bytes (H11, M19, L1).
+        if let Some((seek_start, seek_end)) = parsed_mp4_seek
+            && (seek_start.is_some() || seek_end.is_some())
+        {
+            if opened.encoding.is_some() {
+                return static_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "MP4 pseudo-streaming seek unsupported on precompressed assets",
+                );
+            }
+            if opened.len > MAX_MP4_PSEUDO_STREAM_BYTES {
+                return static_error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "MP4 file exceeds pseudo-streaming seek size limit",
+                );
+            }
+            {
+                let mp4_etag = format!(
+                    "\"{:x}-{:x}-{:x}-mp4-{:x}-{:x}\"",
+                    opened.len,
+                    opened.mtime_secs,
+                    opened.mtime_nanos,
+                    seek_start.map_or(0u64, f64::to_bits),
+                    seek_end.map_or(0u64, f64::to_bits),
+                );
+                let client_inm = req_headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+                // L1: Only short-circuit to `304 Not Modified` before trimming on an exact
+                // non-wildcard ETag match; wildcard `If-None-Match: *` MUST validate the seek
+                // range first so out-of-range seeks still return `416 Range Not Satisfiable`!
+                if let Some(inm) = client_inm
+                    && inm.trim() != "*"
+                    && etag_matches_list(inm, &mp4_etag)
+                {
+                    let mut resp = Response::new(GateBody::empty());
+                    *resp.status_mut() = StatusCode::NOT_MODIFIED;
+                    if let Ok(val) = HeaderValue::from_str(&mp4_etag) {
+                        resp.headers_mut().insert(ETAG, val);
+                    }
+                    resp.headers_mut()
+                        .insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+                    return resp;
+                }
+
+                // N5 & M19 & M8: Acquire BOTH the concurrency permit AND peak working-memory
+                // budget (`3 * opened.len`, covering `raw` + single-pass direct trimmed output +
+                // metadata overhead; ZERO silent clamping to 128 MiB!) BEFORE spawning the
+                // blocking trim worker, and move both permits INTO the closure so client
+                // cancellation cannot free them before the worker drops its buffers!
+                let Ok(trim_permit) = Arc::clone(global_mp4_trim_permits()).try_acquire_owned()
+                else {
+                    return static_error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "MP4 pseudo-streaming concurrency limit reached",
+                    );
+                };
+                let initial_work_bytes = opened.len.saturating_mul(3).max(256 * 1024);
+                if initial_work_bytes > MAX_MP4_LIVE_RESPONSE_BYTES as u64 {
+                    return static_error_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "MP4 file exceeds single-request pseudo-streaming memory budget",
+                    );
+                }
+                let work_budget = u32::try_from(initial_work_bytes).unwrap_or(u32::MAX);
+                let Ok(work_permit) =
+                    Arc::clone(global_mp4_live_bytes_budget()).try_acquire_many_owned(work_budget)
+                else {
+                    return static_error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "MP4 pseudo-streaming memory budget exhausted",
+                    );
+                };
+
+                let mut file = opened.file;
+                let expected_len = usize::try_from(opened.len).unwrap_or(0);
+                let trim_res = tokio::task::spawn_blocking(move || {
+                    let _permit = trim_permit;
+                    let mut work_permit = work_permit;
+                    let mut reserved_bytes = work_budget as usize;
+                    let mut raw = Vec::new();
+                    if raw.try_reserve_exact(expected_len).is_err() {
+                        return Mp4TrimOutcome::Mp4(crate::mp4::Mp4Error::MalformedBox(
+                            "allocation limit exceeded",
+                        ));
+                    }
+                    // Read in bounded 16 KiB chunks and grow `raw` in bounded 256 KiB exact steps
+                    // (`try_reserve_exact`), acquiring working-memory permits for
+                    // `next_cap + 2 * next_len` BEFORE growing `raw` so Vec capacity overhead is
+                    // never unbudgeted.
+                    let mut chunk = [0u8; 16 * 1024];
+                    loop {
+                        let Ok(n) = file.read(&mut chunk) else {
+                            return Mp4TrimOutcome::Mp4(crate::mp4::Mp4Error::MalformedBox(
+                                "I/O read error",
+                            ));
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let next_len = raw.len().saturating_add(n);
+                        if next_len as u64 > MAX_MP4_PSEUDO_STREAM_BYTES {
+                            return Mp4TrimOutcome::PermanentTooLarge;
+                        }
+                        let target_cap = if next_len > raw.capacity() {
+                            let step = n.max(256 * 1024);
+                            raw.len().saturating_add(step).min(
+                                usize::try_from(MAX_MP4_PSEUDO_STREAM_BYTES).unwrap_or(usize::MAX),
+                            )
+                        } else {
+                            raw.capacity()
+                        };
+                        let needed_for_read = target_cap
+                            .saturating_add(next_len.saturating_mul(2))
+                            .max(256 * 1024);
+                        if needed_for_read > MAX_MP4_LIVE_RESPONSE_BYTES {
+                            return Mp4TrimOutcome::PermanentTooLarge;
+                        }
+                        if needed_for_read > reserved_bytes {
+                            let delta =
+                                u32::try_from(needed_for_read - reserved_bytes).unwrap_or(u32::MAX);
+                            let Ok(extra_permit) = Arc::clone(global_mp4_live_bytes_budget())
+                                .try_acquire_many_owned(delta)
+                            else {
+                                return Mp4TrimOutcome::TransientBudgetExhausted;
+                            };
+                            work_permit.merge(extra_permit);
+                            reserved_bytes = needed_for_read;
+                        }
+                        if target_cap > raw.capacity() {
+                            let add = target_cap.saturating_sub(raw.len());
+                            if raw.try_reserve_exact(add).is_err() {
+                                return Mp4TrimOutcome::Mp4(crate::mp4::Mp4Error::MalformedBox(
+                                    "allocation limit exceeded",
+                                ));
+                            }
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                    }
+                    // Truly zero-allocation (`BoxCursor`) pre-scan of actual sample-table working
+                    // memory + Vec capacity headroom BEFORE expanding tables.
+                    let actual_work_bytes =
+                        match crate::mp4::estimate_mp4_working_memory_bytes(&raw) {
+                            Ok(est) => est.saturating_add(raw.capacity().saturating_sub(raw.len())),
+                            Err(err) => return Mp4TrimOutcome::Mp4(err),
+                        };
+                    if actual_work_bytes > MAX_MP4_LIVE_RESPONSE_BYTES {
+                        return Mp4TrimOutcome::PermanentTooLarge;
+                    }
+                    if actual_work_bytes > reserved_bytes {
+                        let extra_needed =
+                            u32::try_from(actual_work_bytes - reserved_bytes).unwrap_or(u32::MAX);
+                        let Ok(extra_permit) = Arc::clone(global_mp4_live_bytes_budget())
+                            .try_acquire_many_owned(extra_needed)
+                        else {
+                            return Mp4TrimOutcome::TransientBudgetExhausted;
+                        };
+                        work_permit.merge(extra_permit);
+                    }
+                    match crate::mp4::trim_mp4_by_time(&raw, seek_start, seek_end) {
+                        Ok(trimmed) => {
+                            drop(raw);
+                            Mp4TrimOutcome::Trimmed(trimmed, work_permit)
+                        }
+                        Err(err) => Mp4TrimOutcome::Mp4(err),
+                    }
+                })
+                .await;
+                return match trim_res {
+                    Ok(Mp4TrimOutcome::Trimmed(trimmed, mut work_permit)) => {
+                        if let Some(inm) = client_inm
+                            && etag_matches_list(inm, &mp4_etag)
+                        {
+                            drop(work_permit);
+                            let mut resp = Response::new(GateBody::empty());
+                            *resp.status_mut() = StatusCode::NOT_MODIFIED;
+                            if let Ok(val) = HeaderValue::from_str(&mp4_etag) {
+                                resp.headers_mut().insert(ETAG, val);
+                            }
+                            resp.headers_mut()
+                                .insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+                            return resp;
+                        }
+                        let mut hdrs = HeaderMap::new();
+                        hdrs.insert(CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+                        hdrs.insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+                        if let Ok(val) = HeaderValue::from_str(&mp4_etag) {
+                            hdrs.insert(ETAG, val);
+                        }
+                        if let Ok(cl) = HeaderValue::from_str(&trimmed.len().to_string()) {
+                            hdrs.insert(CONTENT_LENGTH, cl);
+                        }
+                        let body = if *method == Method::HEAD {
+                            drop(work_permit);
+                            GateBody::empty()
+                        } else {
+                            // Seamlessly downgrade the working-memory permit to the exact live
+                            // response size and bind it to the backing `Bytes` allocation via
+                            // `Bytes::from_owner` so it stays held until the final `Bytes` slice
+                            // or clone is dropped.
+                            let charged = u32::try_from(trimmed.len().max(1)).unwrap_or(u32::MAX);
+                            let live_permit = if let Some(split) =
+                                work_permit.split(charged as usize)
+                            {
+                                drop(work_permit);
+                                split
+                            } else {
+                                drop(work_permit);
+                                let Ok(lp) = Arc::clone(global_mp4_live_bytes_budget())
+                                    .try_acquire_many_owned(charged)
+                                else {
+                                    return static_error_response(
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        "MP4 pseudo-streaming live response memory budget exhausted",
+                                    );
+                                };
+                                lp
+                            };
+                            GateBody::full(Bytes::from_owner(BudgetedMp4Bytes {
+                                data: trimmed,
+                                _permit: live_permit,
+                            }))
+                        };
+                        let mut resp = Response::new(body);
+                        *resp.status_mut() = StatusCode::OK;
+                        *resp.headers_mut() = hdrs;
+                        resp
+                    }
+                    Ok(Mp4TrimOutcome::PermanentTooLarge) => static_error_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "MP4 file exceeds single-request pseudo-streaming memory budget",
+                    ),
+                    Ok(Mp4TrimOutcome::TransientBudgetExhausted) => static_error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "MP4 pseudo-streaming working-set memory budget exhausted",
+                    ),
+                    Ok(Mp4TrimOutcome::Mp4(crate::mp4::Mp4Error::EmptyTimeRange)) => {
+                        static_error_response(
+                            StatusCode::RANGE_NOT_SATISFIABLE,
+                            "requested MP4 seek range is empty",
+                        )
+                    }
+                    Ok(Mp4TrimOutcome::Mp4(crate::mp4::Mp4Error::MemoryBudgetExceeded)) => {
+                        static_error_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "MP4 working-set sample table exceeds single-request memory budget",
+                        )
+                    }
+                    Ok(Mp4TrimOutcome::Mp4(_)) => {
+                        static_error_response(StatusCode::BAD_REQUEST, "invalid MP4 container")
+                    }
+                    Err(_) => static_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "MP4 pseudo-streaming worker error",
+                    ),
+                };
+            }
+        }
         let dynamic_algo = if !is_range_request
             && opened.encoding.is_none()
             && self.dynamic_compression
@@ -834,11 +1215,15 @@ fn stream_cap_file(mut file: cap_std::fs::File, offset: u64, mut remaining: u64)
     // retains at most two chunks including the read currently in progress.
     let (tx, rx) = mpsc::channel(2);
     tokio::spawn(async move {
+        let chunk_sz = if remaining >= LARGE_STREAM_THRESHOLD_BYTES {
+            LARGE_STREAM_CHUNK_SIZE
+        } else {
+            STREAM_CHUNK_SIZE
+        };
         let mut seek = offset != 0;
         while remaining != 0 {
             let Ok(slot) = tx.reserve().await else { break };
-            let len = usize::try_from(remaining.min(STREAM_CHUNK_SIZE as u64))
-                .unwrap_or(STREAM_CHUNK_SIZE);
+            let len = usize::try_from(remaining.min(chunk_sz as u64)).unwrap_or(chunk_sz);
             let read = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
                 if seek {
                     file.seek(SeekFrom::Start(offset))?;
@@ -1016,6 +1401,23 @@ fn guess_mime_type(ext: &str) -> Option<&'static str> {
         "avif" => Some("image/avif"),
         "wasm" => Some("application/wasm"),
         "pdf" => Some("application/pdf"),
+        // Video, audio, streaming manifests, and caption formats.
+        "mp4" | "m4v" => Some("video/mp4"),
+        "m4s" => Some("video/iso.segment"),
+        "m4a" => Some("audio/mp4"),
+        "m3u8" => Some("application/vnd.apple.mpegurl"),
+        "mpd" => Some("application/dash+xml"),
+        "ts" => Some("video/mp2t"),
+        "webm" => Some("video/webm"),
+        "mkv" => Some("video/x-matroska"),
+        "mov" => Some("video/quicktime"),
+        "aac" => Some("audio/aac"),
+        "mp3" => Some("audio/mpeg"),
+        "ogg" | "oga" => Some("audio/ogg"),
+        "opus" => Some("audio/opus"),
+        "flac" => Some("audio/flac"),
+        "vtt" => Some("text/vtt; charset=utf-8"),
+        "srt" => Some("application/x-subrip; charset=utf-8"),
         _ => None,
     }
 }
@@ -1027,6 +1429,9 @@ fn is_compressible_mime(mime: &str) -> bool {
         || mime.starts_with("application/xml")
         || mime.starts_with("image/svg+xml")
         || mime.starts_with("application/wasm")
+        || mime.starts_with("application/vnd.apple.mpegurl")
+        || mime.starts_with("application/x-mpegurl")
+        || mime.starts_with("application/dash+xml")
 }
 
 fn static_error_response(status: StatusCode, msg: &'static str) -> Response<GateBody> {
@@ -1161,5 +1566,35 @@ mod tests {
                 "expected {bad} to fail"
             );
         }
+    }
+
+    #[test]
+    fn mp4_budgeted_bytes_holds_permit_until_final_slice_drops() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(4096));
+        let permit = Arc::clone(&sem)
+            .try_acquire_many_owned(1024)
+            .expect("permit");
+        let buf = Bytes::from_owner(BudgetedMp4Bytes {
+            data: vec![0xAB; 1024],
+            _permit: permit,
+        });
+        assert_eq!(sem.available_permits(), 3072);
+        let slice = buf.slice(10..20);
+        drop(buf);
+        assert_eq!(
+            sem.available_permits(),
+            3072,
+            "permit must stay held while a Bytes slice still references the backing buffer"
+        );
+        drop(slice);
+        assert_eq!(
+            sem.available_permits(),
+            4096,
+            "permit must be released once the final Bytes reference drops"
+        );
+        // Single-request ceiling fits inside 3x live memory budget without permanent 503.
+        assert!(
+            MAX_MP4_PSEUDO_STREAM_BYTES.saturating_mul(3) <= MAX_MP4_LIVE_RESPONSE_BYTES as u64
+        );
     }
 }
