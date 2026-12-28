@@ -18,7 +18,7 @@ use gateaegis_tls::PeerChainPosture;
 use h3::client::{RequestStream, SendRequest};
 use h3::error::{Code, StreamError};
 use h3::quic::{self, OpenStreams as _, RecvStream as _, SendStream as _};
-use http::header::{CONTENT_LENGTH, LINK};
+use http::header::{CONTENT_LENGTH, LINK, TRAILER};
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body::Frame;
 use http_body_util::BodyExt;
@@ -26,9 +26,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant as TokioInstant;
 
 use super::{
-    AttemptError, BodyError, CaptureEarlyHints, EndpointPermit, GateBody, InFlightGuard,
-    RequestBody, ServerMetrics, UpstreamHttpVersion, UpstreamRuntime, apply_early_hints,
-    strip_hop_by_hop_headers_in_place,
+    AttemptError, BodyError, CaptureEarlyHints, DeclaredTrailers, EndpointPermit, GateBody,
+    InFlightGuard, RequestBody, ServerMetrics, UpstreamHttpVersion, UpstreamRuntime,
+    apply_early_hints, strip_hop_by_hop_headers_in_place,
 };
 use crate::body::ResponsePipe;
 
@@ -653,6 +653,9 @@ pub(super) async fn exchange(
     let elapsed = start.elapsed();
     metrics.observe_upstream_request_duration(elapsed);
     guard.record_outcome(elapsed, !status.is_server_error());
+    if response.headers().contains_key(TRAILER) {
+        response.extensions_mut().insert(DeclaredTrailers);
+    }
     strip_hop_by_hop_headers_in_place(response.headers_mut());
     *response.version_mut() = Version::HTTP_11;
     if head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {

@@ -7,6 +7,7 @@ use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -25,6 +26,7 @@ use gateaegis_tls::{
     build_tcp_server_config, load_certificate_from_files, load_trust_roots_from_pem_file,
     parse_sni_server_name,
 };
+use http::header::{CACHE_CONTROL, ETAG, IF_NONE_MATCH, TRAILER};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Version};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame};
@@ -177,7 +179,11 @@ path_prefix = "/"
         (roots, identity)
     }
 
-    async fn start(&self, handler: &Origin, client_roots: Option<PathBuf>) -> ServerHandle {
+    async fn start(
+        &self,
+        handler: &(impl ProxyHandler + Clone),
+        client_roots: Option<PathBuf>,
+    ) -> ServerHandle {
         self.start_pair(handler, client_roots, true).await.0
     }
 
@@ -188,7 +194,7 @@ path_prefix = "/"
 
     async fn start_pair(
         &self,
-        handler: &Origin,
+        handler: &(impl ProxyHandler + Clone),
         client_roots: Option<PathBuf>,
         quic: bool,
     ) -> (ServerHandle, Option<UdpSocket>) {
@@ -399,6 +405,175 @@ async fn send(proxy: &ServerHandle, files: &OriginFiles, method: Method, path: &
     })
     .await
     .unwrap()
+}
+
+#[derive(Clone, Default)]
+struct TrailerOrigin {
+    requests: Arc<AtomicUsize>,
+    conditional: Arc<AtomicUsize>,
+    release: Arc<Notify>,
+}
+
+impl ProxyHandler for TrailerOrigin {
+    type Ctx = ();
+    fn new_ctx(&self) -> Self::Ctx {}
+
+    fn handle_request<'a>(
+        &'a self,
+        _conn: &'a ConnectionInfo,
+        _meta: &'a RequestMeta,
+        _ctx: &'a mut (),
+        req: Request<RequestBody>,
+    ) -> Pin<Box<dyn Future<Output = Response<GateBody>> + Send + 'a>> {
+        Box::pin(async move {
+            let attempt = self.requests.fetch_add(1, Ordering::Relaxed);
+            if req.uri().path() == "/declared-trailers" {
+                let data = Bytes::from(format!("origin-{attempt}"));
+                let body = if attempt == 0 {
+                    GateBody::from_body(DeferredBody {
+                        release: Box::pin(Arc::clone(&self.release).notified_owned()),
+                        data: Some(data),
+                    })
+                } else {
+                    GateBody::full(data)
+                };
+                return Response::builder()
+                    .header(TRAILER, "x-origin-trailer")
+                    .header(CACHE_CONTROL, "public, max-age=3600")
+                    .body(body)
+                    .unwrap();
+            }
+            if let Some(etag) = req.headers().get(IF_NONE_MATCH) {
+                assert_eq!(etag, "\"old\"");
+                self.conditional.fetch_add(1, Ordering::Relaxed);
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(ETAG, "\"old\"")
+                    .header(TRAILER, "x-origin-trailer")
+                    .header(CACHE_CONTROL, "public, max-age=3600")
+                    .body(GateBody::empty())
+                    .unwrap();
+            }
+            if attempt == 0 {
+                return Response::builder()
+                    .header(ETAG, "\"old\"")
+                    .header(CACHE_CONTROL, "public, max-age=0, must-revalidate")
+                    .body(GateBody::full("old"))
+                    .unwrap();
+            }
+            Response::builder()
+                .header(CACHE_CONTROL, "no-store")
+                .body(GateBody::full("fresh"))
+                .unwrap()
+        })
+    }
+}
+
+struct DeferredBody {
+    release: Pin<Box<dyn Future<Output = ()> + Send>>,
+    data: Option<Bytes>,
+}
+
+impl Body for DeferredBody {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
+        if self.data.is_none() {
+            return Poll::Ready(None);
+        }
+        std::task::ready!(self.release.as_mut().poll(cx));
+        Poll::Ready(self.data.take().map(|data| Ok(Frame::data(data))))
+    }
+}
+
+fn add_test_cache(config: &mut Config) {
+    let cache = toml::from_str("read_while_writer = true\ncollapsed_forwarding = true").unwrap();
+    config.caches.insert("test".into(), cache);
+    config.routes[0].action = RouteAction::Proxy {
+        upstream: "app".into(),
+        cache: Some("test".into()),
+    };
+}
+
+#[tokio::test]
+async fn h3_declared_trailers_bypass_cache_storage_and_read_while_writer() {
+    let files = OriginFiles::new();
+    let handler = TrailerOrigin::default();
+    let origin = files.start(&handler, None).await;
+    let mut config = files.proxy_config(origin.bound_listeners()[0].local_addr, "h3");
+    config.upstreams[0].max_connections_per_endpoint = 2;
+    add_test_cache(&mut config);
+    let proxy = start_proxy(config).await;
+    timeout(BUDGET, async {
+        let mut client = front_client(&proxy, &files).await;
+        let make_request = || request(Method::GET, "/declared-trailers", GateBody::empty());
+        let leader = client.send_request(make_request()).await.unwrap();
+        assert_eq!(leader.status(), StatusCode::OK);
+        assert_eq!(leader.headers()["x-cache"], "BYPASS");
+        assert!(!leader.headers().contains_key(TRAILER));
+
+        // The first origin body cannot finish yet. The follower must fetch its
+        // own response and finish independently of that body.
+        let follower = client.send_request(make_request()).await.unwrap();
+        assert_eq!(follower.status(), StatusCode::OK);
+        assert_eq!(follower.headers()["x-cache"], "BYPASS");
+        assert_eq!(
+            follower.into_body().collect().await.unwrap().to_bytes(),
+            "origin-1"
+        );
+        handler.release.notify_one();
+        let leader = leader.into_body().collect().await.unwrap();
+        assert!(leader.trailers().is_none());
+        assert_eq!(leader.to_bytes(), "origin-0");
+
+        let later = client.send_request(make_request()).await.unwrap();
+        assert_eq!(later.headers()["x-cache"], "BYPASS");
+        assert_eq!(
+            later.into_body().collect().await.unwrap().to_bytes(),
+            "origin-2"
+        );
+        assert_eq!(handler.requests.load(Ordering::Relaxed), 3);
+    })
+    .await
+    .unwrap();
+    proxy.shutdown_gracefully().await.unwrap();
+    origin.shutdown_gracefully().await.unwrap();
+}
+
+#[tokio::test]
+async fn h3_not_modified_with_declared_trailers_does_not_refresh_cache() {
+    let files = OriginFiles::new();
+    let handler = TrailerOrigin::default();
+    let origin = files.start(&handler, None).await;
+    let mut config = files.proxy_config(origin.bound_listeners()[0].local_addr, "h3");
+    add_test_cache(&mut config);
+    let proxy = start_proxy(config).await;
+    timeout(BUDGET, async {
+        let mut client = front_client(&proxy, &files).await;
+        let make_request = || request(Method::GET, "/revalidate", GateBody::empty());
+        let seed = client.send_request(make_request()).await.unwrap();
+        assert_eq!(seed.status(), StatusCode::OK);
+        assert_eq!(seed.headers()["x-cache"], "MISS");
+        assert_eq!(seed.into_body().collect().await.unwrap().to_bytes(), "old");
+
+        let refreshed = client.send_request(make_request()).await.unwrap();
+        assert_eq!(refreshed.status(), StatusCode::OK);
+        assert_eq!(refreshed.headers()["x-cache"], "BYPASS");
+        assert_eq!(
+            refreshed.into_body().collect().await.unwrap().to_bytes(),
+            "fresh"
+        );
+        assert_eq!(handler.conditional.load(Ordering::Relaxed), 1);
+        assert_eq!(handler.requests.load(Ordering::Relaxed), 3);
+    })
+    .await
+    .unwrap();
+    proxy.shutdown_gracefully().await.unwrap();
+    origin.shutdown_gracefully().await.unwrap();
 }
 
 #[tokio::test]
@@ -903,6 +1078,34 @@ async fn concurrent_certificate_mismatch_rejects_every_request() {
         "unexpected upstream dials: {accepted}"
     );
     proxy.shutdown_gracefully().await.unwrap();
+    origin.shutdown_gracefully().await.unwrap();
+}
+
+#[tokio::test]
+async fn h3_delayed_headers_obey_the_route_timeout() {
+    let files = OriginFiles::new();
+    let handler = Origin {
+        header_delay: Duration::from_millis(1100),
+        ..Origin::default()
+    };
+    let origin = files.start(&handler, None).await;
+    let mut config = files.proxy_config(origin.bound_listeners()[0].local_addr, "h3");
+    let upstream = &mut config.upstreams[0];
+    upstream.response_header_timeout_ms = 400;
+    upstream.stream_idle_timeout_ms = 550;
+    upstream.retry.total_timeout_ms = 650;
+    config.routes[0].response_header_timeout_ms = Some(2000);
+    let mut shorter = config.clone();
+    shorter.routes[0].response_header_timeout_ms = Some(250);
+    let (patient, impatient) = tokio::join!(start_proxy(config), start_proxy(shorter));
+    let (ok, expired) = tokio::join!(
+        send(&patient, &files, Method::GET, "/delayed"),
+        send(&impatient, &files, Method::GET, "/delayed"),
+    );
+    assert_eq!(ok, StatusCode::OK);
+    assert_eq!(expired, StatusCode::GATEWAY_TIMEOUT);
+    patient.shutdown_gracefully().await.unwrap();
+    impatient.shutdown_gracefully().await.unwrap();
     origin.shutdown_gracefully().await.unwrap();
 }
 
