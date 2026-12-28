@@ -1,0 +1,788 @@
+//! Loopback coverage for authenticated upstream HTTP/3 and its fallback policy.
+#![allow(clippy::unwrap_used)]
+
+use std::fs;
+use std::future::Future;
+use std::net::{SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use gateaegis_core::acme::local::{Authority, Purpose};
+use gateaegis_core::auth::AuthRequestConfig;
+use gateaegis_core::body::{BodyError, GateBody, RequestBody};
+use gateaegis_core::config::{Config, ListenerProtocol, RouteAction};
+use gateaegis_core::handler::{ConnectionInfo, ProxyHandler, RequestMeta};
+use gateaegis_core::proxy::UpstreamHttpVersion;
+use gateaegis_core::server::{ServerBuilder, ServerHandle};
+use gateaegis_tls::{
+    GateAegisCertResolver, SniCertTable, TlsPolicySpec, build_tcp_client_config,
+    build_tcp_server_config, load_certificate_from_files, load_trust_roots_from_pem_file,
+    parse_sni_server_name,
+};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Version};
+use http_body_util::BodyExt;
+use hyper::body::{Body, Frame};
+use hyper::client::conn::http2::{SendRequest, handshake};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+use tokio::time::{Sleep, sleep, timeout};
+use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
+
+const BUDGET: Duration = Duration::from_secs(6);
+const FRONT: &str = r#"
+[server]
+graceful_shutdown_timeout_ms = 250
+[[listeners]]
+id = "front"
+bind = "127.0.0.1:0"
+protocol = "http"
+[[routes]]
+id = "site"
+listener = "front"
+host = "front.test"
+path_prefix = "/"
+[routes.proxy_set_headers]
+x-from-gateway = "configured"
+[routes.action]
+type = "proxy"
+upstream = "app"
+"#;
+
+fn proxy_config(addr: SocketAddr, mode: &str, roots: &std::path::Path) -> Config {
+    Config::from_toml_str(&format!(
+        r#"{FRONT}
+[tls_profiles.origin]
+policy = "hybrid_required"
+[[upstreams]]
+id = "app"
+scheme = "https"
+tls_profile = "origin"
+sni_server_name = "origin.test"
+trust_bundle = '{}'
+http_version = "{mode}"
+connect_timeout_ms = 350
+response_header_timeout_ms = 2500
+stream_idle_timeout_ms = 2500
+max_connections_per_endpoint = 1
+allowed_cidrs = ["127.0.0.1/32"]
+endpoints = [{{ addr = "{addr}" }}]
+[upstreams.retry]
+total_timeout_ms = 3500
+max_retries = 3
+retry_budget_percent = 100
+"#,
+        roots.display()
+    ))
+    .unwrap()
+}
+
+struct OriginFiles {
+    dir: tempfile::TempDir,
+    roots: PathBuf,
+    origin: Config,
+}
+
+impl OriginFiles {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Authority::create(Purpose::Server).unwrap();
+        let authority = Authority::open(Purpose::Server, &root.certificate, root.key).unwrap();
+        let cert = authority
+            .server(&["origin.test".into(), "front.test".into()])
+            .unwrap();
+        let roots = dir.path().join("roots.pem");
+        let identity = dir.path().join("server.pem");
+        fs::write(&roots, Authority::trust_pem(&root.certificate)).unwrap();
+        fs::write(&identity, cert.bundle().as_bytes()).unwrap();
+        let origin = Config::from_toml_str(&format!(
+            r#"
+[server]
+graceful_shutdown_timeout_ms = 250
+[tls_profiles.origin]
+policy = "hybrid_required"
+[[listeners]]
+id = "origin"
+bind = "127.0.0.1:0"
+protocol = "https"
+tls_profile = "origin"
+certificates = ["origin"]
+strict_sni = true
+[[certificates]]
+id = "origin"
+server_names = ["origin.test", "front.test"]
+[certificates.source]
+type = "files"
+certificate = '{path}'
+private_key = '{path}'
+[[routes]]
+id = "origin"
+listener = "origin"
+host = "origin.test"
+path_prefix = "/"
+"#,
+            path = identity.display(),
+        ))
+        .unwrap();
+        Self { dir, roots, origin }
+    }
+
+    fn untrusted_roots(&self) -> PathBuf {
+        let path = self.dir.path().join("other-root.pem");
+        let root = Authority::create(Purpose::Server).unwrap();
+        fs::write(&path, Authority::trust_pem(&root.certificate)).unwrap();
+        path
+    }
+
+    fn proxy_config(&self, addr: SocketAddr, mode: &str) -> Config {
+        let mut config = proxy_config(addr, mode, &self.roots);
+        let listener = &mut config.listeners[0];
+        listener.protocol = ListenerProtocol::Https;
+        listener.tls_profile = Some("origin".into());
+        listener.certificates = vec!["origin".into()];
+        config.certificates.clone_from(&self.origin.certificates);
+        config
+    }
+
+    fn client_identity(&self) -> (PathBuf, PathBuf) {
+        let root = Authority::create(Purpose::Device).unwrap();
+        let authority = Authority::open(Purpose::Device, &root.certificate, root.key).unwrap();
+        let client = authority.device("test-proxy").unwrap();
+        let roots = self.dir.path().join("clients.pem");
+        let identity = self.dir.path().join("client.pem");
+        fs::write(&roots, Authority::trust_pem(&root.certificate)).unwrap();
+        fs::write(&identity, client.bundle().as_bytes()).unwrap();
+        (roots, identity)
+    }
+
+    async fn start(
+        &self,
+        handler: &Origin,
+        quic: bool,
+        client_roots: Option<PathBuf>,
+    ) -> ServerHandle {
+        let mut config = self.origin.clone();
+        config.listeners[0].enable_http3 = quic;
+        config.listeners[0].client_auth_trust_bundle = client_roots;
+        // Keep HTTPS and QUIC on the same port to make the TCP path observable.
+        for _ in 0..8 {
+            let origin = ServerBuilder::new(config.clone())
+                .with_handler(handler.clone())
+                .build()
+                .unwrap()
+                .start()
+                .await
+                .unwrap();
+            let listener = &origin.bound_listeners()[0];
+            if !quic || listener.quic_local_addr == Some(listener.local_addr) {
+                return origin;
+            }
+            origin.shutdown_gracefully().await.unwrap();
+        }
+        unreachable!("could not bind matching loopback TCP and UDP ports")
+    }
+}
+
+#[derive(Debug)]
+struct Seen {
+    method: Method,
+    path: String,
+    version: Version,
+    peer: SocketAddr,
+    data: Bytes,
+    trailers: HeaderMap,
+    gateway_header: bool,
+}
+
+#[derive(Clone, Default)]
+struct Origin {
+    seen: Arc<Mutex<Vec<Seen>>>,
+    stream_dropped: Arc<Notify>,
+}
+
+impl ProxyHandler for Origin {
+    type Ctx = ();
+    fn new_ctx(&self) -> Self::Ctx {}
+
+    fn handle_request<'a>(
+        &'a self,
+        conn: &'a ConnectionInfo,
+        _meta: &'a RequestMeta,
+        _ctx: &'a mut (),
+        req: Request<RequestBody>,
+    ) -> Pin<Box<dyn Future<Output = Response<GateBody>> + Send + 'a>> {
+        Box::pin(async move {
+            let (parts, body) = req.into_parts();
+            let Ok(body) = body.collect().await else {
+                return Response::builder()
+                    .status(400)
+                    .body(GateBody::empty())
+                    .unwrap();
+            };
+            let seen = Seen {
+                method: parts.method,
+                path: parts.uri.path().into(),
+                version: parts.version,
+                peer: conn.peer_addr,
+                trailers: body.trailers().cloned().unwrap_or_default(),
+                data: body.to_bytes(),
+                gateway_header: parts.headers.get("x-from-gateway")
+                    == Some(&HeaderValue::from_static("configured")),
+            };
+            let response = match seen.path.as_str() {
+                "/hold" => GateBody::from_body(OriginStream {
+                    delay: Box::pin(sleep(Duration::ZERO)),
+                    reset: false,
+                    dropped: Arc::clone(&self.stream_dropped),
+                }),
+                "/reset" => GateBody::from_body(OriginStream {
+                    delay: Box::pin(sleep(Duration::ZERO)),
+                    reset: true,
+                    dropped: Arc::clone(&self.stream_dropped),
+                }),
+                _ => {
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert("x-origin-trailer", HeaderValue::from_static("complete"));
+                    GateBody::full("origin-response").with_trailers(trailers)
+                }
+            };
+            self.seen.lock().unwrap().push(seen);
+            Response::new(response)
+        })
+    }
+}
+
+struct OriginStream {
+    delay: Pin<Box<Sleep>>,
+    reset: bool,
+    dropped: Arc<Notify>,
+}
+
+impl Body for OriginStream {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
+        if self.reset {
+            return Poll::Ready(Some(Err(BodyError::Stream("origin reset test".into()))));
+        }
+        if self.delay.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        self.delay
+            .as_mut()
+            .reset(tokio::time::Instant::now() + Duration::from_millis(25));
+        Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"stream-chunk")))))
+    }
+}
+
+impl Drop for OriginStream {
+    fn drop(&mut self) {
+        self.dropped.notify_one();
+    }
+}
+
+async fn start_proxy(config: Config) -> ServerHandle {
+    ServerBuilder::new(config)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap()
+}
+
+async fn front_tls(proxy: &ServerHandle, files: &OriginFiles, alpn: &[u8]) -> TlsStream<TcpStream> {
+    let roots = load_trust_roots_from_pem_file(&files.roots).unwrap();
+    let (config, _) =
+        build_tcp_client_config(&TlsPolicySpec::default(), &roots, None, vec![alpn.to_vec()])
+            .unwrap();
+    let socket = TcpStream::connect(proxy.bound_listeners()[0].local_addr)
+        .await
+        .unwrap();
+    TlsConnector::from(Arc::new(config))
+        .connect(parse_sni_server_name("front.test").unwrap(), socket)
+        .await
+        .unwrap()
+}
+
+async fn front_client(proxy: &ServerHandle, files: &OriginFiles) -> SendRequest<GateBody> {
+    let io = front_tls(proxy, files, b"h2").await;
+    let (sender, conn) = handshake(TokioExecutor::new(), TokioIo::new(io))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    sender
+}
+
+fn request(method: Method, path: &str, body: GateBody) -> Request<GateBody> {
+    Request::builder()
+        .method(method)
+        .uri(format!("https://front.test{path}"))
+        .body(body)
+        .unwrap()
+}
+
+async fn send(proxy: &ServerHandle, files: &OriginFiles, method: Method, path: &str) -> StatusCode {
+    timeout(BUDGET, async {
+        let mut client = front_client(proxy, files).await;
+        let response = client
+            .send_request(request(method, path, GateBody::empty()))
+            .await
+            .unwrap();
+        let status = response.status();
+        response.into_body().collect().await.unwrap();
+        status
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn h3_streams_requests_and_trailers_reuses_connections_and_retires_on_reload() {
+    let files = OriginFiles::new();
+    let handler = Origin::default();
+    let origin = files.start(&handler, true, None).await;
+    let addr = origin.bound_listeners()[0].local_addr;
+    let config = files.proxy_config(addr, "h3");
+    let proxy = start_proxy(config.clone()).await;
+    let mut client = front_client(&proxy, &files).await;
+    let mut trailers = HeaderMap::new();
+    trailers.insert("x-client-trailer", HeaderValue::from_static("sent"));
+    let req = request(
+        Method::POST,
+        "/echo",
+        GateBody::full("payload").with_trailers(trailers),
+    );
+    let resp = timeout(BUDGET, client.send_request(req))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = timeout(BUDGET, resp.into_body().collect())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(body.trailers().unwrap()["x-origin-trailer"], "complete");
+    assert_eq!(body.to_bytes(), "origin-response");
+
+    assert_eq!(
+        send(&proxy, &files, Method::GET, "/again").await,
+        StatusCode::OK
+    );
+    proxy.reload_config(config, false).await.unwrap();
+    assert_eq!(
+        send(&proxy, &files, Method::GET, "/reloaded").await,
+        StatusCode::OK
+    );
+    {
+        let seen = handler.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(
+            seen.iter()
+                .all(|r| r.version == Version::HTTP_3 && r.gateway_header)
+        );
+        assert_eq!(seen[0].method, Method::POST);
+        assert_eq!(seen[0].data, "payload");
+        assert_eq!(seen[0].trailers["x-client-trailer"], "sent");
+        assert_eq!(seen[0].peer, seen[1].peer);
+        assert_eq!(origin.metrics().snapshot().handshakes_succeeded, 2);
+    }
+    drop(client);
+    proxy.shutdown_gracefully().await.unwrap();
+    origin.shutdown_gracefully().await.unwrap();
+}
+
+#[tokio::test]
+async fn h3_required_never_dials_tcp_and_prefer_h3_falls_back_to_h2_once() {
+    let files = OriginFiles::new();
+    let handler = Origin::default();
+    let (origin, silent_udp) = loop {
+        let origin = files.start(&handler, false, None).await;
+        let addr = origin.bound_listeners()[0].local_addr;
+        if let Ok(silent_udp) = UdpSocket::bind(addr) {
+            break (origin, silent_udp);
+        }
+        origin.shutdown_gracefully().await.unwrap();
+    };
+    let addr = silent_udp.local_addr().unwrap();
+    let proxy = start_proxy(files.proxy_config(addr, "h3")).await;
+    assert_eq!(
+        send(&proxy, &files, Method::GET, "/").await,
+        StatusCode::GATEWAY_TIMEOUT
+    );
+    assert_eq!(origin.metrics().snapshot().connections_accepted, 0);
+    proxy.shutdown_gracefully().await.unwrap();
+
+    let proxy = start_proxy(files.proxy_config(addr, "prefer_h3")).await;
+    assert_eq!(
+        send(&proxy, &files, Method::POST, "/write").await,
+        StatusCode::OK
+    );
+    assert_eq!(proxy.metrics().snapshot().upstream_retries, 0);
+    proxy.shutdown_gracefully().await.unwrap();
+
+    let mut deadline = files.proxy_config(addr, "prefer_h3");
+    deadline.upstreams[0].retry.total_timeout_ms = 50;
+    let proxy = start_proxy(deadline).await;
+    assert_eq!(
+        send(&proxy, &files, Method::POST, "/expired").await,
+        StatusCode::GATEWAY_TIMEOUT
+    );
+    assert_eq!(origin.metrics().snapshot().connections_accepted, 1);
+    proxy.shutdown_gracefully().await.unwrap();
+
+    for mode in ["h1", "h2", "auto"] {
+        let proxy = start_proxy(files.proxy_config(addr, mode)).await;
+        assert_eq!(
+            send(&proxy, &files, Method::GET, "/non-quic").await,
+            StatusCode::OK
+        );
+        proxy.shutdown_gracefully().await.unwrap();
+    }
+    {
+        let seen = handler.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[0].method, Method::POST);
+        assert_eq!(seen[0].path, "/write");
+        assert_eq!(
+            seen.iter().map(|r| r.version).collect::<Vec<_>>(),
+            [
+                Version::HTTP_2,
+                Version::HTTP_11,
+                Version::HTTP_2,
+                Version::HTTP_2
+            ]
+        );
+    }
+    origin.shutdown_gracefully().await.unwrap();
+}
+
+#[tokio::test]
+async fn certificate_spiffe_and_client_authentication_fail_closed() {
+    let files = OriginFiles::new();
+    let handler = Origin::default();
+    let origin = files.start(&handler, true, None).await;
+    let addr = origin.bound_listeners()[0].local_addr;
+    let untrusted = files.untrusted_roots();
+    let mut wrong_root = files.proxy_config(addr, "prefer_h3");
+    wrong_root.upstreams[0].trust_bundle = Some(untrusted);
+    let mut wrong_name = files.proxy_config(addr, "prefer_h3");
+    wrong_name.upstreams[0].sni_server_name = Some("wrong.test".into());
+    let mut wrong_spiffe = files.proxy_config(addr, "prefer_h3");
+    wrong_spiffe.upstreams[0].allowed_spiffe_ids = vec!["spiffe://origin.test/workload".into()];
+    for (index, config) in [wrong_root, wrong_name, wrong_spiffe]
+        .into_iter()
+        .enumerate()
+    {
+        let proxy = start_proxy(config).await;
+        assert_eq!(
+            send(&proxy, &files, Method::GET, "/").await,
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            origin.metrics().snapshot().connections_accepted,
+            index as u64 + 1
+        );
+        proxy.shutdown_gracefully().await.unwrap();
+    }
+    assert!(handler.seen.lock().unwrap().is_empty());
+    origin.shutdown_gracefully().await.unwrap();
+
+    let (client_roots, identity) = files.client_identity();
+    let origin = files.start(&handler, true, Some(client_roots)).await;
+    let addr = origin.bound_listeners()[0].local_addr;
+    let mut config = files.proxy_config(addr, "prefer_h3");
+    let proxy = start_proxy(config.clone()).await;
+    assert_eq!(
+        send(&proxy, &files, Method::POST, "/unauthenticated").await,
+        StatusCode::BAD_GATEWAY
+    );
+    assert_eq!(origin.metrics().snapshot().connections_accepted, 1);
+    assert!(handler.seen.lock().unwrap().is_empty());
+    proxy.shutdown_gracefully().await.unwrap();
+
+    config.upstreams[0].client_certificate = Some(identity.clone());
+    config.upstreams[0].client_private_key = Some(identity);
+    let proxy = start_proxy(config).await;
+    assert_eq!(
+        send(&proxy, &files, Method::POST, "/authenticated").await,
+        StatusCode::OK
+    );
+    assert_eq!(handler.seen.lock().unwrap()[0].version, Version::HTTP_3);
+    proxy.shutdown_gracefully().await.unwrap();
+    origin.shutdown_gracefully().await.unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_releases_the_stream_and_a_reset_post_is_never_replayed() {
+    let files = OriginFiles::new();
+    let handler = Origin::default();
+    let origin = files.start(&handler, true, None).await;
+    let addr = origin.bound_listeners()[0].local_addr;
+    let proxy = start_proxy(files.proxy_config(addr, "prefer_h3")).await;
+    let mut client = front_client(&proxy, &files).await;
+    let resp = timeout(
+        BUDGET,
+        client.send_request(request(Method::GET, "/hold", GateBody::empty())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let frame = timeout(BUDGET, body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.into_data().unwrap(), "stream-chunk");
+    assert_eq!(proxy.list_upstreams()[0].endpoints[0].in_flight, 1);
+    drop(body);
+    timeout(Duration::from_secs(2), handler.stream_dropped.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&proxy, &files, Method::GET, "/after").await,
+        StatusCode::OK
+    );
+
+    if let Ok(resp) = timeout(
+        BUDGET,
+        client.send_request(request(Method::POST, "/reset", GateBody::full("write"))),
+    )
+    .await
+    .unwrap()
+        && resp.status() != StatusCode::BAD_GATEWAY
+    {
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            timeout(BUDGET, resp.into_body().collect())
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+    assert_eq!(proxy.metrics().snapshot().upstream_retries, 0);
+    {
+        let seen = handler.seen.lock().unwrap();
+        assert_eq!(
+            seen.iter()
+                .filter(|r| r.method == Method::POST && r.path == "/reset")
+                .count(),
+            1
+        );
+        assert!(seen.iter().all(|r| r.version == Version::HTTP_3));
+    }
+    drop(client);
+    proxy.shutdown_gracefully().await.unwrap();
+    origin.shutdown_gracefully().await.unwrap();
+}
+
+#[tokio::test]
+async fn internal_auth_uses_h3_and_upgrades_cannot_open_a_tcp_connection() {
+    let files = OriginFiles::new();
+    let handler = Origin::default();
+    let origin = files.start(&handler, true, None).await;
+    let addr = origin.bound_listeners()[0].local_addr;
+    let mut config = files.proxy_config(addr, "h3");
+    let mut guarded = config.routes[0].clone();
+    guarded.id = Some("guarded".into());
+    guarded.path_prefix = None;
+    guarded.path_exact = Some("/guarded".into());
+    guarded.proxy_set_headers.clear();
+    guarded.auth_request = Some(AuthRequestConfig {
+        upstream: "app".into(),
+        uri: "/auth".into(),
+        method: "GET".into(),
+        copy_headers: vec![],
+    });
+    guarded.action = RouteAction::Default;
+    config.routes.push(guarded);
+    let proxy = ServerBuilder::new(config)
+        .with_handler(Origin::default())
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&proxy, &files, Method::GET, "/guarded").await,
+        StatusCode::OK
+    );
+    {
+        let seen = handler.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].path, "/auth");
+        assert_eq!(seen[0].version, Version::HTTP_3);
+    }
+    let mut socket = front_tls(&proxy, &files, b"http/1.1").await;
+    socket.write_all(b"GET / HTTP/1.1\r\nHost: front.test\r\nConnection: Upgrade, close\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+    let mut output = String::new();
+    timeout(BUDGET, socket.read_to_string(&mut output))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.starts_with("HTTP/1.1 501 "), "{output}");
+    assert_eq!(origin.metrics().snapshot().connections_accepted, 1);
+    proxy.shutdown_gracefully().await.unwrap();
+    origin.shutdown_gracefully().await.unwrap();
+}
+
+#[tokio::test]
+async fn syntax_validation_rejects_incompatible_upstreams() {
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for mode in ["h3", "prefer_h3"] {
+        let config = proxy_config(
+            tcp.local_addr().unwrap(),
+            mode,
+            std::path::Path::new("roots.pem"),
+        );
+        assert!(matches!(
+            config.upstreams[0].http_version,
+            UpstreamHttpVersion::H3 | UpstreamHttpVersion::PreferH3
+        ));
+        config.validate().unwrap();
+        let toml = toml::to_string(&config).unwrap();
+        for (setting, value) in [
+            ("scheme = \"https\"", "scheme = \"http\""),
+            ("id = \"app\"", "id = \"app\"\nproxy_protocol = \"v2\""),
+            (
+                "id = \"app\"",
+                "id = \"app\"\nhealth_check = { path = \"/health\" }",
+            ),
+            ("min_version = \"1.3\"", "min_version = \"1.2\""),
+        ] {
+            let invalid = if setting.starts_with("min_version") {
+                toml.replace("policy = \"hybrid_required\"", "policy = \"compatible\"")
+                    .replace(setting, value)
+            } else {
+                toml.replace(setting, value)
+            };
+            assert_ne!(toml, invalid);
+            let error = Config::from_toml_str(&invalid).unwrap_err().to_string();
+            assert!(error.contains("HTTP/3"), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn request_limit_and_total_stream_deadline_are_enforced() {
+    let files = OriginFiles::new();
+    let handler = Origin::default();
+    let origin = files.start(&handler, true, None).await;
+    let addr = origin.bound_listeners()[0].local_addr;
+    let mut config = files.proxy_config(addr, "h3");
+    config.limits.max_body_bytes = 4;
+    config.upstreams[0].retry.total_timeout_ms = 750;
+    let proxy = start_proxy(config).await;
+    let mut client = front_client(&proxy, &files).await;
+
+    let mut trailers = HeaderMap::new();
+    trailers.insert("x-test", HeaderValue::from_static("unknown-length"));
+    let oversized = GateBody::full("12345").with_trailers(trailers);
+    let resp = timeout(
+        BUDGET,
+        client.send_request(request(Method::POST, "/too-big", oversized)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    resp.into_body().collect().await.unwrap();
+
+    let resp = timeout(
+        BUDGET,
+        client.send_request(request(Method::GET, "/hold", GateBody::empty())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    assert!(
+        timeout(BUDGET, body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .is_data()
+    );
+    assert!(
+        timeout(Duration::from_secs(2), body.collect())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    timeout(Duration::from_secs(2), handler.stream_dropped.notified())
+        .await
+        .unwrap();
+    assert_eq!(proxy.list_upstreams()[0].endpoints[0].in_flight, 0);
+    drop(client);
+    proxy.shutdown_gracefully().await.unwrap();
+    origin.shutdown_gracefully().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_quic_handshake_and_fallback_without_h2_alpn_do_not_submit_requests() {
+    let files = OriginFiles::new();
+    let (tcp, udp) = loop {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        if let Ok(udp) = tokio::net::UdpSocket::bind(tcp.local_addr().unwrap()).await {
+            break (tcp, udp);
+        }
+    };
+    let proxy = start_proxy(files.proxy_config(tcp.local_addr().unwrap(), "prefer_h3")).await;
+    let mut client = front_client(&proxy, &files).await;
+    let cancelled = tokio::spawn(async move {
+        client
+            .send_request(request(Method::POST, "/cancelled", GateBody::empty()))
+            .await
+    });
+    timeout(BUDGET, udp.recv_from(&mut [0; 1500]))
+        .await
+        .unwrap()
+        .unwrap();
+    cancelled.abort();
+    assert!(
+        timeout(Duration::from_millis(550), tcp.accept())
+            .await
+            .is_err()
+    );
+
+    let policy = &files.origin.tls_profiles["origin"];
+    let path = files.dir.path().join("server.pem");
+    let cert = load_certificate_from_files("origin", &path, &path, policy).unwrap();
+    let mut table = SniCertTable::new(true);
+    table.insert(&["origin.test".into()], &cert).unwrap();
+    let tls = build_tcp_server_config(policy, Arc::new(GateAegisCertResolver::new(table)), vec![])
+        .unwrap();
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = tcp.accept().await.unwrap();
+        let mut stream = TlsAcceptor::from(Arc::new(tls))
+            .accept(socket)
+            .await
+            .unwrap();
+        assert!(stream.get_ref().1.alpn_protocol().is_none());
+        let read = stream.read(&mut [0; 1]).await;
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "received HTTP application data"
+        );
+    });
+    assert_eq!(
+        send(&proxy, &files, Method::POST, "/no-alpn").await,
+        StatusCode::BAD_GATEWAY
+    );
+    timeout(BUDGET, upstream).await.unwrap().unwrap();
+    proxy.shutdown_gracefully().await.unwrap();
+}

@@ -1519,25 +1519,40 @@ fn build_upstream_runtimes(
 
                 let alpn = match up.http_version {
                     UpstreamHttpVersion::H1 => vec![b"http/1.1".to_vec()],
-                    UpstreamHttpVersion::H2 => vec![b"h2".to_vec()],
+                    UpstreamHttpVersion::H2
+                    | UpstreamHttpVersion::H3
+                    | UpstreamHttpVersion::PreferH3 => vec![b"h2".to_vec()],
                     UpstreamHttpVersion::Auto => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
                 };
                 let has_client_cert = client_id.is_some();
                 let (client_cfg, fingerprint) =
                     build_tcp_client_config(profile, roots, client_id.as_ref(), alpn)?;
                 let client_config = Arc::new(client_cfg);
-                let h1_client_config = if up.http_version == UpstreamHttpVersion::H1 {
-                    Arc::clone(&client_config)
-                } else {
-                    let (h1, _) = build_tcp_client_config(
+                let h1_client_config =
+                    if up.http_version == UpstreamHttpVersion::H1 || up.http_version.uses_quic() {
+                        Arc::clone(&client_config)
+                    } else {
+                        let (h1, _) = build_tcp_client_config(
+                            profile,
+                            roots,
+                            client_id.as_ref(),
+                            vec![b"http/1.1".to_vec()],
+                        )?;
+                        Arc::new(h1)
+                    };
+                let quic_client_config = if up.http_version.uses_quic() {
+                    let (quic, _) = gateaegis_tls::build_quic_client_config(
                         profile,
                         roots,
                         client_id.as_ref(),
-                        vec![b"http/1.1".to_vec()],
+                        vec![b"h3".to_vec()],
                     )?;
-                    Arc::new(h1)
+                    Some(quic)
+                } else {
+                    None
                 };
                 Some(UpstreamTlsRuntime {
+                    quic_client_config,
                     client_config,
                     h1_client_config,
                     sni,
