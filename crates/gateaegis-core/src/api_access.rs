@@ -1,15 +1,21 @@
 //! Role checks for explicitly configured HTTP methods on named routes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+};
 
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     DecisionTag, Error,
+    acl::AddHeaderConfig,
     auth::is_reserved_auth_output_header,
     body::GateBody,
     config::{Config, RouteAction, RouteConfig},
+    http_sec::parse_authority,
+    traffic::{CorsConfig, maybe_handle_cors_preflight},
 };
 
 /// Access policies indexed by explicit route ID and case-sensitive HTTP method.
@@ -17,6 +23,8 @@ pub type ApiAccess = BTreeMap<String, MethodPolicies>;
 
 /// Explicit HTTP methods and their role policies for one route.
 pub type MethodPolicies = BTreeMap<String, MethodPolicy>;
+
+const PREFLIGHT_METHOD: &str = "access-control-request-method";
 
 /// A request needs one of these exact roles from the specified verified auth output.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -52,6 +60,22 @@ pub(crate) fn validate(config: &Config) -> Result<(), Error> {
             return Err(err(
                 "requires a fixed response, static files, or a fixed uncached upstream without rewrites, internal fallbacks, mirroring, WASM, or custom error pages",
             ));
+        }
+        if let Some(cors) = &route.cors {
+            if methods.contains_key("OPTIONS") {
+                return Err(err(
+                    "routes.cors cannot be used with a protected OPTIONS operation",
+                ));
+            }
+            if cors
+                .allow_methods
+                .iter()
+                .any(|method| method == "*" || !methods.contains_key(method))
+            {
+                return Err(err(
+                    "cors.allow_methods must explicitly list uppercase API policy methods only, for example allow_methods = [\"GET\"] for a GET-only API",
+                ));
+            }
         }
         if let Some(jwt) = &route.auth_jwt
             && (jwt.allow_no_exp
@@ -169,6 +193,72 @@ pub(crate) fn role_allowed(policy: &MethodPolicy, headers: &HeaderMap) -> bool {
         return false;
     };
     roles.next().is_none() && valid_role(role) && policy.roles.iter().any(|allowed| allowed == role)
+}
+
+pub(crate) fn is_cors_preflight(method: &Method, headers: &HeaderMap) -> bool {
+    *method == Method::OPTIONS && headers.contains_key(PREFLIGHT_METHOD)
+}
+
+pub(crate) fn cors_preflight(
+    cors: &CorsConfig,
+    methods: &MethodPolicies,
+    headers: &HeaderMap,
+) -> Response<GateBody> {
+    if single_header(headers, header::ORIGIN.as_str()).is_some_and(valid_origin)
+        && single_header(headers, PREFLIGHT_METHOD).is_some_and(|method| {
+            methods.contains_key(method)
+                && cors.allow_methods.iter().any(|allowed| allowed == method)
+        })
+        && let Some(response) = maybe_handle_cors_preflight(cors, &Method::OPTIONS, headers)
+    {
+        return response;
+    }
+    let mut response = Response::new(GateBody::empty());
+    *response.status_mut() = StatusCode::FORBIDDEN;
+    response
+}
+
+fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn valid_origin(origin: &str) -> bool {
+    origin == "null"
+        || origin.split_once("://").is_some_and(|(scheme, authority)| {
+            let mut scheme = scheme.bytes();
+            scheme.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+                && scheme.all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
+                && authority.trim() == authority
+                && parse_authority(authority).is_ok()
+        })
+}
+
+pub(crate) fn is_cors_response_header(name: &str) -> bool {
+    const PREFIX: &str = "access-control-";
+    name.eq_ignore_ascii_case("timing-allow-origin")
+        || name
+            .get(..PREFIX.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(PREFIX))
+}
+
+/// Preserve the CORS helper's decision on local preflight responses.
+pub(crate) fn cors_header_rules(
+    preflight: bool,
+    rules: &[AddHeaderConfig],
+) -> Cow<'_, [AddHeaderConfig]> {
+    if preflight && rules.iter().any(|rule| is_cors_response_header(&rule.name)) {
+        Cow::Owned(
+            rules
+                .iter()
+                .filter(|rule| !is_cors_response_header(&rule.name))
+                .cloned()
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(rules)
+    }
 }
 
 pub(crate) fn method_denied(methods: &MethodPolicies) -> Response<GateBody> {

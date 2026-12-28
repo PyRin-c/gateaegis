@@ -5026,9 +5026,18 @@ pub(crate) async fn dispatch_http_request(
     } else {
         None
     };
+    let api_preflight_requested = !snap.config.server.api_access.is_empty()
+        && crate::api_access::is_cors_preflight(&parts.method, &parts.headers);
 
     // 4b. Global IP/CIDR ACL check (`server.access_rules`).
     if !snap.global_access_list.is_empty() && !snap.global_access_list.is_allowed(client_ip) {
+        let api_cors_preflight = api_preflight_requested
+            && snap
+                .route_table
+                .match_request(&conn_info.listener_id, &host, &initial_normalized_path)
+                .is_some_and(|m| {
+                    m.cors.is_some() && snap.config.server.api_access.contains_key(m.id)
+                });
         let mut resp = simple_text_response(StatusCode::FORBIDDEN, "access denied");
         let vars = RequestVars {
             scheme: scheme_str,
@@ -5065,10 +5074,16 @@ pub(crate) async fn dispatch_http_request(
         apply_response_header_mutations(
             resp.status(),
             resp.headers_mut(),
-            &snap.config.server.add_headers,
+            &crate::api_access::cors_header_rules(
+                api_cors_preflight,
+                &snap.config.server.add_headers,
+            ),
             None,
             &vars,
         );
+        if api_cors_preflight {
+            crate::api_access::prevent_shared_caching(&mut resp);
+        }
         return attach_access_log_only(
             resp,
             snap.global_access_logger.as_ref(),
@@ -5114,6 +5129,7 @@ pub(crate) async fn dispatch_http_request(
         .then(|| parse_accepted_encodings(&parts.headers));
     let mut route_cors: Option<Box<CorsConfig>> = None;
     let mut route_cors_preflight_handled = false;
+    let mut api_cors_preflight = false;
     let mut route_media: Option<Box<MediaStreamingConfig>> = None;
     let mut route_cmcd: Option<Box<CmcdData>> = None;
     let mut route_priority: Option<Rfc9218Priority> = None;
@@ -5162,6 +5178,9 @@ pub(crate) async fn dispatch_http_request(
 
                 let api_methods = snap.config.server.api_access.get(m.id);
                 let api_policy = api_methods.and_then(|methods| methods.get(parts.method.as_str()));
+                let protected_preflight =
+                    api_methods.zip(m.cors).filter(|_| api_preflight_requested);
+                api_cors_preflight = protected_preflight.is_some();
                 if let Some(methods) = api_methods {
                     // Unlisted methods still authenticate before the operation policy rejects them.
                     role_header = api_policy
@@ -5191,28 +5210,34 @@ pub(crate) async fn dispatch_http_request(
                 } else {
                     snap.route_jwt_auth.get(m.id)
                 };
-                strip_route_auth_output_headers(
-                    &mut parts.headers,
-                    basic_auth_opt.map(Arc::as_ref),
-                    jwt_auth_opt.map(Arc::as_ref),
-                    m.auth_request,
-                );
-                if let Some(headers) = &mut error_page_headers_fallback {
-                    // A later hop may reserve an identity header that was still
-                    // ordinary client input when the error snapshot was taken.
+                // Protected preflights use the incoming CORS headers and end locally after the ACL.
+                if !api_cors_preflight {
                     strip_route_auth_output_headers(
-                        headers,
+                        &mut parts.headers,
                         basic_auth_opt.map(Arc::as_ref),
                         jwt_auth_opt.map(Arc::as_ref),
                         m.auth_request,
                     );
-                } else if !m.error_pages.is_empty() || !snap.config.server.error_pages.is_empty() {
-                    error_page_headers_fallback = Some(parts.headers.clone());
+                    if let Some(headers) = &mut error_page_headers_fallback {
+                        // A later hop may reserve an identity header that was still
+                        // ordinary client input when the error snapshot was taken.
+                        strip_route_auth_output_headers(
+                            headers,
+                            basic_auth_opt.map(Arc::as_ref),
+                            jwt_auth_opt.map(Arc::as_ref),
+                            m.auth_request,
+                        );
+                    } else if !m.error_pages.is_empty()
+                        || !snap.config.server.error_pages.is_empty()
+                    {
+                        error_page_headers_fallback = Some(parts.headers.clone());
+                    }
                 }
 
                 // 5a-1. Media-ready CORS preflight (`OPTIONS` + `Origin` + `Access-Control-Request-Method`):
                 // handled before auth because browsers never send credentials on CORS preflight.
-                if let Some(cors_cfg) = m.cors
+                if api_methods.is_none()
+                    && let Some(cors_cfg) = m.cors
                     && let Some(preflight_resp) =
                         maybe_handle_cors_preflight(cors_cfg, &parts.method, &parts.headers)
                 {
@@ -5226,6 +5251,10 @@ pub(crate) async fn dispatch_http_request(
                         simple_text_response(StatusCode::FORBIDDEN, "access denied"),
                         Some(route),
                     );
+                }
+                if let Some((methods, cors)) = protected_preflight {
+                    let response = crate::api_access::cors_preflight(cors, methods, &parts.headers);
+                    break 'dispatch (response, Some(route));
                 }
 
                 // A protected route advertises only its policy methods on an early rejection.
@@ -7439,7 +7468,7 @@ pub(crate) async fn dispatch_http_request(
         apply_response_header_mutations(
             resp.status(),
             resp.headers_mut(),
-            effective_add_headers,
+            &crate::api_access::cors_header_rules(api_cors_preflight, effective_add_headers),
             route_expires,
             &final_vars,
         );
@@ -7451,6 +7480,7 @@ pub(crate) async fn dispatch_http_request(
     // 7d. Media-ready CORS & `Timing-Allow-Origin` response headers.
     if let Some(cors_cfg) = &route_cors
         && !route_cors_preflight_handled
+        && !api_cors_preflight
     {
         apply_cors_headers(cors_cfg, req_origin_hdr.as_deref(), resp.headers_mut());
     }
@@ -7551,7 +7581,9 @@ pub(crate) async fn dispatch_http_request(
         let mut trailer_names = Vec::new();
         let default_ok = is_add_header_default_status(resp.status());
         for rule in route_add_trailers {
-            if !rule.always && !default_ok {
+            if (!rule.always && !default_ok)
+                || (api_cors_preflight && crate::api_access::is_cors_response_header(&rule.name))
+            {
                 continue;
             }
             if let Ok(name) = http::header::HeaderName::from_bytes(rule.name.as_bytes()) {

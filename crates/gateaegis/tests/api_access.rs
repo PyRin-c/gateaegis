@@ -14,7 +14,8 @@ use std::{
 
 use bytes::Bytes;
 use gateaegis_core::{
-    Config, ExplainRequest, ServerBuilder,
+    AccessAction, AddHeaderConfig, Config, Error as ConfigError, ExplainRequest, IpAccessRule,
+    ServerBuilder,
     auth::{base64url_encode, hmac_sha256},
     diff_configurations, explain_request,
 };
@@ -71,6 +72,15 @@ const JWT_SECRET: &[u8] = b"local test signing key only - 32 bytes or more";
 const ISSUER: &str = "https://issuer.example.test";
 const AUDIENCE: &str = "urn:example:orders";
 const SHARED_CACHE_OVERRIDES: [&str; 3] = ["expires", "cdn-cache-control", "surrogate-control"];
+const CORS_ORIGIN: &str = "https://client.example.test";
+const CORS_SETTINGS: &str = r#"
+allow_origins = ["https://client.example.test"]
+allow_credentials = true
+allow_methods = ["GET"]
+"#;
+const REQUEST_METHOD: &str = "access-control-request-method";
+const ALLOW_ORIGIN: &str = "access-control-allow-origin";
+const ALLOW_METHODS: &str = "access-control-allow-methods";
 
 fn jwks() -> String {
     json!({"keys": [{
@@ -951,5 +961,283 @@ fn config_inspection_reports_method_policy_without_disclosing_roles() -> TestRes
     assert!(role_change.changes[0].redacted);
     assert_eq!(role_change.changes[0].old, "[REDACTED]");
     assert_eq!(role_change.changes[0].new, "[REDACTED]");
+    Ok(())
+}
+
+fn cors_jwt_config(cors: &str) -> String {
+    jwt_config().replace(POLICY, &format!("[routes.cors]\n{cors}{POLICY}"))
+}
+
+#[test]
+fn protected_cors_requires_explicit_policy_methods() -> TestResult {
+    let valid = cors_jwt_config(CORS_SETTINGS);
+    Config::from_toml_str(&valid)?;
+    for replacement in [
+        "",
+        "allow_methods = [\"HEAD\"]",
+        "allow_methods = [\"get\"]",
+        "allow_methods = [\" GET\"]",
+        "allow_methods = [\"GET, POST\"]",
+        "allow_methods = [\"*\"]",
+    ] {
+        let source = valid.replace("allow_methods = [\"GET\"]", replacement);
+        assert!(
+            matches!(
+                Config::from_toml_str(&source),
+                Err(ConfigError::ConfigValidation(message)) if message.contains("cors.allow_methods")
+            ),
+            "{replacement}"
+        );
+    }
+    let protected_options = format!(
+        "{valid}\n[server.api_access.orders.OPTIONS]\nrole_header = \"x-verified-role\"\nroles = [\"reader\"]\n"
+    );
+    assert!(matches!(
+        Config::from_toml_str(&protected_options),
+        Err(ConfigError::ConfigValidation(message)) if message.contains("protected OPTIONS")
+    ));
+    let legacy = valid
+        .replace(POLICY, "")
+        .replace("allow_methods = [\"GET\"]", "");
+    Config::from_toml_str(&legacy)?;
+    Ok(())
+}
+
+fn response_header(name: &str, value: &str) -> AddHeaderConfig {
+    AddHeaderConfig {
+        name: name.into(),
+        value: value.into(),
+        always: true,
+        overwrite: true,
+    }
+}
+
+fn assert_preflight_denied(response: &Parts) {
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    assert_private_response(response);
+    assert!(!response.headers.contains_key(header::WWW_AUTHENTICATE));
+    assert!(!response.headers.keys().any(|name| {
+        name.as_str().starts_with("access-control-") || name.as_str() == "timing-allow-origin"
+    }));
+}
+
+#[tokio::test]
+async fn protected_cors_preflight_is_local_and_actual_requests_require_auth() -> TestResult {
+    let (origin, forwarded) = local_origin().await?;
+    let mut config = Config::from_toml_str(&subrequest_config(origin, "\".\""))?;
+    config
+        .routes
+        .retain(|route| route.id.as_deref() == Some("origin"));
+    config.server.api_access.retain(|id, _| id == "origin");
+    let methods = config
+        .server
+        .api_access
+        .get_mut("origin")
+        .ok_or("missing policy")?;
+    let get = methods.get("GET").ok_or("missing GET policy")?.clone();
+    methods.insert("POST".into(), get);
+    config.routes[0].cors = Some(toml::from_str(CORS_SETTINGS)?);
+    config.routes[0].add_headers.extend([
+        response_header("Access-Control-Allow-Origin", "*"),
+        response_header("Access-Control-Allow-Methods", "GET, POST"),
+    ]);
+
+    let handle = ServerBuilder::new(config).build()?.start().await?;
+    let addr = handle.bound_listeners()[0].local_addr;
+    let (allowed, body) = send(
+        addr,
+        "OPTIONS",
+        "/proxy",
+        &[
+            ("origin", CORS_ORIGIN),
+            (REQUEST_METHOD, "GET"),
+            ("access-control-request-headers", "authorization"),
+        ],
+    )
+    .await?;
+    assert_eq!(allowed.status, StatusCode::NO_CONTENT);
+    assert!(body.is_empty());
+    assert_eq!(allowed.headers[ALLOW_ORIGIN], CORS_ORIGIN);
+    assert_eq!(allowed.headers[ALLOW_METHODS], "GET");
+    assert_eq!(allowed.headers["access-control-allow-credentials"], "true");
+    assert_private_response(&allowed);
+
+    let invalid: &[&[(&str, &str)]] = &[
+        &[("origin", CORS_ORIGIN), (REQUEST_METHOD, "POST")],
+        &[("origin", CORS_ORIGIN), (REQUEST_METHOD, "DELETE")],
+        &[("origin", CORS_ORIGIN), (REQUEST_METHOD, "get")],
+        &[("origin", CORS_ORIGIN), (REQUEST_METHOD, "GET, POST")],
+        &[
+            ("origin", CORS_ORIGIN),
+            (REQUEST_METHOD, "GET"),
+            (REQUEST_METHOD, "GET"),
+        ],
+        &[
+            ("origin", CORS_ORIGIN),
+            ("origin", CORS_ORIGIN),
+            (REQUEST_METHOD, "GET"),
+        ],
+        &[
+            ("origin", "https://another.example.test"),
+            (REQUEST_METHOD, "GET"),
+        ],
+        &[(REQUEST_METHOD, "GET")],
+    ];
+    for headers in invalid {
+        let (denied, _) = send(addr, "OPTIONS", "/proxy", headers).await?;
+        assert_preflight_denied(&denied);
+    }
+    assert_eq!(forwarded.load(Ordering::Relaxed), 0);
+
+    for (method, session, status) in [
+        ("OPTIONS", "", StatusCode::UNAUTHORIZED),
+        ("OPTIONS", "reader", StatusCode::METHOD_NOT_ALLOWED),
+        ("GET", "", StatusCode::UNAUTHORIZED),
+        ("GET", "missing", StatusCode::FORBIDDEN),
+        ("GET", "reader", StatusCode::OK),
+    ] {
+        let (response, _) = send(
+            addr,
+            method,
+            "/proxy",
+            &[("origin", CORS_ORIGIN), ("x-session", session)],
+        )
+        .await?;
+        assert_eq!(response.status, status, "{method} with session {session:?}");
+        assert_private_response(&response);
+    }
+    assert_eq!(forwarded.load(Ordering::Relaxed), 1);
+    handle.shutdown_gracefully().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn preflight_observes_protected_route_and_server_acls() -> TestResult {
+    let mut route_acl = Config::from_toml_str(&cors_jwt_config(CORS_SETTINGS))?;
+    let deny = IpAccessRule {
+        action: AccessAction::Deny,
+        cidr: "all".into(),
+    };
+    route_acl.routes[0].access_rules.push(deny.clone());
+    let mut legacy = route_acl.routes[0].clone();
+    legacy.id = Some("legacy".into());
+    legacy.path_exact = Some("/legacy".into());
+    route_acl.routes.push(legacy);
+    route_acl.routes[0]
+        .add_headers
+        .push(response_header(ALLOW_ORIGIN, "*"));
+
+    let mut server_acl = Config::from_toml_str(&cors_jwt_config(CORS_SETTINGS))?;
+    server_acl.server.access_rules.push(deny);
+    server_acl
+        .server
+        .add_headers
+        .push(response_header(ALLOW_ORIGIN, "*"));
+
+    let headers = [("origin", CORS_ORIGIN), (REQUEST_METHOD, "GET")];
+    for (config, has_legacy) in [(route_acl, true), (server_acl, false)] {
+        let handle = ServerBuilder::new(config).build()?.start().await?;
+        let addr = handle.bound_listeners()[0].local_addr;
+        let (denied, _) = send(addr, "OPTIONS", "/orders", &headers).await?;
+        assert_preflight_denied(&denied);
+        if has_legacy {
+            let (allowed, _) = send(addr, "OPTIONS", "/legacy", &headers).await?;
+            assert_eq!(allowed.status, StatusCode::NO_CONTENT);
+            assert_eq!(allowed.headers[ALLOW_ORIGIN], CORS_ORIGIN);
+        }
+        handle.shutdown_gracefully().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn wildcard_cors_still_requires_a_valid_single_origin() -> TestResult {
+    let source = cors_jwt_config("allow_origins = [\"*\"]\nallow_methods = [\"GET\"]\n").replace(
+        "allowed_methods = [\"GET\", \"POST\", \"DELETE\", \"HEAD\", \"OPTIONS\"]",
+        "allowed_methods = [\"GET\", \"POST\"]",
+    );
+    let handle = ServerBuilder::new(Config::from_toml_str(&source)?)
+        .build()?
+        .start()
+        .await?;
+    let addr = handle.bound_listeners()[0].local_addr;
+    for invalid in [
+        "*",
+        "not-an-origin",
+        "https://client.example.test/path",
+        "https://client.example.test, https://other.example.test",
+        "https://one@example.test",
+    ] {
+        let (denied, _) = send(
+            addr,
+            "OPTIONS",
+            "/orders",
+            &[("origin", invalid), (REQUEST_METHOD, "GET")],
+        )
+        .await?;
+        assert_preflight_denied(&denied);
+    }
+    let (allowed, _) = send(
+        addr,
+        "OPTIONS",
+        "/orders",
+        &[
+            ("origin", "https://other.example.test:8443"),
+            (REQUEST_METHOD, "GET"),
+        ],
+    )
+    .await?;
+    assert_eq!(allowed.status, StatusCode::NO_CONTENT);
+    assert_eq!(allowed.headers[ALLOW_ORIGIN], "*");
+    assert_eq!(allowed.headers[ALLOW_METHODS], "GET");
+    assert_private_response(&allowed);
+    handle.shutdown_gracefully().await?;
+    Ok(())
+}
+
+#[test]
+fn inspection_distinguishes_preflight_from_an_options_operation() -> TestResult {
+    let source = cors_jwt_config(CORS_SETTINGS);
+    let config = Config::from_toml_str(&source)?;
+    let explained = explain_request(
+        &config,
+        ExplainRequest {
+            listener: Some("edge".into()),
+            host: "api.example.test".into(),
+            path: "/orders".into(),
+            method: "OPTIONS".into(),
+            client_ip: None,
+        },
+    )?;
+    assert_eq!(explained.method_allowed, Some(false));
+    assert!(
+        explained
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("rejected by server.api_access"))
+    );
+    let route = explained.route.ok_or("expected matched route")?;
+    assert!(route.dynamic.iter().any(|condition| {
+        condition.contains("CORS preflight is a separate local response after the IP ACL")
+    }));
+
+    let directory = TempDir::new()?;
+    fs::write(directory.path().join("gateaegis.toml"), source)?;
+    let api = directory.path().join("api.json");
+    let mut document = json!({"openapi":"3.1.0","paths":{"/orders":{"get":{},"post":{}}}});
+    fs::write(&api, document.to_string())?;
+    assert!(inspect(&directory, &["--strict"])?.status.success());
+    document["paths"]["/orders"]["options"] = json!({});
+    fs::write(&api, document.to_string())?;
+    let mismatch = inspect(&directory, &["--strict"])?;
+    assert!(!mismatch.status.success());
+    let report: Value = serde_json::from_slice(&mismatch.stdout)?;
+    let rows = report["operations"]
+        .as_array()
+        .ok_or("expected operations")?;
+    assert!(
+        rows.iter()
+            .any(|row| row["method"] == "OPTIONS" && row["status"] == "missing_policy")
+    );
     Ok(())
 }

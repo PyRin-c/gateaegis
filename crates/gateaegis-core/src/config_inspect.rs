@@ -398,6 +398,11 @@ fn explain_request_with_context(
                 "method {} is rejected by server.api_access",
                 method.as_str()
             ));
+            if method == Method::OPTIONS && route.cors.is_some() {
+                dynamic.push(
+                    "CORS preflight is a separate local response after the IP ACL. It requires a single valid allowed Origin and a single method allowed by both CORS and server.api_access".into(),
+                );
+            }
         }
     }
     if request.client_ip.is_none()
