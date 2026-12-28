@@ -99,10 +99,24 @@ pub(crate) fn dedup_batch_ops(ops: &[BatchPurgeOp]) -> Vec<BatchPurgeOp> {
     deduped
 }
 
+/// Entry in a multi-generation drift-check-only history, tagged with the most recent generation
+/// at which that exact drift-check operation was emitted so readers only replay operations
+/// strictly newer than their cursor.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+struct DriftHistoryEntry {
+    op: BatchPurgeOp,
+    last_seen_generation: u64,
+}
+
 /// The latest durable purge record. A generation gap means a process missed one or more records;
-/// readers then perform a bounded full invalidation before applying the latest record, unless
-/// `covers_from_generation` + `cumulative_ops` provides an exact contiguous replay of the missed
-/// immediately preceding generation (e.g. a `response_filter` follow-up after upstream commit).
+/// readers then perform a bounded full invalidation before applying the latest record, unless:
+/// - `covers_from_generation` + `cumulative_ops` provides an exact 2-generation contiguous replay
+///   of the immediately preceding generation (e.g. a `response_filter` follow-up after upstream
+///   commit, or 2 consecutive drift-check-only records — interoperable with older 2-generation
+///   readers and writers), OR
+/// - `drift_history_from_generation` + `drift_history_ops` provides an integrity-verified
+///   multi-generation replay of a contiguous pure drift-check-only run (an optional extension
+///   ignored by older readers and writers so mixed-version clusters remain fully operable).
 #[derive(Debug, Deserialize, Serialize)]
 struct DurablePurgeHead {
     cache_id: String,
@@ -115,26 +129,41 @@ struct DurablePurgeHead {
     /// different key authority) fail closed by flushing the cache rather than missing updates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     batch_ops: Vec<BatchPurgeOp>,
-    /// When set to `G` (for `generation == G + 1`), indicates no intervening writer published
-    /// between `G` and `generation` and `cumulative_ops` holds the complete deduplicated set of
-    /// operations for `G..=generation`. Readers at `last == G - 1` replay `cumulative_ops`
-    /// without triggering a full-cache flush.
+    /// Strictly 2-generation contiguous replay start (`G == generation - 1`): indicates no
+    /// intervening writer published between `G` and `generation` and `cumulative_ops` holds the
+    /// complete deduplicated set of operations for `G..=generation`. Readers at `last == G - 1`
+    /// replay `cumulative_ops` without triggering a full-cache flush.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     covers_from_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cumulative_ops: Vec<BatchPurgeOp>,
     /// SHA-256 integrity digest binding `(cache_id, generation, covers_from_generation,
-    /// batch_ops, cumulative_ops)` whenever a cumulative follow-up record is published, so
+    /// batch_ops, cumulative_ops)` whenever a 2-generation cumulative record is published, so
     /// partial corruption dropping either prior- or current-generation entries is rejected
     /// before advancing the reader cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cumulative_integrity: Option<String>,
+    /// Optional multi-generation contiguous pure drift-check-only run start (`1 <= g < generation`).
+    /// Kept separate from `covers_from_generation` so older builds enforcing the 2-generation
+    /// contract can still read, poll, and publish to the shared head without error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drift_history_from_generation: Option<u64>,
+    /// Deduplicated drift-check-only operations observed across
+    /// `drift_history_from_generation..=generation`, each tagged with `last_seen_generation` so
+    /// readers skip operations already consumed at or before their cursor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    drift_history_ops: Vec<DriftHistoryEntry>,
+    /// SHA-256 integrity digest binding `(cache_id, generation, drift_history_from_generation,
+    /// batch_ops, drift_history_ops)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drift_history_integrity: Option<String>,
 }
 
 /// Filesystem-backed purge propagation. A single bounded head file keeps the data-plane poll O(1).
 /// Writers serialize head updates with a filesystem lock, fsync a private file, and atomically
-/// rename it. If a reader observes a generation gap, full invalidation closes the missed-event
-/// window without retaining an unbounded in-memory event set or scanning an unbounded directory.
+/// rename it. If a reader observes a generation gap not covered by an integrity-verified
+/// cumulative or drift-history replay range, full invalidation closes the missed-event window
+/// without retaining an unbounded in-memory event set or scanning an unbounded directory.
 pub(super) struct DurablePurgeBus {
     cache_id: String,
     head_path: PathBuf,
@@ -201,11 +230,11 @@ impl DurablePurgeBus {
         {
             return Err(invalid());
         }
-        // Validate cumulative follow-up invariants strictly: a cumulative record is valid ONLY
-        // when `generation >= 2`, `covers_from_generation == Some(generation - 1)`, both
-        // `batch_ops` and `cumulative_ops` are non-empty, `cumulative_ops` covers every op in
-        // `batch_ops`, AND `cumulative_integrity` matches the canonical SHA-256 digest of the
-        // two-generation record (detecting omission of either previous- or current-generation ops).
+        // Validate 2-generation cumulative invariants strictly (preserving exact compatibility
+        // with older readers and writers): valid ONLY when `generation >= 2`,
+        // `covers_from_generation == Some(generation - 1)`, both `batch_ops` and `cumulative_ops`
+        // are non-empty, `cumulative_ops` covers every op in `batch_ops`, AND
+        // `cumulative_integrity` matches the canonical SHA-256 digest.
         if head.covers_from_generation.is_some()
             || !head.cumulative_ops.is_empty()
             || head.cumulative_integrity.is_some()
@@ -229,6 +258,8 @@ impl DurablePurgeBus {
                 return Err(invalid());
             }
         }
+        // Validate optional multi-generation pure drift-check-only history extension strictly.
+        validate_drift_history(&head)?;
         Ok(Some(head))
     }
 
@@ -279,11 +310,17 @@ impl DurablePurgeBus {
             .open(&self.lock_path)
             .map_err(io_error)?;
         retry_io(|| fs2::FileExt::try_lock_exclusive(&lock)).map_err(io_error)?;
-        let cur_gen = self.read()?.map_or(0, |head| head.generation);
+        let prev_head = self.read()?;
+        let cur_gen = prev_head.as_ref().map_or(0, |head| head.generation);
         let generation = cur_gen
             .checked_add(1)
             .ok_or_else(|| Error::ConfigValidation("purge generation exhausted".into()))?;
 
+        let all_deduped_drift_only = deduped.iter().all(|op| op.only_on_routing_mismatch);
+        let prev_is_pure_drift = prev_head.as_ref().is_some_and(|prev| {
+            !prev.batch_ops.is_empty()
+                && prev.batch_ops.iter().all(|op| op.only_on_routing_mismatch)
+        });
         let (covers_from_generation, cumulative_ops) = if allow_oversize_fallback
             && let Some((prev_gen, prev_ops)) = followup
             && prev_gen > 0
@@ -293,6 +330,53 @@ impl DurablePurgeBus {
             combined.extend_from_slice(prev_ops);
             combined.extend_from_slice(&deduped);
             (Some(prev_gen), dedup_batch_ops(&combined))
+        } else if allow_oversize_fallback
+            && all_deduped_drift_only
+            && prev_is_pure_drift
+            && let Some(prev) = prev_head.as_ref()
+        {
+            // Keep `covers_from_generation` strictly 2-generation (`cur_gen == generation - 1`)
+            // so older builds remain 100% interoperable.
+            let mut combined = Vec::with_capacity(prev.batch_ops.len() + deduped.len());
+            combined.extend_from_slice(&prev.batch_ops);
+            combined.extend_from_slice(&deduped);
+            (Some(prev.generation), dedup_batch_ops(&combined))
+        } else {
+            (None, Vec::new())
+        };
+
+        let (drift_history_from_generation, drift_history_ops) = if allow_oversize_fallback
+            && all_deduped_drift_only
+            && prev_is_pure_drift
+            && let Some(prev) = prev_head.as_ref()
+        {
+            let (d_from, mut entries) = if let Some(prev_d_from) =
+                prev.drift_history_from_generation
+                && !prev.drift_history_ops.is_empty()
+            {
+                (prev_d_from, prev.drift_history_ops.clone())
+            } else {
+                let seed: Vec<DriftHistoryEntry> = prev
+                    .batch_ops
+                    .iter()
+                    .map(|op| DriftHistoryEntry {
+                        op: op.clone(),
+                        last_seen_generation: prev.generation,
+                    })
+                    .collect();
+                (prev.generation, seed)
+            };
+            for op in &deduped {
+                if let Some(existing) = entries.iter_mut().find(|e| &e.op == op) {
+                    existing.last_seen_generation = generation;
+                } else {
+                    entries.push(DriftHistoryEntry {
+                        op: op.clone(),
+                        last_seen_generation: generation,
+                    });
+                }
+            }
+            (Some(d_from), entries)
         } else {
             (None, Vec::new())
         };
@@ -322,8 +406,19 @@ impl DurablePurgeBus {
         } else {
             None
         };
+        let drift_history_integrity = if let Some(d_from) = drift_history_from_generation {
+            Some(compute_drift_history_integrity(
+                &self.cache_id,
+                generation,
+                d_from,
+                &batch_ops,
+                &drift_history_ops,
+            )?)
+        } else {
+            None
+        };
 
-        let mut bytes = serde_json::to_vec(&DurablePurgeHead {
+        let mut head = DurablePurgeHead {
             cache_id: self.cache_id.clone(),
             generation,
             mode,
@@ -332,8 +427,12 @@ impl DurablePurgeBus {
             covers_from_generation,
             cumulative_ops: cumulative_ops.clone(),
             cumulative_integrity,
-        })
-        .map_err(|err| Error::ConfigValidation(format!("serializing purge event: {err}")))?;
+            drift_history_from_generation,
+            drift_history_ops,
+            drift_history_integrity,
+        };
+        let mut bytes = serde_json::to_vec(&head)
+            .map_err(|err| Error::ConfigValidation(format!("serializing purge event: {err}")))?;
 
         if bytes.len() > MAX_BYTES {
             if !allow_oversize_fallback {
@@ -341,12 +440,79 @@ impl DurablePurgeBus {
                     "serialized purge event exceeds 64 KiB".into(),
                 ));
             }
-            let batch_fb = common_origin_fallback_ops(&deduped);
-            let cum_fb =
-                covers_from_generation.and_then(|_| common_origin_fallback_ops(&cumulative_ops));
+            // Step 1: Drop multi-generation drift history first so exact current-generation
+            // `batch_ops` and 2-generation `cumulative_ops` remain intact whenever only the
+            // accumulated drift history caused the 64 KiB overflow.
+            if head.drift_history_from_generation.is_some() {
+                head.drift_history_from_generation = None;
+                head.drift_history_ops.clear();
+                head.drift_history_integrity = None;
+                bytes = serde_json::to_vec(&head).map_err(|err| {
+                    Error::ConfigValidation(format!(
+                        "serializing purge without drift history: {err}"
+                    ))
+                })?;
+            }
+            // Step 2: If still > 64 KiB and 2-gen cumulative metadata is present:
+            //   - For drift-check coalescing (`followup.is_none()`), drop cumulative metadata so
+            //     small current-generation `batch_ops` keeps its exact drift-check semantics.
+            //   - For same-request `response_filter` follow-ups (`followup.is_some()`), try
+            //     keeping exact `batch_ops` with compact origin-scoped `cumulative_ops` before
+            //     downgrading `batch_ops` itself.
+            if bytes.len() > MAX_BYTES && head.covers_from_generation.is_some() {
+                if followup.is_none() {
+                    head.covers_from_generation = None;
+                    head.cumulative_ops.clear();
+                    head.cumulative_integrity = None;
+                    bytes = serde_json::to_vec(&head).map_err(|err| {
+                        Error::ConfigValidation(format!(
+                            "serializing purge without cumulative metadata: {err}"
+                        ))
+                    })?;
+                } else if let Some(from_gen) = head.covers_from_generation
+                    && let Some(cum_fb) = common_origin_fallback_ops(&cumulative_ops)
+                    && cumulative_covers_batch(&cum_fb, &head.batch_ops)
+                {
+                    let integ = compute_cumulative_integrity(
+                        &self.cache_id,
+                        generation,
+                        from_gen,
+                        &head.batch_ops,
+                        &cum_fb,
+                    )?;
+                    let candidate = DurablePurgeHead {
+                        cache_id: self.cache_id.clone(),
+                        generation,
+                        mode: PurgeMode::Prefix,
+                        target: String::new(),
+                        batch_ops: head.batch_ops.clone(),
+                        covers_from_generation: Some(from_gen),
+                        cumulative_ops: cum_fb,
+                        cumulative_integrity: Some(integ),
+                        drift_history_from_generation: None,
+                        drift_history_ops: Vec::new(),
+                        drift_history_integrity: None,
+                    };
+                    let cand_bytes = serde_json::to_vec(&candidate).map_err(|err| {
+                        Error::ConfigValidation(format!(
+                            "serializing cumulative-only fallback: {err}"
+                        ))
+                    })?;
+                    if cand_bytes.len() <= MAX_BYTES {
+                        bytes = cand_bytes;
+                    }
+                }
+            }
+            // Step 3: Current `batch_ops` itself (or required follow-up cumulative batch) still
+            // exceeds 64 KiB -> apply compact origin-boundary fallback (and finally full flush).
+            if bytes.len() > MAX_BYTES {
+                let batch_fb = common_origin_fallback_ops(&deduped);
+                let cum_fb = covers_from_generation
+                    .and_then(|_| common_origin_fallback_ops(&cumulative_ops));
 
-            let fallback_head =
-                if batch_fb.is_none() && (covers_from_generation.is_none() || cum_fb.is_none()) {
+                let fallback_head = if batch_fb.is_none()
+                    && (covers_from_generation.is_none() || cum_fb.is_none())
+                {
                     DurablePurgeHead {
                         cache_id: self.cache_id.clone(),
                         generation,
@@ -356,6 +522,9 @@ impl DurablePurgeBus {
                         covers_from_generation: None,
                         cumulative_ops: Vec::new(),
                         cumulative_integrity: None,
+                        drift_history_from_generation: None,
+                        drift_history_ops: Vec::new(),
+                        drift_history_integrity: None,
                     }
                 } else {
                     let fb_batch_ops = batch_fb.unwrap_or_else(|| {
@@ -392,30 +561,37 @@ impl DurablePurgeBus {
                         covers_from_generation: fb_covers,
                         cumulative_ops: fb_cum_ops,
                         cumulative_integrity: fb_integrity,
+                        drift_history_from_generation: None,
+                        drift_history_ops: Vec::new(),
+                        drift_history_integrity: None,
                     }
                 };
 
-            bytes = serde_json::to_vec(&fallback_head).map_err(|err| {
-                Error::ConfigValidation(format!("serializing purge fallback: {err}"))
-            })?;
-            if bytes.len() > MAX_BYTES {
-                bytes = serde_json::to_vec(&DurablePurgeHead {
-                    cache_id: self.cache_id.clone(),
-                    generation,
-                    mode: PurgeMode::Prefix,
-                    target: String::new(),
-                    batch_ops: Vec::new(),
-                    covers_from_generation: None,
-                    cumulative_ops: Vec::new(),
-                    cumulative_integrity: None,
-                })
-                .map_err(|err| {
-                    Error::ConfigValidation(format!("serializing full purge fallback: {err}"))
+                bytes = serde_json::to_vec(&fallback_head).map_err(|err| {
+                    Error::ConfigValidation(format!("serializing purge fallback: {err}"))
                 })?;
                 if bytes.len() > MAX_BYTES {
-                    return Err(Error::ConfigValidation(
-                        "serialized purge event exceeds 64 KiB".into(),
-                    ));
+                    bytes = serde_json::to_vec(&DurablePurgeHead {
+                        cache_id: self.cache_id.clone(),
+                        generation,
+                        mode: PurgeMode::Prefix,
+                        target: String::new(),
+                        batch_ops: Vec::new(),
+                        covers_from_generation: None,
+                        cumulative_ops: Vec::new(),
+                        cumulative_integrity: None,
+                        drift_history_from_generation: None,
+                        drift_history_ops: Vec::new(),
+                        drift_history_integrity: None,
+                    })
+                    .map_err(|err| {
+                        Error::ConfigValidation(format!("serializing full purge fallback: {err}"))
+                    })?;
+                    if bytes.len() > MAX_BYTES {
+                        return Err(Error::ConfigValidation(
+                            "serialized purge event exceeds 64 KiB".into(),
+                        ));
+                    }
                 }
             }
         }
@@ -477,7 +653,18 @@ impl DurablePurgeBus {
         }
         let delta = head.generation - *last;
         let count = if delta > 1 {
-            if delta == 2
+            if let Some(d_from) = head.drift_history_from_generation
+                && d_from <= (*last).saturating_add(1)
+                && !head.drift_history_ops.is_empty()
+            {
+                let mut total = 0usize;
+                for entry in &head.drift_history_ops {
+                    if entry.last_seen_generation > *last {
+                        total = total.saturating_add(apply(&entry.op));
+                    }
+                }
+                total
+            } else if delta == 2
                 && head.covers_from_generation == Some(head.generation - 1)
                 && (*last).checked_add(1) == head.covers_from_generation
                 && !head.cumulative_ops.is_empty()
@@ -596,6 +783,95 @@ fn compute_cumulative_integrity(
     hasher.update(&batch_json);
     hasher.update((cum_json.len() as u64).to_le_bytes());
     hasher.update(&cum_json);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use core::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn validate_drift_history(head: &DurablePurgeHead) -> Result<(), Error> {
+    let invalid = || Error::ConfigValidation("invalid distributed purge head".into());
+    if head.drift_history_from_generation.is_none()
+        && head.drift_history_ops.is_empty()
+        && head.drift_history_integrity.is_none()
+    {
+        return Ok(());
+    }
+    let Some(d_from) = head.drift_history_from_generation else {
+        return Err(invalid());
+    };
+    if d_from == 0
+        || d_from >= head.generation
+        || head.batch_ops.is_empty()
+        || head.drift_history_ops.is_empty()
+        || !head
+            .batch_ops
+            .iter()
+            .all(|op| op.only_on_routing_mismatch && op.routing_fingerprint.is_some())
+    {
+        return Err(invalid());
+    }
+    for (i, entry) in head.drift_history_ops.iter().enumerate() {
+        if !entry.op.only_on_routing_mismatch
+            || entry.op.routing_fingerprint.is_none()
+            || entry.last_seen_generation < d_from
+            || entry.last_seen_generation > head.generation
+        {
+            return Err(invalid());
+        }
+        if head.drift_history_ops[..i]
+            .iter()
+            .any(|prev| prev.op == entry.op)
+        {
+            return Err(invalid());
+        }
+    }
+    if !head.batch_ops.iter().all(|op| {
+        head.drift_history_ops
+            .iter()
+            .any(|e| &e.op == op && e.last_seen_generation == head.generation)
+    }) {
+        return Err(invalid());
+    }
+    let expected_drift_integrity = compute_drift_history_integrity(
+        &head.cache_id,
+        head.generation,
+        d_from,
+        &head.batch_ops,
+        &head.drift_history_ops,
+    )?;
+    if head.drift_history_integrity.as_deref() != Some(expected_drift_integrity.as_str()) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn compute_drift_history_integrity(
+    cache_id: &str,
+    generation: u64,
+    drift_history_from_generation: u64,
+    batch_ops: &[BatchPurgeOp],
+    drift_history_ops: &[DriftHistoryEntry],
+) -> Result<String, Error> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"gateaegis-drift-history-v1\0");
+    hasher.update((cache_id.len() as u64).to_le_bytes());
+    hasher.update(cache_id.as_bytes());
+    hasher.update(generation.to_le_bytes());
+    hasher.update(drift_history_from_generation.to_le_bytes());
+    let batch_json = serde_json::to_vec(batch_ops).map_err(|err| {
+        Error::ConfigValidation(format!("serializing drift batch_ops integrity: {err}"))
+    })?;
+    let history_json = serde_json::to_vec(drift_history_ops).map_err(|err| {
+        Error::ConfigValidation(format!("serializing drift_history_ops integrity: {err}"))
+    })?;
+    hasher.update((batch_json.len() as u64).to_le_bytes());
+    hasher.update(&batch_json);
+    hasher.update((history_json.len() as u64).to_le_bytes());
+    hasher.update(&history_json);
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for b in digest {
@@ -923,6 +1199,9 @@ mod tests {
             covers_from_generation: None,
             cumulative_ops: Vec::new(),
             cumulative_integrity: None,
+            drift_history_from_generation: None,
+            drift_history_ops: Vec::new(),
+            drift_history_integrity: None,
         })
         .expect("overhead")
         .len();
@@ -1250,6 +1529,393 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(integrity_dir);
         let _ = std::fs::remove_dir_all(fresh_dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drift_check_coalescing_preserves_integrity_and_real_gap_flushes() {
+        /// Mirrors the pre-extension 2-generation wire schema so this test proves older builds
+        /// can still parse, validate, poll, and publish alongside multi-generation drift records.
+        #[derive(Debug, Deserialize)]
+        struct ParentWirePurgeHead {
+            cache_id: String,
+            generation: u64,
+            #[serde(default)]
+            batch_ops: Vec<BatchPurgeOp>,
+            #[serde(default)]
+            covers_from_generation: Option<u64>,
+            #[serde(default)]
+            cumulative_ops: Vec<BatchPurgeOp>,
+            #[serde(default)]
+            cumulative_integrity: Option<String>,
+        }
+
+        let validate_as_parent = |bytes: &[u8]| -> ParentWirePurgeHead {
+            let h: ParentWirePurgeHead =
+                serde_json::from_slice(bytes).expect("parent must parse head");
+            assert_eq!(h.cache_id, "c1");
+            assert!(h.generation > 0);
+            if h.covers_from_generation.is_some()
+                || !h.cumulative_ops.is_empty()
+                || h.cumulative_integrity.is_some()
+            {
+                assert!(h.generation >= 2);
+                assert_eq!(h.covers_from_generation, Some(h.generation - 1));
+                assert_ne!(h.cumulative_ops.len(), 0);
+                assert_ne!(h.batch_ops.len(), 0);
+                assert!(cumulative_covers_batch(&h.cumulative_ops, &h.batch_ops));
+                let expected = compute_cumulative_integrity(
+                    &h.cache_id,
+                    h.generation,
+                    h.generation - 1,
+                    &h.batch_ops,
+                    &h.cumulative_ops,
+                )
+                .expect("parent integrity");
+                assert_eq!(h.cumulative_integrity.as_deref(), Some(expected.as_str()));
+            }
+            h
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "gateaegis-drift-coalesce-{}-{}",
+            std::process::id(),
+            super::super::unix_now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let writer = DurablePurgeBus::new(&dir, "c1".into()).expect("writer");
+        let r_caught_up = DurablePurgeBus::new(&dir, "c1".into()).expect("r_caught_up");
+        let r_mid = DurablePurgeBus::new(&dir, "c1".into()).expect("r_mid");
+        let r_behind = DurablePurgeBus::new(&dir, "c1".into()).expect("r_behind");
+
+        let op_real = BatchPurgeOp::unconditional(PurgeMode::Exact, "http://inv.example/a".into());
+        let drift_a = BatchPurgeOp::drift_check_only("http://inv.example/".into(), "fp-a".into());
+        let drift_b = BatchPurgeOp::drift_check_only("http://other.example/".into(), "fp-b".into());
+
+        // Gen 1: real Exact purge. `r_caught_up` & `r_mid` consume it; `r_behind` stays at 0.
+        assert_eq!(
+            writer
+                .publish_batch_with_fallback(std::slice::from_ref(&op_real), None)
+                .expect("g1"),
+            1
+        );
+        assert_eq!(r_caught_up.poll(|_| 1).expect("poll g1"), 1);
+        assert_eq!(r_mid.poll(|_| 1).expect("mid poll g1"), 1);
+
+        // Gen 2 (`drift_a`): `r_mid` consumes gen 2 (cursor 2), then misses gen 3 & 4 (`drift_b`).
+        assert_eq!(
+            writer
+                .publish_batch_with_fallback(std::slice::from_ref(&drift_a), None)
+                .expect("g2"),
+            2
+        );
+        assert_eq!(r_mid.poll(|_| 1).expect("mid poll g2"), 1);
+        assert_eq!(*r_mid.last_generation.lock().expect("cursor"), 2);
+
+        // Gen 3 & 4 (`drift_b`): 3-generation drift run 2..=4.
+        assert_eq!(
+            writer
+                .publish_batch_with_fallback(std::slice::from_ref(&drift_b), None)
+                .expect("g3"),
+            3
+        );
+        assert_eq!(
+            writer
+                .publish_batch_with_fallback(std::slice::from_ref(&drift_b), None)
+                .expect("g4"),
+            4
+        );
+
+        let intact_g4 = std::fs::read(&writer.head_path).expect("read g4 bytes");
+        // Older 2-generation readers/writers MUST accept gen 4 (`covers_from_generation == 3`).
+        let parent_view = validate_as_parent(&intact_g4);
+        assert_eq!(parent_view.generation, 4);
+        assert_eq!(parent_view.covers_from_generation, Some(3));
+
+        let head4 = writer.read().expect("read g4").expect("some g4");
+        assert_eq!(head4.generation, 4);
+        assert_eq!(head4.covers_from_generation, Some(3));
+        assert_eq!(head4.drift_history_from_generation, Some(2));
+        assert_eq!(
+            head4.drift_history_ops,
+            vec![
+                DriftHistoryEntry {
+                    op: drift_a.clone(),
+                    last_seen_generation: 2,
+                },
+                DriftHistoryEntry {
+                    op: drift_b.clone(),
+                    last_seen_generation: 4,
+                },
+            ]
+        );
+        assert!(head4.drift_history_integrity.is_some());
+
+        // Tampering `drift_history_from_generation` (2 -> 1), dropping an entry, or mutating
+        // `last_seen_generation` MUST fail integrity verification without advancing cursor.
+        for tamper in [
+            |v: &mut serde_json::Value| {
+                v["drift_history_from_generation"] = serde_json::json!(1u64);
+            },
+            |v: &mut serde_json::Value| {
+                v["drift_history_ops"] = serde_json::json!([DriftHistoryEntry {
+                    op: BatchPurgeOp::drift_check_only(
+                        "http://other.example/".into(),
+                        "fp-b".into()
+                    ),
+                    last_seen_generation: 4,
+                }]);
+            },
+            |v: &mut serde_json::Value| {
+                v["drift_history_ops"][0]["last_seen_generation"] = serde_json::json!(3u64);
+            },
+            |v: &mut serde_json::Value| {
+                v.as_object_mut()
+                    .expect("obj")
+                    .remove("drift_history_integrity");
+            },
+        ] {
+            let mut val: serde_json::Value = serde_json::from_slice(&intact_g4).expect("parse g4");
+            tamper(&mut val);
+            std::fs::write(&writer.head_path, serde_json::to_vec(&val).expect("ser"))
+                .expect("write");
+            assert!(
+                r_caught_up
+                    .poll(|_| unreachable!("tampered drift history must not apply"))
+                    .is_err()
+            );
+            assert_eq!(*r_caught_up.last_generation.lock().expect("cursor"), 1);
+        }
+
+        // Restore intact gen 4:
+        // - `r_caught_up` (cursor 1) replays BOTH `drift_a` (gen 2) and `drift_b` (gen 4).
+        // - `r_mid` (cursor 2) replays ONLY `drift_b` (gen 4), NOT already-consumed `drift_a`!
+        // - `r_behind` (cursor 0, missed real gen 1) MUST perform a full flush (`Prefix ""`).
+        std::fs::write(&writer.head_path, &intact_g4).expect("restore g4");
+        let mut seen_caught_up = Vec::new();
+        assert_eq!(
+            r_caught_up
+                .poll(|op| {
+                    seen_caught_up.push(op.clone());
+                    1
+                })
+                .expect("poll caught up"),
+            2
+        );
+        assert_eq!(seen_caught_up, vec![drift_a.clone(), drift_b.clone()]);
+        assert_eq!(*r_caught_up.last_generation.lock().expect("cursor"), 4);
+
+        let mut seen_mid = Vec::new();
+        assert_eq!(
+            r_mid
+                .poll(|op| {
+                    seen_mid.push(op.clone());
+                    1
+                })
+                .expect("poll mid"),
+            1
+        );
+        assert_eq!(seen_mid, vec![drift_b.clone()]);
+        assert_eq!(*r_mid.last_generation.lock().expect("cursor"), 4);
+
+        let mut seen_behind = Vec::new();
+        assert_eq!(
+            r_behind
+                .poll(|op| {
+                    seen_behind.push((op.mode.clone(), op.target.clone()));
+                    1
+                })
+                .expect("poll behind"),
+            1
+        );
+        assert_eq!(seen_behind, vec![(PurgeMode::Prefix, String::new())]);
+        assert_eq!(*r_behind.last_generation.lock().expect("cursor"), 4);
+
+        // Re-appearing `drift_a` at gen 5 updates `last_seen_generation` from 2 -> 5 so `r_mid`
+        // (at cursor 4) applies it cleanly.
+        assert_eq!(
+            writer
+                .publish_batch_with_fallback(std::slice::from_ref(&drift_a), None)
+                .expect("g5"),
+            5
+        );
+        let head5 = writer.read().expect("read g5").expect("some g5");
+        assert_eq!(head5.drift_history_from_generation, Some(2));
+        assert!(
+            head5
+                .drift_history_ops
+                .iter()
+                .any(|e| e.op == drift_a && e.last_seen_generation == 5)
+        );
+        let mut seen_mid5 = Vec::new();
+        assert_eq!(
+            r_mid
+                .poll(|op| {
+                    seen_mid5.push(op.clone());
+                    1
+                })
+                .expect("poll mid g5"),
+            1
+        );
+        assert_eq!(seen_mid5, vec![drift_a.clone()]);
+
+        // Mixed cumulative record followed by a new drift-check-only write MUST NOT claim to cover
+        // the earlier non-drift generation:
+        // Gen 6 = Exact(/x), Gen 7 = followup drift_a (covers_from = 6, mixed cumulative),
+        // Gen 8 = drift_b -> drift_history_from_generation = Some(7), covers_from = Some(7).
+        let op_x = BatchPurgeOp::unconditional(PurgeMode::Exact, "http://inv.example/x".into());
+        assert_eq!(
+            writer
+                .publish_batch_with_fallback(std::slice::from_ref(&op_x), None)
+                .expect("g6"),
+            6
+        );
+        assert_eq!(r_caught_up.poll(|_| 1).expect("poll g6"), 1);
+        assert_eq!(
+            writer
+                .publish_batch_with_fallback(
+                    std::slice::from_ref(&drift_a),
+                    Some((6, std::slice::from_ref(&op_x))),
+                )
+                .expect("g7"),
+            7
+        );
+        assert_eq!(
+            writer
+                .publish_batch_with_fallback(std::slice::from_ref(&drift_b), None)
+                .expect("g8"),
+            8
+        );
+        let head8 = writer.read().expect("read g8").expect("some g8");
+        assert_eq!(head8.covers_from_generation, Some(7));
+        assert_eq!(head8.drift_history_from_generation, Some(7));
+
+        let mut seen_c6 = Vec::new();
+        assert_eq!(
+            r_caught_up
+                .poll(|op| {
+                    seen_c6.push(op.clone());
+                    1
+                })
+                .expect("poll c6"),
+            2
+        );
+        assert_eq!(seen_c6, vec![drift_a.clone(), drift_b.clone()]);
+
+        let mut seen_c5 = Vec::new();
+        assert_eq!(
+            r_behind
+                .poll(|op| {
+                    seen_c5.push((op.mode.clone(), op.target.clone()));
+                    1
+                })
+                .expect("poll c5"),
+            1
+        );
+        assert_eq!(seen_c5, vec![(PurgeMode::Prefix, String::new())]);
+
+        // Drift-history-only >64 KiB overflow across many distinct origins MUST shed ONLY
+        // `drift_history_*` and keep the current generation's small `only_on_routing_mismatch` op
+        // intact (NOT downgraded to unconditional `Prefix`!).
+        let overflow_dir = std::env::temp_dir().join(format!(
+            "gateaegis-drift-hist-overflow-{}-{}",
+            std::process::id(),
+            super::super::unix_now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&overflow_dir);
+        std::fs::create_dir_all(&overflow_dir).expect("mkdir overflow");
+        let w_ov = DurablePurgeBus::new(&overflow_dir, "c1".into()).expect("w_ov");
+        let pad_a = "a".repeat(48);
+        let pad_b = "b".repeat(48);
+        let pad_c = "c".repeat(48);
+        let mut shed_observed = false;
+        for idx in 1..=260u32 {
+            let op = BatchPurgeOp::drift_check_only(
+                format!("https://n{idx:03}.{pad_a}.{pad_b}.{pad_c}.example/"),
+                "0123456789abcdef0123456789abcdef".into(),
+            );
+            let g = w_ov
+                .publish_batch_with_fallback(std::slice::from_ref(&op), None)
+                .expect("publish distinct origin");
+            let raw = std::fs::read(&w_ov.head_path).expect("read ov head");
+            let _ = validate_as_parent(&raw);
+            let parsed = w_ov.read().expect("read ov").expect("some ov");
+            assert_eq!(parsed.generation, g);
+            assert_eq!(
+                parsed.batch_ops,
+                vec![op.clone()],
+                "small current-generation drift-check op must stay exact even when drift history overflows"
+            );
+            if idx > 10 && parsed.drift_history_from_generation.is_none() {
+                shed_observed = true;
+                assert_eq!(parsed.covers_from_generation, Some(g - 1));
+                break;
+            }
+        }
+        assert!(
+            shed_observed,
+            "expected drift_history overflow shedding within 260 distinct origins"
+        );
+
+        // Single huge (>64 KiB) drift-check op itself still downgrades cleanly to valid head.
+        let huge_drift = BatchPurgeOp::drift_check_only(
+            format!("http://inv.example/{}", "x".repeat(66_000)),
+            "fp-huge".into(),
+        );
+        let g_huge = w_ov
+            .publish_batch_with_fallback(std::slice::from_ref(&huge_drift), None)
+            .expect("huge overflow");
+        let head_huge = w_ov.read().expect("read huge").expect("some huge");
+        assert_eq!(head_huge.generation, g_huge);
+        assert!(head_huge.drift_history_from_generation.is_none());
+
+        // Pure drift-check-only follow-up (`followup = Some(...)`) MUST preserve the preceding
+        // pure drift-check history across 3+ generations instead of forcing a full cache flush.
+        let fu_dir = std::env::temp_dir().join(format!(
+            "gateaegis-drift-followup-{}-{}",
+            std::process::id(),
+            super::super::unix_now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&fu_dir);
+        std::fs::create_dir_all(&fu_dir).expect("mkdir fu");
+        let w_fu = DurablePurgeBus::new(&fu_dir, "c1".into()).expect("w_fu");
+        let r_fu = DurablePurgeBus::new(&fu_dir, "c1".into()).expect("r_fu");
+        assert_eq!(
+            w_fu.publish_batch_with_fallback(std::slice::from_ref(&drift_a), None)
+                .expect("fu g1"),
+            1
+        );
+        assert_eq!(
+            w_fu.publish_batch_with_fallback(std::slice::from_ref(&drift_b), None)
+                .expect("fu g2"),
+            2
+        );
+        assert_eq!(
+            w_fu.publish_batch_with_fallback(
+                std::slice::from_ref(&drift_b),
+                Some((2, std::slice::from_ref(&drift_b))),
+            )
+            .expect("fu g3"),
+            3
+        );
+        let head_fu3 = w_fu.read().expect("read fu3").expect("some fu3");
+        assert_eq!(head_fu3.covers_from_generation, Some(2));
+        assert_eq!(head_fu3.drift_history_from_generation, Some(1));
+        let mut seen_fu = Vec::new();
+        assert_eq!(
+            r_fu.poll(|op| {
+                seen_fu.push(op.clone());
+                1
+            })
+            .expect("poll fu3"),
+            2
+        );
+        assert_eq!(seen_fu, vec![drift_a.clone(), drift_b.clone()]);
+        let _ = std::fs::remove_dir_all(fu_dir);
+
+        let _ = std::fs::remove_dir_all(overflow_dir);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

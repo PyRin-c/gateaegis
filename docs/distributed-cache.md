@@ -62,9 +62,16 @@ route/`try_files` checks are present), or to a full cache flush for that cache I
 when no shared origin boundary exists or the fallback still exceeds 64 KiB (which
 may evict unrelated keys in the same cache ID). Nodes poll before lookup.
 Unrecoverable generation gaps flush the whole local cache; a contiguous
-cumulative follow-up covering the single immediately preceding generation (such
-as a `response_filter` adding a target after upstream commit) is verified by a
-SHA-256 integrity digest and replayed directly without a full flush. A successful
+2-generation cumulative follow-up covering the immediately preceding generation
+(such as a `response_filter` adding a target after upstream commit, or two
+adjacent drift-check-only notifications), or a contiguous multi-generation run
+of drift-check-only notifications recorded in the optional drift-history
+extension (each tagged with its most recent generation so already-consumed
+operations are not replayed), is verified by a SHA-256 integrity digest and
+replayed directly without a full flush. When only accumulated drift history or
+cumulative drift metadata causes a record to exceed 64 KiB, that optional
+history is shed first so the current generation's exact operations remain intact
+whenever they fit within 64 KiB. A successful
 API response acknowledges publication and local processing only. Requests already
 in progress can finish. Reads bypass cache on coordination errors. Retry
 unsuccessful purges and monitor logs for automatic invalidation failures after
@@ -74,6 +81,14 @@ The shared filesystem adds a read to each eligible request. Measure its latency
 and availability before deployment. The head may contain sensitive query data.
 Restrict read and write access to trusted operators. To reset a head, drain every
 node and discard all corresponding local caches first.
+
+When upgrading or rolling back between builds that support the optional
+multi-generation drift-history extension and earlier builds that only understand
+the 2-generation cumulative contract, the shared head preserves the strict
+2-generation `covers_from_generation` / `cumulative_ops` schema so older nodes
+continue reading, polling, and publishing (including automatic and admin purges)
+without error; older readers ignore unknown extension fields and fall back to a
+bounded full cache flush across gaps of 3 or more generations.
 
 When upgrading a cluster on non-default listener ports from an older build that
 keyed omitted-port `Host` headers by the listener socket port instead of the

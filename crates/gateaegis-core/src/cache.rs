@@ -14746,32 +14746,39 @@ impl HierarchicalCache {
             // Standalone cache without published snapshot metadata: fail closed to origin scope.
             return TryFilesGuardDecision::PurgeOriginScope;
         }
-        let mut combined = TryFilesGuardDecision::Skip;
-        for snap in &snapshots {
-            // 1. Evaluate whole-table routing fingerprint FIRST (before any local `try_files`
-            //    disk check) so routing, priority, rewrite, `strip_prefix`, `try_files`, or
-            //    `key_template` drift can never be masked by a local static file.
-            if let Some(expected_fp) = &op.routing_fingerprint
-                && snap.routing_table_fingerprint != *expected_fp
-            {
-                return TryFilesGuardDecision::PurgeOriginScope;
-            }
-            // 2. Drift-check-only ops skip with zero evictions when the routing table matches
-            //    (failing closed if the fingerprint field is missing).
-            if op.only_on_routing_mismatch {
-                if op.routing_fingerprint.is_none() {
+        // 1. Evaluate whole-table routing fingerprint across ALL live published snapshots FIRST
+        //    (before any local filesystem `try_files` checks) so routing, priority, rewrite,
+        //    `strip_prefix`, `try_files`, or `key_template` drift on any active generation fails
+        //    closed immediately with zero disk I/O.
+        if op.only_on_routing_mismatch && op.routing_fingerprint.is_none() {
+            return TryFilesGuardDecision::PurgeOriginScope;
+        }
+        if let Some(expected_fp) = &op.routing_fingerprint {
+            for snap in &snapshots {
+                if snap.routing_table_fingerprint != *expected_fp {
                     return TryFilesGuardDecision::PurgeOriginScope;
                 }
-                continue;
             }
-            // 3. Routing table matches identically: evaluate any `try_files` disk guards
-            //    against this node's local static mounts.
+        }
+        // 2. All live snapshots match the publisher's routing table: drift-check-only ops skip
+        //    with zero evictions, and unguarded ops apply exact immediately.
+        if op.only_on_routing_mismatch {
+            return TryFilesGuardDecision::Skip;
+        }
+        if op.try_files_guards.is_empty() {
+            return TryFilesGuardDecision::ApplyExact;
+        }
+        // 3. Evaluate any `try_files` disk guards against each live snapshot's local static mounts.
+        let mut combined = TryFilesGuardDecision::Skip;
+        for snap in &snapshots {
             let mut snap_decision = TryFilesGuardDecision::ApplyExact;
             for guard in &op.try_files_guards {
                 let Some((mount, entries)) = snap.try_files_mounts.get(&guard.route_id) else {
                     snap_decision = TryFilesGuardDecision::PurgeOriginScope;
                     break;
                 };
+                #[cfg(test)]
+                TRY_FILES_GUARD_DISK_CHECKS.fetch_add(1, Ordering::Relaxed);
                 match mount.resolve_try_files_sync(
                     &guard.forwarded_path,
                     guard.query.as_deref(),
@@ -14829,6 +14836,10 @@ impl HierarchicalCache {
             .map_or(Ok(0), |bus| bus.poll(|op| self.apply_batch_op_sync(op)))
     }
 }
+
+#[cfg(test)]
+static TRY_FILES_GUARD_DISK_CHECKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TryFilesGuardDecision {
@@ -24848,5 +24859,100 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn evaluate_receiver_checks_short_circuits_all_snapshots_before_disk_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "gateaegis-eval-checks-order-{}-{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("rolling.txt"), b"static-file").expect("write");
+
+        let mount = Arc::new(
+            crate::static_files::StaticFileMount::open(&crate::static_files::StaticMountSpec {
+                root: dir.clone(),
+                index: "index.html".into(),
+                precompressed: false,
+                dynamic_compression: false,
+                autoindex: crate::AutoIndexFormat::Off,
+                mime_types: BTreeMap::new(),
+                default_type: None,
+            })
+            .expect("open mount"),
+        );
+
+        let mut mounts_map = HashMap::new();
+        mounts_map.insert(
+            "spa_0".to_string(),
+            (
+                Arc::clone(&mount),
+                vec!["$uri".to_string(), "/obj/pub".to_string()],
+            ),
+        );
+
+        let cache = HierarchicalCache::new(HierarchicalCacheSpec {
+            id: "eval-order".into(),
+            memory_max_bytes: 1024 * 1024,
+            max_object_bytes: 64 * 1024,
+            collapsed_forwarding: false,
+            l2_write_policy: CacheL2WritePolicy::Never,
+            ..HierarchicalCacheSpec::default()
+        })
+        .expect("cache");
+
+        let old_snap_matching = Arc::new(PublishedRoutingSnapshot {
+            routing_table_fingerprint: "fp-match".into(),
+            try_files_mounts: mounts_map.clone(),
+        });
+        let new_snap_drifted = Arc::new(PublishedRoutingSnapshot {
+            routing_table_fingerprint: "fp-drift".into(),
+            try_files_mounts: mounts_map.clone(),
+        });
+        cache.register_live_routing_snapshot(Arc::downgrade(&old_snap_matching));
+        cache.register_live_routing_snapshot(Arc::downgrade(&new_snap_drifted));
+
+        let op = BatchPurgeOp::with_checks(
+            PurgeMode::Exact,
+            "http://inv.example/obj/pub".into(),
+            Some("fp-match".into()),
+            vec![TryFilesPurgeGuard {
+                route_id: "spa_0".into(),
+                forwarded_path: "/rolling.txt".into(),
+                query: None,
+                expected_redirect_path: "/obj/pub".into(),
+                expected_redirect_query: None,
+            }],
+        );
+
+        let before = TRY_FILES_GUARD_DISK_CHECKS.load(Ordering::Relaxed);
+        assert_eq!(
+            cache.evaluate_receiver_checks(&op),
+            TryFilesGuardDecision::PurgeOriginScope
+        );
+        let after_mismatch = TRY_FILES_GUARD_DISK_CHECKS.load(Ordering::Relaxed);
+        assert_eq!(
+            after_mismatch, before,
+            "fingerprint mismatch on later live snapshot must short-circuit before any disk check"
+        );
+
+        // Once the drifted snapshot retires and only matching snapshots remain, disk check runs
+        // and resolves `ServeStatic` -> `Skip`.
+        drop(new_snap_drifted);
+        assert_eq!(
+            cache.evaluate_receiver_checks(&op),
+            TryFilesGuardDecision::Skip
+        );
+        let after_match = TRY_FILES_GUARD_DISK_CHECKS.load(Ordering::Relaxed);
+        assert!(
+            after_match > after_mismatch,
+            "matching snapshots must proceed to local try_files disk check"
+        );
+
+        drop(old_snap_matching);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -7747,11 +7747,13 @@ struct UnsafeInvalidationState {
     upstream_succeeded: bool,
     committed_ops: std::collections::BTreeMap<String, Vec<crate::cache::BatchPurgeOp>>,
     committed_generations: std::collections::BTreeMap<String, u64>,
+    committed_canonical_refs: std::collections::BTreeMap<String, Vec<(String, Option<String>)>>,
 }
 
 struct PendingFollowupBatch {
     cid: String,
     new_ops: Vec<crate::cache::BatchPurgeOp>,
+    new_canonical_refs: Vec<(String, Option<String>)>,
     followup: Option<(u64, Vec<crate::cache::BatchPurgeOp>)>,
 }
 
@@ -7841,6 +7843,13 @@ impl UnsafeInvalidationContext {
         }
         let inner = Arc::clone(&self.inner);
         let handle = tokio::spawn(async move {
+            let upstream_canonical_refs: Vec<(String, Option<String>)> =
+                canonicalize_same_origin_refs(
+                    &inner.scheme,
+                    &inner.cache_authority,
+                    &inner.public_base_path,
+                    &refs,
+                );
             let ops_by_cache = resolve_cross_route_location_ops(
                 &inner.snap,
                 &inner.listener_id,
@@ -7865,6 +7874,8 @@ impl UnsafeInvalidationContext {
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             st.committed_ops.insert(cid.clone(), deduped);
+                            st.committed_canonical_refs
+                                .insert(cid.clone(), upstream_canonical_refs.clone());
                             if let Some(gen_num) = gen_opt {
                                 st.committed_generations.insert(cid, gen_num);
                             }
@@ -7883,12 +7894,113 @@ impl UnsafeInvalidationContext {
         let _ = handle.await;
     }
 
+    fn collect_pending_followups(
+        &self,
+        tagged_refs: &[(String, (String, Option<String>))],
+    ) -> Vec<PendingFollowupBatch> {
+        type DeltaGroup = (Vec<(String, Option<String>)>, Vec<String>, Vec<String>);
+        type PrevStateMap = std::collections::BTreeMap<
+            String,
+            (Option<u64>, Option<Vec<crate::cache::BatchPurgeOp>>),
+        >;
+
+        // Snapshot committed per-cache state under the short lock and group cache IDs sharing the
+        // exact same canonical reference delta so route resolution runs ONCE per unique delta set
+        // outside the lock rather than O(N^2) across N caches.
+        let (grouped_deltas, prev_state): (Vec<DeltaGroup>, PrevStateMap) = {
+            let st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !st.upstream_succeeded {
+                return Vec::new();
+            }
+            let mut groups: Vec<DeltaGroup> = Vec::new();
+            let mut prev_map: PrevStateMap = std::collections::BTreeMap::new();
+            for cid in self.inner.snap.caches.keys() {
+                let committed_refs = st.committed_canonical_refs.get(cid);
+                let mut delta_raw_refs = Vec::new();
+                let mut delta_canonical_refs = Vec::new();
+                for (raw_ref, canon) in tagged_refs {
+                    if !committed_refs.is_some_and(|c| c.contains(canon))
+                        && !delta_canonical_refs.contains(canon)
+                    {
+                        delta_raw_refs.push(raw_ref.clone());
+                        delta_canonical_refs.push(canon.clone());
+                    }
+                }
+                if delta_canonical_refs.is_empty() {
+                    continue;
+                }
+                prev_map.insert(
+                    cid.clone(),
+                    (
+                        st.committed_generations.get(cid).copied(),
+                        st.committed_ops.get(cid).cloned(),
+                    ),
+                );
+                if let Some((_, _, cids)) = groups
+                    .iter_mut()
+                    .find(|(canon_key, _, _)| *canon_key == delta_canonical_refs)
+                {
+                    cids.push(cid.clone());
+                } else {
+                    groups.push((delta_canonical_refs, delta_raw_refs, vec![cid.clone()]));
+                }
+            }
+            (groups, prev_map)
+        };
+
+        let mut out = Vec::new();
+        for (delta_canonical_refs, delta_raw_refs, cids) in grouped_deltas {
+            let resolved_for_delta = resolve_cross_route_location_ops(
+                &self.inner.snap,
+                &self.inner.listener_id,
+                &self.inner.scheme,
+                &self.inner.host,
+                &self.inner.http_host,
+                &self.inner.cache_authority,
+                &self.inner.public_base_path,
+                None,
+                &delta_raw_refs,
+            );
+            for cid in cids {
+                let Some(ops) = resolved_for_delta.get(&cid) else {
+                    continue;
+                };
+                // Deduplicate only within the newly introduced delta so a newly added or replaced
+                // public URI that resolves to an already-committed publisher key still publishes a
+                // follow-up generation for peers that reloaded routing rules after the upstream
+                // commit.
+                let new_ops = crate::cache::dedup_batch_ops(ops);
+                if new_ops.is_empty() {
+                    continue;
+                }
+                let followup = prev_state.get(&cid).and_then(|(gen_opt, prev_ops_opt)| {
+                    gen_opt.and_then(|g| prev_ops_opt.as_ref().map(|prev| (g, prev.clone())))
+                });
+                out.push(PendingFollowupBatch {
+                    cid,
+                    new_ops,
+                    new_canonical_refs: delta_canonical_refs.clone(),
+                    followup,
+                });
+            }
+        }
+        out
+    }
+
     /// If the origin succeeded AND `ProxyHandler::response_filter` preserved a 2xx/3xx status
-    /// while adding new `Location`/`Content-Location` references whose resolved cache operations
-    /// were not already committed on the upstream response, publishes those genuinely new
-    /// operations (attaching cumulative replay metadata when extending the immediately preceding
-    /// upstream generation so peer nodes never flush unrelated entries). Never treats an upstream
-    /// failure rewritten to 2xx/3xx as a successful origin mutation.
+    /// while adding or replacing `Location`/`Content-Location` references not already committed
+    /// on the upstream response, resolves ONLY the newly introduced canonical same-origin
+    /// references per cache ID and publishes genuinely new operations (attaching cumulative
+    /// replay metadata when extending the immediately preceding upstream generation). Unchanged
+    /// references (including equivalent relative/absolute rewrites) are skipped before
+    /// aggregation so no redundant drift-check generation is emitted, while newly introduced or
+    /// replaced references always publish so peers that reloaded after the upstream generation
+    /// observe the update. Never treats an upstream failure rewritten to 2xx/3xx as a successful
+    /// origin mutation.
     async fn on_final_response(&self, status: StatusCode, headers: &http::HeaderMap) {
         if !(status.is_success() || status.is_redirection()) {
             return;
@@ -7897,50 +8009,23 @@ impl UnsafeInvalidationContext {
         if refs.is_empty() {
             return;
         }
-        let resolved = resolve_cross_route_location_ops(
-            &self.inner.snap,
-            &self.inner.listener_id,
-            &self.inner.scheme,
-            &self.inner.host,
-            &self.inner.http_host,
-            &self.inner.cache_authority,
-            &self.inner.public_base_path,
-            None,
-            &refs,
-        );
-        let pending_by_cache: Vec<PendingFollowupBatch> = {
-            let st = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !st.upstream_succeeded {
-                return;
-            }
-            resolved
-                .into_iter()
-                .filter_map(|(cid, ops)| {
-                    let prev_ops = st.committed_ops.get(&cid);
-                    let new_ops: Vec<_> = crate::cache::dedup_batch_ops(&ops)
-                        .into_iter()
-                        .filter(|op| !prev_ops.is_some_and(|committed| committed.contains(op)))
-                        .collect();
-                    if new_ops.is_empty() {
-                        return None;
-                    }
-                    let followup = st
-                        .committed_generations
-                        .get(&cid)
-                        .copied()
-                        .and_then(|g| prev_ops.map(|prev| (g, prev.clone())));
-                    Some(PendingFollowupBatch {
-                        cid,
-                        new_ops,
-                        followup,
-                    })
-                })
-                .collect()
-        };
+        let tagged_refs: Vec<(String, (String, Option<String>))> = refs
+            .into_iter()
+            .filter_map(|raw_ref| {
+                let (t_path, t_query) = crate::cache::resolve_same_origin_uri_ref(
+                    &self.inner.scheme,
+                    &self.inner.cache_authority,
+                    &self.inner.public_base_path,
+                    &raw_ref,
+                )?;
+                let norm_path = validate_and_normalize_path(&t_path).ok()?;
+                Some((raw_ref, (norm_path, t_query)))
+            })
+            .collect();
+        if tagged_refs.is_empty() {
+            return;
+        }
+        let pending_by_cache = self.collect_pending_followups(&tagged_refs);
         if pending_by_cache.is_empty() {
             return;
         }
@@ -7960,6 +8045,15 @@ impl UnsafeInvalidationContext {
                             let entry = st.committed_ops.entry(item.cid.clone()).or_default();
                             entry.extend(item.new_ops);
                             *entry = crate::cache::dedup_batch_ops(entry);
+                            let refs_entry = st
+                                .committed_canonical_refs
+                                .entry(item.cid.clone())
+                                .or_default();
+                            for canon in item.new_canonical_refs {
+                                if !refs_entry.contains(&canon) {
+                                    refs_entry.push(canon);
+                                }
+                            }
                             if let Some(gen_num) = gen_opt {
                                 st.committed_generations.insert(item.cid, gen_num);
                             }
@@ -7977,6 +8071,33 @@ impl UnsafeInvalidationContext {
         });
         let _ = handle.await;
     }
+}
+
+fn canonicalize_same_origin_refs(
+    scheme_str: &str,
+    cache_authority: &str,
+    public_base_path: &str,
+    raw_refs: &[String],
+) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for raw_ref in raw_refs {
+        let Some((t_path, t_query)) = crate::cache::resolve_same_origin_uri_ref(
+            scheme_str,
+            cache_authority,
+            public_base_path,
+            raw_ref,
+        ) else {
+            continue;
+        };
+        let Ok(norm_path) = validate_and_normalize_path(&t_path) else {
+            continue;
+        };
+        let pair = (norm_path, t_query);
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    }
+    out
 }
 
 /// Resolves `Location` and `Content-Location` references against the same origin, follows target
