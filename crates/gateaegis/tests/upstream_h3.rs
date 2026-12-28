@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::future::Future;
+use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -11,6 +12,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use gateaegis_core::Error;
 use gateaegis_core::acme::local::{Authority, Purpose};
 use gateaegis_core::auth::AuthRequestConfig;
 use gateaegis_core::body::{BodyError, GateBody, RequestBody};
@@ -35,6 +37,7 @@ use tokio::time::{Sleep, sleep, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
 
 const BUDGET: Duration = Duration::from_secs(6);
+const BIND_ATTEMPTS: usize = 8;
 const FRONT: &str = r#"
 [server]
 graceful_shutdown_timeout_ms = 250
@@ -80,6 +83,20 @@ retry_budget_percent = 100
         roots.display()
     ))
     .unwrap()
+}
+
+fn reserve_loopback_pair() -> Option<(std::net::TcpListener, UdpSocket)> {
+    // TCP and UDP can have different ephemeral port ranges. Let the OS choose
+    // a usable UDP port, then check that the same address is available for TCP.
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let tcp = std::net::TcpListener::bind(udp.local_addr().unwrap());
+    if tcp
+        .as_ref()
+        .is_err_and(|err| err.kind() == ErrorKind::AddrInUse)
+    {
+        return None;
+    }
+    Some((tcp.unwrap(), udp))
 }
 
 struct OriginFiles {
@@ -160,31 +177,64 @@ path_prefix = "/"
         (roots, identity)
     }
 
-    async fn start(
+    async fn start(&self, handler: &Origin, client_roots: Option<PathBuf>) -> ServerHandle {
+        self.start_pair(handler, client_roots, true).await.0
+    }
+
+    async fn start_with_silent_udp(&self, handler: &Origin) -> (ServerHandle, UdpSocket) {
+        let (origin, socket) = self.start_pair(handler, None, false).await;
+        (origin, socket.unwrap())
+    }
+
+    async fn start_pair(
         &self,
         handler: &Origin,
-        quic: bool,
         client_roots: Option<PathBuf>,
-    ) -> ServerHandle {
+        quic: bool,
+    ) -> (ServerHandle, Option<UdpSocket>) {
         let mut config = self.origin.clone();
         config.listeners[0].enable_http3 = quic;
         config.listeners[0].client_auth_trust_bundle = client_roots;
-        // Keep HTTPS and QUIC on the same port to make the TCP path observable.
-        for _ in 0..8 {
-            let origin = ServerBuilder::new(config.clone())
+        let mut last_bind_error = None;
+        for _ in 0..BIND_ATTEMPTS {
+            let Some((tcp, udp)) = reserve_loopback_pair() else {
+                continue;
+            };
+            let addr = tcp.local_addr().unwrap();
+            config.listeners[0].bind = addr;
+            let server = ServerBuilder::new(config.clone())
                 .with_handler(handler.clone())
                 .build()
-                .unwrap()
-                .start()
-                .await
                 .unwrap();
-            let listener = &origin.bound_listeners()[0];
-            if !quic || listener.quic_local_addr == Some(listener.local_addr) {
-                return origin;
+
+            // Keep both reservations through configuration and release them only
+            // for the production bind. A silent UDP socket stays bound throughout.
+            drop(tcp);
+            let silent_udp = (!quic).then_some(udp);
+            match server.start().await {
+                Err(Error::Io { context, source })
+                    if source.kind() == ErrorKind::AddrInUse
+                        && (context == format!("binding listener 'origin' on {addr}")
+                            || (quic
+                                && context
+                                    == format!(
+                                        "binding UDP socket for HTTP/3 listener 'origin' on {addr}"
+                                    ))) =>
+                {
+                    last_bind_error = Some(Error::Io { context, source });
+                }
+                result => {
+                    let origin = result.unwrap();
+                    let listener = &origin.bound_listeners()[0];
+                    assert_eq!(listener.local_addr, addr);
+                    assert_eq!(listener.quic_local_addr, quic.then_some(addr));
+                    return (origin, silent_udp);
+                }
             }
-            origin.shutdown_gracefully().await.unwrap();
         }
-        unreachable!("could not bind matching loopback TCP and UDP ports")
+        unreachable!(
+            "could not bind matching loopback TCP and UDP ports after {BIND_ATTEMPTS} attempts: {last_bind_error:?}"
+        )
     }
 }
 
@@ -355,7 +405,7 @@ async fn send(proxy: &ServerHandle, files: &OriginFiles, method: Method, path: &
 async fn h3_streams_requests_and_trailers_reuses_connections_and_retires_on_reload() {
     let files = OriginFiles::new();
     let handler = Origin::default();
-    let origin = files.start(&handler, true, None).await;
+    let origin = files.start(&handler, None).await;
     let addr = origin.bound_listeners()[0].local_addr;
     let config = files.proxy_config(addr, "h3");
     let proxy = start_proxy(config.clone()).await;
@@ -410,14 +460,7 @@ async fn h3_streams_requests_and_trailers_reuses_connections_and_retires_on_relo
 async fn h3_required_never_dials_tcp_and_prefer_h3_falls_back_to_h2_once() {
     let files = OriginFiles::new();
     let handler = Origin::default();
-    let (origin, silent_udp) = loop {
-        let origin = files.start(&handler, false, None).await;
-        let addr = origin.bound_listeners()[0].local_addr;
-        if let Ok(silent_udp) = UdpSocket::bind(addr) {
-            break (origin, silent_udp);
-        }
-        origin.shutdown_gracefully().await.unwrap();
-    };
+    let (origin, silent_udp) = files.start_with_silent_udp(&handler).await;
     let addr = silent_udp.local_addr().unwrap();
     let proxy = start_proxy(files.proxy_config(addr, "h3")).await;
     assert_eq!(
@@ -475,7 +518,7 @@ async fn h3_required_never_dials_tcp_and_prefer_h3_falls_back_to_h2_once() {
 async fn certificate_spiffe_and_client_authentication_fail_closed() {
     let files = OriginFiles::new();
     let handler = Origin::default();
-    let origin = files.start(&handler, true, None).await;
+    let origin = files.start(&handler, None).await;
     let addr = origin.bound_listeners()[0].local_addr;
     let untrusted = files.untrusted_roots();
     let mut wrong_root = files.proxy_config(addr, "prefer_h3");
@@ -503,7 +546,7 @@ async fn certificate_spiffe_and_client_authentication_fail_closed() {
     origin.shutdown_gracefully().await.unwrap();
 
     let (client_roots, identity) = files.client_identity();
-    let origin = files.start(&handler, true, Some(client_roots)).await;
+    let origin = files.start(&handler, Some(client_roots)).await;
     let addr = origin.bound_listeners()[0].local_addr;
     let mut config = files.proxy_config(addr, "prefer_h3");
     let proxy = start_proxy(config.clone()).await;
@@ -531,7 +574,7 @@ async fn certificate_spiffe_and_client_authentication_fail_closed() {
 async fn disconnect_releases_the_stream_and_a_reset_post_is_never_replayed() {
     let files = OriginFiles::new();
     let handler = Origin::default();
-    let origin = files.start(&handler, true, None).await;
+    let origin = files.start(&handler, None).await;
     let addr = origin.bound_listeners()[0].local_addr;
     let proxy = start_proxy(files.proxy_config(addr, "prefer_h3")).await;
     let mut client = front_client(&proxy, &files).await;
@@ -596,7 +639,7 @@ async fn disconnect_releases_the_stream_and_a_reset_post_is_never_replayed() {
 async fn internal_auth_uses_h3_and_upgrades_cannot_open_a_tcp_connection() {
     let files = OriginFiles::new();
     let handler = Origin::default();
-    let origin = files.start(&handler, true, None).await;
+    let origin = files.start(&handler, None).await;
     let addr = origin.bound_listeners()[0].local_addr;
     let mut config = files.proxy_config(addr, "h3");
     let mut guarded = config.routes[0].clone();
@@ -683,7 +726,7 @@ async fn syntax_validation_rejects_incompatible_upstreams() {
 async fn request_limit_and_total_stream_deadline_are_enforced() {
     let files = OriginFiles::new();
     let handler = Origin::default();
-    let origin = files.start(&handler, true, None).await;
+    let origin = files.start(&handler, None).await;
     let addr = origin.bound_listeners()[0].local_addr;
     let mut config = files.proxy_config(addr, "h3");
     config.limits.max_body_bytes = 4;
@@ -739,12 +782,13 @@ async fn request_limit_and_total_stream_deadline_are_enforced() {
 #[tokio::test]
 async fn cancelled_quic_handshake_and_fallback_without_h2_alpn_do_not_submit_requests() {
     let files = OriginFiles::new();
-    let (tcp, udp) = loop {
-        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        if let Ok(udp) = tokio::net::UdpSocket::bind(tcp.local_addr().unwrap()).await {
-            break (tcp, udp);
-        }
-    };
+    let (tcp, udp) = (0..BIND_ATTEMPTS)
+        .find_map(|_| reserve_loopback_pair())
+        .unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    udp.set_nonblocking(true).unwrap();
+    let tcp = TcpListener::from_std(tcp).unwrap();
+    let udp = tokio::net::UdpSocket::from_std(udp).unwrap();
     let proxy = start_proxy(files.proxy_config(tcp.local_addr().unwrap(), "prefer_h3")).await;
     let mut client = front_client(&proxy, &files).await;
     let cancelled = tokio::spawn(async move {
@@ -795,13 +839,7 @@ async fn cancelled_quic_handshake_and_fallback_without_h2_alpn_do_not_submit_req
 async fn concurrent_prefer_h3_requests_share_the_handshake_timeout() {
     let files = OriginFiles::new();
     let handler = Origin::default();
-    let (origin, silent_udp) = loop {
-        let origin = files.start(&handler, false, None).await;
-        if let Ok(udp) = UdpSocket::bind(origin.bound_listeners()[0].local_addr) {
-            break (origin, udp);
-        }
-        origin.shutdown_gracefully().await.unwrap();
-    };
+    let (origin, silent_udp) = files.start_with_silent_udp(&handler).await;
     let mut config = files.proxy_config(silent_udp.local_addr().unwrap(), "prefer_h3");
     config.upstreams[0].max_connections_per_endpoint = 8;
     config.upstreams[0].retry.total_timeout_ms = 4600;
@@ -845,7 +883,7 @@ async fn concurrent_prefer_h3_requests_share_the_handshake_timeout() {
 async fn concurrent_certificate_mismatch_rejects_every_request() {
     let files = OriginFiles::new();
     let handler = Origin::default();
-    let origin = files.start(&handler, true, None).await;
+    let origin = files.start(&handler, None).await;
     let mut config = files.proxy_config(origin.bound_listeners()[0].local_addr, "prefer_h3");
     config.upstreams[0].max_connections_per_endpoint = 8;
     config.upstreams[0].trust_bundle = Some(files.untrusted_roots());
@@ -876,7 +914,7 @@ async fn h3_waits_past_default_quic_idle_for_delayed_headers() {
         header_delay: Duration::from_secs(33),
         ..Origin::default()
     };
-    let origin = files.start(&handler, true, None).await;
+    let origin = files.start(&handler, None).await;
     let addr = origin.bound_listeners()[0].local_addr;
     let start = async |mode: &str| {
         let mut config = files.proxy_config(addr, mode);
