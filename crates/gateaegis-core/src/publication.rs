@@ -1,6 +1,6 @@
 //! Per-method publication windows and authenticated previews.
 
-use std::{cell::Cell, collections::BTreeMap, future::Future};
+use std::collections::BTreeMap;
 
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
@@ -26,21 +26,24 @@ pub struct PublicationWindow {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "time::serde::rfc3339::option"
+        serialize_with = "time::serde::rfc3339::option::serialize",
+        deserialize_with = "deserialize_bound"
     )]
     pub starts_at: Option<OffsetDateTime>,
     /// Exclusive closing instant, from which requests receive 410.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "time::serde::rfc3339::option"
+        serialize_with = "time::serde::rfc3339::option::serialize",
+        deserialize_with = "deserialize_bound"
     )]
     pub ends_at: Option<OffsetDateTime>,
     /// Exclusive retirement instant, from which requests receive 404.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "time::serde::rfc3339::option"
+        serialize_with = "time::serde::rfc3339::option::serialize",
+        deserialize_with = "deserialize_bound"
     )]
     pub retire_at: Option<OffsetDateTime>,
     /// Single exact verified role permitted to preview GET before opening.
@@ -49,6 +52,18 @@ pub struct PublicationWindow {
     /// Request header supplied by exactly one configured JWT claim or auth subrequest header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_header: Option<String>,
+}
+
+fn deserialize_bound<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<OffsetDateTime>, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    if !matches!(raw.as_bytes().get(10), Some(b'T' | b't')) {
+        return Err(serde::de::Error::custom("expected an RFC 3339 timestamp"));
+    }
+    OffsetDateTime::parse(&raw, &time::format_description::well_known::Rfc3339)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 pub(crate) fn validate(config: &Config) -> Result<(), Error> {
@@ -115,6 +130,9 @@ fn has_single_source(route: &RouteConfig, name: &str) -> bool {
 
 impl PublicationWindow {
     fn validate(&self, route: &RouteConfig, name: &str) -> Result<(), &'static str> {
+        if name.bytes().any(|byte| byte.is_ascii_lowercase()) {
+            return Err("HTTP method must use uppercase letters");
+        }
         let method = Method::from_bytes(name.as_bytes()).map_err(|_| "invalid HTTP method")?;
         if method == Method::CONNECT
             || (matches!(route.action, RouteAction::StaticFiles { .. })
@@ -157,7 +175,6 @@ impl PublicationWindow {
     pub(crate) fn decide(
         &self,
         headers: &HeaderMap,
-        ambiguous_role: bool,
         now: OffsetDateTime,
     ) -> Result<Admission, Rejection> {
         let mut deadline = Deadline {
@@ -169,7 +186,7 @@ impl PublicationWindow {
             return Err(why);
         }
         if let Some(start) = self.starts_at.filter(|&start| now < start) {
-            if ambiguous_role || !self.matches_role(headers) {
+            if !self.matches_role(headers) {
                 return Err(Rejection::NotStarted);
             }
             deadline.preview_until = Some(start);
@@ -191,31 +208,6 @@ impl PublicationWindow {
     }
 }
 
-// The legacy copier forwards the first auth response value. Observe duplicates before the copy,
-// scoped to the single subrequest so the forwarded headers and normal authentication stay intact.
-tokio::task_local! {
-    static SUBREQUEST_ROLE: (header::HeaderName, Cell<bool>);
-}
-
-pub(crate) async fn observe_subrequest_role<T>(
-    name: header::HeaderName,
-    auth: impl Future<Output = T>,
-) -> (T, bool) {
-    SUBREQUEST_ROLE
-        .scope((name, Cell::new(false)), async {
-            let result = auth.await;
-            let ambiguous = SUBREQUEST_ROLE.with(|(_, ambiguous)| ambiguous.get());
-            (result, ambiguous)
-        })
-        .await
-}
-
-pub(crate) fn observe_auth_response(headers: &HeaderMap) {
-    let _ = SUBREQUEST_ROLE.try_with(|(name, ambiguous)| {
-        ambiguous.set(headers.get_all(name).iter().nth(1).is_some());
-    });
-}
-
 pub(crate) struct Admission {
     pub(crate) preview: bool,
     pub(crate) deadline: Option<Deadline>,
@@ -230,7 +222,7 @@ pub(crate) struct Deadline {
 }
 
 impl Deadline {
-    fn expired_at(self, now: OffsetDateTime) -> Option<Rejection> {
+    pub(crate) fn expired_at(self, now: OffsetDateTime) -> Option<Rejection> {
         if self.retire_at.is_some_and(|retire| now >= retire) {
             Some(Rejection::Retired)
         } else if self.ends_at.is_some_and(|end| now >= end) {
@@ -333,7 +325,7 @@ pub(crate) fn finalize(
     }
 }
 
-fn prevent_storage(headers: &mut HeaderMap) {
+pub(crate) fn prevent_storage(headers: &mut HeaderMap) {
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
@@ -385,11 +377,11 @@ mod tests {
         let mut headers = HeaderMap::new();
         let before_open = start - Duration::nanoseconds(1);
         assert!(matches!(
-            window.decide(&headers, false, before_open),
+            window.decide(&headers, before_open),
             Err(Rejection::NotStarted)
         ));
         headers.insert("x-role", HeaderValue::from_static("staff"));
-        let preview = window.decide(&headers, false, before_open).ok();
+        let preview = window.decide(&headers, before_open).ok();
         assert!(preview.as_ref().is_some_and(|admission| admission.preview));
         let preview_deadline = preview.and_then(|admission| admission.deadline);
         assert_eq!(
@@ -398,7 +390,7 @@ mod tests {
         );
         headers.append("x-role", HeaderValue::from_static("staff"));
         assert!(matches!(
-            window.decide(&headers, false, before_open),
+            window.decide(&headers, before_open),
             Err(Rejection::NotStarted)
         ));
         for now in [
@@ -407,7 +399,7 @@ mod tests {
         ] {
             assert!(
                 window
-                    .decide(&headers, true, now)
+                    .decide(&headers, now)
                     .is_ok_and(|admission| !admission.preview)
             );
         }
@@ -416,8 +408,9 @@ mod tests {
             (retire - Duration::nanoseconds(1), Rejection::Closed),
             (retire, Rejection::Retired),
         ] {
-            assert!(matches!(window.decide(&headers, false, now), Err(why) if why == reason));
-            let response = reason.response();
+            assert!(matches!(window.decide(&headers, now), Err(why) if why == reason));
+            let mut response = reason.response();
+            finalize(&mut response, true, None);
             assert_eq!(
                 response.extensions().get::<DecisionTag>(),
                 Some(&DecisionTag(reason.reason()))

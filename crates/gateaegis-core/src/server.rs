@@ -59,7 +59,10 @@ use crate::acme::{
     http01_challenge_response, persisted_acme_cert_is_fresh, run_acme_renewal_loop,
 };
 use crate::admin::{BoundAdmin, start_admin_server};
-use crate::auth::{CompiledBasicAuth, CompiledJwtAuth, evaluate_auth_request, verify_secure_link};
+use crate::auth::{
+    CompiledBasicAuth, CompiledJwtAuth, evaluate_auth_request_with_role as evaluate_auth_request,
+    verify_secure_link,
+};
 use crate::body::{GateBody, RequestBody};
 use crate::cache::{
     CacheStorage, CaptureFinalRequestHeaders, DoNotCacheResponse, ExternalStorageCoordinator,
@@ -4069,6 +4072,20 @@ pub(crate) async fn dispatch_http_request(
             None,
             &vars,
         );
+        if !snap.config.server.publication.is_empty()
+            && let Some(route) = snap.route_table.match_compiled(
+                &conn_info.listener_id,
+                &host,
+                &initial_normalized_path,
+            )
+            && snap
+                .config
+                .server
+                .publication
+                .contains_key(route.id.as_str())
+        {
+            publication::prevent_storage(resp.headers_mut());
+        }
         return attach_access_log_only(
             resp,
             snap.global_access_logger.as_ref(),
@@ -4125,8 +4142,15 @@ pub(crate) async fn dispatch_http_request(
             final_args.push_str(parts.uri.query().unwrap_or(""));
 
             if let Some(route) = matched {
+                let mut role_header = None;
                 let m = crate::router::build_matched_route(route, &path_snapshot);
                 let publication_methods = snap.config.server.publication.get(m.id);
+                if let Some(name) = publication_methods
+                    .and_then(|methods| methods.get(parts.method.as_str()))
+                    .and_then(|window| window.role_header.as_deref())
+                {
+                    role_header = Some(name);
+                }
                 if req_accepted_enc.is_none() && m.compression.as_ref().is_some_and(|c| c.enabled) {
                     req_accepted_enc = Some(parse_accepted_encodings(&parts.headers));
                 }
@@ -4243,12 +4267,13 @@ pub(crate) async fn dispatch_http_request(
                         .jwks_upstream_id()
                         .and_then(|id| snap.upstreams.get(id));
                     if let Err(unauth) = jwt_auth
-                        .verify_request(
+                        .verify_request_with_role(
                             &mut parts.headers,
                             remote_jwks_up,
                             conn_info,
                             &runtime.metrics,
                             shutdown.clone(),
+                            role_header,
                         )
                         .await
                     {
@@ -4260,41 +4285,22 @@ pub(crate) async fn dispatch_http_request(
                 }
 
                 // 5b-3. Route-level External Subrequest Auth (`auth_request`).
-                let mut ambiguous_preview_role = false;
                 if let Some(ar_cfg) = m.auth_request {
                     let ar_res = if let Some(auth_up) = snap.upstreams.get(&ar_cfg.upstream) {
-                        let auth = evaluate_auth_request(
+                        evaluate_auth_request(
                             ar_cfg,
                             auth_up,
                             conn_info,
                             &mut parts.headers,
+                            role_header,
                             &parts.method,
                             &host,
                             &orig_request_uri,
                             from_trusted_proxy,
                             &runtime.metrics,
                             shutdown.clone(),
-                        );
-                        let preview_header = publication_methods
-                            .and_then(|methods| methods.get(parts.method.as_str()))
-                            .and_then(|window| window.role_header.as_deref())
-                            .filter(|name| {
-                                ar_cfg
-                                    .copy_headers
-                                    .iter()
-                                    .any(|h| h.eq_ignore_ascii_case(name))
-                            })
-                            .and_then(|name| {
-                                http::header::HeaderName::from_bytes(name.as_bytes()).ok()
-                            });
-                        if let Some(name) = preview_header {
-                            let (result, ambiguous) =
-                                publication::observe_subrequest_role(name, auth).await;
-                            ambiguous_preview_role = ambiguous;
-                            result
-                        } else {
-                            auth.await
-                        }
+                        )
+                        .await
                     } else {
                         Err(simple_text_response(
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4320,11 +4326,7 @@ pub(crate) async fn dispatch_http_request(
                 // the result after the remaining route constraints, before taking any action.
                 let publication_decision = publication_methods.map(|methods| {
                     methods.get(parts.method.as_str()).map(|window| {
-                        window.decide(
-                            &parts.headers,
-                            ambiguous_preview_role,
-                            time::OffsetDateTime::now_utc(),
-                        )
+                        window.decide(&parts.headers, time::OffsetDateTime::now_utc())
                     })
                 });
 
@@ -4458,6 +4460,7 @@ pub(crate) async fn dispatch_http_request(
                         && let Some(deadline) = admission.deadline
                     {
                         parts.extensions.insert(deadline);
+                        crate::proxy::SendProgress::track(&mut parts.extensions);
                     }
                 }
 
@@ -6622,7 +6625,7 @@ async fn maybe_apply_error_page(
             }
             if let Some(ar_cfg) = m.auth_request {
                 let ar_res = if let Some(auth_up) = snap.upstreams.get(&ar_cfg.upstream) {
-                    evaluate_auth_request(
+                    crate::auth::evaluate_auth_request(
                         ar_cfg,
                         auth_up,
                         conn_info,
