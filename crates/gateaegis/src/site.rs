@@ -9,6 +9,7 @@ use gateaegis_core::{
     config::{CertificateSource, Config, RouteAction},
 };
 mod export;
+mod inspect_api;
 mod keys;
 use keys::{Password, ServerIssuer, authority, delegate, initialize};
 mod qr;
@@ -95,6 +96,9 @@ pub enum Action {
         #[arg(long)]
         root_password_file: Option<PathBuf>,
     },
+    /// Compare local `OpenAPI` operations with route and method access policies.
+    #[command(long_about = inspect_api::DESCRIPTION)]
+    InspectApi(inspect_api::Options),
     /// Re-certify the existing online issuer keys using their original offline roots.
     RenewIssuer {
         #[arg(long)]
@@ -780,6 +784,7 @@ pub async fn run(
             opts.root_password_file = root_password_file;
             create(opts, &pass)
         }
+        Action::InspectApi(opts) => inspect_api::run(&opts),
         Action::RenewIssuer {
             dir,
             offline_dir,

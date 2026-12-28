@@ -405,6 +405,22 @@ fn explain_request_with_context(
             method.as_str()
         ));
     }
+    if let Some(methods) = config.server.api_access.get(matched.id) {
+        if methods.contains_key(method.as_str()) {
+            dynamic.push("API access requires an allowed role from verified authentication".into());
+        } else {
+            method_allowed = false;
+            warnings.push(format!(
+                "method {} is rejected by server.api_access",
+                method.as_str()
+            ));
+            if method == Method::OPTIONS && route.cors.is_some() {
+                dynamic.push(
+                    "CORS preflight is a separate local response after the IP ACL. It requires a single valid allowed Origin and a single method allowed by both CORS and server.api_access".into(),
+                );
+            }
+        }
+    }
     if request.client_ip.is_none()
         && (!config.server.access_rules.is_empty() || !route.access_rules.is_empty())
     {
@@ -1017,6 +1033,10 @@ fn redact_value(value: &Value, path: &str) -> (Value, bool) {
 }
 
 fn sanitize_string(value: &str, path: &str) -> (String, bool) {
+    // Role policies describe identity metadata, and inline JWKS can contain symmetric keys.
+    if path.starts_with("server.api_access.") || path.ends_with(".auth_jwt.jwks_json") {
+        return ("[REDACTED]".into(), true);
+    }
     let mut sanitized = value.to_string();
     let mut changed = false;
 

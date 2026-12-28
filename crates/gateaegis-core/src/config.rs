@@ -27,6 +27,7 @@ use crate::acl::{
 };
 use crate::acme::{AcmeChallengeType, AcmeProviderConfig, acme_cert_paths};
 use crate::adaptive::AdaptiveTrafficConfig;
+use crate::api_access::ApiAccess;
 use crate::auth::{
     AuthBasicConfig, AuthJwtConfig, AuthRequestConfig, SecureLinkConfig, SignedCookieConfig,
 };
@@ -147,6 +148,9 @@ pub struct ServerConfigSection {
     /// Global ordered IP/CIDR `allow`/`deny` rules evaluated before route-level rules.
     #[serde(default)]
     pub access_rules: Vec<IpAccessRule>,
+    /// Per-route, per-method role policies. Configured routes allow only listed methods.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub api_access: ApiAccess,
     /// Global declarative response headers appended to matching responses.
     #[serde(default)]
     pub add_headers: Vec<AddHeaderConfig>,
@@ -173,6 +177,7 @@ impl Default for ServerConfigSection {
             trusted_proxies: Vec::new(),
             access_log: None,
             access_rules: Vec::new(),
+            api_access: BTreeMap::new(),
             add_headers: Vec::new(),
             error_pages: BTreeMap::new(),
             compression: CompressionConfig::default(),
@@ -1580,6 +1585,21 @@ impl Config {
             )?;
         }
         self.validate_telemetry()?;
+        for (id, methods) in &self.server.api_access {
+            method_rules.register(
+                id,
+                methods.iter().map(|(method, policy)| {
+                    (
+                        method.as_str(),
+                        crate::method_rules::Roles {
+                            header: Some(policy.role_header.as_str()),
+                            preview: None,
+                            allowed: Some(&policy.roles),
+                        },
+                    )
+                }),
+            )?;
+        }
         self.validate_limits()?;
         self.validate_tls_profiles()?;
         self.validate_acme_providers()?;
@@ -1622,6 +1642,7 @@ impl Config {
     fn validate_server_section(&self) -> Result<(), Error> {
         crate::publication::validate(self)?;
         let _ = CompiledAccessList::compile(&self.server.access_rules)?;
+        crate::api_access::validate(self)?;
         validate_add_headers("server.add_headers", &self.server.add_headers)?;
         validate_error_pages("server.error_pages", &self.server.error_pages)?;
         if let Some(log) = &self.server.access_log {

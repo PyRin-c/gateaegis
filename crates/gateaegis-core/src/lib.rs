@@ -11,6 +11,7 @@ pub mod acl;
 pub mod acme;
 pub mod adaptive;
 pub mod admin;
+pub mod api_access;
 pub mod auth;
 pub mod body;
 pub mod cache;
