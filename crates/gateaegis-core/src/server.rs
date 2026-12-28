@@ -94,6 +94,7 @@ use crate::proxy::{
     UpstreamHttpVersion, UpstreamRuntime, UpstreamRuntimeSpec, UpstreamScheme, UpstreamTlsRuntime,
 };
 use crate::proxy_protocol::{ProxyProtocolError, ProxyProtocolHeader, read_tcp_proxy_header};
+use crate::publication;
 use crate::rate_limit::{
     RateLimitConfig, RateLimiter, extract_rate_limit_client_ip, rate_limit_exceeded_response,
 };
@@ -4103,6 +4104,8 @@ pub(crate) async fn dispatch_http_request(
     let mut final_req_headers = http::HeaderMap::new();
     let mut error_page_headers_fallback: Option<http::HeaderMap> = None;
     let mut wasm_response_eligible = false;
+    let mut publication_preview = false;
+    let mut publication_method_denied = false;
 
     let (mut resp, response_route) = 'dispatch: {
         for hop in 0..=MAX_INTERNAL_REDIRECTS {
@@ -4123,6 +4126,7 @@ pub(crate) async fn dispatch_http_request(
 
             if let Some(route) = matched {
                 let m = crate::router::build_matched_route(route, &path_snapshot);
+                let publication_methods = snap.config.server.publication.get(m.id);
                 if req_accepted_enc.is_none() && m.compression.as_ref().is_some_and(|c| c.enabled) {
                     req_accepted_enc = Some(parse_accepted_encodings(&parts.headers));
                 }
@@ -4169,6 +4173,10 @@ pub(crate) async fn dispatch_http_request(
 
                 // 5b. Route-level HTTP method restriction (`limit_except` / `allowed_methods`).
                 if !m.allowed_methods.is_empty() && !m.allowed_methods.contains(&parts.method) {
+                    if publication_methods.is_some() {
+                        publication_method_denied = true;
+                        break 'dispatch (publication::method_denied(), Some(route));
+                    }
                     let mut r =
                         simple_text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
                     let allow_list: String = m
@@ -4252,9 +4260,10 @@ pub(crate) async fn dispatch_http_request(
                 }
 
                 // 5b-3. Route-level External Subrequest Auth (`auth_request`).
+                let mut ambiguous_preview_role = false;
                 if let Some(ar_cfg) = m.auth_request {
                     let ar_res = if let Some(auth_up) = snap.upstreams.get(&ar_cfg.upstream) {
-                        evaluate_auth_request(
+                        let auth = evaluate_auth_request(
                             ar_cfg,
                             auth_up,
                             conn_info,
@@ -4265,8 +4274,27 @@ pub(crate) async fn dispatch_http_request(
                             from_trusted_proxy,
                             &runtime.metrics,
                             shutdown.clone(),
-                        )
-                        .await
+                        );
+                        let preview_header = publication_methods
+                            .and_then(|methods| methods.get(parts.method.as_str()))
+                            .and_then(|window| window.role_header.as_deref())
+                            .filter(|name| {
+                                ar_cfg
+                                    .copy_headers
+                                    .iter()
+                                    .any(|h| h.eq_ignore_ascii_case(name))
+                            })
+                            .and_then(|name| {
+                                http::header::HeaderName::from_bytes(name.as_bytes()).ok()
+                            });
+                        if let Some(name) = preview_header {
+                            let (result, ambiguous) =
+                                publication::observe_subrequest_role(name, auth).await;
+                            ambiguous_preview_role = ambiguous;
+                            result
+                        } else {
+                            auth.await
+                        }
                     } else {
                         Err(simple_text_response(
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4287,6 +4315,18 @@ pub(crate) async fn dispatch_http_request(
                 if route_authenticated {
                     parts.extensions.insert(RouteAuthenticated);
                 }
+
+                // Evaluate against verified headers before request variables are expanded. Apply
+                // the result after the remaining route constraints, before taking any action.
+                let publication_decision = publication_methods.map(|methods| {
+                    methods.get(parts.method.as_str()).map(|window| {
+                        window.decide(
+                            &parts.headers,
+                            ambiguous_preview_role,
+                            time::OffsetDateTime::now_utc(),
+                        )
+                    })
+                });
 
                 // H2: Evaluate request variables & traffic classification (`geo`/`map`/
                 // `split_clients`) AFTER authentication so `$http_<auth_header>` observes ONLY
@@ -4384,6 +4424,40 @@ pub(crate) async fn dispatch_http_request(
                             ),
                             Some(route),
                         );
+                    }
+                }
+
+                if let Some(decision) = publication_decision {
+                    let Some(decision) = decision else {
+                        publication_method_denied = true;
+                        break 'dispatch (publication::method_denied(), Some(route));
+                    };
+                    let admission = match decision {
+                        Ok(admission) => admission,
+                        Err(why) => break 'dispatch (why.response(), Some(route)),
+                    };
+                    let uses_custom_handler = runtime.handler.is_some()
+                        && matches!(
+                            m.action,
+                            RouteAction::StaticFiles { .. } | RouteAction::Proxy { .. }
+                        );
+                    if hop != 0
+                        || uses_custom_handler
+                        || parts.headers.contains_key(http::header::UPGRADE)
+                    {
+                        break 'dispatch (
+                            simple_text_response(
+                                StatusCode::FORBIDDEN,
+                                "publication does not support internal redirects, custom handlers or upgrades",
+                            ),
+                            Some(route),
+                        );
+                    }
+                    publication_preview = admission.preview;
+                    if matches!(m.action, RouteAction::Proxy { .. })
+                        && let Some(deadline) = admission.deadline
+                    {
+                        parts.extensions.insert(deadline);
                     }
                 }
 
@@ -6053,6 +6127,14 @@ pub(crate) async fn dispatch_http_request(
         resp = Response::from_parts(rp, rb.with_rate_limit(rate, route.limit_rate_after_bytes));
     }
 
+    if let Some(methods) = final_route_id.and_then(|id| snap.config.server.publication.get(id)) {
+        publication::finalize(
+            &mut resp,
+            publication_preview,
+            publication_method_denied.then_some(methods),
+        );
+    }
+
     // 10. Structured `access_log`, latency histogram, cache hit/miss metric, W3C OTLP span
     //     export, and RAII `ConnPermit` held until body stream finishes.
     // Response rules and filters may have appended cookies since the last hook.
@@ -6429,6 +6511,12 @@ async fn maybe_apply_error_page(
             else {
                 return orig_resp;
             };
+            if snap.config.server.publication.contains_key(m.id) {
+                return simple_text_response(
+                    StatusCode::FORBIDDEN,
+                    "publication does not support internal error-page targets",
+                );
+            }
 
             // Security boundary (H1): enforce ALL target route security policies on internal
             // `error_page` redirects — IP ACL, method restriction, `valid_referers`, `auth_basic`,

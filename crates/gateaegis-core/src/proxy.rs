@@ -48,6 +48,9 @@ use crate::lb::{
 };
 use crate::metrics::ServerMetrics;
 use crate::proxy_protocol::{ProxyProtocolVersion, encode_proxy_protocol_header};
+use crate::publication::{
+    self, Deadline as PublicationDeadline, Rejection as PublicationRejection,
+};
 use crate::ssrf::{SsrfPolicy, ValidatedDnsCache};
 use crate::traffic::{CompiledStickyCookie, attach_sticky_cookie_if_needed, resolve_dns_srv};
 
@@ -1081,8 +1084,11 @@ impl UpstreamRuntime {
         metrics: &ServerMetrics,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Response<GateBody>, StatusCode> {
-        self.proxy_request_inner(conn_info, meta, req, metrics, shutdown, true)
-            .await
+        let response = self
+            .proxy_request_inner(conn_info, meta, req, metrics, shutdown, true)
+            .await?;
+        publication::observe_auth_response(response.headers());
+        Ok(response)
     }
 
     /// Proxies an incoming HTTP/1.1, HTTP/2, SSE, gRPC, or WebSocket request, returning
@@ -1398,6 +1404,9 @@ impl UpstreamRuntime {
                 break;
             }
             if attempt > 0 {
+                if let Some(why) = PublicationDeadline::expired(&parts.extensions) {
+                    return Ok(why.response());
+                }
                 // Verify an alternative endpoint, remaining deadline, AND retry budget BEFORE
                 // discarding any real upstream 5xx response (G10).
                 let remaining = effective_deadline.saturating_duration_since(Instant::now());
@@ -1493,16 +1502,15 @@ impl UpstreamRuntime {
                     Ok(AttemptOutcome::RetryableStatus(resp)) => {
                         last_retryable_resp = Some(resp);
                     }
-                    Err(AttemptError {
-                        status,
-                        retryable_failure,
-                        ..
-                    }) => {
+                    Err(err) => {
+                        if let Some(why) = err.publication_rejection() {
+                            return Ok(why.response());
+                        }
                         metrics.inc_upstream_error();
-                        if retryable && retryable_failure && attempt + 1 < max_attempts {
+                        if retryable && err.retryable_failure && attempt + 1 < max_attempts {
                             continue;
                         }
-                        return Err(status);
+                        return Err(err.status);
                     }
                 }
                 continue;
@@ -1586,7 +1594,9 @@ impl UpstreamRuntime {
                     result = &mut primary => result,
                     () = tokio::time::sleep(delay) => {
                         let excluded = [selected_index];
-                        if let Some(hedge_selected) = self.select_upstream_target(None, &sel_key, &excluded) {
+                        if PublicationDeadline::expired(&parts.extensions).is_none()
+                            && let Some(hedge_selected) = self.select_upstream_target(None, &sel_key, &excluded)
+                        {
                             if let Ok(mut hedge_permit) = controller.try_admit(priority) {
                                 if self.retry_budget.try_consume_retry() {
                                     hedges_used = hedges_used.saturating_add(1);
@@ -1674,16 +1684,15 @@ impl UpstreamRuntime {
                 Ok(AttemptOutcome::RetryableStatus(resp)) => {
                     last_retryable_resp = Some(resp);
                 }
-                Err(AttemptError {
-                    status,
-                    retryable_failure,
-                    ..
-                }) => {
+                Err(err) => {
+                    if let Some(why) = err.publication_rejection() {
+                        return Ok(why.response());
+                    }
                     metrics.inc_upstream_error();
-                    if retryable && retryable_failure && attempt + 1 < max_attempts {
+                    if retryable && err.retryable_failure && attempt + 1 < max_attempts {
                         continue;
                     }
-                    return Err(status);
+                    return Err(err.status);
                 }
             }
         }
@@ -1711,6 +1720,9 @@ impl UpstreamRuntime {
         metrics: &ServerMetrics,
         shutdown: watch::Receiver<bool>,
     ) -> Result<AttemptOutcome, AttemptError> {
+        if let Some(why) = PublicationDeadline::expired(&orig_parts.extensions) {
+            return Err(why.into());
+        }
         let rem_or_timeout = || -> Result<Duration, AttemptError> {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
@@ -1993,19 +2005,22 @@ impl UpstreamRuntime {
         };
 
         let header_timeout = self.response_header_timeout.min(rem_or_timeout()?);
-        let upstream_req = build_upstream_request(
-            orig_parts,
-            body,
-            conn_info,
-            meta,
-            effective_path,
-            self.scheme,
-            negotiated_proto,
-            self.tls.as_ref().map(|t| t.authority_str.as_str()),
-            selected.address(),
-            is_grpc.then_some(header_timeout),
-        )?;
-        let post_snap = capture_final_request_snapshot(orig_parts, &upstream_req, negotiated_proto);
+        let build_request = || {
+            let req = build_upstream_request(
+                orig_parts,
+                body,
+                conn_info,
+                meta,
+                effective_path,
+                self.scheme,
+                negotiated_proto,
+                self.tls.as_ref().map(|t| t.authority_str.as_str()),
+                selected.address(),
+                is_grpc.then_some(header_timeout),
+            )?;
+            let snapshot = capture_final_request_snapshot(orig_parts, &req, negotiated_proto);
+            Ok::<_, AttemptError>((req, snapshot))
+        };
 
         let key = self.make_pool_key(dialed_addr, negotiated_proto);
         match negotiated_proto {
@@ -2025,6 +2040,7 @@ impl UpstreamRuntime {
                     None
                 };
                 drop(h2_dial_guard);
+                let (upstream_req, post_snap) = build_request()?;
                 let raw_resp = match self
                     .execute_h2_request(&mut sender, upstream_req, header_timeout, is_grpc)
                     .await
@@ -2060,6 +2076,7 @@ impl UpstreamRuntime {
                         return Err(err);
                     }
                 };
+                let (upstream_req, post_snap) = build_request()?;
                 let raw_resp = match self
                     .execute_h1_request(&mut sender, upstream_req, header_timeout)
                     .await
@@ -3006,6 +3023,27 @@ struct AttemptError {
     retryable_failure: bool,
 }
 
+impl From<PublicationRejection> for AttemptError {
+    fn from(why: PublicationRejection) -> Self {
+        Self {
+            status: why.status(),
+            reason: why.reason(),
+            retryable_failure: false,
+        }
+    }
+}
+
+impl AttemptError {
+    fn publication_rejection(&self) -> Option<PublicationRejection> {
+        match (self.status, self.reason) {
+            (StatusCode::NOT_FOUND, "not_started") => Some(PublicationRejection::NotStarted),
+            (StatusCode::GONE, "closed") => Some(PublicationRejection::Closed),
+            (StatusCode::NOT_FOUND, "retired") => Some(PublicationRejection::Retired),
+            _ => None,
+        }
+    }
+}
+
 // Hyper 1.13 doubles the next reservation on a full read, even if the
 // connection will then sit idle. Stay just below the growth threshold for
 // short responses. Large streams benefit from the normal adaptive reads.
@@ -3427,6 +3465,9 @@ fn build_upstream_request(
             req.headers_mut()
                 .insert(HeaderName::from_static("grpc-timeout"), val);
         }
+    }
+    if let Some(why) = PublicationDeadline::expired(&orig.extensions) {
+        return Err(why.into());
     }
     Ok(req)
 }

@@ -129,6 +129,9 @@ pub struct Config {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfigSection {
+    /// Publication windows by explicit route ID and exact HTTP method.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub publication: crate::publication::Publication,
     /// Maximum graceful drain timeout in milliseconds during shutdown.
     #[serde(default = "default_graceful_shutdown_timeout_ms")]
     pub graceful_shutdown_timeout_ms: u64,
@@ -162,6 +165,7 @@ pub struct ServerConfigSection {
 impl Default for ServerConfigSection {
     fn default() -> Self {
         Self {
+            publication: BTreeMap::new(),
             graceful_shutdown_timeout_ms: default_graceful_shutdown_timeout_ms(),
             trusted_proxies: Vec::new(),
             access_log: None,
@@ -1391,6 +1395,7 @@ impl Config {
     }
 
     fn validate_server_section(&self) -> Result<(), Error> {
+        crate::publication::validate(self)?;
         let _ = CompiledAccessList::compile(&self.server.access_rules)?;
         validate_add_headers("server.add_headers", &self.server.add_headers)?;
         validate_error_pages("server.error_pages", &self.server.error_pages)?;
