@@ -59,7 +59,6 @@ use crate::acme::{
     http01_challenge_response, persisted_acme_cert_is_fresh, run_acme_renewal_loop,
 };
 use crate::admin::{BoundAdmin, start_admin_server};
-use crate::api_access;
 use crate::auth::{
     CompiledBasicAuth, CompiledJwtAuth, evaluate_auth_request_with_role as evaluate_auth_request,
     verify_secure_link,
@@ -4194,7 +4193,7 @@ pub(crate) async fn dispatch_http_request(
                     && !m.allowed_methods.is_empty()
                     && !m.allowed_methods.contains(&parts.method)
                 {
-                    break 'dispatch (api_access::method_denied(methods), Some(route));
+                    break 'dispatch (crate::api_access::method_denied(methods), Some(route));
                 }
 
                 // 5b. Route-level HTTP method restriction (`limit_except` / `allowed_methods`).
@@ -4315,10 +4314,10 @@ pub(crate) async fn dispatch_http_request(
 
                 if let Some(methods) = api_methods {
                     let Some(policy) = api_policy else {
-                        break 'dispatch (api_access::method_denied(methods), Some(route));
+                        break 'dispatch (crate::api_access::method_denied(methods), Some(route));
                     };
-                    if !api_access::role_allowed(policy, &parts.headers) {
-                        break 'dispatch (api_access::role_denied(), Some(route));
+                    if !crate::api_access::role_allowed(policy, &parts.headers) {
+                        break 'dispatch (crate::api_access::role_denied(), Some(route));
                     }
                     if runtime.handler.is_some() {
                         break 'dispatch (
@@ -6131,7 +6130,7 @@ pub(crate) async fn dispatch_http_request(
     // 10. Structured `access_log`, latency histogram, cache hit/miss metric, W3C OTLP span
     //     export, and RAII `ConnPermit` held until body stream finishes.
     if api_protected {
-        api_access::prevent_shared_caching(&mut resp);
+        crate::api_access::prevent_shared_caching(&mut resp);
     }
     // Response rules and filters may have appended cookies since the last hook.
     mark_sensitive_headers(resp.headers_mut());
