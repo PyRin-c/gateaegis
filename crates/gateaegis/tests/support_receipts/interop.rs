@@ -251,6 +251,60 @@ notice_until = "2099-01-01T00:00:00Z"
     origin_task.abort();
 }
 
+fn upstream_unavailable() -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header("retry-after", "17")
+        .body(Full::new(Bytes::from_static(b"retry later")))
+        .expect("upstream 503")
+}
+
+#[tokio::test]
+async fn standalone_upstream_503_records_response_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("origin listener");
+    let origin = listener.local_addr().expect("origin address");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let source = config_source(
+        dir.path(),
+        "'app'",
+        &format!(
+            r#"
+[[upstreams]]
+id = "origin"
+allow_private_ips = true
+endpoints = [{{addr = "{origin}"}}]
+
+[[routes]]
+id = "app"
+listener = "http"
+host = "*"
+path_exact = "/op"
+action = {{type = "proxy", upstream = "origin"}}
+"#
+        ),
+    );
+    let origin_task = serve(listener, false, |_| async { Ok(upstream_unavailable()) });
+    let (server, addr) = start(Config::from_toml_str(&source).expect("config")).await;
+    let (status, headers, body) = http(addr, Method::GET, "/op", &[], "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["retry-after"], "17");
+    assert_eq!(body, "retry later");
+    assert_eq!(
+        lookup(&server, &headers).await,
+        json!({"route":"app","method":"GET","reason":"unavailable","phase":"response_headers","status":503})
+    );
+    origin_task.abort();
+}
+
+#[derive(Default)]
+struct OriginAttempt {
+    hits: AtomicUsize,
+    received: Notify,
+    release: Notify,
+}
+
 #[tokio::test]
 async fn publication_deadline_distinguishes_queued_request_from_retry() {
     let queue = TcpListener::bind("127.0.0.1:0")
@@ -270,7 +324,7 @@ async fn publication_deadline_distinguishes_queued_request_from_retry() {
     let ends_at = deadline.format(&Rfc3339).expect("deadline");
     let source = config_source(
         dir.path(),
-        "'queued', 'retry'",
+        "'queued', 'retry', 'lost'",
         &format!(
             r#"
 [[upstreams]]
@@ -308,6 +362,13 @@ listener = "http"
 host = "*"
 path_exact = "/retry"
 action = {{type = "proxy", upstream = "retry"}}
+
+[[routes]]
+id = "lost"
+listener = "http"
+host = "*"
+path_exact = "/lost"
+action = {{type = "proxy", upstream = "retry"}}
 "#
         ),
     );
@@ -316,6 +377,8 @@ action = {{type = "proxy", upstream = "retry"}}
 [server.publication.queued.GET]
 ends_at = "{ends_at}"
 [server.publication.retry.GET]
+ends_at = "{ends_at}"
+[server.publication.lost.GET]
 ends_at = "{ends_at}"
 "#
     );
@@ -350,27 +413,27 @@ ends_at = "{ends_at}"
             }
         }
     });
-    let retry_seen = Arc::new(Notify::new());
-    let retry_release = Arc::new(Notify::new());
-    let retry_hits = Arc::new(AtomicUsize::new(0));
+    let answered = Arc::new(OriginAttempt::default());
+    let disconnected = Arc::new(OriginAttempt::default());
     let retry_handler = {
-        let (seen, release, hits) = (
-            Arc::clone(&retry_seen),
-            Arc::clone(&retry_release),
-            Arc::clone(&retry_hits),
-        );
-        move |_| {
-            let (seen, release, hits) =
-                (Arc::clone(&seen), Arc::clone(&release), Arc::clone(&hits));
+        let answered = Arc::clone(&answered);
+        let disconnected = Arc::clone(&disconnected);
+        move |req: Request<hyper::body::Incoming>| {
+            let lose_response = req.uri().path() == "/lost";
+            let attempt = Arc::clone(if lose_response {
+                &disconnected
+            } else {
+                &answered
+            });
             async move {
-                if hits.fetch_add(1, Ordering::Relaxed) == 0 {
-                    seen.notify_one();
-                    release.notified().await;
+                if attempt.hits.fetch_add(1, Ordering::Relaxed) == 0 {
+                    attempt.received.notify_one();
+                    attempt.release.notified().await;
                 }
-                Ok(Response::builder()
-                    .status(StatusCode::SERVICE_UNAVAILABLE)
-                    .body(Full::new(Bytes::new()))
-                    .expect("retryable upstream response"))
+                if lose_response {
+                    return Err(io::Error::other("origin disconnected before responding"));
+                }
+                Ok(upstream_unavailable())
             }
         }
     };
@@ -384,11 +447,15 @@ ends_at = "{ends_at}"
         .expect("connection slot occupied");
     let queued = tokio::spawn(http(addr, Method::GET, "/queued", &[], ""));
     let retry = tokio::spawn(http(addr, Method::GET, "/retry", &[], ""));
-    timeout(Duration::from_secs(3), retry_seen.notified())
-        .await
-        .expect("first retryable request reached the origin");
+    let lost = tokio::spawn(http(addr, Method::GET, "/lost", &[], ""));
+    for attempt in [&answered, &disconnected] {
+        timeout(Duration::from_secs(3), attempt.received.notified())
+            .await
+            .expect("first attempt reached the origin");
+    }
+    let metrics = server.metrics();
     timeout(Duration::from_secs(3), async {
-        while server.metrics().snapshot().upstream_requests < 3 {
+        while metrics.snapshot().upstream_requests < 4 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -398,19 +465,39 @@ ends_at = "{ends_at}"
     let remaining = Duration::try_from(deadline - OffsetDateTime::now_utc()).unwrap_or_default();
     tokio::time::sleep(remaining + Duration::from_millis(50)).await;
     held_release.notify_one();
-    retry_release.notify_one();
+    answered.release.notify_one();
+    disconnected.release.notify_one();
 
     assert_eq!(held.await.expect("held request").0, StatusCode::OK);
-    for (request, phase) in [(queued, "not_sent"), (retry, "unknown")] {
-        let (status, headers, _) = request.await.expect("expired request");
-        assert_eq!(status, StatusCode::GONE);
-        assert_eq!(headers["cache-control"], "private, no-store");
-        let record = lookup(&server, &headers).await;
-        assert_eq!(record["phase"], phase);
-        assert_eq!(record["reason"], "closed");
-    }
+    let (status, headers, _) = queued.await.expect("queued request");
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(headers["cache-control"], "private, no-store");
+    assert_eq!(
+        lookup(&server, &headers).await,
+        json!({"route":"queued","method":"GET","reason":"closed","phase":"not_sent","status":410})
+    );
     assert_eq!(queued_hits.load(Ordering::Relaxed), 0);
-    assert_eq!(retry_hits.load(Ordering::Relaxed), 1);
+
+    let (status, headers, body) = retry.await.expect("request with a real 503");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["retry-after"], "17");
+    assert_eq!(headers["cache-control"], "private, no-store");
+    assert_eq!(body, "retry later");
+    assert_eq!(
+        lookup(&server, &headers).await,
+        json!({"route":"retry","method":"GET","reason":"unavailable","phase":"response_headers","status":503})
+    );
+    assert_eq!(answered.hits.load(Ordering::Relaxed), 1);
+
+    let (status, headers, _) = lost.await.expect("request with no upstream response");
+    assert!(status.is_server_error());
+    assert_eq!(headers["cache-control"], "private, no-store");
+    assert_eq!(
+        lookup(&server, &headers).await,
+        json!({"route":"lost","method":"GET","reason":"unavailable","phase":"unknown","status":status.as_u16()})
+    );
+    assert_eq!(disconnected.hits.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.snapshot().upstream_retries, 0);
     queue_task.abort();
     primary_task.abort();
     alternate_task.abort();
