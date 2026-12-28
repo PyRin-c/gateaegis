@@ -4072,22 +4072,24 @@ pub(crate) async fn dispatch_http_request(
             None,
             &vars,
         );
-        if !snap.config.server.publication.is_empty()
-            && let Some(route) = snap.route_table.match_compiled(
-                &conn_info.listener_id,
-                &host,
-                &initial_normalized_path,
-            )
-            && snap
-                .config
-                .server
-                .publication
-                .contains_key(route.id.as_str())
-        {
-            publication::prevent_storage(resp.headers_mut());
-        }
         return attach_access_log_only(
-            resp,
+            {
+                if !snap.config.server.publication.is_empty()
+                    && let Some(route) = snap.route_table.match_compiled(
+                        &conn_info.listener_id,
+                        &host,
+                        &initial_normalized_path,
+                    )
+                    && snap
+                        .config
+                        .server
+                        .publication
+                        .contains_key(route.id.as_str())
+                {
+                    publication::prevent_storage(resp.headers_mut());
+                }
+                resp
+            },
             snap.global_access_logger.as_ref(),
             conn_info,
             None,
@@ -6625,11 +6627,12 @@ async fn maybe_apply_error_page(
             }
             if let Some(ar_cfg) = m.auth_request {
                 let ar_res = if let Some(auth_up) = snap.upstreams.get(&ar_cfg.upstream) {
-                    crate::auth::evaluate_auth_request(
+                    evaluate_auth_request(
                         ar_cfg,
                         auth_up,
                         conn_info,
                         &mut clean_headers,
+                        None,
                         &effective_method,
                         host,
                         &norm,

@@ -3,6 +3,8 @@
 //! gRPC trailers & `grpc-timeout` support, WebSocket (RFC 6455 & RFC 8441) tunneling,
 //! active/passive health checking, SSRF defense, and Pure-Rust PQC mTLS (`quantaegis-rustls`).
 
+mod publication_h2;
+
 use core::fmt::Write as _;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -51,8 +53,6 @@ use crate::proxy_protocol::{ProxyProtocolVersion, encode_proxy_protocol_header};
 use crate::publication::{Deadline as PublicationDeadline, Rejection as PublicationRejection};
 use crate::ssrf::{SsrfPolicy, ValidatedDnsCache};
 use crate::traffic::{CompiledStickyCookie, attach_sticky_cookie_if_needed, resolve_dns_srv};
-
-mod publication_h2;
 
 /// Per-request preferred endpoint override attached by [`crate::ProxyHandler::upstream_peer`].
 #[derive(Clone, Debug)]
@@ -1249,14 +1249,6 @@ impl UpstreamRuntime {
             adaptive_deadline,
         ))
         .await;
-        if res.is_err()
-            && let Some(why) = expired_unsent()
-        {
-            if let Some(permit) = adaptive_permit.as_mut() {
-                permit.cancel();
-            }
-            return Ok(why.response());
-        }
         match res {
             Ok(mut resp) => {
                 let adaptive_success = resp.status().as_u16() < 500;
@@ -1291,6 +1283,12 @@ impl UpstreamRuntime {
                 Ok(resp)
             }
             Err(status) => {
+                if let Some(why) = expired_unsent() {
+                    if let Some(permit) = adaptive_permit.as_mut() {
+                        permit.cancel();
+                    }
+                    return Ok(why.response());
+                }
                 if let Some(permit) = adaptive_permit.as_mut() {
                     permit.record_outcome(adaptive_started.elapsed(), false);
                 }
@@ -1794,6 +1792,21 @@ impl UpstreamRuntime {
             return Err(why.into());
         }
         let publication_deadline = orig_parts.extensions.get::<PublicationDeadline>().copied();
+        let h2_only = self.http_version == UpstreamHttpVersion::H2;
+        let fallback = !h2_only
+            && !matches!(
+                self.http_version,
+                UpstreamHttpVersion::H1 | UpstreamHttpVersion::Auto
+            );
+        let stream_deadline = (is_grpc || fallback).then_some(deadline);
+        let publication_stream_deadline = stream_deadline;
+        let checkout_shared_h2 = |key: &PoolKey| {
+            if publication_deadline.is_none() {
+                self.checkout_h2(key)
+            } else {
+                None
+            }
+        };
         let rem_or_timeout = || -> Result<Duration, AttemptError> {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
@@ -1860,8 +1873,7 @@ impl UpstreamRuntime {
         // 1. Try pooled HTTP/2 connection across ALL validated resolved addresses (G12).
         //    Skip cross-client connection reuse when outbound PROXY protocol is enabled so every
         //    dialed upstream connection attributes the exact client IP.
-        if publication_deadline.is_none()
-            && self.proxy_protocol.is_none()
+        if self.proxy_protocol.is_none()
             && matches!(
                 self.http_version,
                 UpstreamHttpVersion::H2 | UpstreamHttpVersion::Auto
@@ -1869,7 +1881,7 @@ impl UpstreamRuntime {
         {
             for &cand_addr in addrs.iter() {
                 let h2_key = self.make_pool_key(cand_addr, NegotiatedHttpProto::Http2);
-                if let Some((mut h2_sender, lease)) = self.checkout_h2(&h2_key) {
+                if let Some((mut h2_sender, lease)) = checkout_shared_h2(&h2_key) {
                     let header_timeout = self.response_header_timeout.min(rem_or_timeout()?);
                     let upstream_req = build_upstream_request(
                         orig_parts,
@@ -1972,14 +1984,28 @@ impl UpstreamRuntime {
             }
         }
 
+        let publication_attempt = || publication_h2::Attempt {
+            upstream: self,
+            orig_parts,
+            conn_info,
+            meta,
+            effective_path,
+            deadline,
+            stream_deadline: publication_stream_deadline,
+            started_at: attempt_start,
+            will_retry_on_5xx,
+            is_grpc,
+            metrics,
+            shutdown: shutdown.clone(),
+        };
+        // Dedicated publication connections neither need the shared dial lock nor reuse its sender.
+        let h2_only = h2_only && publication_deadline.is_none();
+
         // 3. Single-flight guard for cold-start H2 handshakes bounded by remaining deadline (G8).
         if self.proxy_protocol.is_none() {
             self.maintenance.start(self, Self::sweep_pools);
         }
-        let h2_dial_guard = if publication_deadline.is_none()
-            && self.proxy_protocol.is_none()
-            && self.http_version == UpstreamHttpVersion::H2
-        {
+        let h2_dial_guard = if h2_only && self.proxy_protocol.is_none() {
             let h2_key_for_lock = self.make_pool_key(addrs[0], NegotiatedHttpProto::Http2);
             let lock = self.h2_dial_lock(&h2_key_for_lock);
             let lock_budget = self.connect_timeout.min(rem_or_timeout()?);
@@ -2032,7 +2058,7 @@ impl UpstreamRuntime {
                     Some(lease),
                     attempt_start,
                     will_retry_on_5xx,
-                    is_grpc.then_some(deadline),
+                    stream_deadline,
                     post_snap,
                     metrics,
                     shutdown,
@@ -2078,66 +2104,14 @@ impl UpstreamRuntime {
             }
         };
 
-        let header_timeout = self.response_header_timeout.min(rem_or_timeout()?);
         if negotiated_proto == NegotiatedHttpProto::Http2
             && let Some(publication_bound) = publication_deadline
         {
-            let progress = orig_parts
-                .extensions
-                .get::<SendProgress>()
-                .cloned()
-                .unwrap_or_default();
-            let attempt_progress = SendProgress::default();
-            let mut sender = publication_h2::handshake(
-                dialed,
-                publication_bound,
-                progress,
-                attempt_progress.clone(),
-            )
-            .await?;
-            let upstream_req = build_upstream_request(
-                orig_parts,
-                body,
-                conn_info,
-                meta,
-                effective_path,
-                self.scheme,
-                negotiated_proto,
-                self.tls.as_ref().map(|t| t.authority_str.as_str()),
-                selected.address(),
-                is_grpc.then_some(header_timeout),
-            )?;
-            let raw_resp = match self
-                .execute_h2_request(&mut sender, upstream_req, header_timeout, is_grpc)
-                .await
-            {
-                Ok(response) => response,
-                Err(err) => {
-                    if !attempt_progress.started()
-                        && let Some(why) =
-                            publication_bound.expired_at(time::OffsetDateTime::now_utc())
-                    {
-                        return Err(why.into());
-                    }
-                    selected
-                        .guard
-                        .record_outcome(attempt_start.elapsed(), false);
-                    return Err(err);
-                }
-            };
-            return Ok(self.finalize_upstream_response(
-                raw_resp,
-                selected.guard,
-                conn_permit,
-                None,
-                attempt_start,
-                will_retry_on_5xx,
-                is_grpc.then_some(deadline),
-                None,
-                metrics,
-                shutdown,
-            ));
+            return publication_attempt()
+                .send(publication_bound, selected, body, conn_permit, dialed)
+                .await;
         }
+        let header_timeout = self.response_header_timeout.min(rem_or_timeout()?);
         let build_request = || {
             let req = build_upstream_request(
                 orig_parts,

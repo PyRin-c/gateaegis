@@ -1162,3 +1162,108 @@ async fn http2_publication_can_send_when_the_peer_accepts_streams() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn dedicated_http2_stream_wait_is_bounded_by_the_total_upstream_deadline() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = timed_proxy_config(
+        &format!(r#"{{ addr = "{}" }}"#, origin.local_addr().unwrap()),
+        "h2",
+        "retry = { max_retries = 0, total_timeout_ms = 1500 }",
+    );
+    let gateway = start(Config::from_toml_str(&source).unwrap()).await;
+    let response = tokio::spawn(request(plain_addr(&gateway), "GET", "/release", &[]));
+    let (mut peer, _) = timeout(Duration::from_secs(3), origin.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    // Keep the stream limit at zero, without terminating the connection.
+    peer.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let (status, headers, _) = timeout(Duration::from_secs(4), response)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert_private(&headers);
+    assert_eq!(gateway.metrics().snapshot().upstream_retries, 0);
+    gateway.shutdown_gracefully().await.unwrap();
+}
+
+struct StalledGrpcBody(Option<Bytes>);
+
+impl hyper::body::Body for StalledGrpcBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        self.0.take().map_or(std::task::Poll::Pending, |chunk| {
+            std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
+        })
+    }
+}
+
+#[tokio::test]
+async fn dedicated_http2_deadline_also_covers_a_started_grpc_body() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = timed_proxy_config(
+        &format!(r#"{{ addr = "{}" }}"#, origin.local_addr().unwrap()),
+        "h2",
+        "",
+    );
+    let peer = tokio::spawn(async move {
+        let (connection, _) = origin.accept().await.unwrap();
+        let service = hyper::service::service_fn(|request: Request<_>| async move {
+            let remaining = gateaegis_core::proxy::parse_grpc_timeout(request.headers()).unwrap();
+            assert!(remaining <= Duration::from_millis(1200));
+            let response = http::Response::builder()
+                .header("content-type", "application/grpc")
+                .body(StalledGrpcBody(Some(Bytes::from_static(
+                    b"\x00\x00\x00\x00\x01x",
+                ))))
+                .unwrap();
+            Ok::<_, std::convert::Infallible>(response)
+        });
+        hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .serve_connection(TokioIo::new(connection), service)
+            .await
+            .unwrap();
+    });
+    let gateway = start(Config::from_toml_str(&source).unwrap()).await;
+    let mut downstream = client(plain_addr(&gateway)).await;
+    let request = Request::get("/release")
+        .header("host", "site.test")
+        .header("content-type", "application/grpc")
+        .header("grpc-timeout", "1200m")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = timeout(Duration::from_secs(3), downstream.send_request(request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_private(response.headers());
+    let mut body = response.into_body();
+    let first = timeout(Duration::from_secs(3), body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.data_ref().unwrap().as_ref(), b"\x00\x00\x00\x00\x01x");
+    assert!(
+        timeout(Duration::from_secs(4), body.collect())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    drop(downstream);
+    gateway.shutdown_gracefully().await.unwrap();
+    timeout(Duration::from_secs(3), peer)
+        .await
+        .unwrap()
+        .unwrap();
+}
