@@ -5071,19 +5071,12 @@ pub(crate) async fn dispatch_http_request(
             shutdown.clone(),
         )
         .await;
-        apply_response_header_mutations(
-            resp.status(),
-            resp.headers_mut(),
-            &crate::api_access::cors_header_rules(
-                api_cors_preflight,
-                &snap.config.server.add_headers,
-            ),
-            None,
+        apply_global_acl_response_headers(
+            &mut resp,
+            &snap.config.server.add_headers,
+            api_cors_preflight,
             &vars,
         );
-        if api_cors_preflight {
-            crate::api_access::prevent_shared_caching(&mut resp);
-        }
         return attach_access_log_only(
             resp,
             snap.global_access_logger.as_ref(),
@@ -7581,12 +7574,13 @@ pub(crate) async fn dispatch_http_request(
         let mut trailer_names = Vec::new();
         let default_ok = is_add_header_default_status(resp.status());
         for rule in route_add_trailers {
-            if (!rule.always && !default_ok)
-                || (api_cors_preflight && crate::api_access::is_cors_response_header(&rule.name))
-            {
+            if !rule.always && !default_ok {
                 continue;
             }
             if let Ok(name) = http::header::HeaderName::from_bytes(rule.name.as_bytes()) {
+                if api_cors_preflight && crate::api_access::is_cors_response_header(name.as_str()) {
+                    continue;
+                }
                 let expanded = expand_request_vars(&rule.value, &final_vars);
                 if let Ok(val) = HeaderValue::from_str(&expanded) {
                     trailer_names.push(name.as_str().to_string());
@@ -9700,6 +9694,24 @@ fn attach_access_log_with_trace(
         });
     });
     Response::from_parts(parts, observed)
+}
+
+fn apply_global_acl_response_headers(
+    response: &mut Response<GateBody>,
+    rules: &[AddHeaderConfig],
+    api_cors_preflight: bool,
+    vars: &RequestVars<'_>,
+) {
+    apply_response_header_mutations(
+        response.status(),
+        response.headers_mut(),
+        &crate::api_access::cors_header_rules(api_cors_preflight, rules),
+        None,
+        vars,
+    );
+    if api_cors_preflight {
+        crate::api_access::prevent_shared_caching(response);
+    }
 }
 
 fn simple_text_response(status: StatusCode, msg: &'static str) -> Response<GateBody> {
