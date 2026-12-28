@@ -5920,6 +5920,7 @@ pub(crate) async fn dispatch_http_request(
     // immutable settings from the same snapshot even across async filters.
     resp.headers_mut().remove(receipts::HEADER);
     let final_route_id = response_route.map(|r| r.id.as_str());
+    let route_add_headers = response_route.map_or(&[][..], |r| r.add_headers.as_slice());
     let receipt = snap.receipts.as_deref().and_then(|book| {
         Some((
             book,
@@ -5927,7 +5928,6 @@ pub(crate) async fn dispatch_http_request(
             ReceiptReason::decision(&resp),
         ))
     });
-    let route_add_headers = response_route.map_or(&[][..], |r| r.add_headers.as_slice());
     let route_add_trailers = response_route.map_or(&[][..], |r| r.add_trailers.as_slice());
     let route_expires = response_route.and_then(|r| r.expires.as_ref());
     let route_early_hints = response_route.map_or(&[][..], |r| r.early_hints.as_slice());
