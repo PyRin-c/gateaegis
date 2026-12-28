@@ -1443,6 +1443,7 @@ fn print_inspection_diagnostics(config: &Config) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_server(path: &Path) -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();

@@ -382,6 +382,18 @@ impl CompiledRewriteRule {
             flag: cfg.flag,
         })
     }
+
+    pub(crate) fn matches_path(&self, path: &str) -> bool {
+        self.regex.is_match(path)
+    }
+
+    pub(crate) fn replacement_str(&self) -> &str {
+        &self.replacement
+    }
+
+    pub(crate) const fn flag(&self) -> RewriteFlag {
+        self.flag
+    }
 }
 
 /// Request context variables available for declarative expansion (`rewrite`, `redirect`,

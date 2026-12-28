@@ -294,6 +294,8 @@ async fn proxy_handler_supports_full_pingora_class_lifecycle_hooks() {
             disk_max_bytes: 0,
             max_object_bytes: 256 * 1024,
             collapsed_forwarding: true,
+            read_while_writer: true,
+            l2_write_policy: gateaegis_core::cache::CacheL2WritePolicy::Always,
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
@@ -593,6 +595,8 @@ async fn upstream_request_filter_injected_authorization_prevents_shared_caching(
             disk_max_bytes: 0,
             max_object_bytes: 64 * 1024,
             collapsed_forwarding: true,
+            read_while_writer: true,
+            l2_write_policy: gateaegis_core::cache::CacheL2WritePolicy::Always,
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
@@ -703,10 +707,10 @@ impl CacheStorage for InMemoryExternalCache {
     }
 
     fn put(&self, primary_key: &str, secondary_key: &str, entry: Arc<CachedEntry>) {
-        self.puts.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut map) = self.entries.lock() {
             map.insert((primary_key.to_string(), secondary_key.to_string()), entry);
         }
+        self.puts.fetch_add(1, Ordering::AcqRel);
     }
 
     fn purge(&self, mode: &PurgeMode, target: &str) -> usize {
@@ -740,6 +744,8 @@ async fn server_builder_injects_custom_load_balancer_and_cache_storage() {
             disk_max_bytes: 0,
             max_object_bytes: 32 * 1024,
             collapsed_forwarding: true,
+            read_while_writer: true,
+            l2_write_policy: gateaegis_core::cache::CacheL2WritePolicy::Always,
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
@@ -829,6 +835,26 @@ async fn server_builder_injects_custom_load_balancer_and_cache_storage() {
         Some("MISS")
     );
     assert!(b2.starts_with("beta|hit=1"));
+    let puts_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let ready = ext_cache.puts.load(Ordering::Acquire) >= 2
+            && ext_cache.entries.lock().is_ok_and(|g| {
+                ["/alpha", "/beta"].iter().all(|p| {
+                    g.iter().any(|((pk, _), e)| {
+                        pk.ends_with(p) && e.status == 200 && !e.body.is_empty()
+                    })
+                })
+            });
+        if ready {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < puts_deadline,
+            "timed out waiting for async RWW external cache commits (saw {})",
+            ext_cache.puts.load(Ordering::Acquire)
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert_eq!(ext_cache.puts.load(Ordering::Acquire), 2);
 
     // 2. Hot-reload cache size so L1 is rebuilt cold, while `ext_cache` & `custom_lb` are preserved!
@@ -918,6 +944,8 @@ async fn hook_only_upstream_cache_scope_invalidates_after_endpoint_reload() {
             disk_max_bytes: 0,
             max_object_bytes: 64 * 1024,
             collapsed_forwarding: true,
+            read_while_writer: true,
+            l2_write_policy: gateaegis_core::cache::CacheL2WritePolicy::Always,
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
@@ -1164,6 +1192,8 @@ async fn external_cache_tag_purge_is_selective_and_304_no_store_evicts_external(
             disk_max_bytes: 0,
             max_object_bytes: 32 * 1024,
             collapsed_forwarding: true,
+            read_while_writer: true,
+            l2_write_policy: gateaegis_core::cache::CacheL2WritePolicy::Always,
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
@@ -1223,6 +1253,24 @@ async fn external_cache_tag_purge_is_selective_and_304_no_store_evicts_external(
     assert_eq!(b_initial, "body-b-1");
     let (_, _, r1) = send_get(addr, "ext.test", "/reval", &[]).await;
     assert_eq!(r1, "reval-v1");
+    let seed_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let seeded = {
+            let g = ext.entries.lock().expect("lock");
+            ["/a", "/b", "/reval"].iter().all(|p| {
+                g.iter()
+                    .any(|((pk, _), e)| pk.ends_with(p) && e.status == 200 && !e.body.is_empty())
+            })
+        };
+        if seeded {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < seed_deadline,
+            "timed out waiting for async RWW external cache seeding"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     // Purge only `group-a`: `/b` must remain indexed and servable from external storage even after
     // L1 is rebuilt cold via hot reload!
@@ -1284,6 +1332,8 @@ async fn proxy_set_header_authorization_prevents_shared_caching() {
             disk_max_bytes: 0,
             max_object_bytes: 64 * 1024,
             collapsed_forwarding: true,
+            read_while_writer: true,
+            l2_write_policy: gateaegis_core::cache::CacheL2WritePolicy::Always,
             max_vary_variants: 4,
             encrypt_l2_at_rest: false,
             l2_key_file: None,
