@@ -869,7 +869,6 @@ async fn concurrent_certificate_mismatch_rejects_every_request() {
 }
 
 #[tokio::test]
-#[ignore = "exercises a real 33-second interval without origin traffic"]
 async fn h3_waits_past_default_quic_idle_for_delayed_headers() {
     let mut files = OriginFiles::new();
     files.origin.limits.idle_timeout_ms = 90_000;
