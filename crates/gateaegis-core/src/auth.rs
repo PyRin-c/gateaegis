@@ -620,6 +620,36 @@ pub async fn evaluate_auth_request(
     metrics: &ServerMetrics,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), Response<GateBody>> {
+    evaluate_auth_request_with_role(
+        cfg,
+        upstream,
+        conn_info,
+        client_headers,
+        orig_method,
+        orig_host,
+        orig_request_uri,
+        from_trusted_proxy,
+        metrics,
+        shutdown,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn evaluate_auth_request_with_role(
+    cfg: &AuthRequestConfig,
+    upstream: &Arc<UpstreamRuntime>,
+    conn_info: &ConnectionInfo,
+    client_headers: &mut HeaderMap,
+    orig_method: &Method,
+    orig_host: &str,
+    orig_request_uri: &str,
+    from_trusted_proxy: bool,
+    metrics: &ServerMetrics,
+    shutdown: watch::Receiver<bool>,
+    role_header: Option<&str>,
+) -> Result<(), Response<GateBody>> {
     // Strip any client-spoofed target headers BEFORE calling the auth subrequest.
     let copy_names: Vec<HeaderName> = cfg
         .copy_headers
@@ -700,7 +730,11 @@ pub async fn evaluate_auth_request(
     let status = auth_resp.status();
     if status.is_success() {
         for name in &copy_names {
-            if let Some(val) = auth_resp.headers().get(name) {
+            let mut values = auth_resp.headers().get_all(name).iter();
+            if let Some(val) = values.next()
+                && (!role_header.is_some_and(|role| name.as_str().eq_ignore_ascii_case(role))
+                    || values.next().is_none())
+            {
                 client_headers.insert(name.clone(), val.clone());
             }
         }
@@ -860,6 +894,20 @@ impl CompiledJwtAuth {
         metrics: &ServerMetrics,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(), Response<GateBody>> {
+        self.verify_request_with_role(headers, remote_upstream, conn_info, metrics, shutdown, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn verify_request_with_role(
+        &self,
+        headers: &mut HeaderMap,
+        remote_upstream: Option<&Arc<UpstreamRuntime>>,
+        conn_info: &ConnectionInfo,
+        metrics: &ServerMetrics,
+        shutdown: watch::Receiver<bool>,
+        role_header: Option<&str>,
+    ) -> Result<(), Response<GateBody>> {
         // Always strip client-spoofed forwarded claim headers before verification.
         for (_, hname) in &self.forward_claims {
             headers.remove(hname);
@@ -890,7 +938,7 @@ impl CompiledJwtAuth {
             return Err(self.unauthorized_response("invalid_token"));
         };
 
-        let Ok(hdr_val) = serde_json::from_slice::<serde_json::Value>(&header_bytes) else {
+        let Ok(hdr_val) = parse_jwt_object(&header_bytes, role_header.is_some()) else {
             return Err(self.unauthorized_response("invalid_token"));
         };
         drop(header_bytes);
@@ -941,7 +989,7 @@ impl CompiledJwtAuth {
             return Err(self.unauthorized_response("invalid_token"));
         }
 
-        let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&payload_bytes) else {
+        let Ok(claims) = parse_jwt_object(&payload_bytes, role_header.is_some()) else {
             return Err(self.unauthorized_response("invalid_token"));
         };
         drop(payload_bytes);
@@ -949,9 +997,25 @@ impl CompiledJwtAuth {
             return Err(self.unauthorized_response("invalid_token"));
         }
 
-        // Propagate verified claims into request headers.
+        self.forward_verified_claims(&claims, headers, role_header);
+        Ok(())
+    }
+
+    fn forward_verified_claims(
+        &self,
+        claims: &serde_json::Value,
+        headers: &mut HeaderMap,
+        role_header: Option<&str>,
+    ) {
         for (claim_key, hname) in &self.forward_claims {
             if let Some(val) = claims.get(claim_key) {
+                // Authorization roles must be single strings. Keep ordinary header forwarding
+                // compatible with numeric and boolean claims.
+                if role_header.is_some_and(|role| hname.as_str().eq_ignore_ascii_case(role))
+                    && !val.is_string()
+                {
+                    continue;
+                }
                 let value = match val {
                     serde_json::Value::String(s) => HeaderValue::from_str(s).ok(),
                     serde_json::Value::Number(n) => {
@@ -967,7 +1031,6 @@ impl CompiledJwtAuth {
                 }
             }
         }
-        Ok(())
     }
 
     fn extract_token<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
@@ -1209,6 +1272,46 @@ impl CompiledJwtAuth {
             resp.headers_mut().insert(WWW_AUTHENTICATE, hv);
         }
         resp
+    }
+}
+
+fn parse_jwt_object(bytes: &[u8], strict: bool) -> Result<serde_json::Value, serde_json::Error> {
+    if strict {
+        serde_json::from_slice::<UniqueJwtObject>(bytes).map(|object| object.0)
+    } else {
+        serde_json::from_slice(bytes)
+    }
+}
+
+// Reject duplicate top-level keys before interpreting API identity or role claims.
+struct UniqueJwtObject(serde_json::Value);
+
+impl<'de> Deserialize<'de> for UniqueJwtObject {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct JwtObjectVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for JwtObjectVisitor {
+            type Value = UniqueJwtObject;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JWT object with unique keys")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut claims = serde_json::Map::new();
+                while let Some((key, value)) = map.next_entry::<String, serde_json::Value>()? {
+                    if claims.insert(key, value).is_some() {
+                        return Err(serde::de::Error::custom("duplicate JWT field"));
+                    }
+                }
+                Ok(UniqueJwtObject(serde_json::Value::Object(claims)))
+            }
+        }
+
+        deserializer.deserialize_map(JwtObjectVisitor)
     }
 }
 

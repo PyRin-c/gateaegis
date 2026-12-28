@@ -27,6 +27,7 @@ use crate::acl::{
 };
 use crate::acme::{AcmeChallengeType, AcmeProviderConfig, acme_cert_paths};
 use crate::adaptive::AdaptiveTrafficConfig;
+use crate::api_access::ApiAccess;
 use crate::auth::{AuthBasicConfig, AuthJwtConfig, AuthRequestConfig, SecureLinkConfig};
 use crate::cache::RouteCacheRules;
 use crate::compression::{CompressionConfig, SubFilterConfig};
@@ -141,6 +142,9 @@ pub struct ServerConfigSection {
     /// Global ordered IP/CIDR `allow`/`deny` rules evaluated before route-level rules.
     #[serde(default)]
     pub access_rules: Vec<IpAccessRule>,
+    /// Per-route, per-method role policies. Configured routes allow only listed methods.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub api_access: ApiAccess,
     /// Global declarative response headers appended to matching responses.
     #[serde(default)]
     pub add_headers: Vec<AddHeaderConfig>,
@@ -166,6 +170,7 @@ impl Default for ServerConfigSection {
             trusted_proxies: Vec::new(),
             access_log: None,
             access_rules: Vec::new(),
+            api_access: BTreeMap::new(),
             add_headers: Vec::new(),
             error_pages: BTreeMap::new(),
             compression: CompressionConfig::default(),
@@ -1392,6 +1397,7 @@ impl Config {
 
     fn validate_server_section(&self) -> Result<(), Error> {
         let _ = CompiledAccessList::compile(&self.server.access_rules)?;
+        crate::api_access::validate(self)?;
         validate_add_headers("server.add_headers", &self.server.add_headers)?;
         validate_error_pages("server.error_pages", &self.server.error_pages)?;
         if let Some(log) = &self.server.access_log {

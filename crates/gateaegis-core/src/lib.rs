@@ -11,6 +11,7 @@ pub mod acl;
 pub mod acme;
 pub mod adaptive;
 pub mod admin;
+pub mod api_access;
 pub mod auth;
 pub mod body;
 pub mod cache;
@@ -39,6 +40,9 @@ pub mod stream;
 pub mod telemetry;
 pub mod traffic;
 pub mod wasm_plugin;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecisionTag(pub(crate) &'static str);
 
 pub use access_log::{
     AccessLogConfig, AccessLogFormat, AccessLogRecord, AccessLogSink, AccessLogger,

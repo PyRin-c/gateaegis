@@ -59,7 +59,11 @@ use crate::acme::{
     http01_challenge_response, persisted_acme_cert_is_fresh, run_acme_renewal_loop,
 };
 use crate::admin::{BoundAdmin, start_admin_server};
-use crate::auth::{CompiledBasicAuth, CompiledJwtAuth, evaluate_auth_request, verify_secure_link};
+use crate::api_access;
+use crate::auth::{
+    CompiledBasicAuth, CompiledJwtAuth, evaluate_auth_request, evaluate_auth_request_with_role,
+    verify_secure_link,
+};
 use crate::body::{GateBody, RequestBody};
 use crate::cache::{
     CacheStorage, CaptureFinalRequestHeaders, DoNotCacheResponse, ExternalStorageCoordinator,
@@ -4123,6 +4127,18 @@ pub(crate) async fn dispatch_http_request(
 
             if let Some(route) = matched {
                 let m = crate::router::build_matched_route(route, &path_snapshot);
+                let api_methods = snap.config.server.api_access.get(m.id);
+                let api_policy = api_methods.and_then(|methods| methods.get(parts.method.as_str()));
+                let role_header = api_policy.map(|policy| policy.role_header.as_str());
+                if api_methods.is_some() && hop != 0 {
+                    break 'dispatch (
+                        simple_text_response(
+                            StatusCode::FORBIDDEN,
+                            "internal redirect to protected API",
+                        ),
+                        Some(route),
+                    );
+                }
                 if req_accepted_enc.is_none() && m.compression.as_ref().is_some_and(|c| c.enabled) {
                     req_accepted_enc = Some(parse_accepted_encodings(&parts.headers));
                 }
@@ -4169,6 +4185,9 @@ pub(crate) async fn dispatch_http_request(
 
                 // 5b. Route-level HTTP method restriction (`limit_except` / `allowed_methods`).
                 if !m.allowed_methods.is_empty() && !m.allowed_methods.contains(&parts.method) {
+                    if let Some(methods) = api_methods {
+                        break 'dispatch (api_access::method_denied(methods), Some(route));
+                    }
                     let mut r =
                         simple_text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
                     let allow_list: String = m
@@ -4235,12 +4254,13 @@ pub(crate) async fn dispatch_http_request(
                         .jwks_upstream_id()
                         .and_then(|id| snap.upstreams.get(id));
                     if let Err(unauth) = jwt_auth
-                        .verify_request(
+                        .verify_request_with_role(
                             &mut parts.headers,
                             remote_jwks_up,
                             conn_info,
                             &runtime.metrics,
                             shutdown.clone(),
+                            role_header,
                         )
                         .await
                     {
@@ -4254,7 +4274,7 @@ pub(crate) async fn dispatch_http_request(
                 // 5b-3. Route-level External Subrequest Auth (`auth_request`).
                 if let Some(ar_cfg) = m.auth_request {
                     let ar_res = if let Some(auth_up) = snap.upstreams.get(&ar_cfg.upstream) {
-                        evaluate_auth_request(
+                        evaluate_auth_request_with_role(
                             ar_cfg,
                             auth_up,
                             conn_info,
@@ -4265,6 +4285,7 @@ pub(crate) async fn dispatch_http_request(
                             from_trusted_proxy,
                             &runtime.metrics,
                             shutdown.clone(),
+                            role_header,
                         )
                         .await
                     } else {
@@ -4279,6 +4300,33 @@ pub(crate) async fn dispatch_http_request(
                     }
                     runtime.metrics.inc_auth_allowed();
                     route_authenticated = true;
+                }
+
+                if let Some(methods) = api_methods {
+                    let Some(policy) = api_policy else {
+                        break 'dispatch (api_access::method_denied(methods), Some(route));
+                    };
+                    if !api_access::role_allowed(policy, &parts.headers) {
+                        break 'dispatch (api_access::role_denied(), Some(route));
+                    }
+                    if runtime.handler.is_some() {
+                        break 'dispatch (
+                            simple_text_response(
+                                StatusCode::NOT_IMPLEMENTED,
+                                "custom handler on protected API",
+                            ),
+                            Some(route),
+                        );
+                    }
+                    if parts.headers.contains_key(http::header::UPGRADE) {
+                        break 'dispatch (
+                            simple_text_response(
+                                StatusCode::BAD_REQUEST,
+                                "upgrade on protected API",
+                            ),
+                            Some(route),
+                        );
+                    }
                 }
 
                 // H4: Mark authenticated requests so RFC 9111 caching & collapsed forwarding NEVER
@@ -5852,6 +5900,11 @@ pub(crate) async fn dispatch_http_request(
     // Only the final route applies to the outgoing response. Borrow its
     // immutable settings from the same snapshot even across async filters.
     let final_route_id = response_route.map(|r| r.id.as_str());
+    let api_protected =
+        final_route_id.is_some_and(|id| snap.config.server.api_access.contains_key(id));
+    if api_protected && resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        resp = simple_text_response(StatusCode::BAD_GATEWAY, "upstream upgrade on protected API");
+    }
     let route_add_headers = response_route.map_or(&[][..], |r| r.add_headers.as_slice());
     let route_add_trailers = response_route.map_or(&[][..], |r| r.add_trailers.as_slice());
     let route_expires = response_route.and_then(|r| r.expires.as_ref());
@@ -5957,6 +6010,14 @@ pub(crate) async fn dispatch_http_request(
         route_add_headers
     };
     if !effective_add_headers.is_empty() || route_expires.is_some() {
+        let policy_allow = if api_protected
+            && resp.extensions().get::<crate::DecisionTag>()
+                == Some(&crate::DecisionTag("method_denied"))
+        {
+            resp.headers().get(http::header::ALLOW).cloned()
+        } else {
+            None
+        };
         apply_response_header_mutations(
             resp.status(),
             resp.headers_mut(),
@@ -5964,6 +6025,9 @@ pub(crate) async fn dispatch_http_request(
             route_expires,
             &final_vars,
         );
+        if let Some(allow) = policy_allow {
+            resp.headers_mut().insert(http::header::ALLOW, allow);
+        }
     }
 
     // 7a. RFC 8297 `103 Early Hints` Link propagation (wire-level 103 emitted by HTTP/3 + Link
@@ -6055,6 +6119,9 @@ pub(crate) async fn dispatch_http_request(
 
     // 10. Structured `access_log`, latency histogram, cache hit/miss metric, W3C OTLP span
     //     export, and RAII `ConnPermit` held until body stream finishes.
+    if api_protected {
+        api_access::prevent_shared_caching(&mut resp);
+    }
     // Response rules and filters may have appended cookies since the last hook.
     mark_sensitive_headers(resp.headers_mut());
     if let Some(xc) = resp.headers().get("x-cache").and_then(|v| v.to_str().ok()) {
@@ -6429,6 +6496,12 @@ async fn maybe_apply_error_page(
             else {
                 return orig_resp;
             };
+            if snap.config.server.api_access.contains_key(m.id) {
+                return simple_text_response(
+                    StatusCode::FORBIDDEN,
+                    "error page targets protected API",
+                );
+            }
 
             // Security boundary (H1): enforce ALL target route security policies on internal
             // `error_page` redirects — IP ACL, method restriction, `valid_referers`, `auth_basic`,
