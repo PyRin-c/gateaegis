@@ -147,6 +147,9 @@ pub struct ServerConfigSection {
     /// Global custom error pages keyed by HTTP status code string (e.g. `"404"`, `"500"`).
     #[serde(default)]
     pub error_pages: BTreeMap<String, ErrorPageTarget>,
+    /// Opt-in failure handling by explicit route ID and HTTP method.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub continuity: crate::continuity::ContinuityConfig,
     /// Global dynamic response compression settings (`zstd` / `br` / `gzip`) for proxy, FastCGI,
     /// and generated responses.
     #[serde(default)]
@@ -168,6 +171,7 @@ impl Default for ServerConfigSection {
             access_rules: Vec::new(),
             add_headers: Vec::new(),
             error_pages: BTreeMap::new(),
+            continuity: BTreeMap::new(),
             compression: CompressionConfig::default(),
             mime_types: BTreeMap::new(),
             default_type: None,
@@ -1394,6 +1398,7 @@ impl Config {
         let _ = CompiledAccessList::compile(&self.server.access_rules)?;
         validate_add_headers("server.add_headers", &self.server.add_headers)?;
         validate_error_pages("server.error_pages", &self.server.error_pages)?;
+        crate::continuity::validate(self)?;
         if let Some(log) = &self.server.access_log {
             validate_access_log("server.access_log", log)?;
         }

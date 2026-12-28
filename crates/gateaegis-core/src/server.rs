@@ -3929,6 +3929,15 @@ pub(crate) async fn dispatch_http_request(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
+    let continuity_config = &snap.config.server.continuity;
+    let original_public = !continuity_config.is_empty()
+        && crate::continuity::public_request(&raw_req, conn_info)
+        && !snap
+            .listener_tls
+            .get(&conn_info.listener_id)
+            .is_some_and(|listener| listener.has_client_auth);
+    let original_upgrade =
+        !continuity_config.is_empty() && crate::continuity::is_upgrade(raw_req.headers());
     let (mut parts, body) = raw_req.into_parts();
     if parts.uri.path() != initial_normalized_path {
         match rewrite_uri_path(&parts.uri, &initial_normalized_path) {
@@ -4722,6 +4731,19 @@ pub(crate) async fn dispatch_http_request(
                         break 'dispatch (r, Some(route));
                     }
                     RouteAction::Proxy { upstream, cache } => {
+                        let continuity_rule =
+                            crate::continuity::rule(continuity_config, m.id, &parts.method);
+                        if continuity_rule.is_some()
+                            && (runtime.handler.is_some() || hop != 0 || original_upgrade)
+                        {
+                            break 'dispatch (
+                                simple_text_response(
+                                    StatusCode::BAD_REQUEST,
+                                    "continuity operation requires a direct proxy request without upgrades or custom handlers",
+                                ),
+                                Some(route),
+                            );
+                        }
                         let effective_upstream: &str = m
                             .upstream_var
                             .and_then(|vname| custom_vars.get(vname))
@@ -4788,6 +4810,21 @@ pub(crate) async fn dispatch_http_request(
                                     }
                                 }
                             }
+                            if continuity_rule.is_some()
+                                && overrides.iter().any(|(name, value)| {
+                                    value.as_ref().is_some_and(|value| {
+                                        crate::continuity::is_upgrade_header(name, value)
+                                    })
+                                })
+                            {
+                                break 'dispatch (
+                                    simple_text_response(
+                                        StatusCode::BAD_REQUEST,
+                                        "continuity operation cannot upgrade the upstream request",
+                                    ),
+                                    Some(route),
+                                );
+                            }
                             parts.extensions.insert(ProxyHeaderOverrides(overrides));
                         }
 
@@ -4825,7 +4862,46 @@ pub(crate) async fn dispatch_http_request(
                             started_at: req_started,
                         };
 
-                        let mut r = if let Some(handler) = &runtime.handler {
+                        let mut r = if let Some(rule) = continuity_rule {
+                            let mut req = req;
+                            let public = original_public
+                                && !route_authenticated
+                                && !m.propagate_pqc_headers
+                                && req.uri().query().is_none()
+                                && req.extensions().get::<ProxyHeaderOverrides>().is_none_or(
+                                    |overrides| {
+                                        overrides.0.iter().all(|(name, value)| {
+                                            value.as_ref().is_none_or(|value| {
+                                                crate::continuity::public_header(name, value)
+                                            })
+                                        })
+                                    },
+                                );
+                            let attempt = crate::continuity::Attempt::default();
+                            req.extensions_mut().insert(attempt.clone());
+                            match up
+                                .proxy_request_or_fail(
+                                    conn_info,
+                                    &meta,
+                                    req,
+                                    &runtime.metrics,
+                                    shutdown.clone(),
+                                )
+                                .await
+                            {
+                                Ok(response) => {
+                                    attempt.headers_received();
+                                    response
+                                }
+                                Err((_, fallback)) => attempt.on_failure(
+                                    rule,
+                                    &req_method,
+                                    public,
+                                    time::OffsetDateTime::now_utc(),
+                                    fallback,
+                                ),
+                            }
+                        } else if let Some(handler) = &runtime.handler {
                             let metrics = Arc::clone(&runtime.metrics);
                             let meta_ref = &meta;
                             let sh_proxy = shutdown.clone();
@@ -5112,11 +5188,12 @@ pub(crate) async fn dispatch_http_request(
                             }
                         };
 
-                        if !m.proxy_hide_headers.is_empty()
-                            || !m.proxy_redirect.is_empty()
-                            || !m.proxy_cookie_domain.is_empty()
-                            || !m.proxy_cookie_path.is_empty()
-                            || !m.proxy_cookie_flags.is_empty()
+                        if !crate::continuity::is_generated(&r)
+                            && (!m.proxy_hide_headers.is_empty()
+                                || !m.proxy_redirect.is_empty()
+                                || !m.proxy_cookie_domain.is_empty()
+                                || !m.proxy_cookie_path.is_empty()
+                                || !m.proxy_cookie_flags.is_empty())
                         {
                             apply_proxy_response_mutations(
                                 r.headers_mut(),
@@ -5859,6 +5936,8 @@ pub(crate) async fn dispatch_http_request(
     let route_sub_filter = response_route
         .map(|r| &r.sub_filter)
         .filter(|s| !s.is_empty());
+    // Keep continuity's fixed body and control headers intact through response filters.
+    let continuity_generated = crate::continuity::is_generated(&resp);
     let final_vars = RequestVars {
         scheme: scheme_str,
         host: &host,
@@ -5956,7 +6035,7 @@ pub(crate) async fn dispatch_http_request(
     } else {
         route_add_headers
     };
-    if !effective_add_headers.is_empty() || route_expires.is_some() {
+    if !continuity_generated && (!effective_add_headers.is_empty() || route_expires.is_some()) {
         apply_response_header_mutations(
             resp.status(),
             resp.headers_mut(),
@@ -6000,7 +6079,7 @@ pub(crate) async fn dispatch_http_request(
     let effective_compression = response_route
         .and_then(|r| r.compression.as_ref())
         .unwrap_or(&snap.config.server.compression);
-    if effective_compression.enabled && !served_by_static_mount {
+    if !continuity_generated && effective_compression.enabled && !served_by_static_mount {
         resp = transform_with_shutdown(
             resp,
             &req_method,
@@ -6011,12 +6090,12 @@ pub(crate) async fn dispatch_http_request(
             shutdown,
         )
         .await;
-    } else if let Some(filter) = route_sub_filter {
+    } else if let Some(filter) = route_sub_filter.filter(|_| !continuity_generated) {
         resp = maybe_apply_sub_filter(resp, &req_method, filter, &final_vars).await;
     }
 
     // 8. Declarative HTTP trailers (`add_trailer`).
-    if !route_add_trailers.is_empty() {
+    if !continuity_generated && !route_add_trailers.is_empty() {
         let mut trailer_map = http::HeaderMap::new();
         let mut trailer_names = Vec::new();
         let default_ok = is_add_header_default_status(resp.status());
@@ -6592,6 +6671,14 @@ async fn maybe_apply_error_page(
                 }
             }
 
+            if crate::continuity::rule(&snap.config.server.continuity, m.id, &effective_method)
+                .is_some()
+            {
+                return simple_text_response(
+                    StatusCode::BAD_REQUEST,
+                    "continuity operation requires a direct request",
+                );
+            }
             if m.propagate_pqc_headers {
                 inject_pqc_telemetry_headers(&mut clean_headers, conn_info.tls.as_ref());
             }

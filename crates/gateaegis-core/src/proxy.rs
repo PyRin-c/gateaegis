@@ -40,6 +40,7 @@ use crate::body::{BodyError, GateBody, RequestBody};
 use crate::cache::{
     CaptureFinalRequestHeaders, DoNotCacheResponse, PostFilterRequestSnapshot, RouteAuthenticated,
 };
+use crate::continuity::Attempt as ContinuityAttempt;
 use crate::handler::{ConnectionInfo, RequestMeta};
 use crate::lb::{
     CircuitBreaker, CircuitBreakerState, CircuitPermit, EndpointSpec, InFlightGuard,
@@ -1373,7 +1374,10 @@ impl UpstreamRuntime {
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|v| v.eq_ignore_ascii_case("https")));
         let body_is_empty = body.is_known_empty();
-        let retryable = can_retry_method && body_is_empty && self.retry.max_retries > 0;
+        let retryable = can_retry_method
+            && body_is_empty
+            && self.retry.max_retries > 0
+            && parts.extensions.get::<ContinuityAttempt>().is_none();
         let mut body_opt = Some(body);
 
         // The usual zero/one-retry path only needs a single excluded index.
@@ -1975,7 +1979,15 @@ impl UpstreamRuntime {
                 selected
                     .guard
                     .record_outcome(attempt_start.elapsed(), false);
-                return Err(err);
+                return Err(match err {
+                    DialError::ConnectFailed(err) => {
+                        if let Some(attempt) = orig_parts.extensions.get::<ContinuityAttempt>() {
+                            attempt.connect_failed();
+                        }
+                        err
+                    }
+                    DialError::Other(err) => err,
+                });
             }
         };
 
@@ -2005,8 +2017,6 @@ impl UpstreamRuntime {
             selected.address(),
             is_grpc.then_some(header_timeout),
         )?;
-        let post_snap = capture_final_request_snapshot(orig_parts, &upstream_req, negotiated_proto);
-
         let key = self.make_pool_key(dialed_addr, negotiated_proto);
         match negotiated_proto {
             NegotiatedHttpProto::Http2 => {
@@ -2025,6 +2035,8 @@ impl UpstreamRuntime {
                     None
                 };
                 drop(h2_dial_guard);
+                let post_snap =
+                    capture_final_request_snapshot(orig_parts, &upstream_req, negotiated_proto);
                 let raw_resp = match self
                     .execute_h2_request(&mut sender, upstream_req, header_timeout, is_grpc)
                     .await
@@ -2060,6 +2072,8 @@ impl UpstreamRuntime {
                         return Err(err);
                     }
                 };
+                let post_snap =
+                    capture_final_request_snapshot(orig_parts, &upstream_req, negotiated_proto);
                 let raw_resp = match self
                     .execute_h1_request(&mut sender, upstream_req, header_timeout)
                     .await
@@ -2234,7 +2248,7 @@ impl UpstreamRuntime {
         force_h1_alpn: bool,
         proxy_client: Option<(SocketAddr, SocketAddr)>,
         metrics: &ServerMetrics,
-    ) -> Result<(SocketAddr, DialedTransport), AttemptError> {
+    ) -> Result<(SocketAddr, DialedTransport), DialError> {
         // Each address can use its own connect timeout. The outer timer
         // bounds all candidates and phases by the remaining request budget.
         let dial = async {
@@ -2243,15 +2257,16 @@ impl UpstreamRuntime {
                 reason: "upstream TCP connect failed",
                 retryable_failure: true,
             };
+            let mut all_connect_failed = !addrs.is_empty();
             let start = Instant::now();
             for &addr in addrs {
                 let remaining = timeout.saturating_sub(start.elapsed());
                 if remaining.is_zero() {
-                    return Err(AttemptError {
+                    return Err(DialError::Other(AttemptError {
                         status: StatusCode::GATEWAY_TIMEOUT,
                         reason: "upstream dial deadline exceeded",
                         retryable_failure: true,
-                    });
+                    }));
                 }
                 match self
                     .dial_transport(
@@ -2264,23 +2279,29 @@ impl UpstreamRuntime {
                     .await
                 {
                     Ok(t) => return Ok((addr, t)),
-                    Err(err) => {
-                        last_err = err;
-                        if !last_err.retryable_failure {
-                            break;
+                    Err(DialError::ConnectFailed(err)) => last_err = err,
+                    Err(DialError::Other(err)) => {
+                        if !err.retryable_failure {
+                            return Err(DialError::Other(err));
                         }
+                        all_connect_failed = false;
+                        last_err = err;
                     }
                 }
             }
-            Err(last_err)
+            if all_connect_failed {
+                Err(DialError::ConnectFailed(last_err))
+            } else {
+                Err(DialError::Other(last_err))
+            }
         };
         let result = tokio::time::timeout(timeout, dial)
             .await
-            .unwrap_or(Err(AttemptError {
+            .unwrap_or(Err(DialError::Other(AttemptError {
                 status: StatusCode::GATEWAY_TIMEOUT,
                 reason: "upstream dial deadline exceeded",
                 retryable_failure: true,
-            }));
+            })));
         if result.is_err() {
             self.dns_cache.invalidate(endpoint_str);
         }
@@ -2295,7 +2316,7 @@ impl UpstreamRuntime {
         force_h1_alpn: bool,
         proxy_client: Option<(SocketAddr, SocketAddr)>,
         metrics: &ServerMetrics,
-    ) -> Result<DialedTransport, AttemptError> {
+    ) -> Result<DialedTransport, DialError> {
         // One address gets one deadline across TCP, optional PROXY and TLS.
         let deadline = TokioInstant::now()
             .checked_add(timeout)
@@ -2306,17 +2327,28 @@ impl UpstreamRuntime {
             })?;
         let mut tcp = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
             .await
-            .map_err(|_| AttemptError {
+            .map_err(|_| DialError::ConnectFailed(AttemptError {
                 status: StatusCode::GATEWAY_TIMEOUT,
                 reason: "upstream TCP connect timed out",
                 retryable_failure: true,
-            })?
+            }))?
             .map_err(|err| {
                 tracing::debug!(upstream = %self.id, addr = %addr, error = %err, "upstream TCP connect failed");
-                AttemptError {
+                let failure = AttemptError {
                     status: StatusCode::BAD_GATEWAY,
                     reason: "upstream TCP connect failed",
                     retryable_failure: true,
+                };
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::HostUnreachable
+                        | std::io::ErrorKind::NetworkUnreachable
+                ) {
+                    DialError::ConnectFailed(failure)
+                } else {
+                    DialError::Other(failure)
                 }
             })?;
         let _ = tcp.set_nodelay(true);
@@ -2385,11 +2417,11 @@ impl UpstreamRuntime {
                         peer_spiffe_id = ?info.peer_spiffe_id,
                         "upstream server X.509-SVID SPIFFE identity rejected by policy"
                     );
-                    return Err(AttemptError {
+                    return Err(DialError::Other(AttemptError {
                         status: StatusCode::BAD_GATEWAY,
                         reason: "upstream server SPIFFE identity rejected by policy",
                         retryable_failure: false,
-                    });
+                    }));
                 }
             }
             if tls.has_client_cert
@@ -3006,6 +3038,19 @@ struct AttemptError {
     retryable_failure: bool,
 }
 
+// A dial qualifies for a public notice only when every validated address failed at TCP connect.
+// PROXY framing, TLS rejection and an outer deadline leave reachability unconfirmed.
+enum DialError {
+    ConnectFailed(AttemptError),
+    Other(AttemptError),
+}
+
+impl From<AttemptError> for DialError {
+    fn from(error: AttemptError) -> Self {
+        Self::Other(error)
+    }
+}
+
 // Hyper 1.13 doubles the next reservation on a full read, even if the
 // connection will then sit idle. Stay just below the growth threshold for
 // short responses. Large streams benefit from the normal adaptive reads.
@@ -3436,6 +3481,9 @@ fn capture_final_request_snapshot(
     upstream_req: &Request<RequestBody>,
     proto: NegotiatedHttpProto,
 ) -> Option<PostFilterRequestSnapshot> {
+    if let Some(attempt) = orig_parts.extensions.get::<ContinuityAttempt>() {
+        attempt.before_send();
+    }
     orig_parts.extensions.get::<CaptureFinalRequestHeaders>()?;
     let mut headers = upstream_req.headers().clone();
     if proto == NegotiatedHttpProto::Http2
@@ -4932,10 +4980,10 @@ mod tests {
             .await;
         assert!(matches!(
             result,
-            Err(AttemptError {
+            Err(DialError::Other(AttemptError {
                 status: StatusCode::GATEWAY_TIMEOUT,
                 ..
-            })
+            }))
         ));
         let result = rt
             .dial_any_validated(

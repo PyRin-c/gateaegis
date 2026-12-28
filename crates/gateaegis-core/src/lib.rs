@@ -17,6 +17,7 @@ pub mod cache;
 pub mod compression;
 pub mod config;
 pub mod config_inspect;
+pub mod continuity;
 pub mod error;
 pub mod fastcgi;
 pub mod gateway;
@@ -39,6 +40,9 @@ pub mod stream;
 pub mod telemetry;
 pub mod traffic;
 pub mod wasm_plugin;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecisionTag(pub(crate) &'static str);
 
 pub use access_log::{
     AccessLogConfig, AccessLogFormat, AccessLogRecord, AccessLogSink, AccessLogger,
