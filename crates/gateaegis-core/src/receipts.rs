@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use http::{HeaderValue, Method, Response, StatusCode, header};
+use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
@@ -17,6 +17,38 @@ const MAX_TTL_SECS: u64 = 86_400;
 const MAX_ENTRIES: usize = 16_384;
 const MAX_ROUTES: usize = 256;
 const MAX_ROUTE_ID_LEN: usize = 64;
+
+fn prevent_shared_storage(headers: &mut HeaderMap) {
+    const PRIVATE_NO_STORE: &str = "private, no-store";
+    let mut policy = String::from(PRIVATE_NO_STORE);
+    for directive in headers
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(crate::cache::split_cc_outside_quotes)
+        .map(str::trim)
+    {
+        let name = directive
+            .split_once('=')
+            .map_or(directive, |(name, _)| name.trim());
+        if !name.is_empty()
+            && !["private", "no-store", "public"]
+                .iter()
+                .any(|key| name.eq_ignore_ascii_case(key))
+        {
+            policy.push_str(", ");
+            policy.push_str(directive);
+        }
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_str(&policy).unwrap_or(HeaderValue::from_static(PRIVATE_NO_STORE)),
+    );
+    // Shared caches may prefer targeted freshness directives to Cache-Control.
+    headers.remove(header::EXPIRES);
+    headers.remove("cdn-cache-control");
+    headers.remove("surrogate-control");
+}
 
 /// Opt-in configuration for `[server.receipts]`.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -311,14 +343,7 @@ impl Receipts {
             header.set_sensitive(true);
             let headers = response.headers_mut();
             headers.insert(HEADER, header);
-            headers.append(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, no-store"),
-            );
-            // Shared caches may prefer targeted freshness directives to Cache-Control.
-            headers.remove(header::EXPIRES);
-            headers.remove("cdn-cache-control");
-            headers.remove("surrogate-control");
+            prevent_shared_storage(headers);
         }
     }
 
@@ -360,6 +385,38 @@ pub(crate) fn parse_number(number: &str) -> Option<u128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_policy_is_single_and_preserves_restrictions() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("Private, NO-STORE"),
+        );
+        headers.append(header::CACHE_CONTROL, HeaderValue::from_static(
+            "public, private=\"X-User\", no-store, no-transform, no-cache=\"X-One, X-Two\", max-age=0",
+        ));
+        headers.insert(
+            header::EXPIRES,
+            HeaderValue::from_static("Fri, 01 Jan 2099 00:00:00 GMT"),
+        );
+        headers.insert(
+            "cdn-cache-control",
+            HeaderValue::from_static("public, max-age=600"),
+        );
+        headers.insert("surrogate-control", HeaderValue::from_static("max-age=600"));
+        for _ in 0..2 {
+            prevent_shared_storage(&mut headers);
+            assert_eq!(headers.get_all(header::CACHE_CONTROL).iter().count(), 1);
+            assert_eq!(
+                headers[header::CACHE_CONTROL],
+                "private, no-store, no-transform, no-cache=\"X-One, X-Two\", max-age=0"
+            );
+            for name in ["expires", "cdn-cache-control", "surrogate-control"] {
+                assert!(!headers.contains_key(name));
+            }
+        }
+    }
 
     fn book(max_entries: usize) -> Arc<Receipts> {
         Receipts::new(&ReceiptsConfig {

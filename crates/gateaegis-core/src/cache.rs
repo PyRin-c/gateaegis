@@ -3350,7 +3350,7 @@ struct CacheControlDirectives {
 
 /// Splits RFC 9111 `Cache-Control` directives on commas outside quoted strings so parameterized
 /// directives like `private="Set-Cookie, X-User"` are never bypassed (C-2).
-fn split_cc_outside_quotes(input: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn split_cc_outside_quotes(input: &str) -> impl Iterator<Item = &str> {
     let mut quoted = false;
     let mut escaped = false;
     input.split(move |ch| {

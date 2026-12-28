@@ -19,6 +19,9 @@ use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
+#[path = "support_receipts/interop.rs"]
+mod interop;
+
 const HEADER: &str = "x-gateaegis-receipt";
 const LOOKUP: &str = "/receipts/lookup";
 const MARKER: &str = "PRIVATE_MARKER";
@@ -81,12 +84,17 @@ async fn http(
 
 fn number(headers: &HeaderMap) -> String {
     assert_eq!(headers.get_all(HEADER).iter().count(), 1);
-    assert!(headers.get_all("cache-control").iter().any(|v| {
-        v.to_str()
-            .expect("cache-control")
-            .split(',')
-            .any(|d| d.trim() == "no-store")
-    }));
+    assert_eq!(headers.get_all("cache-control").iter().count(), 1);
+    let policy = headers["cache-control"].to_str().expect("cache-control");
+    for required in ["private", "no-store"] {
+        assert_eq!(
+            policy
+                .split(',')
+                .filter(|directive| directive.trim() == required)
+                .count(),
+            1
+        );
+    }
     let number = headers[HEADER].to_str().expect("receipt number");
     assert_eq!(number.len(), 32);
     assert!(
@@ -175,7 +183,7 @@ async fn serve_origin(origin: TcpListener, waiting: Arc<Notify>, release: Arc<No
                     );
                     response.headers_mut().insert(
                         "cache-control",
-                        http::HeaderValue::from_static("public, max-age=600"),
+                        http::HeaderValue::from_static("public, max-age=600, no-transform"),
                     );
                     response.headers_mut().insert(
                         "cdn-cache-control",
@@ -297,6 +305,10 @@ action = {{ type = "proxy", upstream = "origin" }}
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, "origin body");
     assert!(!headers.contains_key("cdn-cache-control"));
+    assert_eq!(
+        headers["cache-control"],
+        "private, no-store, max-age=600, no-transform"
+    );
     let first = number(&headers);
     let (_, repeated, _) = http(
         http_addr,
@@ -388,6 +400,27 @@ action = {{ type = "proxy", upstream = "origin" }}
             .trim()
     );
     let admin_headers = [("authorization", auth.as_str())];
+    let (status, headers, rejected) = http(
+        admin_addr,
+        Method::POST,
+        &format!("{LOOKUP}?number={first}"),
+        &admin_headers,
+        valid_request.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(headers.values().all(|value| {
+        !String::from_utf8_lossy(value.as_bytes())
+            .to_ascii_lowercase()
+            .contains(&first)
+    }));
+    assert!(
+        !String::from_utf8_lossy(&rejected)
+            .to_ascii_lowercase()
+            .contains(&first)
+    );
+
     let (_, public_headers, public_body) = http(
         http_addr,
         Method::POST,

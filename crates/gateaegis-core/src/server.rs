@@ -4528,8 +4528,7 @@ pub(crate) async fn dispatch_http_request(
 
                 // 5f. Built-in immediate actions (`RedirectHttps`, `Redirect`, `FixedResponse`).
                 receipt_phase = match m.action {
-                    RouteAction::Proxy { .. }
-                    | RouteAction::FastCgi { .. }
+                    RouteAction::FastCgi { .. }
                     | RouteAction::Uwsgi { .. }
                     | RouteAction::Scgi { .. }
                     | RouteAction::Memcached { .. } => ReceiptPhase::Unknown,
@@ -4852,6 +4851,16 @@ pub(crate) async fn dispatch_http_request(
                             }
                         });
 
+                        let receipt_progress = (cache.is_none()
+                            && runtime.handler.is_none()
+                            && parts.method != Method::CONNECT
+                            && !parts.headers.contains_key(http::header::UPGRADE)
+                            && snap
+                                .receipts
+                                .as_ref()
+                                .is_some_and(|book| book.route(m.id).is_some()))
+                        .then(|| crate::proxy::SendProgress::track(&mut parts.extensions));
+                        receipt_phase = ReceiptPhase::Unknown;
                         let req = Request::from_parts(
                             parts,
                             body_opt.take().unwrap_or_else(|| RequestBody::empty(0)),
@@ -5145,37 +5154,14 @@ pub(crate) async fn dispatch_http_request(
                                 })
                                 .await
                             } else {
-                                // Ordinary, uncached HTTP can confirm that the application
-                                // replied. Tunnels and failures do not provide that guarantee.
-                                let track_headers = snap
-                                    .receipts
-                                    .as_ref()
-                                    .is_some_and(|book| book.route(m.id).is_some())
-                                    && req.method() != Method::CONNECT
-                                    && !req.headers().contains_key(http::header::UPGRADE);
-                                match up
-                                    .proxy_request_or_fail(
-                                        conn_info,
-                                        &meta,
-                                        req,
-                                        &runtime.metrics,
-                                        shutdown.clone(),
-                                    )
-                                    .await
-                                {
-                                    Ok(resp) => {
-                                        if track_headers
-                                            && resp
-                                                .extensions()
-                                                .get::<DoNotCacheResponse>()
-                                                .is_none()
-                                        {
-                                            receipt_phase = ReceiptPhase::ResponseHeaders;
-                                        }
-                                        resp
-                                    }
-                                    Err((_, fallback)) => fallback,
-                                }
+                                up.proxy_request(
+                                    conn_info,
+                                    &meta,
+                                    req,
+                                    &runtime.metrics,
+                                    shutdown.clone(),
+                                )
+                                .await
                             }
                         };
 
@@ -5196,6 +5182,18 @@ pub(crate) async fn dispatch_http_request(
                             );
                         }
 
+                        if let Some(progress) = receipt_progress {
+                            // A deadline or fallback can produce a response without upstream headers.
+                            receipt_phase = if !progress.started() {
+                                ReceiptPhase::NotSent
+                            } else if r.extensions().get::<DoNotCacheResponse>().is_some()
+                                || r.extensions().get::<crate::DecisionTag>().is_some()
+                            {
+                                ReceiptPhase::Unknown
+                            } else {
+                                ReceiptPhase::ResponseHeaders
+                            };
+                        }
                         break 'dispatch (r, Some(route));
                     }
                     RouteAction::FastCgi {

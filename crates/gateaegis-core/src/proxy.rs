@@ -3431,11 +3431,28 @@ fn build_upstream_request(
     Ok(req)
 }
 
+/// Shared by observers of a single proxy request, including its retry attempts.
+#[derive(Clone, Default)]
+pub(crate) struct SendProgress(Arc<core::sync::atomic::AtomicBool>);
+
+impl SendProgress {
+    pub(crate) fn track(extensions: &mut http::Extensions) -> Self {
+        extensions.get_or_insert_default::<Self>().clone()
+    }
+
+    pub(crate) fn started(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 fn capture_final_request_snapshot(
     orig_parts: &http::request::Parts,
     upstream_req: &Request<RequestBody>,
     proto: NegotiatedHttpProto,
 ) -> Option<PostFilterRequestSnapshot> {
+    if let Some(progress) = orig_parts.extensions.get::<SendProgress>() {
+        progress.0.store(true, Ordering::Release);
+    }
     orig_parts.extensions.get::<CaptureFinalRequestHeaders>()?;
     let mut headers = upstream_req.headers().clone();
     if proto == NegotiatedHttpProto::Http2
