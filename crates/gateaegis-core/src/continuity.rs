@@ -113,6 +113,7 @@ pub(crate) fn validate(config: &Config) -> Result<(), Error> {
                 && route.auth_request.is_none()
                 && route.auth_jwt.is_none()
                 && route.secure_link.is_none()
+                && route.signed_cookie.is_none()
                 && route.allowed_spiffe_ids.is_empty()
                 && route.allowed_spiffe_trust_domains.is_empty()
                 && config.listeners.iter().any(|listener| {

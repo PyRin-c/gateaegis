@@ -55,8 +55,10 @@ pub const QUIC_AMPLIFICATION_LIMIT_BYTES: usize = 3_600;
 pub const ACME_TLS_ALPN_PROTOCOL: &[u8] = b"acme-tls/1";
 
 pub use quic_bridge::{
-    QuicHandshakeData, QuicRetryTokenKey, build_quic_client_config, build_quic_endpoint_config,
-    build_quic_retry_token_key, build_quic_server_config, build_quic_server_config_with_crls,
+    QuicCongestionControl, QuicHandshakeData, QuicRetryTokenKey, QuicTransportTuning,
+    build_quic_client_config, build_quic_endpoint_config, build_quic_retry_token_key,
+    build_quic_server_config, build_quic_server_config_with_crls,
+    build_quic_server_config_with_options,
 };
 
 /// Error returned by `gateaegis-tls` operations.

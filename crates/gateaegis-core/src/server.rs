@@ -25,7 +25,7 @@ use gateaegis_tls::{
     ACME_TLS_ALPN_PROTOCOL, CertificateDer, CertificateRevocationListDer, ClientHelloFingerprint,
     ClientIdentity, DiagnosticSeverity, GateAegisCertResolver, LoadedCertificate,
     MAX_JA4_CLIENT_HELLO_BYTES, NegotiatedTlsInfo, PrivateKeyDer, QuicRetryTokenKey, SniCertTable,
-    TlsProfileKind, build_quic_endpoint_config, build_quic_server_config_with_crls,
+    TlsProfileKind, build_quic_endpoint_config, build_quic_server_config_with_options,
     build_tcp_client_config, build_tcp_server_config,
     build_tcp_server_config_with_client_auth_and_crls, check_quic_flight_diagnostic,
     compute_listener_crypto_identity_with_crls, expected_tls_record_len,
@@ -59,11 +59,15 @@ use crate::acme::{
     http01_challenge_response, persisted_acme_cert_is_fresh, run_acme_renewal_loop,
 };
 use crate::admin::{BoundAdmin, start_admin_server};
-use crate::auth::{CompiledBasicAuth, CompiledJwtAuth, evaluate_auth_request, verify_secure_link};
+use crate::auth::{
+    CompiledBasicAuth, CompiledJwtAuth, evaluate_auth_request, verify_secure_link,
+    verify_signed_cookie,
+};
 use crate::body::{GateBody, RequestBody};
 use crate::cache::{
-    CacheStorage, CaptureFinalRequestHeaders, DoNotCacheResponse, ExternalStorageCoordinator,
-    HierarchicalCache, HierarchicalCacheSpec, PurgeMode, RouteAuthenticated, RouteCacheRules,
+    CacheByteAccounting, CacheStorage, CaptureFinalRequestHeaders, DoNotCacheResponse,
+    ExternalStorageCoordinator, HierarchicalCache, HierarchicalCacheSpec, PurgeMode,
+    RouteAuthenticated, RouteCacheRules, ServedStaleResponse,
 };
 use crate::compression::{
     AcceptedEncodings, maybe_apply_sub_filter, parse_accepted_encodings, transform_with_shutdown,
@@ -88,10 +92,16 @@ use crate::lb::{
     CircuitBreaker, EndpointSpec, LoadBalancer, PassiveHealthPolicy, UpstreamMutationOp,
     UpstreamPool, UpstreamSummary,
 };
+use crate::media::{
+    CmcdData, MediaStreamingConfig, Rfc9218Priority, apply_cmsd_headers, derive_media_priority,
+    parse_cmcd, resolve_safe_cmcd_nor,
+};
 use crate::metrics::ServerMetrics;
+use crate::moq::{MOQ_ALPN_PROTOCOL, MoqAccessPolicy, MoqRelay, MoqRelayConfig};
 use crate::proxy::{
     CaptureEarlyHints, EarlyHintsLinks, PreferredEndpointOverride, ProxyHeaderOverrides,
-    UpstreamHttpVersion, UpstreamRuntime, UpstreamRuntimeSpec, UpstreamScheme, UpstreamTlsRuntime,
+    ProxyTimeoutOverride, UpstreamHttpVersion, UpstreamRuntime, UpstreamRuntimeSpec,
+    UpstreamScheme, UpstreamTlsRuntime,
 };
 use crate::proxy_protocol::{ProxyProtocolError, ProxyProtocolHeader, read_tcp_proxy_header};
 use crate::rate_limit::{
@@ -105,7 +115,10 @@ use crate::stream::{
     StreamProtocol, run_tcp_stream_listener, run_udp_stream_listener,
 };
 use crate::telemetry::{CompletedSpan, TelemetryRuntime, TraceContext, now_unix_nanos};
-use crate::traffic::{CompiledStickyCookie, CompiledTrafficEngine, check_valid_referer};
+use crate::traffic::{
+    CompiledStickyCookie, CompiledTrafficEngine, CorsConfig, apply_cors_headers,
+    check_valid_referer, maybe_handle_cors_preflight,
+};
 use crate::wasm_plugin::{WasmPluginOutcome, WasmPluginRuntime};
 
 /// In-memory TLS override bundle retained across reloads for programmatic library callers.
@@ -302,6 +315,7 @@ impl ServerBuilder {
 
     /// Validates configuration, builds all policy-enforced TLS acceptors, routing tables,
     /// upstreams, caches, static mounts, and rate limiters without opening sockets yet.
+    #[allow(clippy::too_many_lines)]
     pub fn build(self) -> Result<Server, Error> {
         let extra_cert_ids: HashSet<&str> = self
             .in_memory
@@ -315,8 +329,17 @@ impl ServerBuilder {
             .keys()
             .map(String::as_str)
             .collect();
-        self.config
-            .validate_with_in_memory(&extra_cert_ids, &extra_wasm_ids)?;
+        let extra_client_ca_listeners: HashSet<&str> = self
+            .in_memory
+            .listener_client_cas
+            .keys()
+            .map(String::as_str)
+            .collect();
+        self.config.validate_with_in_memory_overrides(
+            &extra_cert_ids,
+            &extra_wasm_ids,
+            &extra_client_ca_listeners,
+        )?;
         let in_memory = Arc::new(self.in_memory);
         let acme_challenges = Arc::new(AcmeChallengeStore::new());
         for (prov_id, provider) in &in_memory.dns01_providers {
@@ -380,9 +403,11 @@ impl ServerBuilder {
             None,
         )?;
 
+        let cache_scope_id = crate::cache::next_cache_scope_id();
         let snapshot = build_data_plane_snapshot(
             self.config,
             1,
+            cache_scope_id,
             &in_memory,
             Arc::new(listener_tls_map),
             wasm_plugins,
@@ -390,14 +415,17 @@ impl ServerBuilder {
             None,
             None,
             None,
+            None,
         )?;
         let handshake_pool = build_handshake_pool(snapshot.config.limits.handshake_pool_threads)?;
+        snapshot.register_live_try_files_mounts();
 
         Ok(Server {
             config_path: self.config_path,
             handler: self.handler,
             snapshot: Arc::new(ArcSwap::from_pointee(snapshot)),
             stream_plane: Arc::new(ArcSwap::from_pointee(stream_plane)),
+            cache_scope_id,
             listener_topology,
             stream_topology,
             in_memory,
@@ -409,6 +437,7 @@ impl ServerBuilder {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct LiveListenerTls {
     pub(crate) acceptor: TlsAcceptor,
     pub(crate) resolver: Arc<GateAegisCertResolver>,
@@ -420,6 +449,13 @@ pub(crate) struct LiveListenerTls {
     pub(crate) quic_server_config: Option<quinn::ServerConfig>,
     pub(crate) quic_token_key: Option<QuicRetryTokenKey>,
     pub(crate) quic_require_retry: bool,
+    pub(crate) moq_alpn: bool,
+    pub(crate) moq_policy: MoqAccessPolicy,
+    /// H10: Hash of client CA trust roots, CRLs, `strict_sni`, and TLS/PQC policy (excluding
+    /// server leaf certs so ACME / server-cert rotation keeps live `MoQ` sessions while client
+    /// trust-store or TLS-policy changes immediately drain & reject old `MoQ` sessions).
+    pub(crate) moq_trust_fingerprint: [u8; 32],
+    pub(crate) moq_drain_tx: watch::Sender<bool>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -585,15 +621,20 @@ fn build_listener_tls(
     };
 
     let (quic_server_config, quic_token_key) = if listener.enable_http3 {
-        let (qcfg, tkey) = build_quic_server_config_with_crls(
+        let mut quic_alpn = vec![b"h3".to_vec()];
+        if listener.quic.moq_alpn {
+            quic_alpn.push(MOQ_ALPN_PROTOCOL.to_vec());
+        }
+        let (qcfg, tkey) = build_quic_server_config_with_options(
             profile,
             Arc::clone(&resolver),
             client_ca_roots,
             &client_crls,
-            vec![b"h3".to_vec()],
+            quic_alpn,
             config.limits.h2_max_concurrent_streams,
             Duration::from_millis(config.limits.idle_timeout_ms),
             preserved_quic_token_key,
+            &listener.quic,
         )?;
         (Some(qcfg), Some(tkey))
     } else {
@@ -603,16 +644,97 @@ fn build_listener_tls(
     let transport_fingerprint = {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
-        h.update(b"gateaegis-listener-transport-v1");
+        h.update(b"gateaegis-listener-transport-v4");
         h.update([u8::from(uses_tls_alpn01)]);
         h.update([u8::from(listener.enable_http3)]);
         h.update([u8::from(listener.quic_require_retry)]);
+        h.update([u8::from(
+            listener.quic.congestion_control == gateaegis_tls::QuicCongestionControl::Bbr,
+        )]);
+        h.update(listener.quic.send_window.unwrap_or(0).to_le_bytes());
+        h.update(listener.quic.receive_window.unwrap_or(0).to_le_bytes());
+        h.update(
+            listener
+                .quic
+                .stream_receive_window
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
+        h.update([u8::from(listener.quic.enable_mtu_discovery)]);
+        h.update([u8::from(listener.quic.moq_alpn)]);
+        h.update([u8::from(listener.quic.moq_require_mtls_for_publish)]);
+        for sid in &listener.quic.moq_publish_spiffe_ids {
+            h.update((sid.len() as u64).to_le_bytes());
+            h.update(sid.as_bytes());
+        }
+        h.update(b"\xfe");
+        for ns in &listener.quic.moq_publish_namespaces {
+            h.update((ns.len() as u64).to_le_bytes());
+            h.update(ns.as_bytes());
+        }
+        h.update(b"\xff");
+        for ns in &listener.quic.moq_subscribe_namespaces {
+            h.update((ns.len() as u64).to_le_bytes());
+            h.update(ns.as_bytes());
+        }
+        h.update(
+            listener
+                .quic
+                .datagram_receive_buffer_size
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
+        h.update(
+            listener
+                .quic
+                .datagram_send_buffer_size
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
         h.update(config.limits.h2_max_concurrent_streams.to_le_bytes());
         h.update(config.limits.idle_timeout_ms.to_le_bytes());
         let d = h.finalize();
         let mut out = [0u8; 32];
         out.copy_from_slice(&d);
         out
+    };
+
+    let moq_trust_fingerprint = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"gateaegis-moq-client-trust-v1");
+        h.update(format!("{:?}", profile.policy).as_bytes());
+        h.update(b"\x00");
+        h.update(format!("{:?}", profile.min_version).as_bytes());
+        h.update([u8::from(profile.allow_rsa_signing)]);
+        h.update([u8::from(listener.strict_sni)]);
+        if let Some(roots) = client_ca_roots {
+            h.update([1u8]);
+            h.update((roots.len() as u64).to_le_bytes());
+            for cert in roots {
+                h.update((cert.as_ref().len() as u64).to_le_bytes());
+                h.update(cert.as_ref());
+            }
+        } else {
+            h.update([0u8]);
+        }
+        h.update((client_crls.len() as u64).to_le_bytes());
+        for crl in client_crls.as_ref() {
+            h.update((crl.as_ref().len() as u64).to_le_bytes());
+            h.update(crl.as_ref());
+        }
+        let d = h.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&d);
+        out
+    };
+
+    let (moq_drain_tx, _moq_drain_rx) = watch::channel(false);
+    let moq_policy = MoqAccessPolicy {
+        publish_namespaces: listener.quic.moq_publish_namespaces.clone(),
+        subscribe_namespaces: listener.quic.moq_subscribe_namespaces.clone(),
+        require_mtls_for_publish: listener.quic.moq_require_mtls_for_publish,
+        publish_spiffe_ids: listener.quic.moq_publish_spiffe_ids.clone(),
     };
 
     Ok(LiveListenerTls {
@@ -626,6 +748,10 @@ fn build_listener_tls(
         quic_server_config,
         quic_token_key,
         quic_require_retry: listener.quic_require_retry,
+        moq_alpn: listener.enable_http3 && listener.quic.moq_alpn,
+        moq_policy,
+        moq_trust_fingerprint,
+        moq_drain_tx,
     })
 }
 
@@ -788,6 +914,94 @@ fn build_stream_data_plane(
     )
 }
 
+/// Bounded concurrency, in-flight deduplication, and true per-client sliding-window rate budget
+/// for CMCD `nor` background cache prefetching (preserved across hot reloads; H2).
+pub(crate) struct CmcdPrefetchGuard {
+    permits: Arc<Semaphore>,
+    inflight: Arc<Mutex<HashSet<String>>>,
+    client_budget: Mutex<HashMap<std::net::IpAddr, std::collections::VecDeque<Instant>>>,
+}
+
+impl CmcdPrefetchGuard {
+    fn new() -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(32)),
+            inflight: Arc::new(Mutex::new(HashSet::new())),
+            client_budget: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn try_claim(
+        &self,
+        client_ip: std::net::IpAddr,
+        dedup_key: String,
+    ) -> Option<(OwnedSemaphorePermit, InflightPrefetchTicket)> {
+        const WINDOW: Duration = Duration::from_secs(10);
+        const MAX_PER_CLIENT_PER_WINDOW: usize = 16;
+        const MAX_TRACKED_CLIENTS: usize = 4_096;
+
+        // 1. Check in-flight deduplication first (cheap & avoids consuming budget on duplicates).
+        {
+            let mut set = self.inflight.lock().ok()?;
+            if set.contains(&dedup_key) {
+                return None;
+            }
+            // 2. Enforce true per-client sliding-window budget (eliminates window-edge 2x bursts).
+            let now = Instant::now();
+            let mut budget = self.client_budget.lock().ok()?;
+            if budget.len() >= MAX_TRACKED_CLIENTS && !budget.contains_key(&client_ip) {
+                budget.retain(|_, q| {
+                    while q
+                        .front()
+                        .is_some_and(|ts| now.duration_since(*ts) >= WINDOW)
+                    {
+                        q.pop_front();
+                    }
+                    !q.is_empty()
+                });
+                if budget.len() >= MAX_TRACKED_CLIENTS {
+                    return None;
+                }
+            }
+            let entry = budget.entry(client_ip).or_default();
+            while entry
+                .front()
+                .is_some_and(|ts| now.duration_since(*ts) >= WINDOW)
+            {
+                entry.pop_front();
+            }
+            if entry.len() >= MAX_PER_CLIENT_PER_WINDOW {
+                return None;
+            }
+            let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+                return None;
+            };
+            entry.push_back(now);
+            set.insert(dedup_key.clone());
+            Some((
+                permit,
+                InflightPrefetchTicket {
+                    inflight: Arc::clone(&self.inflight),
+                    key: dedup_key,
+                },
+            ))
+        }
+    }
+}
+
+struct InflightPrefetchTicket {
+    inflight: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for InflightPrefetchTicket {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.inflight.lock() {
+            set.remove(&self.key);
+        }
+    }
+}
+
 /// Immutable data-plane snapshot swapped atomically via [`ArcSwap`] on every hot reload.
 ///
 /// Couples `listener_tls` directly with `route_table`, `upstreams`, `caches`, `static_mounts`,
@@ -806,6 +1020,7 @@ pub(crate) struct DataPlaneSnapshot {
     pub(crate) route_jwt_auth: Arc<HashMap<String, Arc<CompiledJwtAuth>>>,
     pub(crate) traffic_engine: Arc<CompiledTrafficEngine>,
     pub(crate) mirror_semaphores: Arc<HashMap<String, Arc<Semaphore>>>,
+    pub(crate) cmcd_prefetch: Arc<CmcdPrefetchGuard>,
     pub(crate) route_table: Arc<RouteTable>,
     pub(crate) upstreams: Arc<HashMap<String, Arc<UpstreamRuntime>>>,
     pub(crate) fastcgi_upstreams: Arc<HashMap<String, Arc<FastCgiRuntime>>>,
@@ -815,9 +1030,119 @@ pub(crate) struct DataPlaneSnapshot {
     cache_scopes: Arc<CacheScopes>,
     pub(crate) caches: Arc<HashMap<String, (CacheConfig, Arc<HierarchicalCache>)>>,
     pub(crate) static_mounts: Arc<HashMap<String, Arc<StaticFileMount>>>,
+    pub(crate) routing_snapshot: Arc<crate::cache::PublishedRoutingSnapshot>,
     pub(crate) rate_limiters: Arc<HashMap<String, (RateLimitConfig, Arc<RateLimiter>)>>,
     pub(crate) conn_limiters: Arc<HashMap<String, (ConnLimitConfig, Arc<ConnLimiter>)>>,
     pub(crate) wasm_plugins: Arc<HashMap<String, Arc<WasmPluginRuntime>>>,
+}
+
+impl DataPlaneSnapshot {
+    /// Registers this snapshot's routing & `try_files` metadata on every cache in the snapshot.
+    /// Must be invoked ONLY when publishing the snapshot (startup or atomic reload commit),
+    /// never during candidate snapshot preparation.
+    pub(crate) fn register_live_try_files_mounts(&self) {
+        for (_, cache) in self.caches.values() {
+            cache.register_live_routing_snapshot(Arc::downgrade(&self.routing_snapshot));
+        }
+    }
+}
+
+/// Computes a deterministic 32-hex-char SHA-256 fingerprint over all fields of `route` that
+/// influence request routing, `try_files` path derivation, or cache key generation (excluding
+/// local filesystem `root` paths and upstream endpoints so identical logical routes across nodes
+/// with different disk roots match cleanly).
+fn compute_route_routing_fingerprint(route: &crate::config::RouteConfig) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut h = Sha256::new();
+    let feed_str = |h: &mut Sha256, tag: &[u8], s: &str| {
+        h.update(tag);
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    let feed_opt = |h: &mut Sha256, tag: &[u8], val: Option<&str>| {
+        h.update(tag);
+        if let Some(s) = val {
+            h.update([1u8]);
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        } else {
+            h.update([0u8]);
+        }
+    };
+    let feed_list = |h: &mut Sha256, tag: &[u8], item_tag: &[u8], items: &[String]| {
+        h.update(tag);
+        h.update((items.len() as u64).to_le_bytes());
+        for s in items {
+            feed_str(h, item_tag, s);
+        }
+    };
+    feed_str(&mut h, b"listener:", &route.listener);
+    feed_str(&mut h, b"host:", &route.host);
+    feed_opt(&mut h, b"path_exact:", route.path_exact.as_deref());
+    feed_opt(
+        &mut h,
+        b"path_prefix_priority:",
+        route.path_prefix_priority.as_deref(),
+    );
+    feed_opt(&mut h, b"path_regex:", route.path_regex.as_deref());
+    feed_opt(&mut h, b"path_regex_ci:", route.path_regex_ci.as_deref());
+    feed_opt(&mut h, b"path_prefix:", route.path_prefix.as_deref());
+    feed_opt(&mut h, b"path_suffix:", route.path_suffix.as_deref());
+    feed_opt(&mut h, b"strip_prefix:", route.strip_prefix.as_deref());
+    h.update(b"alias:");
+    h.update([u8::from(route.alias)]);
+    feed_list(&mut h, b"try_files:", b"tf:", &route.try_files);
+    h.update(b"rewrites:");
+    h.update((route.rewrites.len() as u64).to_le_bytes());
+    for rw in &route.rewrites {
+        feed_str(&mut h, b"p:", &rw.pattern);
+        feed_str(&mut h, b"r:", &rw.replacement);
+        h.update([match rw.flag {
+            crate::acl::RewriteFlag::Break => 1u8,
+            crate::acl::RewriteFlag::Last => 2u8,
+            crate::acl::RewriteFlag::Redirect => 3u8,
+            crate::acl::RewriteFlag::Permanent => 4u8,
+        }]);
+    }
+    match &route.action {
+        RouteAction::StaticFiles { index, .. } => {
+            feed_str(&mut h, b"act:static:idx:", index);
+        }
+        RouteAction::Proxy { cache, .. } => feed_opt(&mut h, b"act:proxy:c:", cache.as_deref()),
+        RouteAction::FastCgi { cache, .. } => feed_opt(&mut h, b"act:fcgi:c:", cache.as_deref()),
+        RouteAction::Uwsgi { cache, .. } => feed_opt(&mut h, b"act:uwsgi:c:", cache.as_deref()),
+        RouteAction::Scgi { cache, .. } => feed_opt(&mut h, b"act:scgi:c:", cache.as_deref()),
+        RouteAction::RedirectHttps { status } => {
+            h.update(b"act:redir_https");
+            h.update(status.to_le_bytes());
+        }
+        RouteAction::Redirect { status, location } => {
+            h.update(status.to_le_bytes());
+            feed_str(&mut h, b"act:redir:loc:", location);
+        }
+        RouteAction::FixedResponse { status, .. } => {
+            h.update(b"act:fixed");
+            h.update(status.to_le_bytes());
+        }
+        RouteAction::Memcached { .. } => h.update(b"act:mc"),
+        RouteAction::Default => h.update(b"act:def"),
+    }
+    feed_opt(&mut h, b"kt:", route.cache_rules.key_template.as_deref());
+    feed_list(
+        &mut h,
+        b"iqp:",
+        b"i:",
+        &route.cache_rules.ignore_query_params,
+    );
+    feed_list(&mut h, b"kqp:", b"k:", &route.cache_rules.keep_query_params);
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use core::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
 }
 
 type PrevUpstreams<'a> = (
@@ -829,6 +1154,7 @@ type PrevUpstreams<'a> = (
 fn build_data_plane_snapshot(
     config: Config,
     generation: u64,
+    cache_scope_id: u64,
     in_memory: &InMemoryTlsOverrides,
     listener_tls: Arc<HashMap<String, Arc<LiveListenerTls>>>,
     wasm_plugins: Arc<HashMap<String, Arc<WasmPluginRuntime>>>,
@@ -836,6 +1162,7 @@ fn build_data_plane_snapshot(
     prev_caches: Option<&HashMap<String, (CacheConfig, Arc<HierarchicalCache>)>>,
     prev_rate_limiters: Option<&HashMap<String, (RateLimitConfig, Arc<RateLimiter>)>>,
     prev_conn_limiters: Option<&HashMap<String, (ConnLimitConfig, Arc<ConnLimiter>)>>,
+    prev_cmcd_prefetch: Option<&Arc<CmcdPrefetchGuard>>,
 ) -> Result<DataPlaneSnapshot, Error> {
     let trusted_proxies = Arc::new(config.parsed_trusted_proxies()?);
     let global_access_list = Arc::new(CompiledAccessList::compile(&config.server.access_rules)?);
@@ -893,7 +1220,18 @@ fn build_data_plane_snapshot(
     // Open and validate static roots and rate limiters BEFORE constructing any new disk cache so
     // a rejected hot reload can never touch or mutate a live generation's L2 disk cache (G4).
     let mut static_mounts = HashMap::new();
+    let mut routing_snapshot = crate::cache::PublishedRoutingSnapshot::default();
+    let mut table_hasher = <sha2::Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(
+        &mut table_hasher,
+        (config.routes.len() as u64).to_le_bytes(),
+    );
     for (idx, route) in config.routes.iter().enumerate() {
+        let route_id = route.id.clone().unwrap_or_else(|| format!("route_{idx}"));
+        let route_fp = compute_route_routing_fingerprint(route);
+        sha2::Digest::update(&mut table_hasher, (route_id.len() as u64).to_le_bytes());
+        sha2::Digest::update(&mut table_hasher, route_id.as_bytes());
+        sha2::Digest::update(&mut table_hasher, route_fp.as_bytes());
         if let RouteAction::StaticFiles {
             root,
             index,
@@ -904,7 +1242,6 @@ fn build_data_plane_snapshot(
             default_type,
         } = &route.action
         {
-            let route_id = route.id.clone().unwrap_or_else(|| format!("route_{idx}"));
             let mut merged_mimes = config.server.mime_types.clone();
             merged_mimes.extend(mime_types.iter().map(|(k, v)| (k.clone(), v.clone())));
             let mount = Arc::new(StaticFileMount::open(&StaticMountSpec {
@@ -918,8 +1255,22 @@ fn build_data_plane_snapshot(
                     .clone()
                     .or_else(|| config.server.default_type.clone()),
             })?);
+            if !route.try_files.is_empty() {
+                routing_snapshot.try_files_mounts.insert(
+                    route_id.clone(),
+                    (Arc::clone(&mount), route.try_files.clone()),
+                );
+            }
             static_mounts.insert(route_id, mount);
         }
+    }
+    {
+        let digest = sha2::Digest::finalize(table_hasher);
+        let mut hex = String::with_capacity(32);
+        for b in &digest[..16] {
+            let _ = core::fmt::Write::write_fmt(&mut hex, format_args!("{b:02x}"));
+        }
+        routing_snapshot.routing_table_fingerprint = hex;
     }
 
     let mut rate_limiters = HashMap::with_capacity(config.rate_limits.len());
@@ -954,28 +1305,40 @@ fn build_data_plane_snapshot(
         );
     }
 
-    let live_disk_dirs: HashSet<&std::path::Path> = prev_caches
-        .map(|m| {
-            m.values()
-                .filter_map(|(cfg, _)| cfg.disk_dir.as_deref())
-                .collect()
-        })
-        .unwrap_or_default();
-
+    let is_hot_reload = prev_caches.is_some();
     let mut caches = HashMap::with_capacity(config.caches.len());
+    // H8: Re-verify canonical `disk_dir` uniqueness across active caches even after resolution.
+    let mut seen_canonical_dirs: HashMap<PathBuf, String> = HashMap::new();
     for (id, cache_cfg) in &config.caches {
+        if let Some(dir) = &cache_cfg.disk_dir {
+            let norm = crate::cache::canonical_dir_key(dir);
+            if let Some(prev_id) = seen_canonical_dirs.insert(norm, id.clone()) {
+                return Err(Error::ConfigValidation(format!(
+                    "caches '{prev_id}' and '{id}' resolve to the same disk_dir '{}'",
+                    dir.display()
+                )));
+            }
+        }
         if let Some(prev) = prev_caches
             && let Some((prev_cfg, existing)) = prev.get(id)
             && prev_cfg == cache_cfg
         {
-            caches.insert(id.clone(), (cache_cfg.clone(), Arc::clone(existing)));
-            continue;
+            // H10: Also detect in-place content rotation of `l2_key_file` so reloading after
+            // rotating the key file on disk never reuses the stale cipher instance!
+            let key_unchanged = if cache_cfg.encrypt_l2_at_rest
+                && let Some(key_path) = &cache_cfg.l2_key_file
+            {
+                let disk_tag = HierarchicalCache::l2_key_file_tag(key_path)?;
+                existing.l2_key_tag() == Some(disk_tag.as_str())
+            } else {
+                true
+            };
+            if key_unchanged {
+                caches.insert(id.clone(), (cache_cfg.clone(), Arc::clone(existing)));
+                continue;
+            }
         }
-        let share_dir = cache_cfg
-            .disk_dir
-            .as_deref()
-            .is_some_and(|d| live_disk_dirs.contains(d));
-        let mut cache_obj = HierarchicalCache::new_for_reload(
+        let mut cache_obj = HierarchicalCache::new_for_reload_in_scope(
             HierarchicalCacheSpec {
                 id: id.clone(),
                 memory_max_bytes: cache_cfg.memory_max_bytes,
@@ -983,12 +1346,15 @@ fn build_data_plane_snapshot(
                 disk_max_bytes: cache_cfg.disk_max_bytes,
                 max_object_bytes: cache_cfg.max_object_bytes,
                 collapsed_forwarding: cache_cfg.collapsed_forwarding,
+                read_while_writer: cache_cfg.read_while_writer,
+                l2_write_policy: cache_cfg.l2_write_policy,
                 max_vary_variants: cache_cfg.max_vary_variants,
                 encrypt_l2_at_rest: cache_cfg.encrypt_l2_at_rest,
                 l2_key_file: cache_cfg.l2_key_file.clone(),
                 distributed_purge_dir: cache_cfg.distributed_purge_dir.clone(),
             },
-            share_dir,
+            is_hot_reload,
+            cache_scope_id,
         )?;
         if let Some((ext, coord)) = in_memory.custom_caches.get(id) {
             cache_obj =
@@ -1001,6 +1367,23 @@ fn build_data_plane_snapshot(
         caches.insert(id.clone(), (cache_cfg.clone(), cache));
     }
 
+    // On cold build (`!is_hot_reload`), `create_dir_all` has now materialized every `disk_dir` on
+    // disk — re-verify physical canonical uniqueness across all caches before returning.
+    if !is_hot_reload {
+        let mut verified_dirs: HashMap<PathBuf, String> = HashMap::new();
+        for (id, (cache_cfg, _)) in &caches {
+            if let Some(dir) = &cache_cfg.disk_dir {
+                let norm = crate::cache::canonical_dir_key(dir);
+                if let Some(prev_id) = verified_dirs.insert(norm, id.clone()) {
+                    return Err(Error::ConfigValidation(format!(
+                        "caches '{prev_id}' and '{id}' physically resolve to the same disk_dir '{}'",
+                        dir.display()
+                    )));
+                }
+            }
+        }
+    }
+    let routing_snapshot = Arc::new(routing_snapshot);
     let cache_scopes = Arc::new(CacheScopes::compile(&config));
     Ok(DataPlaneSnapshot {
         cache_scopes,
@@ -1015,6 +1398,8 @@ fn build_data_plane_snapshot(
         route_jwt_auth: Arc::new(route_jwt_auth),
         traffic_engine,
         mirror_semaphores: Arc::new(mirror_semaphores),
+        cmcd_prefetch: prev_cmcd_prefetch
+            .map_or_else(|| Arc::new(CmcdPrefetchGuard::new()), Arc::clone),
         route_table,
         upstreams,
         fastcgi_upstreams,
@@ -1023,6 +1408,7 @@ fn build_data_plane_snapshot(
         memcached_upstreams,
         caches: Arc::new(caches),
         static_mounts: Arc::new(static_mounts),
+        routing_snapshot,
         rate_limiters: Arc::new(rate_limiters),
         conn_limiters: Arc::new(conn_limiters),
         wasm_plugins,
@@ -1226,6 +1612,7 @@ fn normalize_gateway_scope_authority(raw: &str) -> String {
 struct RequestCache<'a> {
     cache: &'a Arc<HierarchicalCache>,
     rules: &'a RouteCacheRules,
+    listener_id: &'a str,
     scheme: &'a str,
     prefix: &'a str,
     extra_scope: Option<String>,
@@ -1238,6 +1625,7 @@ impl<'a> RequestCache<'a> {
     fn new(
         cache: &'a Arc<HierarchicalCache>,
         rules: &'a RouteCacheRules,
+        listener_id: &'a str,
         prefix: &'a str,
         vars: &RequestVars<'a>,
         port: u16,
@@ -1246,6 +1634,7 @@ impl<'a> RequestCache<'a> {
         Self {
             cache,
             rules,
+            listener_id,
             prefix,
             extra_scope: None,
             scheme: vars.scheme,
@@ -1258,9 +1647,11 @@ impl<'a> RequestCache<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_for_post_delegate(
         cache: &'a Arc<HierarchicalCache>,
         rules: &'a RouteCacheRules,
+        listener_id: &'a str,
         prefix: &'a str,
         public_vars: &RequestVars<'a>,
         post_vars: &RequestVars<'_>,
@@ -1271,6 +1662,7 @@ impl<'a> RequestCache<'a> {
         Self {
             cache,
             rules,
+            listener_id,
             prefix,
             extra_scope: Some(format!("host={norm_target}:")),
             scheme: public_vars.scheme,
@@ -1296,7 +1688,7 @@ impl<'a> RequestCache<'a> {
         fetch: F,
     ) -> Response<GateBody>
     where
-        F: Fn(Request<RequestBody>) -> Fut + Send + Sync,
+        F: Fn(Request<RequestBody>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Response<GateBody>> + Send + 'static,
     {
         if self.origin_shield.is_some() {
@@ -1306,24 +1698,30 @@ impl<'a> RequestCache<'a> {
             (req.uri().path() != meta.normalized_path).then(|| req.uri().path().to_owned());
         let path = changed_path.as_deref().unwrap_or(&meta.normalized_path);
         let extra = self.extra_scope.as_deref().unwrap_or("");
-        let mut scope =
-            String::with_capacity(self.prefix.len() + extra.len() + meta.forwarded_path.len());
+        let mut scope = String::with_capacity(
+            self.listener_id.len()
+                + 1
+                + self.prefix.len()
+                + extra.len()
+                + meta.forwarded_path.len(),
+        );
+        scope.push_str(self.listener_id);
+        scope.push(':');
         scope.push_str(self.prefix);
         scope.push_str(extra);
         scope.push_str(&meta.forwarded_path);
-        self.cache
-            .handle_cached_request_with_rules(
-                &scope,
-                self.scheme,
-                &self.authority,
-                path,
-                self.custom_key,
-                self.rules,
-                req,
-                shutdown,
-                fetch,
-            )
-            .await
+        Box::pin(self.cache.handle_cached_request_with_rules(
+            &scope,
+            self.scheme,
+            &self.authority,
+            path,
+            self.custom_key,
+            self.rules,
+            req,
+            shutdown,
+            fetch,
+        ))
+        .await
     }
 }
 
@@ -1652,6 +2050,7 @@ fn build_upstream_runtimes(
             id: up.id.clone(),
             scheme: up.scheme,
             http_version: up.http_version,
+            http2: up.http2.clone(),
             tls: tls_runtime,
             ssrf,
             pool,
@@ -1746,12 +2145,28 @@ pub struct ReloadOutcome {
     pub tls_rebuilt: Vec<String>,
 }
 
+/// Structured hot-reload error determined atomically inside `reload_lock`, allowing callers such
+/// as SIGHUP and Admin `/reload` to unambiguously distinguish pre-publication rejections
+/// (`published == false`, `active_generation == prev_gen`) from post-retirement degraded
+/// fail-closed publications (`published == true`, `active_generation == next_gen`) even when
+/// concurrent reloads occur (A4).
+#[derive(Debug)]
+pub struct ReloadFailure {
+    /// `true` iff this reload actually published a new snapshot (in degraded fail-closed state).
+    pub published: bool,
+    /// The active generation observed inside `reload_lock` at the moment this reload settled.
+    pub active_generation: u64,
+    /// Underlying validation or I/O error aggregating all failures encountered.
+    pub error: Error,
+}
+
 /// Shared control-plane coordinator backing both [`ServerHandle::reload_config`] and the isolated
 /// Admin HTTP API (`/reload`, `/cache/purge`, `/healthz`).
 pub struct ReloadController {
     snapshot: Arc<ArcSwap<DataPlaneSnapshot>>,
     stream_plane: Arc<ArcSwap<StreamDataPlane>>,
     stream_reload_tx: watch::Sender<u64>,
+    cache_scope_id: u64,
     quic_endpoints: HashMap<String, quinn::Endpoint>,
     listener_topology: HashMap<String, (SocketAddr, ListenerProtocol, bool)>,
     stream_topology: HashMap<String, (SocketAddr, StreamProtocol)>,
@@ -1759,10 +2174,10 @@ pub struct ReloadController {
     acme_challenges: Arc<AcmeChallengeStore>,
     metrics: Arc<ServerMetrics>,
     telemetry: Arc<ArcSwap<Option<Arc<TelemetryRuntime>>>>,
-    telemetry_shutdown_tx: Mutex<watch::Sender<bool>>,
+    telemetry_shutdown_tx: Arc<Mutex<watch::Sender<bool>>>,
     server_shutdown_rx: watch::Receiver<bool>,
-    hc_shutdown_tx: Mutex<watch::Sender<bool>>,
-    reload_lock: tokio::sync::Mutex<()>,
+    hc_shutdown_tx: Arc<Mutex<watch::Sender<bool>>>,
+    reload_lock: Arc<tokio::sync::Mutex<()>>,
     disk_reader: Arc<tokio::sync::Mutex<()>>,
     acme_sync_lock: tokio::sync::Mutex<()>,
 }
@@ -1786,7 +2201,44 @@ impl ReloadController {
                 "unknown cache '{cache_id}'"
             )));
         };
-        cache.try_purge(mode, target)
+        let purged = cache.try_purge(mode, target)?;
+        if cache.is_l2_poisoned() {
+            return Err(Error::Io {
+                context: format!(
+                    "failed to persist L2 invalidation state for cache '{cache_id}'; L2 disabled fail-closed"
+                ),
+                source: std::io::Error::other("L2 invalidation state persistence failed"),
+            });
+        }
+        Ok(purged)
+    }
+
+    /// Async counterpart of [`Self::purge_cache`] that updates in-memory L1/L2 state
+    /// synchronously and offloads all L2 disk unlinks, invalidation persistence, and durable
+    /// distributed purge publication to Tokio's blocking pool.
+    pub async fn purge_cache_async(
+        &self,
+        cache_id: &str,
+        mode: &PurgeMode,
+        target: &str,
+    ) -> Result<usize, Error> {
+        let snap = self.snapshot.load();
+        let Some((_, cache)) = snap.caches.get(cache_id) else {
+            return Err(Error::ConfigValidation(format!(
+                "unknown cache '{cache_id}'"
+            )));
+        };
+        let cache = Arc::clone(cache);
+        let purged = cache.try_purge_async(mode, target).await?;
+        if cache.is_l2_poisoned() {
+            return Err(Error::Io {
+                context: format!(
+                    "failed to persist L2 invalidation state for cache '{cache_id}'; L2 disabled fail-closed"
+                ),
+                source: std::io::Error::other("L2 invalidation state persistence failed"),
+            });
+        }
+        Ok(purged)
     }
 
     /// Lists all active upstream clusters and their live endpoint statuses.
@@ -1838,28 +2290,27 @@ impl ReloadController {
     ///
     /// Fails closed on any validation, certificate, or topology mismatch without modifying live
     /// state.
+    ///
+    /// **Rejected-reload & commit contract (R6, A1, A4)**:
+    /// 1. Preparation (validation, TLS/snapshot build, Stage 1 L2 directory inspection) is
+    ///    cancellable and never mutates live state or writes `.l2-active`.
+    /// 2. Once preparation passes, a non-cancellable commit task (holding `reload_lock` to
+    ///    completion even if the caller drops its future) runs a pre-publication durability gate:
+    ///    cold/new target directories are flushed (`.l2-active`, orphan re-eviction, local
+    ///    missed-purge replay) and live same-directory targets verify their `.l2-active` sentinel
+    ///    **before** retiring `prev_snap` or publishing `next_snap`. Any failure here rejects the
+    ///    reload cleanly (`published = false`, `prev_gen` retained, target detached).
+    /// 3. After `prev_snap` is retired, any live-target/late-replay/switched-dir flush failures
+    ///    are aggregated and reported while `next_snap` is published in degraded fail-closed state
+    ///    (`published = true`, `next_gen` active, `reloads_succeeded` not incremented).
     pub async fn reload_config(
         &self,
         next_config: Config,
         force_ticket_rotation: bool,
     ) -> Result<ReloadOutcome, Error> {
-        let guard = self.reload_lock.lock().await;
-        let extra_cert_ids: HashSet<&str> = self
-            .in_memory
-            .certs
-            .iter()
-            .map(|(id, _, _)| id.as_str())
-            .collect();
-        let extra_wasm_ids: HashSet<&str> = self
-            .in_memory
-            .wasm_modules
-            .keys()
-            .map(String::as_str)
-            .collect();
-        next_config.validate_with_in_memory(&extra_cert_ids, &extra_wasm_ids)?;
-
-        self.publish_validated_config(next_config, force_ticket_rotation, guard)
+        self.reload_config_detailed(next_config, force_ticket_rotation)
             .await
+            .map_err(|failure| failure.error)
     }
 
     /// Serialize disk input with other disk reads, including while a cancelled caller's
@@ -1931,7 +2382,7 @@ impl ReloadController {
         // Only the reader permit follows non-interruptible filesystem work.
         // Cancellation releases the publication lock for in-memory and ACME updates.
         let reader = Arc::clone(&self.disk_reader).lock_owned().await;
-        let guard = self.reload_lock.lock().await;
+        let reload_guard = Arc::clone(&self.reload_lock).lock_owned().await;
         if generation.is_some_and(|expected| expected != self.current_generation()) {
             return Err(Error::ConfigValidation(
                 "configuration generation changed".into(),
@@ -1944,22 +2395,52 @@ impl ReloadController {
         .await
         .map_err(|err| Error::ConfigValidation(format!("config reader failed: {err}")))?;
         // load_file has validated the same disk-only configuration as startup.
-        self.publish_validated_config(next_config?, force_ticket_rotation, guard)
-            .await
+        self.publish_validated_config_detailed(
+            next_config?,
+            force_ticket_rotation,
+            reload_guard,
+            true,
+        )
+        .await
+        .map_err(|failure| failure.error)
     }
 
-    #[allow(clippy::too_many_lines)]
-    async fn publish_validated_config(
+    /// Detailed counterpart of [`Self::reload_config`] returning a lock-synchronized
+    /// [`ReloadFailure`] distinguishing pre-publication rejection from degraded publication (A4).
+    pub async fn reload_config_detailed(
         &self,
         next_config: Config,
         force_ticket_rotation: bool,
-        _guard: tokio::sync::MutexGuard<'_, ()>,
-    ) -> Result<ReloadOutcome, Error> {
-        let prev_snap = self.snapshot.load();
+    ) -> Result<ReloadOutcome, ReloadFailure> {
+        let reload_guard = Arc::clone(&self.reload_lock).lock_owned().await;
+        self.publish_validated_config_detailed(
+            next_config,
+            force_ticket_rotation,
+            reload_guard,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn publish_validated_config_detailed(
+        &self,
+        next_config: Config,
+        force_ticket_rotation: bool,
+        reload_guard: tokio::sync::OwnedMutexGuard<()>,
+        already_validated: bool,
+    ) -> Result<ReloadOutcome, ReloadFailure> {
+        let prev_snap = self.snapshot.load_full();
+        let prev_gen = prev_snap.generation;
+        let reject = |error: Error| ReloadFailure {
+            published: false,
+            active_generation: prev_gen,
+            error,
+        };
         if next_config.admin != prev_snap.config.admin {
-            return Err(Error::ConfigValidation(
+            return Err(reject(Error::ConfigValidation(
                 "hot reload cannot change [admin] endpoint configuration (restart required)".into(),
-            ));
+            )));
         }
         if next_config.limits.max_connections != prev_snap.config.limits.max_connections
             || next_config.limits.max_handshakes != prev_snap.config.limits.max_handshakes
@@ -1968,136 +2449,210 @@ impl ReloadController {
             || next_config.server.graceful_shutdown_timeout_ms
                 != prev_snap.config.server.graceful_shutdown_timeout_ms
         {
-            return Err(Error::ConfigValidation(
+            return Err(reject(Error::ConfigValidation(
                 "hot reload cannot change startup-only limits (max_connections, max_handshakes, handshake_pool_threads, graceful_shutdown_timeout_ms; restart required)".into(),
-            ));
+            )));
         }
         if prev_snap.config.acme.is_empty() && !next_config.acme.is_empty() {
-            return Err(Error::ConfigValidation(
+            return Err(reject(Error::ConfigValidation(
                 "hot reload cannot introduce [acme] providers when ACME was disabled at startup (restart required)".into(),
-            ));
+            )));
         }
 
         // Listener bind topology changes require a restart (cannot rebind sockets in-place).
         if next_config.listeners.len() != self.listener_topology.len() {
-            return Err(Error::ConfigValidation(
+            return Err(reject(Error::ConfigValidation(
                 "hot reload cannot add or remove listeners (restart required for socket topology changes)".into(),
-            ));
+            )));
         }
         for l in &next_config.listeners {
             let Some(&(orig_bind, orig_proto, orig_h3)) = self.listener_topology.get(&l.id) else {
-                return Err(Error::ConfigValidation(format!(
+                return Err(reject(Error::ConfigValidation(format!(
                     "hot reload cannot introduce new listener '{}'",
                     l.id
-                )));
+                ))));
             };
             if l.protocol != orig_proto
                 || l.enable_http3 != orig_h3
                 || (orig_bind.port() != 0 && l.bind != orig_bind)
                 || (orig_bind.port() == 0 && (l.bind.ip() != orig_bind.ip() || l.bind.port() != 0))
             {
-                return Err(Error::ConfigValidation(format!(
+                return Err(reject(Error::ConfigValidation(format!(
                     "hot reload cannot change bind address, protocol, or HTTP/3 socket toggle of listener '{}'",
                     l.id
-                )));
+                ))));
+            }
+            if let Some(prev_l) = prev_snap.config.listeners.iter().find(|pl| pl.id == l.id)
+                && prev_l.socket_options != l.socket_options
+            {
+                return Err(reject(Error::ConfigValidation(format!(
+                    "hot reload cannot change listener '{}' socket_options in-place (restart required)",
+                    l.id
+                ))));
             }
         }
 
         // Stream listener socket topology changes also require a restart.
         if next_config.stream_listeners.len() != self.stream_topology.len() {
-            return Err(Error::ConfigValidation(
+            return Err(reject(Error::ConfigValidation(
                 "hot reload cannot add or remove stream_listeners (restart required for socket topology changes)".into(),
-            ));
+            )));
         }
         for sl in &next_config.stream_listeners {
             let Some(&(orig_bind, orig_proto)) = self.stream_topology.get(&sl.id) else {
-                return Err(Error::ConfigValidation(format!(
+                return Err(reject(Error::ConfigValidation(format!(
                     "hot reload cannot introduce new stream_listener '{}'",
                     sl.id
-                )));
+                ))));
             };
             if sl.protocol != orig_proto
                 || (orig_bind.port() != 0 && sl.bind != orig_bind)
                 || (orig_bind.port() == 0
                     && (sl.bind.ip() != orig_bind.ip() || sl.bind.port() != 0))
             {
-                return Err(Error::ConfigValidation(format!(
+                return Err(reject(Error::ConfigValidation(format!(
                     "hot reload cannot change bind address or protocol of stream_listener '{}'",
                     sl.id
-                )));
+                ))));
             }
-        }
-        let prev_stream = self.stream_plane.load();
-        let wasm_plugins = build_wasm_plugins(&next_config, &self.in_memory)?;
-        let next_stream_plane = build_stream_data_plane(
-            &next_config,
-            &self.in_memory,
-            &self.acme_challenges,
-            Arc::clone(&wasm_plugins),
-            Some(&prev_stream),
-        )?;
-
-        // 1. Pre-build any changed HTTPS / HTTP/3 listener TLS states before mutating anything.
-        let mut tls_preserved = Vec::new();
-        let mut tls_rebuilt = Vec::new();
-        let mut next_listener_tls: HashMap<String, Arc<LiveListenerTls>> =
-            HashMap::with_capacity(prev_snap.listener_tls.len());
-        let mut pending_quic_updates: Vec<(String, quinn::ServerConfig)> = Vec::new();
-
-        for listener in &next_config.listeners {
-            if listener.protocol != ListenerProtocol::Https {
-                continue;
-            }
-            let Some(current) = prev_snap.listener_tls.get(&listener.id) else {
-                continue;
-            };
-            let preserved_token_key = if force_ticket_rotation {
-                None
-            } else {
-                current.quic_token_key.clone()
-            };
-            let candidate = build_listener_tls(
-                &next_config,
-                listener,
-                &self.in_memory,
-                &self.acme_challenges,
-                preserved_token_key,
-            )?;
-            if !force_ticket_rotation
-                && candidate.crypto_identity == current.crypto_identity
-                && candidate.transport_fingerprint == current.transport_fingerprint
+            if let Some(prev_sl) = prev_snap
+                .config
+                .stream_listeners
+                .iter()
+                .find(|psl| psl.id == sl.id)
+                && prev_sl.socket_options != sl.socket_options
             {
-                // Cryptographic identity & listener transport settings are bit-for-bit identical:
-                // preserve `ServerConfig` & session resumption state!
-                tls_preserved.push(listener.id.clone());
-                next_listener_tls.insert(listener.id.clone(), Arc::clone(current));
-            } else {
-                tls_rebuilt.push(listener.id.clone());
-                if let Some(qcfg) = candidate.quic_server_config.clone() {
-                    pending_quic_updates.push((listener.id.clone(), qcfg));
-                }
-                next_listener_tls.insert(listener.id.clone(), Arc::new(candidate));
+                return Err(reject(Error::ConfigValidation(format!(
+                    "hot reload cannot change stream_listener '{}' socket_options in-place (restart required)",
+                    sl.id
+                ))));
             }
         }
 
-        // 2. Build next-generation data-plane snapshot coupling TLS + routes + upstreams + caches.
         let telemetry_changed = next_config.telemetry != prev_snap.config.telemetry;
         let next_telemetry_cfg = next_config.telemetry.clone();
-        let next_gen = prev_snap.generation.saturating_add(1);
-        let next_snap = build_data_plane_snapshot(
-            next_config,
-            next_gen,
-            &self.in_memory,
-            Arc::new(next_listener_tls),
-            wasm_plugins,
-            Some((
-                prev_snap.config.upstreams.as_slice(),
-                prev_snap.upstreams.as_ref(),
-            )),
-            Some(prev_snap.caches.as_ref()),
-            Some(prev_snap.rate_limiters.as_ref()),
-            Some(prev_snap.conn_limiters.as_ref()),
-        )?;
+        let next_gen = prev_gen.saturating_add(1);
+
+        // Offload config validation, WASM plugin verification/loading, listener TLS
+        // materialization, `build_stream_data_plane`, and `build_data_plane_snapshot` onto
+        // Tokio's blocking pool so zero sync disk I/O runs on async worker threads.
+        let in_memory_bg = Arc::clone(&self.in_memory);
+        let acme_bg = Arc::clone(&self.acme_challenges);
+        let prev_snap_bg = Arc::clone(&prev_snap);
+        let prev_stream_bg = self.stream_plane.load_full();
+        let cache_scope_id = self.cache_scope_id;
+        let (next_snap, next_stream_plane, tls_preserved, tls_rebuilt, pending_quic_updates) =
+            tokio::task::spawn_blocking(move || -> Result<_, Error> {
+                if !already_validated {
+                    let extra_cert_ids: HashSet<&str> = in_memory_bg
+                        .certs
+                        .iter()
+                        .map(|(id, _, _)| id.as_str())
+                        .collect();
+                    let extra_wasm_ids: HashSet<&str> = in_memory_bg
+                        .wasm_modules
+                        .keys()
+                        .map(String::as_str)
+                        .collect();
+                    let extra_client_ca_listeners: HashSet<&str> = in_memory_bg
+                        .listener_client_cas
+                        .keys()
+                        .map(String::as_str)
+                        .collect();
+                    next_config.validate_with_in_memory_overrides(
+                        &extra_cert_ids,
+                        &extra_wasm_ids,
+                        &extra_client_ca_listeners,
+                    )?;
+                }
+
+                let wasm_plugins = build_wasm_plugins(&next_config, &in_memory_bg)?;
+                let next_stream_plane = build_stream_data_plane(
+                    &next_config,
+                    &in_memory_bg,
+                    &acme_bg,
+                    Arc::clone(&wasm_plugins),
+                    Some(&prev_stream_bg),
+                )?;
+
+                let mut tls_preserved = Vec::new();
+                let mut tls_rebuilt = Vec::new();
+                let mut next_listener_tls: HashMap<String, Arc<LiveListenerTls>> =
+                    HashMap::with_capacity(prev_snap_bg.listener_tls.len());
+                let mut pending_quic_updates: Vec<(String, quinn::ServerConfig)> = Vec::new();
+
+                for listener in &next_config.listeners {
+                    if listener.protocol != ListenerProtocol::Https {
+                        continue;
+                    }
+                    let Some(current) = prev_snap_bg.listener_tls.get(&listener.id) else {
+                        continue;
+                    };
+                    let preserved_token_key = if force_ticket_rotation {
+                        None
+                    } else {
+                        current.quic_token_key.clone()
+                    };
+                    let mut candidate = build_listener_tls(
+                        &next_config,
+                        listener,
+                        &in_memory_bg,
+                        &acme_bg,
+                        preserved_token_key,
+                    )?;
+                    if !force_ticket_rotation
+                        && candidate.crypto_identity == current.crypto_identity
+                        && candidate.transport_fingerprint == current.transport_fingerprint
+                    {
+                        tls_preserved.push(listener.id.clone());
+                        next_listener_tls.insert(listener.id.clone(), Arc::clone(current));
+                    } else {
+                        if candidate.moq_alpn == current.moq_alpn
+                            && candidate.moq_policy == current.moq_policy
+                            && candidate.moq_trust_fingerprint == current.moq_trust_fingerprint
+                        {
+                            candidate.moq_drain_tx = current.moq_drain_tx.clone();
+                        }
+                        tls_rebuilt.push(listener.id.clone());
+                        if let Some(qcfg) = candidate.quic_server_config.clone() {
+                            pending_quic_updates.push((listener.id.clone(), qcfg));
+                        }
+                        next_listener_tls.insert(listener.id.clone(), Arc::new(candidate));
+                    }
+                }
+
+                let next_snap = build_data_plane_snapshot(
+                    next_config,
+                    next_gen,
+                    cache_scope_id,
+                    &in_memory_bg,
+                    Arc::new(next_listener_tls),
+                    wasm_plugins,
+                    Some((
+                        prev_snap_bg.config.upstreams.as_slice(),
+                        prev_snap_bg.upstreams.as_ref(),
+                    )),
+                    Some(prev_snap_bg.caches.as_ref()),
+                    Some(prev_snap_bg.rate_limiters.as_ref()),
+                    Some(prev_snap_bg.conn_limiters.as_ref()),
+                    Some(&prev_snap_bg.cmcd_prefetch),
+                )?;
+                Ok((
+                    next_snap,
+                    next_stream_plane,
+                    tls_preserved,
+                    tls_rebuilt,
+                    pending_quic_updates,
+                ))
+            })
+            .await
+            .map_err(|err| {
+                reject(Error::Io {
+                    context: "validating and building reload snapshot".into(),
+                    source: std::io::Error::other(err.to_string()),
+                })
+            })?
+            .map_err(reject)?;
         let next_upstreams = Arc::clone(&next_snap.upstreams);
 
         // Pre-populate any newly introduced SRV-only upstreams BEFORE publishing the snapshot so
@@ -2116,10 +2671,9 @@ impl ReloadController {
             let (t_tx, t_rx) = watch::channel(false);
             let combined_rx = combine_shutdown_receivers(t_rx, self.server_shutdown_rx.clone());
             let rt = if next_telemetry_cfg.enabled {
-                Some(Arc::new(TelemetryRuntime::new(
-                    next_telemetry_cfg,
-                    combined_rx,
-                )?))
+                Some(Arc::new(
+                    TelemetryRuntime::new(next_telemetry_cfg, combined_rx).map_err(reject)?,
+                ))
             } else {
                 None
             };
@@ -2128,58 +2682,400 @@ impl ReloadController {
             None
         };
 
-        // 3. Commit atomically: update QUIC ServerConfigs and publish the single coupled snapshot.
-        for (lid, qcfg) in pending_quic_updates {
-            if let Some(ep) = self.quic_endpoints.get(&lid) {
-                ep.set_server_config(Some(qcfg));
-            }
-        }
-        // A draining generation must not rename or unlink a replacement's
-        // disk files. Unchanged caches are intentionally shared across reloads.
-        for (id, (_, cache)) in prev_snap.caches.iter() {
-            if !next_snap
+        // 3. Collect revoked MoQ drains and run cancellable Stage 1 L2 directory preparation.
+        let moq_drains: Vec<watch::Sender<bool>> = prev_snap
+            .listener_tls
+            .iter()
+            .filter_map(|(lid, prev_tls)| {
+                let next_tls = next_snap.listener_tls.get(lid);
+                let revoked = prev_tls.moq_alpn
+                    && next_tls.is_none_or(|n| {
+                        !n.moq_alpn
+                            || n.moq_policy != prev_tls.moq_policy
+                            || n.moq_trust_fingerprint != prev_tls.moq_trust_fingerprint
+                    });
+                revoked.then(|| prev_tls.moq_drain_tx.clone())
+            })
+            .collect();
+        let replaced_candidates: Vec<(Arc<HierarchicalCache>, Option<PathBuf>, Option<PathBuf>)> =
+            prev_snap
                 .caches
-                .get(id)
-                .is_some_and(|(_, next)| Arc::ptr_eq(cache, next))
-            {
-                cache.retire_disk(next_snap.caches.get(id).map(|(_, next)| next));
+                .iter()
+                .filter_map(|(id, (old_cfg, old_c))| {
+                    let next_entry = next_snap.caches.get(id);
+                    let same_arc = next_entry.is_some_and(|(_, new_c)| Arc::ptr_eq(old_c, new_c));
+                    if same_arc {
+                        return None;
+                    }
+                    Some((
+                        Arc::clone(old_c),
+                        old_cfg.disk_dir.clone(),
+                        next_entry.and_then(|(new_cfg, _)| new_cfg.disk_dir.clone()),
+                    ))
+                })
+                .collect();
+        let activated_caches: Vec<Arc<HierarchicalCache>> = next_snap
+            .caches
+            .iter()
+            .filter_map(|(id, (_, new_c))| {
+                let same_arc = prev_snap
+                    .caches
+                    .get(id)
+                    .is_some_and(|(_, old_c)| Arc::ptr_eq(old_c, new_c));
+                (!same_arc || new_c.is_l2_poisoned()).then(|| Arc::clone(new_c))
+            })
+            .collect();
+        let next_cache_dirs: Vec<(String, PathBuf)> = next_snap
+            .caches
+            .iter()
+            .filter_map(|(id, (cache_cfg, _))| {
+                cache_cfg.disk_dir.as_ref().map(|d| (id.clone(), d.clone()))
+            })
+            .collect();
+        let caches_to_prepare = activated_caches.clone();
+        let (prepared_activations, replaced_caches, dup_dir_err) = if caches_to_prepare.is_empty()
+            && replaced_candidates.is_empty()
+            && next_cache_dirs.is_empty()
+        {
+            (Vec::new(), Vec::new(), None)
+        } else {
+            tokio::task::spawn_blocking(move || {
+                    let preps: Vec<_> = caches_to_prepare
+                        .into_iter()
+                        .map(|new_c| {
+                            let prep = new_c.prepare_l2_preflight();
+                            (new_c, prep)
+                        })
+                        .collect();
+                    let replaced: Vec<(Arc<HierarchicalCache>, bool)> = replaced_candidates
+                        .into_iter()
+                        .map(|(old_c, old_dir, new_dir)| {
+                            let dir_switched = old_dir.is_some()
+                                && (old_dir.as_deref().map(crate::cache::canonical_dir_key)
+                                    != new_dir.as_deref().map(crate::cache::canonical_dir_key));
+                            (old_c, dir_switched)
+                        })
+                        .collect();
+                    let mut verified_dirs: HashMap<PathBuf, String> = HashMap::new();
+                    let mut dup_err: Option<String> = None;
+                    for (id, dir) in next_cache_dirs {
+                        let norm = crate::cache::canonical_dir_key(&dir);
+                        if let Some(prev_id) = verified_dirs.insert(norm, id.clone()) {
+                            dup_err = Some(format!(
+                                "caches '{prev_id}' and '{id}' physically resolve to the same disk_dir '{}'",
+                                dir.display()
+                            ));
+                            break;
+                        }
+                    }
+                    (preps, replaced, dup_err)
+                })
+                .await
+                .map_err(|err| {
+                    reject(Error::Io {
+                        context: "preparing L2 cache activation during reload".into(),
+                        source: std::io::Error::other(err.to_string()),
+                    })
+                })?
+        };
+        // H3, R5, R6 & A4 (`two-blocked`): Collect ALL blocked L2 directories before returning so
+        // operators see every failing cache/directory AND explicit `generation {prev_gen} retained`!
+        let mut blocked_errors: Vec<String> = Vec::new();
+        for (new_c, prep) in &prepared_activations {
+            if let Some(blocked) = prep.blocked_dir() {
+                blocked_errors.push(format!(
+                    "cache '{}' at '{}' unavailable (directory or sentinel blocked)",
+                    new_c.id,
+                    blocked.display()
+                ));
             }
         }
-        for (id, (_, cache)) in next_snap.caches.iter() {
-            if !prev_snap.caches.contains_key(id) {
+        if !blocked_errors.is_empty() {
+            blocked_errors.sort_unstable();
+            return Err(reject(Error::Io {
+                context: format!(
+                    "hot reload rejected before publication (generation {prev_gen} retained; new configuration NOT published; {} blocked L2 cache(s))",
+                    blocked_errors.len()
+                ),
+                source: std::io::Error::other(blocked_errors.join("; ")),
+            }));
+        }
+        if let Some(msg) = dup_dir_err {
+            return Err(reject(Error::ConfigValidation(msg)));
+        }
+
+        // A1 & A4: Non-cancellable commit task (owns `reload_guard` until completion so even if
+        // the caller cancels `reload_config` here, commit completes atomically and no concurrent
+        // reload can overlap):
+        //   1. Pre-publication gate (BEFORE retiring `replaced_caches` or publishing `next_snap`):
+        //      cold/new targets flush `.l2-active` + orphan re-evictions + local missed-purge
+        //      replays, and live same-directory targets verify their `.l2-active` sentinel. Any
+        //      failure here aborts cleanly with `published = false` and `prev_gen` retained!
+        //   2. Post-retirement flush: retire `replaced_caches`, commit live same-dir targets,
+        //      catch any late-arriving replays, and invalidate switched-away old directories,
+        //      aggregating ALL errors before publishing `next_snap` (degraded fail-closed on Err).
+        let external_caches_to_register: Vec<Arc<HierarchicalCache>> = next_snap
+            .caches
+            .iter()
+            .filter_map(|(id, (_, next_c))| {
+                let unchanged = prev_snap
+                    .caches
+                    .get(id)
+                    .is_some_and(|(_, prev_c)| Arc::ptr_eq(prev_c, next_c));
+                (!unchanged).then(|| Arc::clone(next_c))
+            })
+            .collect();
+        let snapshot_ref = Arc::clone(&self.snapshot);
+        let stream_plane_ref = Arc::clone(&self.stream_plane);
+        let stream_reload_tx_ref = self.stream_reload_tx.clone();
+        let metrics_ref = Arc::clone(&self.metrics);
+        let telemetry_ref = Arc::clone(&self.telemetry);
+        let telemetry_tx_ref = Arc::clone(&self.telemetry_shutdown_tx);
+        let hc_tx_ref = Arc::clone(&self.hc_shutdown_tx);
+        let server_shutdown_rx = self.server_shutdown_rx.clone();
+        let quic_updates: Vec<(quinn::Endpoint, quinn::ServerConfig)> = pending_quic_updates
+            .into_iter()
+            .filter_map(|(lid, qcfg)| self.quic_endpoints.get(&lid).cloned().map(|ep| (ep, qcfg)))
+            .collect();
+
+        // A4 (`join-fault`): Record THIS specific reload's publication atomically with
+        // `snapshot_ref.store(...)` while still holding `_reload_guard`, so a panic inside
+        // `commit_task` never misattributes a subsequent concurrent reload's publication!
+        let published_gen_flag = Arc::new(AtomicU64::new(0));
+        let published_gen_for_task = Arc::clone(&published_gen_flag);
+
+        let commit_task = tokio::spawn(async move {
+            let _reload_guard = reload_guard;
+
+            let mut cold_caches: Vec<Arc<HierarchicalCache>> = Vec::new();
+            let mut live_caches: Vec<Arc<HierarchicalCache>> = Vec::new();
+            for (new_c, _preflight) in prepared_activations {
+                if new_c.is_dir_currently_active() {
+                    live_caches.push(new_c);
+                } else {
+                    cold_caches.push(new_c);
+                }
+            }
+
+            if !cold_caches.is_empty() || !live_caches.is_empty() {
+                let cold_for_pre = cold_caches.clone();
+                let live_for_pre = live_caches.clone();
+                let pre_pub_res = tokio::task::spawn_blocking(move || -> Vec<String> {
+                    let mut errs = Vec::new();
+                    for cold_c in cold_for_pre {
+                        if let Err(err) = cold_c.reconcile_l2_blocking(false) {
+                            errs.push(format!("L2 activation flush: {err}"));
+                        }
+                        match cold_c.replay_missed_group_purges_staged() {
+                            Ok(replays) => {
+                                for staged in replays {
+                                    if let Err(err) =
+                                        crate::cache::commit_staged_invalidation(staged)
+                                    {
+                                        errs.push(format!("L2 missed-purge replay: {err}"));
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                errs.push(format!("L2 missed-purge replay: {err}"));
+                            }
+                        }
+                    }
+                    for live_c in live_for_pre {
+                        if let Err(err) = live_c.verify_l2_sentinel_blocking() {
+                            errs.push(format!("L2 sentinel verification: {err}"));
+                        }
+                    }
+                    errs
+                })
+                .await;
+
+                let pre_errors = match pre_pub_res {
+                    Ok(errs) => errs,
+                    Err(join_err) => vec![format!(
+                        "pre-publication L2 blocking task panicked: {join_err}"
+                    )],
+                };
+                if !pre_errors.is_empty() {
+                    for c in &cold_caches {
+                        c.abort_uncommitted_activation();
+                    }
+                    let joined = pre_errors.join("; ");
+                    tracing::error!(
+                        retained_generation = prev_gen,
+                        error = %joined,
+                        "hot reload rejected before publication; retaining previous generation"
+                    );
+                    return Err(ReloadFailure {
+                        published: false,
+                        active_generation: prev_gen,
+                        error: Error::Io {
+                            context: format!(
+                                "hot reload rejected before publication (generation {prev_gen} retained; new configuration NOT published)"
+                            ),
+                            source: std::io::Error::other(joined),
+                        },
+                    });
+                }
+            }
+
+            // All cold targets now have `.l2-active`, orphan re-evictions, and replayed purges
+            // durably synced on disk, and all live same-directory targets verified their sentinel.
+            // Now retire replaced writers, reconcile live same-directory targets under quiescent
+            // `ExclusiveIoGuard`, register cold peers, catch any late-arriving purges, and
+            // invalidate switched-away old directories!
+            let mut switched_dirs_to_invalidate: Vec<Arc<HierarchicalCache>> = Vec::new();
+            for (old_c, dir_switched) in replaced_caches {
+                old_c.retire_l2_writers();
+                if dir_switched {
+                    old_c.mark_dir_switched_sync();
+                    switched_dirs_to_invalidate.push(old_c);
+                }
+            }
+            let activated_for_poison = activated_caches.clone();
+            let switched_for_poison = switched_dirs_to_invalidate.clone();
+
+            // A1 & A4: Reconcile live targets, register cold peers, flush late-arriving replays,
+            // and invalidate switched-away old directories BEFORE publishing `next_snap`,
+            // aggregating ALL errors!
+            let mut flush_errors: Vec<String> = Vec::new();
+            let mut blocking_panicked = false;
+            if !live_caches.is_empty()
+                || !cold_caches.is_empty()
+                || !activated_caches.is_empty()
+                || !switched_dirs_to_invalidate.is_empty()
+            {
+                let flush_res = tokio::task::spawn_blocking(move || -> Vec<String> {
+                    let mut errs = Vec::new();
+                    for live_c in live_caches {
+                        if let Err(err) = live_c.reconcile_l2_blocking(true) {
+                            errs.push(format!("L2 post-retirement flush: {err}"));
+                        }
+                    }
+                    for cold_c in cold_caches {
+                        cold_c.register_cache_peers();
+                    }
+                    for new_c in activated_caches {
+                        match new_c.replay_missed_group_purges_staged() {
+                            Ok(replays) => {
+                                for staged in replays {
+                                    if let Err(err) =
+                                        crate::cache::commit_staged_invalidation(staged)
+                                    {
+                                        errs.push(format!("L2 late-replay flush: {err}"));
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                errs.push(format!("L2 late-replay flush: {err}"));
+                            }
+                        }
+                    }
+                    for old_c in switched_dirs_to_invalidate {
+                        if let Err(err) = old_c.invalidate_switched_dir_blocking() {
+                            errs.push(format!("switched-away L2 invalidation: {err}"));
+                        }
+                    }
+                    errs
+                })
+                .await;
+                match flush_res {
+                    Ok(errs) => flush_errors = errs,
+                    Err(join_err) => {
+                        blocking_panicked = true;
+                        flush_errors.push(format!(
+                            "post-retirement L2 blocking task panicked: {join_err}"
+                        ));
+                    }
+                }
+            }
+            if blocking_panicked {
+                for c in &activated_for_poison {
+                    c.mark_l2_poisoned();
+                }
+                for c in &switched_for_poison {
+                    c.mark_l2_poisoned();
+                }
+            }
+
+            // Publish `next_snap` and `next_stream_plane` AFTER durable L2 state is synced
+            // (degraded fail-closed if any post-retirement flush/switched-dir invalidation
+            // failed; A1 & A4).
+            for cache in external_caches_to_register {
                 cache.register_as_active_external();
             }
-        }
-        self.stream_plane.store(Arc::new(next_stream_plane));
-        let _ = self.stream_reload_tx.send(next_gen);
-        self.snapshot.store(Arc::new(next_snap));
-        if let Some((new_t_tx, new_t_rt)) = next_telemetry {
-            self.telemetry.store(Arc::new(new_t_rt));
-            if let Ok(mut tx_guard) = self.telemetry_shutdown_tx.lock() {
-                let _ = tx_guard.send(true);
-                *tx_guard = new_t_tx;
+            next_snap.register_live_try_files_mounts();
+            stream_plane_ref.store(Arc::new(next_stream_plane));
+            let _ = stream_reload_tx_ref.send(next_gen);
+            snapshot_ref.store(Arc::new(next_snap));
+            published_gen_for_task.store(next_gen, Ordering::Release);
+            for (ep, qcfg) in quic_updates {
+                ep.set_server_config(Some(qcfg));
             }
-        }
+            for tx in moq_drains {
+                let _ = tx.send_replace(true);
+            }
+            if let Some((new_t_tx, new_t_rt)) = next_telemetry {
+                telemetry_ref.store(Arc::new(new_t_rt));
+                if let Ok(mut tx_guard) = telemetry_tx_ref.lock() {
+                    let _ = tx_guard.send(true);
+                    *tx_guard = new_t_tx;
+                }
+            }
 
-        // Stop prior generation's active health checkers and start new generation's health checkers.
-        let (new_hc_tx, new_hc_rx) = watch::channel(false);
-        if let Ok(mut tx_guard) = self.hc_shutdown_tx.lock() {
-            let _ = tx_guard.send(true);
-            *tx_guard = new_hc_tx;
-        }
-        spawn_generation_health_checkers(
-            &next_upstreams,
-            &self.metrics,
-            new_hc_rx,
-            self.server_shutdown_rx.clone(),
-        );
+            let (new_hc_tx, new_hc_rx) = watch::channel(false);
+            if let Ok(mut tx_guard) = hc_tx_ref.lock() {
+                let _ = tx_guard.send(true);
+                *tx_guard = new_hc_tx;
+            }
+            spawn_generation_health_checkers(
+                &next_upstreams,
+                &metrics_ref,
+                new_hc_rx,
+                server_shutdown_rx,
+            );
 
-        self.metrics.inc_reload_succeeded();
-        Ok(ReloadOutcome {
-            generation: next_gen,
-            tls_preserved,
-            tls_rebuilt,
-        })
+            if !flush_errors.is_empty() {
+                let joined = flush_errors.join("; ");
+                tracing::error!(
+                    generation = next_gen,
+                    error_count = flush_errors.len(),
+                    error = %joined,
+                    "L2 disk flush/invalidation failed during reload; generation published fail-closed"
+                );
+                return Err(ReloadFailure {
+                    published: true,
+                    active_generation: next_gen,
+                    error: Error::Io {
+                        context: format!(
+                            "L2 cache flush/invalidation failed during hot reload (generation {next_gen} published in degraded fail-closed state; {} error(s))",
+                            flush_errors.len()
+                        ),
+                        source: std::io::Error::other(joined),
+                    },
+                });
+            }
+
+            metrics_ref.inc_reload_succeeded();
+            Ok(ReloadOutcome {
+                generation: next_gen,
+                tls_preserved,
+                tls_rebuilt,
+            })
+        });
+
+        commit_task.await.map_err(|err| {
+            let published_gen = published_gen_flag.load(Ordering::Acquire);
+            let published = published_gen != 0;
+            ReloadFailure {
+                published,
+                active_generation: if published { published_gen } else { prev_gen },
+                error: Error::Io {
+                    context: "hot reload commit task failed".into(),
+                    source: std::io::Error::other(err.to_string()),
+                },
+            }
+        })?
     }
 
     /// Lightweight listener-only TLS certificate reload used after ACME renewals so warm upstream
@@ -2191,6 +3087,7 @@ impl ReloadController {
         let mut swapped = 0usize;
         let mut updated_tls = Arc::clone(&prev_snap.listener_tls);
         let mut pending_quic = Vec::new();
+        let mut moq_drains = Vec::new();
 
         for listener in &cfg.listeners {
             if listener.protocol != ListenerProtocol::Https {
@@ -2199,14 +3096,29 @@ impl ReloadController {
             let Some(current) = prev_snap.listener_tls.get(&listener.id) else {
                 continue;
             };
-            let candidate = build_listener_tls(
+            let mut candidate = build_listener_tls(
                 cfg,
                 listener,
                 &self.in_memory,
                 &self.acme_challenges,
                 current.quic_token_key.clone(),
             )?;
-            if candidate.crypto_identity != current.crypto_identity {
+            if candidate.crypto_identity != current.crypto_identity
+                || candidate.moq_trust_fingerprint != current.moq_trust_fingerprint
+            {
+                // N4 & H10: Use the exact same MoQ trust/policy preservation rule as full
+                // `reload_config`: preserve `moq_drain_tx` ONLY when `moq_alpn`, `moq_policy`,
+                // AND `moq_trust_fingerprint` (client CAs, CRLs, TLS/PQC policy) are unchanged!
+                // If client CA/CRL files also changed during ACME cert rotation, drain existing
+                // MoQ sessions immediately!
+                if candidate.moq_alpn == current.moq_alpn
+                    && candidate.moq_policy == current.moq_policy
+                    && candidate.moq_trust_fingerprint == current.moq_trust_fingerprint
+                {
+                    candidate.moq_drain_tx = current.moq_drain_tx.clone();
+                } else if current.moq_alpn {
+                    moq_drains.push(current.moq_drain_tx.clone());
+                }
                 if let Some(qcfg) = candidate.quic_server_config.clone() {
                     pending_quic.push((listener.id.clone(), qcfg));
                 }
@@ -2215,14 +3127,19 @@ impl ReloadController {
             }
         }
         if swapped > 0 {
+            // M11: Publish the updated snapshot BEFORE swapping QUIC endpoints so newly
+            // accepted QUIC connections never observe a stale `LiveListenerTls`.
+            let mut next_snap = (*prev_snap).clone();
+            next_snap.listener_tls = updated_tls;
+            self.snapshot.store(Arc::new(next_snap));
             for (lid, qcfg) in pending_quic {
                 if let Some(ep) = self.quic_endpoints.get(&lid) {
                     ep.set_server_config(Some(qcfg));
                 }
             }
-            let mut next_snap = (*prev_snap).clone();
-            next_snap.listener_tls = updated_tls;
-            self.snapshot.store(Arc::new(next_snap));
+            for tx in moq_drains {
+                let _ = tx.send_replace(true);
+            }
         }
         if cfg
             .stream_listeners
@@ -2472,6 +3389,7 @@ pub struct Server {
     handler: Option<Arc<dyn ErasedProxyHandler>>,
     snapshot: Arc<ArcSwap<DataPlaneSnapshot>>,
     stream_plane: Arc<ArcSwap<StreamDataPlane>>,
+    cache_scope_id: u64,
     listener_topology: HashMap<String, (SocketAddr, ListenerProtocol, bool)>,
     stream_topology: HashMap<String, (SocketAddr, StreamProtocol)>,
     in_memory: Arc<InMemoryTlsOverrides>,
@@ -2506,6 +3424,7 @@ pub struct ServerHandle {
     force_cancel_tx: watch::Sender<bool>,
     shutdown_timeout: Duration,
     metrics: Arc<ServerMetrics>,
+    moq_relay: Arc<MoqRelay>,
     // Field drop order is significant: abort/drop listener tasks before shutting down the
     // dedicated crypto handshake pool.
     tasks: JoinSet<()>,
@@ -2547,6 +3466,11 @@ impl ServerHandle {
         Arc::clone(&self.metrics)
     }
 
+    /// Returns the shared Pure-Rust Media over QUIC (`moq-00`) Pub-Sub GOP relay.
+    pub fn moq_relay(&self) -> Arc<MoqRelay> {
+        Arc::clone(&self.moq_relay)
+    }
+
     /// Atomically reloads configuration and TLS certificates with zero downtime.
     #[allow(clippy::too_many_lines)]
     pub async fn reload_config(
@@ -2562,11 +3486,12 @@ impl ServerHandle {
     /// Refresh TLS files from the active configuration, retaining its routes and settings.
     /// This also invalidates tickets when a revocation list changes during a config edit.
     pub async fn reload_active_files(&self) -> Result<ReloadOutcome, Error> {
-        let guard = self.controller.reload_lock.lock().await;
+        let guard = Arc::clone(&self.controller.reload_lock).lock_owned().await;
         let config = (*self.controller.snapshot.load().config).clone();
         self.controller
-            .publish_validated_config(config, true, guard)
+            .publish_validated_config_detailed(config, true, guard, true)
             .await
+            .map_err(|f| f.error)
     }
 
     /// Read and validate a disk configuration under the server's reload lock.
@@ -2580,6 +3505,23 @@ impl ServerHandle {
             .await
     }
 
+    /// Detailed counterpart of [`Self::reload_config`] returning a lock-synchronized
+    /// [`ReloadFailure`] distinguishing pre-publication rejection from degraded publication (A4).
+    pub async fn reload_config_detailed(
+        &self,
+        next_config: Config,
+        force_ticket_rotation: bool,
+    ) -> Result<ReloadOutcome, ReloadFailure> {
+        self.controller
+            .reload_config_detailed(next_config, force_ticket_rotation)
+            .await
+    }
+
+    /// Returns the currently active configuration generation.
+    pub fn current_generation(&self) -> u64 {
+        self.controller.current_generation()
+    }
+
     /// Purges matching entries from a named RFC 9111 L1/L2 cache.
     pub fn purge_cache(
         &self,
@@ -2588,6 +3530,18 @@ impl ServerHandle {
         target: &str,
     ) -> Result<usize, Error> {
         self.controller.purge_cache(cache_id, mode, target)
+    }
+
+    /// M5: Async counterpart of [`Self::purge_cache`] offloading L2 disk I/O to `spawn_blocking`.
+    pub async fn purge_cache_async(
+        &self,
+        cache_id: &str,
+        mode: &PurgeMode,
+        target: &str,
+    ) -> Result<usize, Error> {
+        self.controller
+            .purge_cache_async(cache_id, mode, target)
+            .await
     }
 
     /// Lists all active upstream clusters and their live endpoint health/weight statuses.
@@ -2634,6 +3588,25 @@ impl ServerHandle {
             while self.tasks.join_next().await.is_some() {}
         }
         drop(self.handshake_pool.take());
+        // A7: Offload clean L2 `.l2-active` sentinel removal & pending unlink retries onto a
+        // blocking worker during explicit graceful shutdown so `HierarchicalCache::drop` performs
+        // ZERO blocking disk I/O on Tokio worker threads!
+        let caches_to_deactivate: Vec<Arc<HierarchicalCache>> = self
+            .controller
+            .snapshot
+            .load()
+            .caches
+            .values()
+            .map(|(_, c)| Arc::clone(c))
+            .collect();
+        if !caches_to_deactivate.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for c in caches_to_deactivate {
+                    c.deactivate_l2_blocking();
+                }
+            })
+            .await;
+        }
         Ok(())
     }
 }
@@ -2647,6 +3620,7 @@ impl Server {
         let conn_permits = Arc::new(Semaphore::new(initial_snap.config.limits.max_connections));
         let handshake_permits = Arc::new(Semaphore::new(initial_snap.config.limits.max_handshakes));
         let metrics = Arc::new(ServerMetrics::default());
+        let moq_relay = MoqRelay::new(MoqRelayConfig::default());
         let next_request_id = Arc::new(AtomicU64::new(1));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (force_cancel_tx, force_cancel_rx) = watch::channel(false);
@@ -2756,6 +3730,7 @@ impl Server {
                     conn_permits: Arc::clone(&conn_permits),
                     handshake_permits: Arc::clone(&handshake_permits),
                     telemetry: Arc::clone(&telemetry),
+                    moq_relay: Arc::clone(&moq_relay),
                     force_cancel: force_cancel_rx.clone(),
                 };
                 tasks.spawn(run_h3_listener_loop(endpoint, h3_ctx, shutdown_rx.clone()));
@@ -2909,6 +3884,7 @@ impl Server {
             snapshot: Arc::clone(&self.snapshot),
             stream_plane: Arc::clone(&self.stream_plane),
             stream_reload_tx,
+            cache_scope_id: self.cache_scope_id,
             quic_endpoints,
             listener_topology: self.listener_topology,
             stream_topology: self.stream_topology,
@@ -2916,10 +3892,10 @@ impl Server {
             acme_challenges: Arc::clone(&self.acme_challenges),
             metrics: Arc::clone(&metrics),
             telemetry: Arc::clone(&telemetry),
-            telemetry_shutdown_tx: Mutex::new(telemetry_tx),
+            telemetry_shutdown_tx: Arc::new(Mutex::new(telemetry_tx)),
             server_shutdown_rx: shutdown_rx.clone(),
-            hc_shutdown_tx: Mutex::new(hc_tx),
-            reload_lock: tokio::sync::Mutex::new(()),
+            hc_shutdown_tx: Arc::new(Mutex::new(hc_tx)),
+            reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             disk_reader: Arc::new(tokio::sync::Mutex::new(())),
             acme_sync_lock: tokio::sync::Mutex::new(()),
         });
@@ -2974,6 +3950,7 @@ impl Server {
                 initial_snap.config.server.graceful_shutdown_timeout_ms,
             ),
             metrics,
+            moq_relay,
             tasks,
             handshake_pool: self.handshake_pool,
         })
@@ -3632,6 +4609,7 @@ fn wants_http2(conn_info: &ConnectionInfo) -> Option<bool> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn serve_http_io<I>(
     mut io: IdleTimeoutIo<I>,
     conn_info: ConnectionInfo,
@@ -3644,9 +4622,19 @@ async fn serve_http_io<I>(
         return;
     };
 
-    // Clone limits in a narrow scope so retired `DataPlaneSnapshot`s are never pinned across the
-    // full lifetime of long-lived H1 keep-alive / H2 connections.
-    let limits = { runtime.snapshot.load().config.limits.clone() };
+    // Clone limits and listener HTTP/2 tuning in a narrow scope so retired `DataPlaneSnapshot`s
+    // are never pinned across the full lifetime of long-lived H1 keep-alive / H2 connections.
+    let (limits, h2_tuning) = {
+        let snap = runtime.snapshot.load();
+        let h2 = snap
+            .config
+            .listeners
+            .iter()
+            .find(|l| l.id == runtime.listener_id)
+            .map(|l| l.http2.clone())
+            .unwrap_or_default();
+        (snap.config.limits.clone(), h2)
+    };
 
     let connection = Arc::new(HttpConnection {
         info: conn_info,
@@ -3667,7 +4655,13 @@ async fn serve_http_io<I>(
             let max_body = runtime.snapshot.load().config.limits.max_body_bytes;
             let (parts, incoming) = raw_req.into_parts();
             let req = Request::from_parts(parts, RequestBody::from_incoming(incoming, max_body));
-            let mut resp = dispatch_http_request(conn_info, &runtime, req, req_force_cancel).await;
+            let mut resp = Box::pin(dispatch_http_request(
+                conn_info,
+                &runtime,
+                req,
+                req_force_cancel,
+            ))
+            .await;
             if !use_http2
                 && (resp.status() == StatusCode::SWITCHING_PROTOCOLS
                     || (connect && resp.status().is_success()))
@@ -3705,12 +4699,18 @@ async fn serve_http_io<I>(
             .enable_connect_protocol()
             .max_concurrent_streams(limits.h2_max_concurrent_streams)
             .max_header_list_size(u32::try_from(limits.max_header_bytes).unwrap_or(u32::MAX))
-            .max_frame_size(16_384)
-            .max_send_buf_size(256 * 1024)
+            .max_frame_size(h2_tuning.effective_max_frame_size())
+            .max_send_buf_size(h2_tuning.effective_max_send_buf_size())
             .max_pending_accept_reset_streams(20)
-            .max_local_error_reset_streams(256)
-            .initial_stream_window_size(256 * 1024)
-            .initial_connection_window_size(1024 * 1024);
+            .max_local_error_reset_streams(256);
+        if h2_tuning.adaptive_window {
+            h2.adaptive_window(true);
+        } else {
+            h2.initial_stream_window_size(h2_tuning.effective_initial_stream_window_size())
+                .initial_connection_window_size(
+                    h2_tuning.effective_initial_connection_window_size(),
+                );
+        }
         let conn = h2.serve_connection(io, svc);
         tokio::pin!(conn);
         tokio::select! {
@@ -3927,7 +4927,8 @@ pub(crate) async fn dispatch_http_request(
         .headers()
         .get(http::header::HOST)
         .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| raw_req.uri().authority().map(|a| a.as_str().to_string()));
 
     let continuity_config = &snap.config.server.continuity;
     let original_public = !continuity_config.is_empty()
@@ -4096,6 +5097,20 @@ pub(crate) async fn dispatch_http_request(
     }
 
     // 5. Internal routing + rewrite/try_files dispatch loop (bounded by MAX_INTERNAL_REDIRECTS).
+    // Capture the client's pre-rewrite public path & a per-request invalidation batch ONLY for
+    // unsafe HTTP methods (`PUT`/`POST`/`DELETE`/`PATCH`) so relative `Location` headers resolve
+    // against the public URL even after chained `last` / `try_files` / `break` transfers. Upstream
+    // invalidations publish as one durable generation per cache ID (with contiguous cumulative
+    // follow-up replay if `response_filter` adds genuinely new targets).
+    let mut unsafe_inv_ctx =
+        if req_method != Method::GET && req_method != Method::HEAD && req_method != Method::OPTIONS
+        {
+            let batch = crate::cache::DeferredUnsafeInvalidations::default();
+            parts.extensions.insert(batch.clone());
+            Some((initial_normalized_path.clone(), batch))
+        } else {
+            None
+        };
     let mut current_path = initial_normalized_path;
     let mut final_args = String::new();
     let mut body_opt = Some(body);
@@ -4106,6 +5121,17 @@ pub(crate) async fn dispatch_http_request(
         .compression
         .enabled
         .then(|| parse_accepted_encodings(&parts.headers));
+    let mut route_cors: Option<Box<CorsConfig>> = None;
+    let mut route_cors_preflight_handled = false;
+    let mut route_media: Option<Box<MediaStreamingConfig>> = None;
+    let mut route_cmcd: Option<Box<CmcdData>> = None;
+    let mut route_priority: Option<Rfc9218Priority> = None;
+    let mut route_limit_rate_override: Option<Option<u64>> = None;
+    let req_origin_hdr: Option<String> = parts
+        .headers
+        .get(http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let mut served_by_static_mount = false;
     let mut final_custom_vars: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
@@ -4115,13 +5141,15 @@ pub(crate) async fn dispatch_http_request(
 
     let (mut resp, response_route) = 'dispatch: {
         for hop in 0..=MAX_INTERNAL_REDIRECTS {
-            // An ACL or auth rejection can finish a new hop before variables are
-            // evaluated. Never reuse post-auth variables from the previous hop.
+            // An ACL, CORS preflight, auth rejection, or no-match on a later hop can finish
+            // before variables are evaluated. Never reuse post-auth or custom variables from
+            // a previous hop (L9).
             if hop != 0 {
                 final_req_headers.clear();
-                final_custom_vars.clear();
                 wasm_response_eligible = false;
             }
+            final_custom_vars.clear();
+            route_limit_rate_override = None;
             let path_snapshot = current_path.clone();
             let matched =
                 snap.route_table
@@ -4135,6 +5163,11 @@ pub(crate) async fn dispatch_http_request(
                 if req_accepted_enc.is_none() && m.compression.as_ref().is_some_and(|c| c.enabled) {
                     req_accepted_enc = Some(parse_accepted_encodings(&parts.headers));
                 }
+                route_cors = m.cors.cloned().map(Box::new);
+                route_media = (!m.media.is_empty()).then(|| Box::new(m.media.clone()));
+                route_cmcd = None;
+                route_priority = None;
+
                 // H2: Strip ALL configured auth output headers BEFORE running auth or capturing
                 // request headers/variables so untrusted client input can NEVER spoof verified
                 // identity headers into `$http_*`, `map`, `upstream_var`, `proxy_set_headers`,
@@ -4168,6 +5201,16 @@ pub(crate) async fn dispatch_http_request(
                     error_page_headers_fallback = Some(parts.headers.clone());
                 }
 
+                // 5a-1. Media-ready CORS preflight (`OPTIONS` + `Origin` + `Access-Control-Request-Method`):
+                // handled before auth because browsers never send credentials on CORS preflight.
+                if let Some(cors_cfg) = m.cors
+                    && let Some(preflight_resp) =
+                        maybe_handle_cors_preflight(cors_cfg, &parts.method, &parts.headers)
+                {
+                    route_cors_preflight_handled = true;
+                    break 'dispatch (preflight_resp, Some(route));
+                }
+
                 // 5a. Route-level IP ACL (`allow`/`deny`).
                 if !m.access_list.is_empty() && !m.access_list.is_allowed(client_ip) {
                     break 'dispatch (
@@ -4199,6 +5242,8 @@ pub(crate) async fn dispatch_http_request(
                     break 'dispatch (simple_text_response(code, "invalid referer"), Some(route));
                 }
 
+                let mut route_authenticated = false;
+
                 // 5b-0b. Route-level SPIFFE X.509-SVID mTLS workload authorization.
                 if !m.allowed_spiffe_trust_domains.is_empty() || !m.allowed_spiffe_ids.is_empty() {
                     let spiffe_ok = conn_info
@@ -4214,6 +5259,9 @@ pub(crate) async fn dispatch_http_request(
                         });
                     if spiffe_ok {
                         runtime.metrics.inc_spiffe_verified();
+                        // M15: SPIFFE mTLS authorization authenticates the request just like
+                        // Basic/JWT/signed_cookie so shared cache & CMCD prefetch respect it!
+                        route_authenticated = true;
                     } else {
                         runtime.metrics.inc_spiffe_denied();
                         break 'dispatch (
@@ -4225,8 +5273,6 @@ pub(crate) async fn dispatch_http_request(
                         );
                     }
                 }
-
-                let mut route_authenticated = false;
 
                 // 5b-1. Route-level HTTP Basic Auth (`auth_basic`).
                 if let Some(basic_auth) = basic_auth_opt {
@@ -4290,11 +5336,56 @@ pub(crate) async fn dispatch_http_request(
                     route_authenticated = true;
                 }
 
-                // H4: Mark authenticated requests so RFC 9111 caching & collapsed forwarding NEVER
-                // share responses across users authenticated via cookies, custom headers, or
-                // `auth_request`.
-                if route_authenticated {
-                    parts.extensions.insert(RouteAuthenticated);
+                // M12 & M6: Parse CMCD telemetry and RFC 9218 priority BEFORE evaluating
+                // `traffic_engine` (`map`/`split_clients`) so `$cmcd_*` and `$priority_*`
+                // variables are available to declarative traffic classification rules.
+                let mut media_vars = std::collections::BTreeMap::new();
+                if !m.media.is_empty() {
+                    if (m.media.cmcd_enabled
+                        || m.media.cmcd_dynamic_pacing_multiplier.is_some()
+                        || m.media.cmcd_prefetch_next_object
+                        || m.media.cmsd_enabled
+                        || m.media.rfc9218_priority)
+                        && let Some(cmcd) = parse_cmcd(&parts.headers, parts.uri.query())
+                    {
+                        if m.media.cmcd_enabled {
+                            cmcd.populate_vars(&mut media_vars);
+                        }
+                        if let Some(mult) = m.media.cmcd_dynamic_pacing_multiplier {
+                            let static_cap = m.limit_rate_bytes_per_sec;
+                            if cmcd.bs || cmcd.su || cmcd.bl.is_some_and(|bl_ms| bl_ms < 2_000) {
+                                // Only bypass server's static `limit_rate` when explicitly opted in (M6).
+                                route_limit_rate_override =
+                                    Some(if m.media.cmcd_allow_starvation_bypass_limit_rate {
+                                        None
+                                    } else {
+                                        static_cap
+                                    });
+                            } else if let Some(dyn_rate) = cmcd.dynamic_pacing_bytes_per_sec(
+                                mult,
+                                m.media.cmcd_min_pacing_bytes_per_sec,
+                            ) {
+                                // Dynamic bitrate pacing may throttle slower, never exceed static cap (M6).
+                                route_limit_rate_override = Some(Some(
+                                    static_cap.map_or(dyn_rate, |cap| cap.min(dyn_rate)),
+                                ));
+                            }
+                        }
+                        route_cmcd = Some(Box::new(cmcd));
+                    }
+                    if m.media.rfc9218_priority {
+                        let prio = derive_media_priority(
+                            &parts.headers,
+                            &path_snapshot,
+                            route_cmcd.as_deref(),
+                        );
+                        media_vars.insert("priority_u".to_string(), prio.urgency.to_string());
+                        media_vars.insert(
+                            "priority_i".to_string(),
+                            if prio.incremental { "1" } else { "0" }.to_string(),
+                        );
+                        route_priority = Some(prio);
+                    }
                 }
 
                 // H2: Evaluate request variables & traffic classification (`geo`/`map`/
@@ -4351,9 +5442,21 @@ pub(crate) async fn dispatch_http_request(
                     custom_vars: None,
                     req_headers: Some(&final_req_headers),
                 };
-                if !snap.traffic_engine.is_empty() {
-                    final_custom_vars = snap.traffic_engine.evaluate(client_ip, &base_vars);
+                let mut custom_vars = if snap.traffic_engine.is_empty() {
+                    std::collections::BTreeMap::new()
+                } else {
+                    let eval_vars = RequestVars {
+                        custom_vars: (!media_vars.is_empty()).then_some(&media_vars),
+                        ..base_vars
+                    };
+                    snap.traffic_engine.evaluate(client_ip, &eval_vars)
+                };
+                for (k, v) in media_vars {
+                    custom_vars.entry(k).or_insert(v);
                 }
+                // L9: Always replace `final_custom_vars` per route iteration so a `rewrite ... last`
+                // into a route with no custom/media variables never leaks prior-route variables.
+                final_custom_vars = custom_vars;
                 let custom_vars = &final_custom_vars;
                 let vars = RequestVars {
                     custom_vars: (!custom_vars.is_empty()).then_some(custom_vars),
@@ -4361,10 +5464,36 @@ pub(crate) async fn dispatch_http_request(
                 };
 
                 // 5b-4. Route-level Signed Expiring URL Verification (`secure_link`).
-                if let Some(sl_cfg) = m.secure_link
-                    && let Err(denied) = verify_secure_link(sl_cfg, parts.uri.query(), &vars)
-                {
-                    break 'dispatch (denied, Some(route));
+                if let Some(sl_cfg) = m.secure_link {
+                    if let Err(denied) = verify_secure_link(sl_cfg, parts.uri.query(), &vars) {
+                        break 'dispatch (denied, Some(route));
+                    }
+                    route_authenticated = true;
+                }
+
+                // 5b-5. Route-level Prefix Signed Streaming Cookie (`signed_cookie`).
+                if let Some(sc_cfg) = m.signed_cookie {
+                    let sc_ip: std::borrow::Cow<'_, str> = if !remote_addr_str.is_empty() {
+                        std::borrow::Cow::Borrowed(remote_addr_str.as_str())
+                    } else if sc_cfg.bind_ip {
+                        std::borrow::Cow::Owned(client_ip.to_string())
+                    } else {
+                        std::borrow::Cow::Borrowed("")
+                    };
+                    if let Err(denied) =
+                        verify_signed_cookie(sc_cfg, &parts.headers, &current_path, sc_ip.as_ref())
+                    {
+                        break 'dispatch (denied, Some(route));
+                    }
+                    route_authenticated = true;
+                }
+
+                // H1: Mark authenticated requests AFTER all route auth mechanisms (`auth_basic`,
+                // `auth_jwt`, `auth_request`, `secure_link`, `signed_cookie`) have succeeded so
+                // RFC 9111 caching, RWW fan-out, SWR, and CMCD prefetch NEVER share private
+                // responses across users unless the origin explicitly authorizes shared caching.
+                if route_authenticated {
+                    parts.extensions.insert(RouteAuthenticated);
                 }
 
                 // 5c. Route-level GCRA rate limit (`429 Too Many Requests`).
@@ -4688,6 +5817,7 @@ pub(crate) async fn dispatch_http_request(
                             );
                         }
                         served_by_static_mount = true;
+                        let mp4_pseudo = m.media.mp4_pseudo_streaming;
                         let r = if let Some(handler) = &runtime.handler {
                             let req = Request::from_parts(
                                 parts,
@@ -4717,7 +5847,15 @@ pub(crate) async fn dispatch_http_request(
                                                 } else {
                                                     p.uri.path()
                                                 };
-                                            mount.serve(serve_path, &p.method, &p.headers).await
+                                            mount
+                                                .serve_with_query(
+                                                    serve_path,
+                                                    p.uri.query(),
+                                                    &p.method,
+                                                    &p.headers,
+                                                    mp4_pseudo,
+                                                )
+                                                .await
                                         })
                                     }),
                                 )
@@ -4725,7 +5863,13 @@ pub(crate) async fn dispatch_http_request(
                         } else {
                             let _ = body_opt.take();
                             mount
-                                .serve(&effective_static_path, &parts.method, &parts.headers)
+                                .serve_with_query(
+                                    &effective_static_path,
+                                    parts.uri.query(),
+                                    &parts.method,
+                                    &parts.headers,
+                                    mp4_pseudo,
+                                )
                                 .await
                         };
                         break 'dispatch (r, Some(route));
@@ -4769,6 +5913,7 @@ pub(crate) async fn dispatch_http_request(
                             let mut ctx = RequestCache::new(
                                 cache,
                                 m.cache_rules,
+                                &conn_info.listener_id,
                                 prefix,
                                 &vars,
                                 conn_info.local_addr.port(),
@@ -4782,6 +5927,48 @@ pub(crate) async fn dispatch_http_request(
                             }
                             Some(ctx)
                         });
+                        let req_cc_forbids_prefetch = parts
+                            .headers
+                            .get_all(http::header::CACHE_CONTROL)
+                            .iter()
+                            .filter_map(|v| v.to_str().ok())
+                            .any(|s| {
+                                let l = s.to_ascii_lowercase();
+                                l.contains("no-store") || l.contains("no-cache")
+                            });
+                        let prefetch_handles = if m.media.cmcd_prefetch_next_object
+                            && !route_authenticated
+                            && parts.extensions.get::<RouteAuthenticated>().is_none()
+                            && !m.cache_rules.should_bypass(&parts.headers)
+                            && !m.cache_rules.should_not_store(&parts.headers)
+                            && !req_cc_forbids_prefetch
+                            && parts.method == Method::GET
+                            && runtime.handler.is_none()
+                            && m.rewrites.is_empty()
+                            && m.upstream_var.is_none()
+                            && m.proxy_set_headers.is_empty()
+                            && m.cache_rules.key_template.is_none()
+                            && !parts.headers.contains_key(http::header::AUTHORIZATION)
+                            && !parts
+                                .headers
+                                .contains_key(http::header::PROXY_AUTHORIZATION)
+                            && !parts.headers.contains_key(http::header::COOKIE)
+                            && route_cmcd
+                                .as_deref()
+                                .and_then(|c| c.nor.as_deref())
+                                .is_some()
+                        {
+                            cache_ctx.as_ref().map(|ctx| {
+                                (
+                                    Arc::clone(ctx.cache),
+                                    Arc::clone(&up),
+                                    ctx.origin_shield.clone(),
+                                    ctx.extra_scope.clone(),
+                                )
+                            })
+                        } else {
+                            None
+                        };
 
                         if m.propagate_pqc_headers {
                             inject_pqc_telemetry_headers(
@@ -4827,6 +6014,11 @@ pub(crate) async fn dispatch_http_request(
                             }
                             parts.extensions.insert(ProxyHeaderOverrides(overrides));
                         }
+                        if let Some(ms) = m.response_header_timeout_ms {
+                            parts
+                                .extensions
+                                .insert(ProxyTimeoutOverride(Duration::from_millis(ms)));
+                        }
 
                         let req_id = runtime.next_request_id.fetch_add(1, Ordering::Relaxed);
 
@@ -4861,6 +6053,19 @@ pub(crate) async fn dispatch_http_request(
                             from_trusted_proxy,
                             started_at: req_started,
                         };
+
+                        let inv_ctx = unsafe_inv_ctx.take().map(|(pub_path, deferred)| {
+                            UnsafeInvalidationContext::new(
+                                &snap,
+                                &conn_info.listener_id,
+                                scheme_str,
+                                &host,
+                                &http_host_str,
+                                conn_info.local_addr.port(),
+                                pub_path,
+                                deferred,
+                            )
+                        });
 
                         let mut r = if let Some(rule) = continuity_rule {
                             let mut req = req;
@@ -4900,6 +6105,13 @@ pub(crate) async fn dispatch_http_request(
                                             .is_none()
                                     {
                                         attempt.headers_received();
+                                        if let Some(inv) = inv_ctx {
+                                            inv.on_upstream_response(
+                                                response.status(),
+                                                response.headers(),
+                                            )
+                                            .await;
+                                        }
                                     }
                                     response
                                 }
@@ -4936,7 +6148,8 @@ pub(crate) async fn dispatch_http_request(
                                 .as_deref()
                                 .map(|tmpl| expand_request_vars(tmpl, &vars));
                             let default_up_id = effective_upstream.to_owned();
-                            handler
+                            let inv_delegate = inv_ctx.clone();
+                            let resp = handler
                                 .execute_proxy_pipeline(
                                     conn_info,
                                     meta_ref,
@@ -4967,6 +6180,9 @@ pub(crate) async fn dispatch_http_request(
                                             let Some(chosen_up) =
                                                 snap_for_hook.upstreams.get(&chosen_up_id).cloned()
                                             else {
+                                                if let Some(inv) = &inv_delegate {
+                                                    inv.mark_upstream_failed();
+                                                }
                                                 let fallback = simple_text_response(
                                                     StatusCode::BAD_GATEWAY,
                                                     "configured upstream not found",
@@ -5042,19 +6258,22 @@ pub(crate) async fn dispatch_http_request(
                                                     .as_deref()
                                                     .unwrap_or(&meta_ref.normalized_path);
                                                 let scope = if effective_custom_key.is_some() {
-                                                    prefix
+                                                    format!("{}:{prefix}", conn_info.listener_id)
                                                 } else {
-                                                    let mut s = String::with_capacity(
-                                                        prefix.len()
-                                                            + meta_ref.forwarded_path.len(),
-                                                    );
-                                                    s.push_str(&prefix);
-                                                    s.push_str(&meta_ref.forwarded_path);
-                                                    s
+                                                    format!(
+                                                        "{}:{prefix}{}",
+                                                        conn_info.listener_id,
+                                                        meta_ref.forwarded_path
+                                                    )
                                                 };
-                                                if origin_shield.is_some() { req.extensions_mut().insert(crate::cache::ShieldRoute); }
-                                                let resp = cache_arc
-                                                    .handle_cached_request_with_rules(
+                                                if origin_shield.is_some() {
+                                                    req.extensions_mut()
+                                                        .insert(crate::cache::ShieldRoute);
+                                                }
+                                                let conn_for_cache = conn_info.clone();
+                                                let meta_for_cache = meta_ref.clone();
+                                                let resp = Box::pin(
+                                                    cache_arc.handle_cached_request_with_rules(
                                                         &scope,
                                                         &scheme_owned,
                                                         &authority_owned,
@@ -5070,8 +6289,8 @@ pub(crate) async fn dispatch_http_request(
                                                                     Arc::clone(&chosen_up)
                                                                 });
                                                             let filter = Arc::clone(&up_filter);
-                                                            let conn = conn_info.clone();
-                                                            let m_owned = meta_ref.clone();
+                                                            let conn = conn_for_cache.clone();
+                                                            let m_owned = meta_for_cache.clone();
                                                             let metrics = Arc::clone(&metrics);
                                                             let sh = sh_proxy.clone();
                                                             let fslot = Arc::clone(&fail_slot_cb);
@@ -5105,17 +6324,25 @@ pub(crate) async fn dispatch_http_request(
                                                                 }
                                                             }
                                                         },
-                                                    )
-                                                    .await;
+                                                    ),
+                                                )
+                                                .await;
                                                 let served_stale = resp
-                                                    .headers()
-                                                    .get("x-cache")
-                                                    .and_then(|v| v.to_str().ok())
-                                                    == Some("STALE");
+                                                    .extensions()
+                                                    .get::<ServedStaleResponse>()
+                                                    .is_some()
+                                                    || resp
+                                                        .headers()
+                                                        .get("x-cache")
+                                                        .and_then(|v| v.to_str().ok())
+                                                        == Some("STALE");
                                                 if let Ok(mut g) = fail_slot.lock()
                                                     && let Some(st) = g.take()
                                                     && !served_stale
                                                 {
+                                                    if let Some(inv) = &inv_delegate {
+                                                        inv.mark_upstream_failed();
+                                                    }
                                                     return ProxyPipelineResult::Failed {
                                                         info: ProxyFailureInfo {
                                                             upstream: chosen_up_id,
@@ -5123,6 +6350,13 @@ pub(crate) async fn dispatch_http_request(
                                                         },
                                                         fallback: resp,
                                                     };
+                                                }
+                                                if let Some(inv) = &inv_delegate {
+                                                    inv.on_upstream_response(
+                                                        resp.status(),
+                                                        resp.headers(),
+                                                    )
+                                                    .await;
                                                 }
                                                 ProxyPipelineResult::Response(resp)
                                             } else {
@@ -5134,8 +6368,20 @@ pub(crate) async fn dispatch_http_request(
                                                     )
                                                     .await
                                                 {
-                                                    Ok(resp) => ProxyPipelineResult::Response(resp),
+                                                    Ok(resp) => {
+                                                        if let Some(inv) = &inv_delegate {
+                                                            inv.on_upstream_response(
+                                                                resp.status(),
+                                                                resp.headers(),
+                                                            )
+                                                            .await;
+                                                        }
+                                                        ProxyPipelineResult::Response(resp)
+                                                    }
                                                     Err((status, fallback)) => {
+                                                        if let Some(inv) = &inv_delegate {
+                                                            inv.mark_upstream_failed();
+                                                        }
                                                         ProxyPipelineResult::Failed {
                                                             info: ProxyFailureInfo {
                                                                 upstream: chosen_up_id,
@@ -5149,7 +6395,11 @@ pub(crate) async fn dispatch_http_request(
                                         })
                                     }),
                                 )
-                                .await
+                                .await;
+                            if let Some(inv) = inv_ctx {
+                                inv.on_final_response(resp.status(), resp.headers()).await;
+                            }
+                            resp
                         } else {
                             // Zero-boxing fast path when no custom `ProxyHandler` is installed.
                             if let Some((mir_up, permit, mir_path)) = pending_mirror {
@@ -5164,12 +6414,13 @@ pub(crate) async fn dispatch_http_request(
                                     shutdown.clone(),
                                 );
                             }
-                            if let Some(ctx) = cache_ctx {
-                                let meta_ref = &meta;
+                            let resp = if let Some(ctx) = cache_ctx {
+                                let conn_for_cache = conn_info.clone();
+                                let meta_for_cache = meta.clone();
                                 let metrics = Arc::clone(&runtime.metrics);
                                 let sh_proxy = shutdown.clone();
                                 let shield = ctx.origin_shield.clone();
-                                ctx.serve(meta_ref, req, sh_proxy.clone(), move |mut up_req| {
+                                ctx.serve(&meta, req, sh_proxy.clone(), move |mut up_req| {
                                     let up = Arc::clone(
                                         shield
                                             .as_ref()
@@ -5181,8 +6432,8 @@ pub(crate) async fn dispatch_http_request(
                                             })
                                             .unwrap_or(&up),
                                     );
-                                    let conn = conn_info.clone();
-                                    let m_owned = meta_ref.clone();
+                                    let conn = conn_for_cache.clone();
+                                    let m_owned = meta_for_cache.clone();
                                     let metrics = Arc::clone(&metrics);
                                     let sh = sh_proxy.clone();
                                     async move {
@@ -5201,8 +6452,51 @@ pub(crate) async fn dispatch_http_request(
                                     shutdown.clone(),
                                 )
                                 .await
+                            };
+                            if let Some(inv) = inv_ctx {
+                                inv.on_upstream_response(resp.status(), resp.headers())
+                                    .await;
                             }
+                            resp
                         };
+
+                        if r.status().is_success()
+                            && !crate::continuity::is_generated(&r)
+                            && let Some((pf_cache, pf_up, pf_shield, pf_extra_scope)) =
+                                prefetch_handles
+                            && let Some(nor) = route_cmcd.as_deref().and_then(|c| c.nor.as_deref())
+                        {
+                            let cache_authority = format_cache_authority(
+                                scheme_str,
+                                &host,
+                                &http_host_str,
+                                conn_info.local_addr.port(),
+                            );
+                            spawn_bounded_cmcd_prefetch(
+                                &snap,
+                                pf_cache,
+                                pf_up,
+                                pf_shield,
+                                pf_extra_scope.as_deref(),
+                                effective_upstream,
+                                m.id.to_owned(),
+                                m.cache_rules.clone(),
+                                m.rate_limit,
+                                m.conn_limit,
+                                m.response_header_timeout_ms,
+                                scheme_str,
+                                cache_authority,
+                                host.clone(),
+                                &http_host_str,
+                                &current_path,
+                                nor,
+                                client_ip,
+                                conn_info,
+                                from_trusted_proxy,
+                                &runtime.metrics,
+                                shutdown.clone(),
+                            );
+                        }
 
                         if !crate::continuity::is_generated(&r)
                             && (!m.proxy_hide_headers.is_empty()
@@ -5257,11 +6551,24 @@ pub(crate) async fn dispatch_http_request(
                             Some(RequestCache::new(
                                 cache,
                                 m.cache_rules,
+                                &conn_info.listener_id,
                                 prefix,
                                 &vars,
                                 conn_info.local_addr.port(),
                                 None,
                             ))
+                        });
+                        let inv_ctx = unsafe_inv_ctx.take().map(|(pub_path, deferred)| {
+                            UnsafeInvalidationContext::new(
+                                &snap,
+                                &conn_info.listener_id,
+                                scheme_str,
+                                &host,
+                                &http_host_str,
+                                conn_info.local_addr.port(),
+                                pub_path,
+                                deferred,
+                            )
                         });
                         let r = if let Some(fcgi) = snap.fastcgi_upstreams.get(upstream).cloned() {
                             let params = move || FastCgiRouteParams {
@@ -5274,23 +6581,27 @@ pub(crate) async fn dispatch_http_request(
                                 let metrics = Arc::clone(&runtime.metrics);
                                 let meta_ref = &meta;
                                 let sh_fcgi = shutdown.clone();
-                                handler
+                                let inv_delegate = inv_ctx.clone();
+                                let resp = handler
                                     .execute_with_delegate(
                                         conn_info,
                                         meta_ref,
                                         req,
                                         Box::new(move |req| {
                                             Box::pin(async move {
-                                                if let Some(ctx) = cache_ctx {
+                                                let resp = if let Some(ctx) = cache_ctx {
+                                                    let conn_for_cache = conn_info.clone();
+                                                    let meta_for_cache = meta_ref.clone();
+                                                    let params_for_cache = params();
                                                     ctx.serve(
                                                         meta_ref,
                                                         req,
                                                         sh_fcgi.clone(),
                                                         move |fcgi_req| {
                                                             let fcgi = Arc::clone(&fcgi);
-                                                            let conn = conn_info.clone();
-                                                            let m_owned = meta_ref.clone();
-                                                            let p = params();
+                                                            let conn = conn_for_cache.clone();
+                                                            let m_owned = meta_for_cache.clone();
+                                                            let p = params_for_cache.clone();
                                                             let metrics = Arc::clone(&metrics);
                                                             let sh = sh_fcgi.clone();
                                                             async move {
@@ -5313,40 +6624,61 @@ pub(crate) async fn dispatch_http_request(
                                                         sh_fcgi,
                                                     )
                                                     .await
+                                                };
+                                                if let Some(inv) = &inv_delegate {
+                                                    inv.on_upstream_response(
+                                                        resp.status(),
+                                                        resp.headers(),
+                                                    )
+                                                    .await;
                                                 }
+                                                resp
                                             })
                                         }),
                                     )
-                                    .await
-                            } else if let Some(ctx) = cache_ctx {
-                                let meta_ref = &meta;
-                                let metrics = Arc::clone(&runtime.metrics);
-                                let sh_fcgi = shutdown.clone();
-                                ctx.serve(meta_ref, req, sh_fcgi.clone(), move |fcgi_req| {
-                                    let fcgi = Arc::clone(&fcgi);
-                                    let conn = conn_info.clone();
-                                    let m_owned = meta_ref.clone();
-                                    let p = params();
-                                    let metrics = Arc::clone(&metrics);
-                                    let sh = sh_fcgi.clone();
-                                    async move {
-                                        fcgi.execute_request(
-                                            &conn, &m_owned, &p, fcgi_req, &metrics, sh,
-                                        )
-                                        .await
-                                    }
-                                })
-                                .await
+                                    .await;
+                                if let Some(inv) = inv_ctx {
+                                    inv.on_final_response(resp.status(), resp.headers()).await;
+                                }
+                                resp
                             } else {
-                                fcgi.execute_request(
-                                    conn_info,
-                                    &meta,
-                                    &params(),
-                                    req,
-                                    &runtime.metrics,
-                                    shutdown.clone(),
-                                )
-                                .await
+                                let resp = if let Some(ctx) = cache_ctx {
+                                    let conn_for_cache = conn_info.clone();
+                                    let meta_for_cache = meta.clone();
+                                    let params_for_cache = params();
+                                    let metrics = Arc::clone(&runtime.metrics);
+                                    let sh_fcgi = shutdown.clone();
+                                    ctx.serve(&meta, req, sh_fcgi.clone(), move |fcgi_req| {
+                                        let fcgi = Arc::clone(&fcgi);
+                                        let conn = conn_for_cache.clone();
+                                        let m_owned = meta_for_cache.clone();
+                                        let p = params_for_cache.clone();
+                                        let metrics = Arc::clone(&metrics);
+                                        let sh = sh_fcgi.clone();
+                                        async move {
+                                            fcgi.execute_request(
+                                                &conn, &m_owned, &p, fcgi_req, &metrics, sh,
+                                            )
+                                            .await
+                                        }
+                                    })
+                                    .await
+                                } else {
+                                    fcgi.execute_request(
+                                        conn_info,
+                                        &meta,
+                                        &params(),
+                                        req,
+                                        &runtime.metrics,
+                                        shutdown.clone(),
+                                    )
+                                    .await
+                                };
+                                if let Some(inv) = inv_ctx {
+                                    inv.on_upstream_response(resp.status(), resp.headers())
+                                        .await;
+                                }
+                                resp
                             }
                         } else {
                             simple_text_response(
@@ -5390,6 +6722,18 @@ pub(crate) async fn dispatch_http_request(
                             from_trusted_proxy,
                             started_at: req_started,
                         };
+                        let inv_ctx = unsafe_inv_ctx.take().map(|(pub_path, deferred)| {
+                            UnsafeInvalidationContext::new(
+                                &snap,
+                                &conn_info.listener_id,
+                                scheme_str,
+                                &host,
+                                &http_host_str,
+                                conn_info.local_addr.port(),
+                                pub_path,
+                                deferred,
+                            )
+                        });
                         let m1 = *modifier1;
                         let m2 = *modifier2;
                         let r = Box::pin(async {
@@ -5402,7 +6746,8 @@ pub(crate) async fn dispatch_http_request(
                                     let route_id = m.id;
                                     let cache_rules = m.cache_rules;
                                     let cache_id = cache.as_deref();
-                                    handler
+                                    let inv_delegate = inv_ctx.clone();
+                                    let resp = handler
                                         .execute_with_delegate(
                                             conn_info,
                                             meta_ref,
@@ -5432,6 +6777,7 @@ pub(crate) async fn dispatch_http_request(
                                                                             RequestCache::new_for_post_delegate(
                                                                                 cache_inst,
                                                                                 cache_rules,
+                                                                                &conn_info.listener_id,
                                                                                 prefix,
                                                                                 gw_vars_ref,
                                                                                 post_vars,
@@ -5446,21 +6792,27 @@ pub(crate) async fn dispatch_http_request(
                                                             },
                                                         );
                                                     let Ok(rp) = rp_res else {
+                                                        if let Some(inv) = &inv_delegate {
+                                                            inv.mark_upstream_failed();
+                                                        }
                                                         return simple_text_response(
                                                             StatusCode::BAD_REQUEST,
                                                             "invalid uWSGI request parameters",
                                                         );
                                                     };
                                                     let rp = Arc::new(rp);
-                                                    if let Some(ctx) = cache_ctx {
+                                                    let resp = if let Some(ctx) = cache_ctx {
+                                                        let conn_for_cache = conn_info.clone();
+                                                        let meta_for_cache = meta_ref.clone();
                                                         ctx.serve(
                                                             meta_ref,
                                                             req,
                                                             sh_gw.clone(),
                                                             move |gw_req| {
                                                                 let uwsgi = Arc::clone(&uwsgi);
-                                                                let conn = conn_info.clone();
-                                                                let m_owned = meta_ref.clone();
+                                                                let conn = conn_for_cache.clone();
+                                                                let m_owned =
+                                                                    meta_for_cache.clone();
                                                                 let rp = Arc::clone(&rp);
                                                                 let sh = sh_gw.clone();
                                                                 async move {
@@ -5493,11 +6845,23 @@ pub(crate) async fn dispatch_http_request(
                                                                 sh_gw,
                                                             )
                                                             .await
+                                                    };
+                                                    if let Some(inv) = &inv_delegate {
+                                                        inv.on_upstream_response(
+                                                            resp.status(),
+                                                            resp.headers(),
+                                                        )
+                                                        .await;
                                                     }
+                                                    resp
                                                 })
                                             }),
                                         )
-                                        .await
+                                        .await;
+                                    if let Some(inv) = inv_ctx {
+                                        inv.on_final_response(resp.status(), resp.headers()).await;
+                                    }
+                                    resp
                                 } else {
                                     let Ok(resolved_params) =
                                         resolve_gateway_params(params, &gw_vars)
@@ -5513,20 +6877,22 @@ pub(crate) async fn dispatch_http_request(
                                         Some(RequestCache::new(
                                             cache_inst,
                                             m.cache_rules,
+                                            &conn_info.listener_id,
                                             prefix,
                                             &gw_vars,
                                             conn_info.local_addr.port(),
                                             None,
                                         ))
                                     });
-                                    if let Some(ctx) = cache_ctx {
-                                        let meta_ref = &meta;
+                                    let resp = if let Some(ctx) = cache_ctx {
+                                        let conn_for_cache = conn_info.clone();
+                                        let meta_for_cache = meta.clone();
                                         let sh_gw = shutdown.clone();
                                         let rp = Arc::new(resolved_params);
-                                        ctx.serve(meta_ref, req, sh_gw.clone(), move |gw_req| {
+                                        ctx.serve(&meta, req, sh_gw.clone(), move |gw_req| {
                                             let uwsgi = Arc::clone(&uwsgi);
-                                            let conn = conn_info.clone();
-                                            let m_owned = meta_ref.clone();
+                                            let conn = conn_for_cache.clone();
+                                            let m_owned = meta_for_cache.clone();
                                             let rp = Arc::clone(&rp);
                                             let sh = sh_gw.clone();
                                             async move {
@@ -5558,7 +6924,12 @@ pub(crate) async fn dispatch_http_request(
                                                 shutdown.clone(),
                                             )
                                             .await
+                                    };
+                                    if let Some(inv) = inv_ctx {
+                                        inv.on_upstream_response(resp.status(), resp.headers())
+                                            .await;
                                     }
+                                    resp
                                 }
                             } else {
                                 simple_text_response(
@@ -5602,6 +6973,18 @@ pub(crate) async fn dispatch_http_request(
                             from_trusted_proxy,
                             started_at: req_started,
                         };
+                        let inv_ctx = unsafe_inv_ctx.take().map(|(pub_path, deferred)| {
+                            UnsafeInvalidationContext::new(
+                                &snap,
+                                &conn_info.listener_id,
+                                scheme_str,
+                                &host,
+                                &http_host_str,
+                                conn_info.local_addr.port(),
+                                pub_path,
+                                deferred,
+                            )
+                        });
                         let r = Box::pin(async {
                             if let Some(scgi) = snap.scgi_upstreams.get(upstream).cloned() {
                                 if let Some(handler) = &runtime.handler {
@@ -5612,7 +6995,8 @@ pub(crate) async fn dispatch_http_request(
                                     let route_id = m.id;
                                     let cache_rules = m.cache_rules;
                                     let cache_id = cache.as_deref();
-                                    handler
+                                    let inv_delegate = inv_ctx.clone();
+                                    let resp = handler
                                         .execute_with_delegate(
                                             conn_info,
                                             meta_ref,
@@ -5642,6 +7026,7 @@ pub(crate) async fn dispatch_http_request(
                                                                             RequestCache::new_for_post_delegate(
                                                                                 cache_inst,
                                                                                 cache_rules,
+                                                                                &conn_info.listener_id,
                                                                                 prefix,
                                                                                 gw_vars_ref,
                                                                                 post_vars,
@@ -5656,21 +7041,27 @@ pub(crate) async fn dispatch_http_request(
                                                             },
                                                         );
                                                     let Ok(rp) = rp_res else {
+                                                        if let Some(inv) = &inv_delegate {
+                                                            inv.mark_upstream_failed();
+                                                        }
                                                         return simple_text_response(
                                                             StatusCode::BAD_REQUEST,
                                                             "invalid SCGI request parameters",
                                                         );
                                                     };
                                                     let rp = Arc::new(rp);
-                                                    if let Some(ctx) = cache_ctx {
+                                                    let resp = if let Some(ctx) = cache_ctx {
+                                                        let conn_for_cache = conn_info.clone();
+                                                        let meta_for_cache = meta_ref.clone();
                                                         ctx.serve(
                                                             meta_ref,
                                                             req,
                                                             sh_gw.clone(),
                                                             move |gw_req| {
                                                                 let scgi = Arc::clone(&scgi);
-                                                                let conn = conn_info.clone();
-                                                                let m_owned = meta_ref.clone();
+                                                                let conn = conn_for_cache.clone();
+                                                                let m_owned =
+                                                                    meta_for_cache.clone();
                                                                 let rp = Arc::clone(&rp);
                                                                 let sh = sh_gw.clone();
                                                                 async move {
@@ -5697,11 +7088,23 @@ pub(crate) async fn dispatch_http_request(
                                                             sh_gw,
                                                         )
                                                         .await
+                                                    };
+                                                    if let Some(inv) = &inv_delegate {
+                                                        inv.on_upstream_response(
+                                                            resp.status(),
+                                                            resp.headers(),
+                                                        )
+                                                        .await;
                                                     }
+                                                    resp
                                                 })
                                             }),
                                         )
-                                        .await
+                                        .await;
+                                    if let Some(inv) = inv_ctx {
+                                        inv.on_final_response(resp.status(), resp.headers()).await;
+                                    }
+                                    resp
                                 } else {
                                     let Ok(resolved_params) =
                                         resolve_gateway_params(params, &gw_vars)
@@ -5717,20 +7120,22 @@ pub(crate) async fn dispatch_http_request(
                                         Some(RequestCache::new(
                                             cache_inst,
                                             m.cache_rules,
+                                            &conn_info.listener_id,
                                             prefix,
                                             &gw_vars,
                                             conn_info.local_addr.port(),
                                             None,
                                         ))
                                     });
-                                    if let Some(ctx) = cache_ctx {
-                                        let meta_ref = &meta;
+                                    let resp = if let Some(ctx) = cache_ctx {
+                                        let conn_for_cache = conn_info.clone();
+                                        let meta_for_cache = meta.clone();
                                         let sh_gw = shutdown.clone();
                                         let rp = Arc::new(resolved_params);
-                                        ctx.serve(meta_ref, req, sh_gw.clone(), move |gw_req| {
+                                        ctx.serve(&meta, req, sh_gw.clone(), move |gw_req| {
                                             let scgi = Arc::clone(&scgi);
-                                            let conn = conn_info.clone();
-                                            let m_owned = meta_ref.clone();
+                                            let conn = conn_for_cache.clone();
+                                            let m_owned = meta_for_cache.clone();
                                             let rp = Arc::clone(&rp);
                                             let sh = sh_gw.clone();
                                             async move {
@@ -5756,7 +7161,12 @@ pub(crate) async fn dispatch_http_request(
                                             shutdown.clone(),
                                         )
                                         .await
+                                    };
+                                    if let Some(inv) = inv_ctx {
+                                        inv.on_upstream_response(resp.status(), resp.headers())
+                                            .await;
                                     }
+                                    resp
                                 }
                             } else {
                                 simple_text_response(
@@ -5911,6 +7321,11 @@ pub(crate) async fn dispatch_http_request(
                     final_custom_vars = snap.traffic_engine.evaluate(client_ip, &base_vars);
                 }
             }
+            route_cors = None;
+            route_media = None;
+            route_cmcd = None;
+            route_priority = None;
+            route_limit_rate_override = None;
             let meta = RequestMeta {
                 request_id: runtime.next_request_id.fetch_add(1, Ordering::Relaxed),
                 host: host.clone(),
@@ -6044,6 +7459,10 @@ pub(crate) async fn dispatch_http_request(
                 shutdown.clone(),
             )
             .await;
+            // L8: If `error_page` substituted a rejected CORS preflight response, clear the
+            // preflight flag so step 7d strips any leaked CORS/TAO headers and reconciles
+            // `Vary: Origin` cleanly on the final response!
+            route_cors_preflight_handled = false;
         }
     }
 
@@ -6063,6 +7482,32 @@ pub(crate) async fn dispatch_http_request(
             route_expires,
             &final_vars,
         );
+    }
+
+    // 7d. Media-ready CORS & `Timing-Allow-Origin` response headers.
+    if let Some(cors_cfg) = &route_cors
+        && !route_cors_preflight_handled
+    {
+        apply_cors_headers(cors_cfg, req_origin_hdr.as_deref(), resp.headers_mut());
+    }
+
+    // 7e. Media streaming response intelligence (CTA-5006 CMSD & RFC 9218 Priority).
+    if let Some(media_cfg) = &route_media {
+        apply_cmsd_headers(
+            media_cfg,
+            resp.status(),
+            &current_path,
+            route_cmcd.as_deref(),
+            resp.headers_mut(),
+        );
+        if let Some(prio) = route_priority
+            && !resp.headers().contains_key("priority")
+        {
+            resp.headers_mut().insert(
+                http::header::HeaderName::from_static("priority"),
+                prio.to_header_value(),
+            );
+        }
     }
 
     // 7a. RFC 8297 `103 Early Hints` Link propagation (wire-level 103 emitted by HTTP/3 + Link
@@ -6096,10 +7541,13 @@ pub(crate) async fn dispatch_http_request(
 
     // 7b/c. Reserve space before either transformation collects DATA. Static
     // mounts perform their own compression directly in a bounded worker.
+    let mut body_transformed = false;
     let effective_compression = response_route
         .and_then(|r| r.compression.as_ref())
         .unwrap_or(&snap.config.server.compression);
     if !continuity_generated && effective_compression.enabled && !served_by_static_mount {
+        let pre_cl = resp.headers().get(http::header::CONTENT_LENGTH).cloned();
+        let had_ce = resp.headers().contains_key(http::header::CONTENT_ENCODING);
         resp = transform_with_shutdown(
             resp,
             &req_method,
@@ -6110,8 +7558,27 @@ pub(crate) async fn dispatch_http_request(
             shutdown,
         )
         .await;
+        if (!had_ce && resp.headers().contains_key(http::header::CONTENT_ENCODING))
+            || (route_sub_filter.is_some()
+                && req_method != Method::HEAD
+                && resp.headers().get(http::header::CONTENT_LENGTH) != pre_cl.as_ref())
+        {
+            body_transformed = true;
+        }
     } else if let Some(filter) = route_sub_filter.filter(|_| !continuity_generated) {
+        let pre_cl = resp.headers().get(http::header::CONTENT_LENGTH).cloned();
         resp = maybe_apply_sub_filter(resp, &req_method, filter, &final_vars).await;
+        if req_method != Method::HEAD
+            && resp.headers().get(http::header::CONTENT_LENGTH) != pre_cl.as_ref()
+        {
+            body_transformed = true;
+        }
+    }
+    if body_transformed
+        && let Some(CacheByteAccounting::SliceTracked { transformed, .. }) =
+            resp.extensions_mut().get_mut::<CacheByteAccounting>()
+    {
+        *transformed = true;
     }
 
     // 8. Declarative HTTP trailers (`add_trailer`).
@@ -6143,31 +7610,46 @@ pub(crate) async fn dispatch_http_request(
         }
     }
 
-    // 9. Per-response bandwidth throttling (`limit_rate` + `limit_rate_after`).
-    if let Some(route) = response_route
-        && let Some(rate) = route.limit_rate_bytes_per_sec
+    // 9. Per-response bandwidth throttling (`limit_rate` + `limit_rate_after`, with optional
+    //    CMCD dynamic pacing override).
+    let effective_limit_rate = match route_limit_rate_override {
+        Some(overridden) => overridden,
+        None => response_route.and_then(|r| r.limit_rate_bytes_per_sec),
+    };
+    let effective_limit_after = response_route.map_or(0, |r| r.limit_rate_after_bytes);
+    if let Some(rate) = effective_limit_rate
         && rate > 0
     {
         let (rp, rb) = resp.into_parts();
-        resp = Response::from_parts(rp, rb.with_rate_limit(rate, route.limit_rate_after_bytes));
+        resp = Response::from_parts(rp, rb.with_rate_limit(rate, effective_limit_after));
     }
 
-    // 10. Structured `access_log`, latency histogram, cache hit/miss metric, W3C OTLP span
-    //     export, and RAII `ConnPermit` held until body stream finishes.
+    // 10. Structured `access_log`, latency & TTFB histograms, cache hit/miss & byte-ratio
+    //     metrics (exclusively from GateAegis's internal `CacheByteAccounting`, never spoofable
+    //     upstream `X-Cache` headers), W3C OTLP span export, and RAII `ConnPermit`.
     // Response rules and filters may have appended cookies since the last hook.
     mark_sensitive_headers(resp.headers_mut());
-    if let Some(xc) = resp.headers().get("x-cache").and_then(|v| v.to_str().ok()) {
-        runtime.metrics.record_cache_status(xc);
-    }
+    let cache_byte_metric: Option<(Arc<ServerMetrics>, CacheByteAccounting)> =
+        resp.extensions_mut()
+            .remove::<CacheByteAccounting>()
+            .map(|acct| {
+                let status_tag = match &acct {
+                    CacheByteAccounting::Fixed(tag)
+                    | CacheByteAccounting::SliceTracked { tag, .. } => *tag,
+                };
+                runtime.metrics.record_cache_status(status_tag);
+                (Arc::clone(&runtime.metrics), acct)
+            });
+    let elapsed_to_headers = req_started.elapsed();
     runtime
         .metrics
-        .observe_http_request_duration(req_started.elapsed());
+        .observe_http_request_duration(elapsed_to_headers);
+    runtime.metrics.observe_http_ttfb(elapsed_to_headers);
     let effective_logger = if response_route.is_some_and(|r| r.access_log.is_some()) {
         final_route_id.and_then(|rid| snap.route_access_loggers.get(rid))
     } else {
         snap.global_access_logger.as_ref()
     };
-
     let trace_id_for_log = trace_ctx
         .as_ref()
         .filter(|_| effective_logger.is_some_and(|l| l.is_enabled()))
@@ -6210,6 +7692,7 @@ pub(crate) async fn dispatch_http_request(
         trace_id_for_log,
         req_started,
         conn_permit,
+        cache_byte_metric,
     )
 }
 
@@ -6242,9 +7725,18 @@ fn rebuild_uri_with_path_and_query(
     builder.build().map_err(|_| ())
 }
 
-fn format_cache_authority(scheme: &str, host: &str, http_host: &str, local_port: u16) -> String {
+/// Computes the canonical RFC 9110 §7.2 public URI authority used consistently across cache
+/// storage, `Location`/`Content-Location` resolution, distributed purges, and CMCD prefetch.
+///
+/// When `Host` / `:authority` omits `:port`, RFC 9110 §7.2 defines the target port as the
+/// scheme's default port (`80` for `http`, `443` for `https`) — never the internal listener
+/// socket port — so omitted-port and explicit default-port requests normalize identically across
+/// listeners and distributed nodes, while explicit non-default ports (including ports equal to
+/// the listener's own socket port) remain strictly isolated.
+fn format_cache_authority(scheme: &str, host: &str, http_host: &str, _local_port: u16) -> String {
     let explicit_port = extract_port_from_authority(http_host);
-    let port = explicit_port.unwrap_or(local_port);
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = explicit_port.unwrap_or(default_port);
     let is_default = (scheme == "http" && port == 80) || (scheme == "https" && port == 443);
     let formatted_host = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
@@ -6256,6 +7748,729 @@ fn format_cache_authority(scheme: &str, host: &str, http_host: &str, local_port:
     } else {
         format!("{formatted_host}:{port}")
     }
+}
+
+/// Returns `true` if `tmpl` references only canonical target-URI variables (`$scheme`, `$host`,
+/// `$uri`, `$args`, `$request_uri`), meaning a target `Location` / `Content-Location` URI uniquely
+/// determines its exact expanded `key_template`. `$http_host` is intentionally EXCLUDED (H7)
+/// because it preserves raw client header casing (`INV.EXAMPLE:8080` vs `inv.example:8080`)!
+fn key_template_is_uri_deterministic(tmpl: &str) -> bool {
+    let bytes = tmpl.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let start = i + 1;
+            let (name, next_i) = if start < bytes.len() && bytes[start] == b'{' {
+                let mut end = start + 1;
+                while end < bytes.len() && bytes[end] != b'}' {
+                    end += 1;
+                }
+                if end >= bytes.len() {
+                    return false;
+                }
+                (&tmpl[start + 1..end], end + 1)
+            } else {
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                (&tmpl[start..end], end)
+            };
+            if !matches!(name, "scheme" | "host" | "uri" | "args" | "request_uri") {
+                return false;
+            }
+            i = next_i;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// Returns `true` if a `rewrite` replacement template references ONLY regex capture groups
+/// (`$1`..`$9`) and canonical target-URI variables (`$scheme`, `$host`, `$uri`, `$args`,
+/// `$request_uri`), without raw per-request headers (`$http_host`, `$http_*`), `$remote_addr`,
+/// or custom variables (H7).
+fn rewrite_replacement_is_uri_deterministic(tmpl: &str) -> bool {
+    let bytes = tmpl.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let start = i + 1;
+            let (name, next_i) = if start < bytes.len() && bytes[start] == b'{' {
+                let mut end = start + 1;
+                while end < bytes.len() && bytes[end] != b'}' {
+                    end += 1;
+                }
+                if end >= bytes.len() {
+                    return false;
+                }
+                (&tmpl[start + 1..end], end + 1)
+            } else {
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                (&tmpl[start..end], end)
+            };
+            let is_capture = name.len() == 1 && name.as_bytes()[0].is_ascii_digit();
+            if !is_capture && !matches!(name, "scheme" | "host" | "uri" | "args" | "request_uri") {
+                return false;
+            }
+            i = next_i;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// Per-request RFC 9111 §4.4 invalidation coordinator for unsafe HTTP methods (`PUT`, `POST`,
+/// `DELETE`, `PATCH`) across `Proxy`, `FastCgi`, `Uwsgi`, and `Scgi` routes.
+#[derive(Clone)]
+struct UnsafeInvalidationContext {
+    inner: Arc<UnsafeInvalidationInner>,
+}
+
+struct UnsafeInvalidationInner {
+    snap: Arc<DataPlaneSnapshot>,
+    listener_id: String,
+    scheme: String,
+    host: String,
+    http_host: String,
+    cache_authority: String,
+    public_base_path: String,
+    deferred_batch: crate::cache::DeferredUnsafeInvalidations,
+    state: Mutex<UnsafeInvalidationState>,
+}
+
+#[derive(Default)]
+struct UnsafeInvalidationState {
+    upstream_responded: bool,
+    upstream_succeeded: bool,
+    committed_ops: std::collections::BTreeMap<String, Vec<crate::cache::BatchPurgeOp>>,
+    committed_generations: std::collections::BTreeMap<String, u64>,
+}
+
+struct PendingFollowupBatch {
+    cid: String,
+    new_ops: Vec<crate::cache::BatchPurgeOp>,
+    followup: Option<(u64, Vec<crate::cache::BatchPurgeOp>)>,
+}
+
+impl UnsafeInvalidationContext {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        snap: &Arc<DataPlaneSnapshot>,
+        listener_id: &str,
+        scheme: &str,
+        host: &str,
+        http_host: &str,
+        local_port: u16,
+        public_base_path: String,
+        deferred_batch: crate::cache::DeferredUnsafeInvalidations,
+    ) -> Self {
+        let cache_authority = format_cache_authority(scheme, host, http_host, local_port);
+        Self {
+            inner: Arc::new(UnsafeInvalidationInner {
+                snap: Arc::clone(snap),
+                listener_id: listener_id.to_owned(),
+                scheme: scheme.to_owned(),
+                host: host.to_owned(),
+                http_host: http_host.to_owned(),
+                cache_authority,
+                public_base_path,
+                deferred_batch,
+                state: Mutex::new(UnsafeInvalidationState::default()),
+            }),
+        }
+    }
+
+    fn mark_upstream_failed(&self) {
+        let mut st = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !st.upstream_responded {
+            st.upstream_responded = true;
+            st.upstream_succeeded = false;
+        }
+    }
+
+    fn collect_location_refs(headers: &http::HeaderMap) -> Vec<String> {
+        let mut refs = Vec::new();
+        for hdr_name in [http::header::LOCATION, http::header::CONTENT_LOCATION] {
+            for val in headers
+                .get_all(&hdr_name)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+            {
+                if !refs.iter().any(|existing: &String| existing == val) {
+                    refs.push(val.to_owned());
+                }
+            }
+        }
+        refs
+    }
+
+    /// Commits upstream RFC 9111 §4.4 invalidations as soon as the origin responds (BEFORE
+    /// `ProxyHandler::response_filter` runs) inside a detached Tokio task so downstream status
+    /// rewrites, stripped `Location` headers, or client disconnects during filter execution can
+    /// never lose an already-committed origin mutation.
+    async fn on_upstream_response(&self, status: StatusCode, headers: &http::HeaderMap) {
+        let succeeded = status.is_success() || status.is_redirection();
+        let refs = if succeeded {
+            Self::collect_location_refs(headers)
+        } else {
+            Vec::new()
+        };
+        let should_commit = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.upstream_responded {
+                false
+            } else {
+                st.upstream_responded = true;
+                st.upstream_succeeded = succeeded;
+                succeeded
+            }
+        };
+        if !should_commit {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        let handle = tokio::spawn(async move {
+            let ops_by_cache = resolve_cross_route_location_ops(
+                &inner.snap,
+                &inner.listener_id,
+                &inner.scheme,
+                &inner.host,
+                &inner.http_host,
+                &inner.cache_authority,
+                &inner.public_base_path,
+                Some(inner.deferred_batch.clone()),
+                &refs,
+            );
+            for (cid, ops) in ops_by_cache {
+                let deduped = crate::cache::dedup_batch_ops(&ops);
+                if deduped.is_empty() {
+                    continue;
+                }
+                if let Some((_, target_cache)) = inner.snap.caches.get(&cid) {
+                    match target_cache.try_purge_batch_async(&deduped, None).await {
+                        Ok((_, gen_opt)) => {
+                            let mut st = inner
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            st.committed_ops.insert(cid.clone(), deduped);
+                            if let Some(gen_num) = gen_opt {
+                                st.committed_generations.insert(cid, gen_num);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                cache = %cid,
+                                error = %err,
+                                "failed to publish distributed purge batch for unsafe method"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+        let _ = handle.await;
+    }
+
+    /// If the origin succeeded AND `ProxyHandler::response_filter` preserved a 2xx/3xx status
+    /// while adding new `Location`/`Content-Location` references whose resolved cache operations
+    /// were not already committed on the upstream response, publishes those genuinely new
+    /// operations (attaching cumulative replay metadata when extending the immediately preceding
+    /// upstream generation so peer nodes never flush unrelated entries). Never treats an upstream
+    /// failure rewritten to 2xx/3xx as a successful origin mutation.
+    async fn on_final_response(&self, status: StatusCode, headers: &http::HeaderMap) {
+        if !(status.is_success() || status.is_redirection()) {
+            return;
+        }
+        let refs = Self::collect_location_refs(headers);
+        if refs.is_empty() {
+            return;
+        }
+        let resolved = resolve_cross_route_location_ops(
+            &self.inner.snap,
+            &self.inner.listener_id,
+            &self.inner.scheme,
+            &self.inner.host,
+            &self.inner.http_host,
+            &self.inner.cache_authority,
+            &self.inner.public_base_path,
+            None,
+            &refs,
+        );
+        let pending_by_cache: Vec<PendingFollowupBatch> = {
+            let st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !st.upstream_succeeded {
+                return;
+            }
+            resolved
+                .into_iter()
+                .filter_map(|(cid, ops)| {
+                    let prev_ops = st.committed_ops.get(&cid);
+                    let new_ops: Vec<_> = crate::cache::dedup_batch_ops(&ops)
+                        .into_iter()
+                        .filter(|op| !prev_ops.is_some_and(|committed| committed.contains(op)))
+                        .collect();
+                    if new_ops.is_empty() {
+                        return None;
+                    }
+                    let followup = st
+                        .committed_generations
+                        .get(&cid)
+                        .copied()
+                        .and_then(|g| prev_ops.map(|prev| (g, prev.clone())));
+                    Some(PendingFollowupBatch {
+                        cid,
+                        new_ops,
+                        followup,
+                    })
+                })
+                .collect()
+        };
+        if pending_by_cache.is_empty() {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        let handle = tokio::spawn(async move {
+            for item in pending_by_cache {
+                if let Some((_, target_cache)) = inner.snap.caches.get(&item.cid) {
+                    match target_cache
+                        .try_purge_batch_async(&item.new_ops, item.followup)
+                        .await
+                    {
+                        Ok((_, gen_opt)) => {
+                            let mut st = inner
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let entry = st.committed_ops.entry(item.cid.clone()).or_default();
+                            entry.extend(item.new_ops);
+                            *entry = crate::cache::dedup_batch_ops(entry);
+                            if let Some(gen_num) = gen_opt {
+                                st.committed_generations.insert(item.cid, gen_num);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                cache = %item.cid,
+                                error = %err,
+                                "failed to publish follow-up distributed purge batch for unsafe method"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+        let _ = handle.await;
+    }
+}
+
+/// Resolves `Location` and `Content-Location` references against the same origin, follows target
+/// route `rewrite ... break|last` rules and `StaticFiles` `try_files` internal-redirect fallbacks
+/// (up to `MAX_INTERNAL_REDIRECTS`), and computes the exact primary cache key used by normal GET
+/// requests (preserving pre-`break` `vars` for `key_template` expansion and post-`break`
+/// path/query for standard/empty-template fallback, matching `handle_http_request` 1:1).
+///
+/// Whenever a hop passes through a `StaticFiles` route with `try_files`, attaches a
+/// [`crate::cache::TryFilesPurgeGuard`] so each node (local or distributed peer) evaluates
+/// `try_files` against its own filesystem — invalidating peer nodes that lack a newly deployed
+/// static file while preserving cache HITs whenever a node serves the static file directly.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn resolve_cross_route_location_ops(
+    snap: &DataPlaneSnapshot,
+    listener_id: &str,
+    scheme_str: &str,
+    host: &str,
+    http_host_str: &str,
+    cache_authority: &str,
+    public_base_path: &str,
+    deferred_batch: Option<crate::cache::DeferredUnsafeInvalidations>,
+    raw_refs: &[String],
+) -> std::collections::BTreeMap<String, Vec<crate::cache::BatchPurgeOp>> {
+    let mut ops_by_cache: std::collections::BTreeMap<String, Vec<crate::cache::BatchPurgeOp>> =
+        std::collections::BTreeMap::new();
+    let table_fp = snap.routing_snapshot.routing_table_fingerprint.clone();
+    let table_fp_opt = (!table_fp.is_empty()).then(|| table_fp.clone());
+    if let Some(batch) = deferred_batch
+        && let Ok(mut seeded) = batch.0.lock()
+    {
+        for (cid, mode, target) in seeded.drain(..) {
+            ops_by_cache
+                .entry(cid)
+                .or_default()
+                .push(crate::cache::BatchPurgeOp::with_checks(
+                    mode,
+                    target,
+                    table_fp_opt.clone(),
+                    Vec::new(),
+                ));
+        }
+    }
+
+    let mut uncached_same_origin_ref = false;
+    for raw_ref in raw_refs {
+        let Some((t_path, mut t_query)) = crate::cache::resolve_same_origin_uri_ref(
+            scheme_str,
+            cache_authority,
+            public_base_path,
+            raw_ref,
+        ) else {
+            continue;
+        };
+        let Ok(mut t_current_path) = validate_and_normalize_path(&t_path) else {
+            continue;
+        };
+        let mut hop_guards: Vec<crate::cache::TryFilesPurgeGuard> = Vec::new();
+        let mut landed_in_cache = false;
+
+        for hop in 0..=MAX_INTERNAL_REDIRECTS {
+            let hop_path = t_current_path.clone();
+            let Some(target_match) = snap.route_table.match_request(listener_id, host, &hop_path)
+            else {
+                break;
+            };
+
+            let pre_break_path = t_current_path.clone();
+            let pre_break_query = t_query.clone();
+
+            let matching_non_det_flag = target_match
+                .rewrites
+                .iter()
+                .find(|r| r.matches_path(&t_current_path))
+                .and_then(|r| {
+                    (!rewrite_replacement_is_uri_deterministic(r.replacement_str()))
+                        .then_some(r.flag())
+                });
+            if let Some(flag) = matching_non_det_flag {
+                let std_prefix = format!("{scheme_str}://{cache_authority}/");
+                let custom_prefix = format!("{scheme_str}://{cache_authority}|");
+                match flag {
+                    crate::acl::RewriteFlag::Last => {
+                        for cid in snap.caches.keys() {
+                            let entry = ops_by_cache.entry(cid.clone()).or_default();
+                            entry.push(crate::cache::BatchPurgeOp::with_checks(
+                                PurgeMode::Prefix,
+                                std_prefix.clone(),
+                                table_fp_opt.clone(),
+                                hop_guards.clone(),
+                            ));
+                            entry.push(crate::cache::BatchPurgeOp::with_checks(
+                                PurgeMode::Prefix,
+                                custom_prefix.clone(),
+                                table_fp_opt.clone(),
+                                hop_guards.clone(),
+                            ));
+                            landed_in_cache = true;
+                        }
+                        break;
+                    }
+                    crate::acl::RewriteFlag::Break => {
+                        if matches!(target_match.action, RouteAction::StaticFiles { .. })
+                            && !target_match.try_files.is_empty()
+                        {
+                            for cid in snap.caches.keys() {
+                                let entry = ops_by_cache.entry(cid.clone()).or_default();
+                                entry.push(crate::cache::BatchPurgeOp::with_checks(
+                                    PurgeMode::Prefix,
+                                    std_prefix.clone(),
+                                    table_fp_opt.clone(),
+                                    hop_guards.clone(),
+                                ));
+                                entry.push(crate::cache::BatchPurgeOp::with_checks(
+                                    PurgeMode::Prefix,
+                                    custom_prefix.clone(),
+                                    table_fp_opt.clone(),
+                                    hop_guards.clone(),
+                                ));
+                                landed_in_cache = true;
+                            }
+                            break;
+                        }
+                        let target_cache_id = match target_match.action {
+                            RouteAction::Proxy { cache, .. }
+                            | RouteAction::FastCgi { cache, .. }
+                            | RouteAction::Uwsgi { cache, .. }
+                            | RouteAction::Scgi { cache, .. } => cache.as_deref(),
+                            _ => None,
+                        };
+                        if let Some(cid) = target_cache_id
+                            && snap.caches.contains_key(cid)
+                        {
+                            let entry = ops_by_cache.entry(cid.to_owned()).or_default();
+                            entry.push(crate::cache::BatchPurgeOp::with_checks(
+                                PurgeMode::Prefix,
+                                std_prefix,
+                                table_fp_opt.clone(),
+                                hop_guards.clone(),
+                            ));
+                            entry.push(crate::cache::BatchPurgeOp::with_checks(
+                                PurgeMode::Prefix,
+                                custom_prefix,
+                                table_fp_opt.clone(),
+                                hop_guards.clone(),
+                            ));
+                            landed_in_cache = true;
+                        }
+                        break;
+                    }
+                    crate::acl::RewriteFlag::Redirect | crate::acl::RewriteFlag::Permanent => {
+                        break;
+                    }
+                }
+            }
+
+            let mut restarted = false;
+            let mut public_path_after_break = t_current_path.clone();
+            let mut forwarded_path = target_match.forwarded_path.to_string();
+            if !target_match.rewrites.is_empty() {
+                let args_ref = t_query.as_deref().unwrap_or("");
+                let req_uri = if args_ref.is_empty() {
+                    t_current_path.clone()
+                } else {
+                    format!("{t_current_path}?{args_ref}")
+                };
+                let rw_vars = RequestVars {
+                    scheme: scheme_str,
+                    host,
+                    http_host: http_host_str,
+                    remote_addr: "",
+                    uri: &t_current_path,
+                    args: args_ref,
+                    request_uri: &req_uri,
+                    x_forwarded_for: None,
+                    tls_protocol: "",
+                    tls_cipher: "",
+                    tls_kx: "",
+                    tls_ja4: "",
+                    tls_client_spiffe_id: "",
+                    custom_vars: None,
+                    req_headers: None,
+                };
+                match evaluate_rewrites(
+                    target_match.rewrites,
+                    &t_current_path,
+                    t_query.as_deref(),
+                    &rw_vars,
+                ) {
+                    RewriteOutcome::NoMatch => {}
+                    RewriteOutcome::Last { path, query } => {
+                        if hop >= MAX_INTERNAL_REDIRECTS {
+                            break;
+                        }
+                        let Ok(norm_rw) = validate_and_normalize_path(&path) else {
+                            break;
+                        };
+                        t_current_path = norm_rw;
+                        t_query = query;
+                        restarted = true;
+                    }
+                    RewriteOutcome::Break { path, query } => {
+                        let Ok(norm_rw) = validate_and_normalize_path(&path) else {
+                            break;
+                        };
+                        public_path_after_break.clone_from(&norm_rw);
+                        forwarded_path = norm_rw;
+                        t_query = query;
+                    }
+                    RewriteOutcome::ExternalRedirect { .. } => {
+                        break;
+                    }
+                }
+            }
+            if restarted {
+                continue;
+            }
+
+            if matches!(target_match.action, RouteAction::StaticFiles { .. }) {
+                if !target_match.try_files.is_empty()
+                    && let Some((fb_path, fb_query)) = StaticFileMount::try_files_fallback_redirect(
+                        &forwarded_path,
+                        t_query.as_deref(),
+                        target_match.try_files,
+                    )
+                {
+                    if hop >= MAX_INTERNAL_REDIRECTS {
+                        break;
+                    }
+                    let Ok(norm) = validate_and_normalize_path(&fb_path) else {
+                        break;
+                    };
+                    hop_guards.push(crate::cache::TryFilesPurgeGuard {
+                        route_id: target_match.id.to_owned(),
+                        forwarded_path,
+                        query: t_query.clone(),
+                        expected_redirect_path: norm.clone(),
+                        expected_redirect_query: fb_query.clone(),
+                    });
+                    t_current_path = norm;
+                    t_query = fb_query;
+                    continue;
+                }
+                break;
+            }
+
+            let target_cache_id = match target_match.action {
+                RouteAction::Proxy { cache, .. }
+                | RouteAction::FastCgi { cache, .. }
+                | RouteAction::Uwsgi { cache, .. }
+                | RouteAction::Scgi { cache, .. } => cache.as_deref(),
+                _ => None,
+            };
+            if let Some(cid) = target_cache_id
+                && snap.caches.contains_key(cid)
+            {
+                let entry = ops_by_cache.entry(cid.to_owned()).or_default();
+                if let Some(tmpl) = target_match.cache_rules.key_template.as_deref() {
+                    if key_template_is_uri_deterministic(tmpl) {
+                        let pre_args = pre_break_query.as_deref().unwrap_or("");
+                        let pre_req_uri = if pre_args.is_empty() {
+                            pre_break_path.clone()
+                        } else {
+                            format!("{pre_break_path}?{pre_args}")
+                        };
+                        let uses_post_break_vars = matches!(
+                            target_match.action,
+                            RouteAction::Uwsgi { .. } | RouteAction::Scgi { .. }
+                        );
+                        let (tmpl_uri, tmpl_args) = if uses_post_break_vars {
+                            (
+                                public_path_after_break.as_str(),
+                                t_query.as_deref().unwrap_or(""),
+                            )
+                        } else {
+                            (pre_break_path.as_str(), pre_args)
+                        };
+                        let key_vars = RequestVars {
+                            scheme: scheme_str,
+                            host,
+                            http_host: http_host_str,
+                            remote_addr: "",
+                            uri: tmpl_uri,
+                            args: tmpl_args,
+                            request_uri: &pre_req_uri,
+                            x_forwarded_for: None,
+                            tls_protocol: "",
+                            tls_cipher: "",
+                            tls_kx: "",
+                            tls_ja4: "",
+                            tls_client_spiffe_id: "",
+                            custom_vars: None,
+                            req_headers: None,
+                        };
+                        let custom = expand_request_vars(tmpl, &key_vars);
+                        let target_key = if custom.is_empty() {
+                            let norm_q = crate::cache::normalize_cache_query(
+                                t_query.as_deref(),
+                                target_match.cache_rules,
+                            );
+                            match norm_q {
+                                Some(q) if !q.is_empty() => format!(
+                                    "{scheme_str}://{cache_authority}{public_path_after_break}?{q}"
+                                ),
+                                _ => format!(
+                                    "{scheme_str}://{cache_authority}{public_path_after_break}"
+                                ),
+                            }
+                        } else {
+                            format!("{scheme_str}://{cache_authority}|{custom}")
+                        };
+                        entry.push(crate::cache::BatchPurgeOp::with_checks(
+                            PurgeMode::Exact,
+                            target_key,
+                            table_fp_opt.clone(),
+                            hop_guards.clone(),
+                        ));
+                    } else {
+                        let prefix = format!("{scheme_str}://{cache_authority}|");
+                        entry.push(crate::cache::BatchPurgeOp::with_checks(
+                            PurgeMode::Prefix,
+                            prefix,
+                            table_fp_opt.clone(),
+                            hop_guards.clone(),
+                        ));
+                        let norm_q = crate::cache::normalize_cache_query(
+                            t_query.as_deref(),
+                            target_match.cache_rules,
+                        );
+                        let fallback_key = match norm_q {
+                            Some(q) if !q.is_empty() => format!(
+                                "{scheme_str}://{cache_authority}{public_path_after_break}?{q}"
+                            ),
+                            _ => {
+                                format!("{scheme_str}://{cache_authority}{public_path_after_break}")
+                            }
+                        };
+                        entry.push(crate::cache::BatchPurgeOp::with_checks(
+                            PurgeMode::Exact,
+                            fallback_key,
+                            table_fp_opt.clone(),
+                            hop_guards.clone(),
+                        ));
+                    }
+                } else {
+                    let norm_q = crate::cache::normalize_cache_query(
+                        t_query.as_deref(),
+                        target_match.cache_rules,
+                    );
+                    let target_key = match norm_q {
+                        Some(q) if !q.is_empty() => {
+                            format!("{scheme_str}://{cache_authority}{public_path_after_break}?{q}")
+                        }
+                        _ => format!("{scheme_str}://{cache_authority}{public_path_after_break}"),
+                    };
+                    entry.push(crate::cache::BatchPurgeOp::with_checks(
+                        PurgeMode::Exact,
+                        target_key,
+                        table_fp_opt.clone(),
+                        hop_guards.clone(),
+                    ));
+                }
+                landed_in_cache = true;
+            }
+            break;
+        }
+        if !landed_in_cache {
+            uncached_same_origin_ref = true;
+        }
+    }
+
+    if uncached_same_origin_ref && let Some(fp) = table_fp_opt {
+        let origin_prefix = format!("{scheme_str}://{cache_authority}/");
+        for cid in snap.caches.keys() {
+            let already_checked = ops_by_cache.get(cid).is_some_and(|ops| {
+                ops.iter()
+                    .any(|op| op.routing_fingerprint.as_deref() == Some(fp.as_str()))
+            });
+            if !already_checked {
+                ops_by_cache.entry(cid.clone()).or_default().push(
+                    crate::cache::BatchPurgeOp::drift_check_only(origin_prefix.clone(), fp.clone()),
+                );
+            }
+        }
+    }
+
+    ops_by_cache
 }
 
 fn extract_port_from_authority(authority: &str) -> Option<u16> {
@@ -6357,6 +8572,178 @@ fn spawn_bounded_mirror(
                 if let Some(data) = frame.data_ref() {
                     drained = drained.saturating_add(data.len());
                     if drained >= MIRROR_MAX_DRAIN_BYTES {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+    });
+}
+
+/// Dispatches a bounded, policy-equivalent, credential-stripped background cache prefetch for a
+/// validated CMCD `nor` (Next Object Request) relative media path matching the SAME route (H2).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn spawn_bounded_cmcd_prefetch(
+    snap: &Arc<DataPlaneSnapshot>,
+    hc_cache: Arc<HierarchicalCache>,
+    up: Arc<UpstreamRuntime>,
+    origin_shield: Option<Arc<UpstreamRuntime>>,
+    extra_scope: Option<&str>,
+    upstream_name: &str,
+    route_id: String,
+    route_cache_rules: crate::cache::RouteCacheRules,
+    route_rate_limit: Option<&str>,
+    route_conn_limit: Option<&str>,
+    response_header_timeout_ms: Option<u64>,
+    scheme_str: &'static str,
+    cache_authority: String,
+    host: String,
+    http_host_str: &str,
+    current_path: &str,
+    nor: &str,
+    client_ip: std::net::IpAddr,
+    conn_info: &ConnectionInfo,
+    from_trusted_proxy: bool,
+    metrics: &Arc<ServerMetrics>,
+    shutdown: watch::Receiver<bool>,
+) {
+    const PREFETCH_TIMEOUT: Duration = Duration::from_secs(15);
+    const PREFETCH_MAX_DRAIN_BYTES: usize = 16 * 1024 * 1024;
+
+    if route_cache_rules.key_template.is_some() {
+        return;
+    }
+    let Some(next_uri_str) = resolve_safe_cmcd_nor(current_path, nor) else {
+        return;
+    };
+    let next_path = next_uri_str
+        .split_once('?')
+        .map_or(next_uri_str.as_str(), |(p, _)| p);
+    let Some(matched_next) =
+        snap.route_table
+            .match_request(&conn_info.listener_id, &host, next_path)
+    else {
+        return;
+    };
+    if matched_next.id != route_id {
+        return;
+    }
+    let next_forwarded_path = matched_next.forwarded_path.into_owned();
+    let Ok(next_uri) = next_uri_str.parse::<http::Uri>() else {
+        return;
+    };
+
+    let mut pf_req = Request::new(RequestBody::empty(0));
+    *pf_req.method_mut() = Method::GET;
+    *pf_req.uri_mut() = next_uri;
+    let effective_host_hdr = if http_host_str.is_empty() {
+        host.as_str()
+    } else {
+        http_host_str
+    };
+    if let Ok(hv) = HeaderValue::from_str(effective_host_hdr) {
+        pf_req.headers_mut().insert(http::header::HOST, hv);
+    }
+
+    // M15: Enforce the route's rate_limit and conn_limit policies on CMCD prefetches too!
+    if let Some(rl_id) = route_rate_limit
+        && let Some((_, limiter)) = snap.rate_limiters.get(rl_id)
+        && !limiter.check(client_ip, pf_req.headers()).allowed
+    {
+        return;
+    }
+    let pf_conn_permit = if let Some(cl_id) = route_conn_limit
+        && let Some((_, cl)) = snap.conn_limiters.get(cl_id)
+    {
+        let Some(p) = cl.try_acquire(client_ip, pf_req.headers()) else {
+            return;
+        };
+        Some(p)
+    } else {
+        None
+    };
+
+    let dedup_key = format!("{scheme_str}://{cache_authority}{next_uri_str}");
+    let Some((permit, inflight_ticket)) = snap.cmcd_prefetch.try_claim(client_ip, dedup_key) else {
+        return;
+    };
+    if let Some(ms) = response_header_timeout_ms {
+        pf_req
+            .extensions_mut()
+            .insert(ProxyTimeoutOverride(Duration::from_millis(ms)));
+    }
+
+    let public_path_key = next_path.to_string();
+    let Some(scope_prefix) = snap.cache_scopes.proxy.get(upstream_name) else {
+        return;
+    };
+    let extra = extra_scope.unwrap_or("");
+    let upstream_scope = format!(
+        "{}:{scope_prefix}{extra}{next_forwarded_path}",
+        conn_info.listener_id
+    );
+    if origin_shield.is_some() {
+        pf_req.extensions_mut().insert(crate::cache::ShieldRoute);
+    }
+    let pf_conn = conn_info.clone();
+    let pf_meta = RequestMeta {
+        request_id: 0,
+        host,
+        normalized_path: public_path_key.clone(),
+        forwarded_path: next_forwarded_path,
+        matched_route_id: Some(route_id),
+        from_trusted_proxy,
+        started_at: Instant::now(),
+    };
+    let pf_metrics = Arc::clone(metrics);
+
+    tokio::spawn(async move {
+        use http_body_util::BodyExt as _;
+        let _permit = permit;
+        let _ticket = inflight_ticket;
+        let _pf_conn_permit = pf_conn_permit;
+        let _ = tokio::time::timeout(PREFETCH_TIMEOUT, async move {
+            let cache_shutdown = shutdown.clone();
+            let resp = hc_cache
+                .handle_cached_request_with_rules(
+                    &upstream_scope,
+                    scheme_str,
+                    &cache_authority,
+                    &public_path_key,
+                    None,
+                    &route_cache_rules,
+                    pf_req,
+                    cache_shutdown,
+                    move |mut up_req| {
+                        let up = Arc::clone(
+                            origin_shield
+                                .as_ref()
+                                .filter(|_| {
+                                    up_req
+                                        .extensions()
+                                        .get::<crate::cache::ShieldFetch>()
+                                        .is_some()
+                                })
+                                .unwrap_or(&up),
+                        );
+                        let conn = pf_conn.clone();
+                        let meta = pf_meta.clone();
+                        let metrics = Arc::clone(&pf_metrics);
+                        let sh = shutdown.clone();
+                        async move {
+                            up_req.extensions_mut().insert(CaptureFinalRequestHeaders);
+                            up.proxy_request(&conn, &meta, up_req, &metrics, sh).await
+                        }
+                    },
+                )
+                .await;
+            let mut body = resp.into_body();
+            let mut drained = 0usize;
+            while let Some(Ok(frame)) = body.frame().await {
+                if let Some(data) = frame.data_ref() {
+                    drained = drained.saturating_add(data.len());
+                    if drained >= PREFETCH_MAX_DRAIN_BYTES {
                         break;
                     }
                 }
@@ -6676,10 +9063,22 @@ async fn maybe_apply_error_page(
                 req_headers: Some(&target_headers),
                 ..*vars
             };
-            if let Some(sl_cfg) = m.secure_link
-                && let Err(denied) = verify_secure_link(sl_cfg, parsed_uri.query(), &target_vars)
-            {
-                return denied;
+            if let Some(sl_cfg) = m.secure_link {
+                if let Err(denied) = verify_secure_link(sl_cfg, parsed_uri.query(), &target_vars) {
+                    return denied;
+                }
+                target_authenticated = true;
+            }
+            if let Some(sc_cfg) = m.signed_cookie {
+                if let Err(denied) = verify_signed_cookie(
+                    sc_cfg,
+                    &clean_headers,
+                    target_vars.uri,
+                    &client_ip.to_string(),
+                ) {
+                    return denied;
+                }
+                target_authenticated = true;
             }
             if let Some(rl_id) = m.rate_limit
                 && let Some((_, limiter)) = snap.rate_limiters.get(rl_id)
@@ -6796,6 +9195,11 @@ async fn maybe_apply_error_page(
                         internal_req
                             .extensions_mut()
                             .insert(ProxyHeaderOverrides(overrides));
+                    }
+                    if let Some(ms) = m.response_header_timeout_ms {
+                        internal_req
+                            .extensions_mut()
+                            .insert(ProxyTimeoutOverride(Duration::from_millis(ms)));
                     }
                     let metrics = Arc::clone(&runtime.metrics);
                     let mut r = if let Some(handler) = &runtime.handler {
@@ -7127,10 +9531,75 @@ fn attach_access_log_only(
         String::new(),
         started_at,
         conn_permit,
+        None,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+fn record_observed_cache_bytes(
+    metrics: &ServerMetrics,
+    acct: CacheByteAccounting,
+    bytes_sent: u64,
+) {
+    match acct {
+        CacheByteAccounting::Fixed(x_cache_tag) => {
+            metrics.record_cache_bytes(x_cache_tag, bytes_sent);
+        }
+        CacheByteAccounting::SliceTracked {
+            segments,
+            transformed,
+            ..
+        } => {
+            // N7 & M20: Reconcile ordered per-frame HIT/MISS provenance against the exact
+            // `bytes_sent` delivered to the wire so `hit_bytes + miss_bytes == bytes_sent`
+            // holds even under throttling, mid-stream client disconnect, AND body
+            // transforms (`sub_filter` / dynamic compression, using proportional attribution
+            // so transformed wire lengths never skew front-loaded segments)!
+            let (mut hit_b, mut miss_b) = (0u64, 0u64);
+            if transformed {
+                let (mut raw_hit, mut raw_miss) = (0u64, 0u64);
+                if let Ok(mut segs) = segments.lock() {
+                    while let Some((seg_len, is_hit)) = segs.pop_front() {
+                        if is_hit {
+                            raw_hit = raw_hit.saturating_add(seg_len);
+                        } else {
+                            raw_miss = raw_miss.saturating_add(seg_len);
+                        }
+                    }
+                }
+                let raw_total = raw_hit.saturating_add(raw_miss);
+                if raw_total > 0 {
+                    let scaled = u128::from(bytes_sent).saturating_mul(u128::from(raw_hit))
+                        / u128::from(raw_total);
+                    hit_b = u64::try_from(scaled).unwrap_or(bytes_sent);
+                    miss_b = bytes_sent.saturating_sub(hit_b);
+                } else {
+                    miss_b = bytes_sent;
+                }
+            } else {
+                let mut rem = bytes_sent;
+                if let Ok(mut segs) = segments.lock() {
+                    while rem > 0
+                        && let Some((seg_len, is_hit)) = segs.pop_front()
+                    {
+                        let take = rem.min(seg_len);
+                        if is_hit {
+                            hit_b = hit_b.saturating_add(take);
+                        } else {
+                            miss_b = miss_b.saturating_add(take);
+                        }
+                        rem = rem.saturating_sub(take);
+                    }
+                }
+                if rem > 0 {
+                    miss_b = miss_b.saturating_add(rem);
+                }
+            }
+            metrics.record_cache_split_bytes(hit_b, miss_b);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn attach_access_log_with_trace(
     resp: Response<GateBody>,
     logger: Option<&Arc<AccessLogger>>,
@@ -7147,13 +9616,22 @@ fn attach_access_log_with_trace(
     trace_id: String,
     started_at: Instant,
     conn_permit: Option<ConnPermit>,
+    cache_byte_metric: Option<(Arc<ServerMetrics>, CacheByteAccounting)>,
 ) -> Response<GateBody> {
     let status = resp.status().as_u16();
     let Some(logger) = logger.filter(|l| l.accepts(status, uri)).cloned() else {
-        // limit_conn covers body transmission even if this response isn't logged.
-        return match conn_permit {
-            Some(permit) => resp.map(|body| body.with_observer(move |_| drop(permit))),
-            None => resp,
+        // limit_conn and cache byte accounting cover body transmission even if this
+        // response isn't logged.
+        return match (conn_permit, cache_byte_metric) {
+            (None, None) => resp,
+            (permit, metric) => resp.map(|body| {
+                body.with_observer(move |bytes_sent| {
+                    drop(permit);
+                    if let Some((metrics, acct)) = metric {
+                        record_observed_cache_bytes(&metrics, acct, bytes_sent);
+                    }
+                })
+            }),
         };
     };
     let listener = conn_info.listener_id.clone();
@@ -7194,6 +9672,9 @@ fn attach_access_log_with_trace(
     let (parts, body) = resp.into_parts();
     let observed = body.with_observer(move |bytes_sent| {
         drop(conn_permit);
+        if let Some((metrics, acct)) = cache_byte_metric {
+            record_observed_cache_bytes(&metrics, acct, bytes_sent);
+        }
         let timestamp_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));

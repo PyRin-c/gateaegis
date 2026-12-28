@@ -394,17 +394,24 @@ impl GateBody {
         })
     }
 
-    /// Enforces a per-response byte rate limit (`limit_rate` + `limit_rate_after`).
+    /// Enforces a per-response byte rate limit (`limit_rate` + `limit_rate_after`) with zero-copy
+    /// chunk splitting so large in-memory frames (such as L1 cache hits) are smoothly paced rather
+    /// than sent in a single burst.
     #[must_use]
     pub fn with_rate_limit(self, bytes_per_sec: u64, after_bytes: u64) -> Self {
         if bytes_per_sec == 0 {
             return self;
         }
+        // Choose a smooth pacing chunk between 4 KiB and 64 KiB (~250 ms of budget at low rates).
+        let pace_chunk_size =
+            usize::try_from((bytes_per_sec / 4).clamp(4 * 1024, 64 * 1024)).unwrap_or(64 * 1024);
         Self::from_body(ThrottledBody {
             inner: self,
             bytes_per_sec,
             after_bytes,
             sent_bytes: 0,
+            pace_chunk_size,
+            pending: None,
             throttle_start: None,
             sleep: None,
         })
@@ -489,6 +496,8 @@ struct ThrottledBody {
     bytes_per_sec: u64,
     after_bytes: u64,
     sent_bytes: u64,
+    pace_chunk_size: usize,
+    pending: Option<Bytes>,
     throttle_start: Option<Instant>,
     sleep: Option<Pin<Box<Sleep>>>,
 }
@@ -501,44 +510,97 @@ impl Body for ThrottledBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        if let Some(sleep) = self.sleep.as_mut() {
-            match sleep.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => {
-                    self.sleep = None;
-                }
-            }
-        }
-        match Pin::new(&mut self.inner).poll_frame(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    self.sent_bytes = self.sent_bytes.saturating_add(data.len() as u64);
-                    if self.sent_bytes > self.after_bytes {
-                        let start = *self.throttle_start.get_or_insert_with(Instant::now);
-                        let throttled_bytes = self.sent_bytes.saturating_sub(self.after_bytes);
-                        let target_ms = throttled_bytes
-                            .saturating_mul(1000)
-                            .saturating_div(self.bytes_per_sec.max(1));
-                        let target_time = start + Duration::from_millis(target_ms);
-                        let now = Instant::now();
-                        if target_time > now {
-                            self.sleep = Some(Box::pin(tokio::time::sleep_until(target_time)));
-                        }
+        loop {
+            if let Some(sleep) = self.sleep.as_mut() {
+                match sleep.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => {
+                        self.sleep = None;
                     }
                 }
-                Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(other) => Poll::Ready(other),
+
+            if let Some(mut buf) = self.pending.take() {
+                if buf.is_empty() {
+                    continue;
+                }
+                if self.sent_bytes < self.after_bytes {
+                    let unthrottled_rem = self.after_bytes.saturating_sub(self.sent_bytes);
+                    let chunk = if (buf.len() as u64) <= unthrottled_rem {
+                        buf
+                    } else {
+                        let split_at = usize::try_from(unthrottled_rem).unwrap_or(buf.len());
+                        let head = buf.split_to(split_at);
+                        if !buf.is_empty() {
+                            self.pending = Some(buf);
+                        }
+                        head
+                    };
+                    self.sent_bytes = self.sent_bytes.saturating_add(chunk.len() as u64);
+                    return Poll::Ready(Some(Ok(Frame::data(chunk))));
+                }
+
+                let take = buf.len().min(self.pace_chunk_size);
+                let start = *self.throttle_start.get_or_insert_with(Instant::now);
+                let next_throttled_bytes = self
+                    .sent_bytes
+                    .saturating_sub(self.after_bytes)
+                    .saturating_add(take as u64);
+                let target_us = next_throttled_bytes
+                    .saturating_mul(1_000_000)
+                    .saturating_div(self.bytes_per_sec.max(1));
+                let target_time = start + Duration::from_micros(target_us);
+                let now = Instant::now();
+                if target_time > now {
+                    // Wait BEFORE emitting bytes that exceed the burst allowance so every byte
+                    // arrives smoothly at the target rate without trailing post-final-chunk EOF
+                    // delays (M8).
+                    self.pending = Some(buf);
+                    self.sleep = Some(Box::pin(tokio::time::sleep_until(target_time)));
+                    continue;
+                }
+
+                let chunk = if take == buf.len() {
+                    buf
+                } else {
+                    let head = buf.split_to(take);
+                    self.pending = Some(buf);
+                    head
+                };
+                self.sent_bytes = self.sent_bytes.saturating_add(chunk.len() as u64);
+                return Poll::Ready(Some(Ok(Frame::data(chunk))));
+            }
+
+            match Pin::new(&mut self.inner).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) => {
+                        if data.is_empty() {
+                            return Poll::Ready(Some(Ok(Frame::data(data))));
+                        }
+                        self.pending = Some(data);
+                    }
+                    Err(other) => return Poll::Ready(Some(Ok(other))),
+                },
+                Poll::Ready(other) => return Poll::Ready(other),
+            }
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.sleep.is_none() && self.inner.is_end_stream()
+        self.pending.is_none() && self.sleep.is_none() && self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        let mut hint = self.inner.size_hint();
+        if let Some(pending) = &self.pending {
+            let extra = pending.len() as u64;
+            if let Some(upper) = hint.upper() {
+                hint.set_upper(upper.saturating_add(extra));
+            }
+            hint.set_lower(hint.lower().saturating_add(extra));
+        }
+        hint
     }
 }
 
@@ -635,7 +697,6 @@ impl Body for GateBody {
 
 // One slot is permanently reserved by forward() for a terminal error. A
 // producer must acquire a data slot *before* pulling its next record/frame.
-const CACHE_READ_AHEAD: usize = 2;
 type FrameResult = Result<Frame<Bytes>, BodyError>;
 
 pub(crate) struct ResponsePipe {
@@ -647,10 +708,6 @@ struct QueuedBody {
 }
 
 impl ResponsePipe {
-    pub(crate) fn channel() -> (Self, GateBody) {
-        Self::with_read_ahead(CACHE_READ_AHEAD)
-    }
-
     pub(crate) fn with_read_ahead(frames: usize) -> (Self, GateBody) {
         let (tx, rx) = tokio::sync::mpsc::channel(frames + 1);
         (Self { tx }, GateBody::from_body(QueuedBody { rx }))

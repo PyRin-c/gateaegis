@@ -32,6 +32,7 @@ use tokio::task::JoinSet;
 use crate::body::{BodyError, RequestBody};
 use crate::handler::{ConnectionInfo, ErasedProxyHandler};
 use crate::metrics::ServerMetrics;
+use crate::moq::{MoqRelay, handle_moq_quic_connection};
 use crate::proxy::EarlyHintsLinks;
 use crate::server::{ConnRuntime, DataPlaneSnapshot, dispatch_http_request, wait_shutdown};
 
@@ -45,6 +46,7 @@ pub(crate) struct H3ListenerContext {
     pub conn_permits: Arc<Semaphore>,
     pub handshake_permits: Arc<Semaphore>,
     pub telemetry: Arc<ArcSwap<Option<Arc<crate::telemetry::TelemetryRuntime>>>>,
+    pub moq_relay: Arc<MoqRelay>,
     pub force_cancel: watch::Receiver<bool>,
 }
 
@@ -104,9 +106,26 @@ pub(crate) async fn run_h3_listener_loop(
                     force_cancel: ctx.force_cancel.clone(),
                 });
                 let conn_shutdown = shutdown.clone();
+                let moq_relay = Arc::clone(&ctx.moq_relay);
+                let accepted_moq_trust_fp = live_tls.moq_trust_fingerprint;
+                let Some(accepted_quic_cfg) = live_tls.quic_server_config.clone() else {
+                    drop(hs_permit);
+                    drop(conn_permit);
+                    ctx.metrics.inc_handshake_failed();
+                    continue;
+                };
                 conn_tasks.spawn(async move {
                     let _conn_permit = conn_permit;
-                    handle_h3_connection(incoming, hs_permit, runtime, conn_shutdown).await;
+                    handle_h3_connection(
+                        incoming,
+                        hs_permit,
+                        runtime,
+                        moq_relay,
+                        accepted_quic_cfg,
+                        accepted_moq_trust_fp,
+                        conn_shutdown,
+                    )
+                    .await;
                 });
             }
         }
@@ -123,6 +142,9 @@ async fn handle_h3_connection(
     incoming: quinn::Incoming,
     hs_permit: OwnedSemaphorePermit,
     runtime: Arc<ConnRuntime>,
+    moq_relay: Arc<MoqRelay>,
+    accepted_quic_cfg: quinn::ServerConfig,
+    accepted_moq_trust_fp: [u8; 32],
     mut shutdown: watch::Receiver<bool>,
 ) {
     let peer_addr = incoming.remote_address();
@@ -135,7 +157,10 @@ async fn handle_h3_connection(
             .tls_handshake_timeout_ms,
     );
 
-    let Ok(connecting) = incoming.accept() else {
+    // H10: Explicitly pass the exact `quinn::ServerConfig` whose `moq_trust_fingerprint` we
+    // captured into `incoming.accept_with(...)` so even an Initial packet queued before a hot
+    // reload is ALWAYS authenticated under the exact TLS/mTLS/CRL policy we verify below!
+    let Ok(connecting) = incoming.accept_with(Arc::new(accepted_quic_cfg)) else {
         drop(hs_permit);
         runtime.metrics.inc_handshake_failed();
         return;
@@ -178,6 +203,62 @@ async fn handle_h3_connection(
         conn.close(0x010au32.into(), b"missing QUIC TLS handshake data");
         return;
     };
+
+    if tls_info.alpn.as_deref() == Some("moq-00") {
+        let live_tls = runtime
+            .snapshot
+            .load()
+            .listener_tls
+            .get(&runtime.listener_id)
+            .cloned();
+        let Some(live_tls) = live_tls.filter(|t| t.moq_alpn) else {
+            runtime.metrics.inc_handshake_failed();
+            conn.close(0x010au32.into(), b"moq-00 disabled on listener");
+            return;
+        };
+        let moq_drain = live_tls.moq_drain_tx.subscribe();
+        // N4 & H10: Immediately verify `moq_drain` is not signaled AND that the current snapshot's
+        // `moq_alpn`, `moq_policy`, AND `moq_trust_fingerprint` (client CAs, CRLs, TLS/PQC policy)
+        // still match the trust context under which this handshake was authenticated!
+        let still_valid = !*moq_drain.borrow()
+            && live_tls.moq_trust_fingerprint == accepted_moq_trust_fp
+            && runtime
+                .snapshot
+                .load()
+                .listener_tls
+                .get(&runtime.listener_id)
+                .is_some_and(|cur| {
+                    cur.moq_alpn
+                        && cur.moq_policy == live_tls.moq_policy
+                        && cur.moq_trust_fingerprint == accepted_moq_trust_fp
+                });
+        if !still_valid {
+            runtime.metrics.inc_handshake_failed();
+            conn.close(
+                0x010au32.into(),
+                b"moq-00 policy or trust revoked during reload",
+            );
+            return;
+        }
+        runtime
+            .metrics
+            .observe_tls_handshake_duration(hs_started.elapsed());
+        runtime.metrics.record_handshake_success(&tls_info);
+        let has_client_cert = tls_info.peer_chain_posture != gateaegis_tls::PeerChainPosture::None;
+        let peer_spiffe_id = tls_info.peer_spiffe_id.clone();
+        handle_moq_quic_connection(
+            conn,
+            runtime.listener_id.clone(),
+            live_tls.moq_policy.clone(),
+            has_client_cert,
+            peer_spiffe_id,
+            moq_relay,
+            shutdown,
+            moq_drain,
+        )
+        .await;
+        return;
+    }
 
     if tls_info.alpn.as_deref() != Some("h3") {
         runtime.metrics.inc_handshake_failed();
@@ -424,8 +505,13 @@ async fn handle_h3_request_stream(
     let body = RequestBody::from_body(H3RecvFrameBody { rx: body_rx }, max_body_bytes);
     let full_req = Request::from_parts(parts, body);
 
-    let resp =
-        dispatch_http_request(&conn_info, &runtime, full_req, runtime.force_cancel.clone()).await;
+    let resp = Box::pin(dispatch_http_request(
+        &conn_info,
+        &runtime,
+        full_req,
+        runtime.force_cancel.clone(),
+    ))
+    .await;
     runtime.metrics.inc_http3_request();
     runtime.metrics.record_response_status(resp.status());
 

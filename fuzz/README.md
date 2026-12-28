@@ -17,6 +17,7 @@ Isolated [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) / libFuzzer wor
 | `wasm_plugin_loader` | Pure-Rust `wasmi` module compilation, validation, and hook ABI verification |
 | `auth_parsers` | `auth_basic` password record parser/verifier and `auth_jwt` JWKS JSON parser/validator |
 | `gateway_parsers` | uWSGI packet encoder, SCGI 1.0 netstring encoder, HTTP/CGI gateway response parsers, and Memcached key/VALUE line parsers |
+| `media_parsers` | ISO BMFF / MP4 working-memory estimator & keyframe trimmer, CTA-5004 CMCD & `nor` path resolver, RFC 9218 `Priority`, HMAC-SHA256 signed streaming cookies, and cache query normalization |
 
 ## Running Locally (Linux / macOS / WSL)
 
