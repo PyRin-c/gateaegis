@@ -2559,6 +2559,16 @@ impl ServerHandle {
             .await
     }
 
+    /// Refresh TLS files from the active configuration, retaining its routes and settings.
+    /// This also invalidates tickets when a revocation list changes during a config edit.
+    pub async fn reload_active_files(&self) -> Result<ReloadOutcome, Error> {
+        let guard = self.controller.reload_lock.lock().await;
+        let config = (*self.controller.snapshot.load().config).clone();
+        self.controller
+            .publish_validated_config(config, true, guard)
+            .await
+    }
+
     /// Read and validate a disk configuration under the server's reload lock.
     pub async fn reload_from_file(
         &self,

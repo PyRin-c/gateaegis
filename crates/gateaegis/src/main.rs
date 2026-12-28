@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod fleet;
+mod site;
 
 #[cfg(all(feature = "idle-trim", target_os = "linux", target_env = "gnu"))]
 mod idle_trim;
@@ -65,6 +66,8 @@ enum Commands {
         #[command(subcommand)]
         action: fleet::Action,
     },
+    /// Create local HTTPS sites, issue device identities and renew server certificates.
+    Site(Box<site::Command>),
     /// Run GateAegis in the foreground using the specified configuration file.
     Run {
         /// Path to `gateaegis.toml`.
@@ -435,6 +438,7 @@ async fn main() -> ExitCode {
 
     match cli.command {
         Commands::Fleet { action } => fleet::execute(action).await,
+        Commands::Site(command) => report("site", site::run(*command).await),
         Commands::Version => {
             println!("gateaegis {}", env!("CARGO_PKG_VERSION"));
             println!(
@@ -673,6 +677,16 @@ fn build_admin_client_from_loaded_config(config: &Config) -> Result<AdminClient,
         String::from("configuration does not define an [admin] control-plane endpoint")
     })?;
     AdminClient::new(admin_ep).map_err(|err| err.to_string())
+}
+
+fn report(label: &str, result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{label}: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn build_admin_client_from_config(path: &Path) -> Result<AdminClient, String> {

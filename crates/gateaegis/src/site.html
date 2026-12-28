@@ -1,0 +1,82 @@
+<!doctype html><html lang="ja"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'">
+<title>GateAegis | ローカル HTTPS</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f5f6;color:#13313d;font:16px/1.6 system-ui,sans-serif}
+main{max-width:760px;margin:4vh auto;padding:30px;background:white;border-radius:16px}
+h1{margin:.25em 0}small{color:#156562}form{display:grid;gap:15px;grid-template-columns:repeat(2,minmax(0,1fr))}
+input,select,button{font:inherit;padding:.65em;border:1px solid #bed0d2;border-radius:7px;width:100%;background:white;color:inherit}
+input[type=checkbox]{width:auto}button{background:#075f5b;color:white;cursor:pointer}button:focus,button:hover{background:#003e40}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0e2835;color:#e7ffff;padding:16px;border-radius:8px}
+.wide{grid-column:1/-1}@media(max-width:550px){form{grid-template-columns:1fr}main{padding:16px}}
+</style><main><small>GateAegis　/　ローカル HTTPS</small><h1>サイトを作成</h1>
+<p>入力内容はこの画面内で処理します。秘密鍵やパスワードの入力は不要です。</p>
+<form id="site">
+<label>配信方法<select name="mode"><option value="proxy">リバースプロキシ</option><option value="static">静的ファイル</option><option value="spa">SPA と /api/</option><option value="php">PHP-FPM</option></select></label>
+<label>管理者名<input name="owner" required value="local" maxlength="64"></label>
+<label class="wide">新規の非公開ディレクトリ<input name="dir" required placeholder="例　./private-site"></label>
+<label>待受 IP とポート<input name="bind" required value="127.0.0.1:8443"></label>
+<label>証明書に含める IP・ホスト名<input name="host" placeholder="192.168.1.10, home.test"></label>
+<p id="bind-note" class="wide" role="status"></p>
+<label id="files">公開ディレクトリ<input name="root" placeholder="./public"></label>
+<label id="origin">転送先 IP とポート<input name="address" value="127.0.0.1:8080"></label>
+<label class="wide">共通のサーバー CA（空欄で新規作成）<input name="ca" placeholder="例　./private-ca"></label>
+<label class="wide">ルート鍵の保存先（任意）<input name="offline_dir" placeholder="空欄ならサイトと同じ階層の .offline フォルダー"></label>
+<label class="wide"><input type="checkbox" name="mtls" checked> 端末証明書を必須にする</label>
+<button class="wide">入力内容を保存</button></form>
+<p>保存先で内容を確認し、次のコマンドで証明書と設定を生成してください。相対パスは実行場所が基準です。</p>
+<pre>gateaegis site import --input site.json</pre>
+<p>作成時に決めた CA パスフレーズは保管してください。暗号化したルート鍵のフォルダーはオフライン媒体へ移せます。</p>
+<details><summary>作成後に QR コードで証明書を配布</summary>
+<p>作成した非公開ディレクトリを指定して実行します。端末証明書が必要な場合は端末ごとに異なる名前を指定してください。</p>
+<pre id="qr-command"></pre>
+<p>信頼できる HTTPS サイトに共通受信ページを置くと、端末のカメラでルート用 QR を一度読み取るだけで保存画面が開きます。次のコマンドで作ったファイルを一度だけ配置し、上の配布コマンドに <code>--receiver-url</code> とページの HTTPS URL を追加してください。</p>
+<pre>gateaegis site receiver --out receiver.html</pre>
+<p>共通ページを使わない場合は、オフライン受信ページを信頼できる方法で端末に渡してから最初の QR を読み取ります。端末証明書は別の QR で申請し、両方の画面の番号を確認して PC で承認します。</p>
+<p>受信側で GateAegis を使える場合は、端末別の配布コマンドに --on-device を追加すると、その端末で鍵を作れます。受信側で次を実行し、QR の内容を貼り付けます。</p>
+<pre>gateaegis site receive</pre><p>HTTPS の警告が出たら中止してください。</p>
+</details><details><summary>入力内容を確認</summary><pre id="preview"></pre></details></main>
+<script>
+const form=document.querySelector('form'),preview=document.querySelector('#preview');
+function ip(value){
+ if(!value.includes(':')&&!/^\d+(\.\d+){3}$/.test(value)) return null;
+ try {
+  const literal=value.includes(':')&&!value.startsWith('[')?'['+value+']':value;
+  return new URL('https://'+literal+'/').hostname;
+ } catch { return null; }
+}
+function validateBind(bind,hosts){
+ const address=ip(bind.replace(/:\d+$/,'').replace(/%\d+\]$/,']'));
+ const ips=hosts.map(ip).filter(Boolean), wildcard=['0.0.0.0','[::]'].includes(address);
+ const loopback=ip=>ip.startsWith('127.')||ip==='[::1]';
+ const local=address&&loopback(address);
+ let error='', hint='';
+ if(!address||!/:\d+$/.test(bind)) error='待受 IP とポートを入力してください。IPv6 は [::1]:8443 の形式で入力します。';
+ else if(wildcard&&!hosts.length) error='全アドレスで待ち受ける場合は、証明書に含める IP またはホスト名を入力してください。';
+ else if(!wildcard&&ips.length&&(!ips.includes(address)||ips.some(ip=>
+   (ip!==address&&ip.includes(':')===address.includes(':'))||(local&&!loopback(ip))))) error='待受 IP が証明書の IP と一致しません。別の端末から使う場合は、この PC の LAN IP とポートを指定してください。';
+ else if(local) hint='現在の待受 IP では、この PC からだけ接続できます。別の端末から使う場合は LAN IP を指定してください。';
+ form.elements.bind.setCustomValidity(error);
+ document.querySelector('#bind-note').textContent=error||hint;
+}
+function refresh(){
+ const data=Object.fromEntries(new FormData(form)), {mode,address, ...s}=data;
+ const root=mode!=='proxy',origin=mode!=='static';
+ document.querySelector('#files').hidden=!root;form.elements.root.required=root;
+ document.querySelector('#origin').hidden=!origin;form.elements.address.required=origin;
+ s.mtls=!!s.mtls;s.host=s.host.split(',').map(h=>h.trim()).filter(Boolean);
+ validateBind(s.bind,s.host);
+ if(!s.ca) delete s.ca;
+ if(!s.offline_dir) delete s.offline_dir;
+ if(!root) delete s.root;
+ if(origin) s[mode==='php'?'php':'upstream']=address;
+ const dir=/^[\p{L}\p{N} ._:/\\-]+$/u.test(s.dir)?s.dir:'サイトのディレクトリ';
+ document.querySelector('#qr-command').textContent='gateaegis site qr --dir "'+dir+'"'+(s.mtls?' --name device-01':'');
+ preview.textContent=JSON.stringify(s,null,2);
+}
+form.oninput=refresh;refresh();
+form.onsubmit=e=>{e.preventDefault();refresh();if(!form.reportValidity())return;const a=document.createElement('a');
+ a.href=URL.createObjectURL(new Blob([preview.textContent],{type:'application/json'}));a.download='site.json';a.click();
+ setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
+</script></html>

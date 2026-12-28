@@ -3,6 +3,8 @@
 //! SSRF-guarded outbound ACME transport, atomic `0600` disk persistence, X.509 expiry detection,
 //! and zero-downtime background renewal.
 
+pub mod local;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -449,12 +451,24 @@ impl AcmeClient {
     }
 
     // The renewal loop does not need a second, unprotected copy of the private key.
-    #[allow(clippy::too_many_lines)]
     pub(crate) async fn issue_to_disk(
         &mut self,
         cert_id: &str,
         domains: &[String],
         policy_spec: &TlsPolicySpec,
+    ) -> Result<(Bytes, Zeroizing<Vec<u8>>), Error> {
+        self.issue_checked(cert_id, domains, policy_spec, |_| Ok(()))
+            .await
+    }
+
+    /// Check the issued chain before replacing any file in a previously usable cache.
+    #[allow(clippy::too_many_lines)]
+    pub async fn issue_checked(
+        &mut self,
+        cert_id: &str,
+        domains: &[String],
+        policy_spec: &TlsPolicySpec,
+        check: impl FnOnce(&[CertificateDer<'static>]) -> Result<(), Error>,
     ) -> Result<(Bytes, Zeroizing<Vec<u8>>), Error> {
         if domains.is_empty() {
             return Err(Error::ConfigValidation(format!(
@@ -807,7 +821,8 @@ impl AcmeClient {
 
         // 9. Preflight verify issued cert + key against active TLS policy before persisting!
         drop(leaf_key);
-        let _ = load_certificate_from_pem_bytes(cert_id, &cert_pem, &key_pem, policy_spec)?;
+        let loaded = load_certificate_from_pem_bytes(cert_id, &cert_pem, &key_pem, policy_spec)?;
+        check(&loaded.certified_key.cert)?;
 
         // 10. Atomically persist a combined `0600` backup bundle first, then update key + cert
         //     files so crash recovery can always detect or repair an interrupted swap (G7).
@@ -1569,7 +1584,8 @@ impl RcgenSigningKey for EphemeralLeafKey {
 
 /// Atomically writes bytes to `path` via a random sibling temp file + rename, applying `0600`
 /// permissions on Unix when `secret` is `true`.
-fn atomic_write_file(path: &Path, content: &[u8], secret: bool) -> Result<(), Error> {
+pub fn atomic_write_file(path: &Path, content: &[u8], secret: bool) -> Result<(), Error> {
+    use std::io::Write as _;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1584,46 +1600,27 @@ fn atomic_write_file(path: &Path, content: &[u8], secret: bool) -> Result<(), Er
     let suffix = u64::from_le_bytes(rnd);
     let tmp_path = parent.join(format!(".gateaegis-acme-{suffix:016x}.tmp"));
 
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        let mode = if secret { 0o600 } else { 0o644 };
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp_path)
-            .map_err(|source| Error::Io {
-                context: format!("creating temp ACME file '{}'", tmp_path.display()),
-                source,
-            })?;
-        f.set_permissions(std::fs::Permissions::from_mode(mode))
-            .map_err(|source| Error::Io {
-                context: format!("chmod temp ACME file '{}'", tmp_path.display()),
-                source,
-            })?;
-        if let Err(source) = f.write_all(content).and_then(|()| f.sync_all()) {
-            drop(f);
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(Error::Io {
-                context: format!("writing temp ACME file '{}'", tmp_path.display()),
-                source,
-            });
-        }
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(if secret { 0o600 } else { 0o644 });
     }
-
     #[cfg(not(unix))]
-    {
-        let _ = secret;
-        if let Err(source) = std::fs::write(&tmp_path, content) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(Error::Io {
-                context: format!("writing temp ACME file '{}'", tmp_path.display()),
-                source,
-            });
-        }
+    let _ = secret;
+    let mut file = options.open(&tmp_path).map_err(|source| Error::Io {
+        context: format!("creating temp ACME file '{}'", tmp_path.display()),
+        source,
+    })?;
+    let result = file.write_all(content).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(source) = result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Error::Io {
+            context: format!("writing temp ACME file '{}'", tmp_path.display()),
+            source,
+        });
     }
 
     if let Err(source) = std::fs::rename(&tmp_path, path) {

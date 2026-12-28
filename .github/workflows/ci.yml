@@ -62,6 +62,14 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Exercise generated certificate and setup pages
+        run: node --test scripts/test_site_pages.mjs
+
       - name: Verify rustdoc (-D warnings)
         env:
           RUSTDOCFLAGS: "-D warnings"
