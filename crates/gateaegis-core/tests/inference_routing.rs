@@ -854,7 +854,7 @@ async fn wrong_model_quarantine_survives_reload_until_a_valid_scrape() {
     high.assert_no_dispatch();
     low.assert_no_dispatch();
 
-    within(gateway.reload_config(cfg, false))
+    within(Box::pin(gateway.reload_config(cfg, false)))
         .await
         .expect("publish unchanged pool");
     assert_eq!(
@@ -908,7 +908,7 @@ async fn reload_replaces_pollers_without_interrupting_stream_or_admission() {
     assert_eq!(frame.into_data().ok().as_deref(), Some(FIRST.as_bytes()));
 
     let next = config(auth.addr, replacement.addr(), busy.addr());
-    within(gateway.reload_config(next, false))
+    within(Box::pin(gateway.reload_config(next, false)))
         .await
         .expect("publish replacement");
     wait_for_metrics(

@@ -585,7 +585,7 @@ async fn inference_rejects_before_dispatch_and_retains_quota_on_reload() {
         .get_mut("chat")
         .expect("chat")
         .max_output_tokens = 24;
-    within(gateway.reload_config(reloaded, false))
+    within(Box::pin(gateway.reload_config(reloaded, false)))
         .await
         .expect("reload route policy");
     assert_eq!(
@@ -614,7 +614,11 @@ async fn inference_rejects_before_dispatch_and_retains_quota_on_reload() {
         .as_mut()
         .expect("inference")
         .max_in_flight = 9;
-    assert!(within(gateway.reload_config(changed, false)).await.is_err());
+    assert!(
+        within(Box::pin(gateway.reload_config(changed, false)))
+            .await
+            .is_err()
+    );
     within(gateway.shutdown_gracefully())
         .await
         .expect("gateway shutdown");
