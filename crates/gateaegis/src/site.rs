@@ -14,7 +14,7 @@ use keys::{Password, ServerIssuer, authority, delegate, initialize};
 mod qr;
 mod receive;
 mod registry;
-use registry::{Device, Registry, edit_device};
+use registry::{Device, DevicePassword, Registry, edit_device};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -146,6 +146,9 @@ pub enum Action {
         #[arg(long)]
         dir: PathBuf,
     },
+    /// Manage separate customer sites from an OS-protected local store.
+    #[command(long_about = tenant::HELP)]
+    Tenant(tenant::Command),
 }
 
 #[derive(Debug, Args, Deserialize)]
@@ -434,7 +437,7 @@ fn site_directories(opts: &mut Create) -> Result<(PathBuf, PathBuf)> {
     Ok((dir, offline))
 }
 
-fn create(mut opts: Create, pass: &Password) -> Result<()> {
+fn create(opts: Create, pass: &Password) -> Result<()> {
     if opts.owner.is_empty() || opts.owner.len() > 64 || opts.owner.chars().any(char::is_control) {
         return Err("invalid owner".into());
     }
@@ -447,6 +450,27 @@ fn create(mut opts: Create, pass: &Password) -> Result<()> {
         return Err("choose a new site directory".into());
     }
     let names = normalize(&opts.host, opts.bind)?;
+    let (site, dir, offline) = provision(opts, pass, names)?;
+    if let Some(offline) = offline {
+        println!(
+            "Move encrypted root directory {} to offline storage. Keep the CA passphrase separately.",
+            offline.display()
+        );
+    }
+    println!(
+        "Ready: {}\nPublic root: {}\nSHA-256: {}",
+        dir.join("gateaegis.toml").display(),
+        dir.join("root.cer").display(),
+        site.fingerprint
+    );
+    Ok(())
+}
+
+fn provision(
+    mut opts: Create,
+    pass: &Password,
+    names: Vec<String>,
+) -> Result<(Site, PathBuf, Option<PathBuf>)> {
     Authority::validate_hosts(&names)?;
     let (dir, offline) = site_directories(&mut opts)?;
     let needs_offline = opts.ca.is_none() || opts.mtls;
@@ -512,18 +536,8 @@ fn create(mut opts: Create, pass: &Password) -> Result<()> {
     new_site.commit();
     if let Some(created) = new_offline {
         created.commit();
-        println!(
-            "Move encrypted root directory {} to offline storage. Keep the CA passphrase separately.",
-            offline.display()
-        );
     }
-    println!(
-        "Ready: {}\nPublic root: {}\nSHA-256: {}",
-        path.display(),
-        dir.join("root.cer").display(),
-        site.fingerprint
-    );
-    Ok(())
+    Ok((site, dir, needs_offline.then_some(offline)))
 }
 
 fn renew(dir: &Path, issuer: &ServerIssuer, if_due: bool) -> Result<()> {
@@ -589,11 +603,24 @@ fn load_site(dir: &Path) -> Result<Site> {
     if dir.join("retired.toml").try_exists()? {
         return Err("site is retired".into());
     }
+    read_site(dir)
+}
+
+fn read_site(dir: &Path) -> Result<Site> {
     let site: Site = serde_json::from_slice(&fs::read(dir.join("site.json"))?)?;
     if site.fingerprint != fingerprint(&fs::read(dir.join("root.cer"))?) {
         return Err("unexpected site root".into());
     }
     Ok(site)
+}
+
+fn archive_site(dir: &Path, owner: &str, generation: &str) -> Result<()> {
+    let site = load_site(dir)?;
+    if site.owner != owner || site.generation != generation {
+        return Err("owner or generation does not match".into());
+    }
+    fs::rename(dir.join("gateaegis.toml"), dir.join("retired.toml"))?;
+    Ok(())
 }
 
 fn export_password(password_file: Option<&Path>) -> Result<Zeroizing<String>> {
@@ -621,11 +648,20 @@ fn p12(
     pass: &Password,
 ) -> Result<(Vec<u8>, Device)> {
     let password = export_password(password_file)?;
-    if pass.matches(&password) {
+    p12_with_password(signer, name, &password, pass)
+}
+
+fn p12_with_password(
+    signer: &Authority,
+    name: &str,
+    password: &str,
+    pass: &Password,
+) -> Result<(Vec<u8>, Device)> {
+    if pass.matches(password) {
         return Err("use a different password for the device and the CA".into());
     }
     let leaf = signer.device(name)?;
-    let data = export::pkcs12(&leaf, &password)?;
+    let data = export::pkcs12(&leaf, password)?;
     Ok((data, Device::new(leaf.serial)))
 }
 
@@ -651,6 +687,7 @@ fn outside_public(cfg: &Config, folder: &Path) -> Result<()> {
 }
 
 mod managed;
+mod tenant;
 use managed::{serve, valid_until};
 
 fn status(dir: &Path) -> Result<()> {
@@ -706,17 +743,18 @@ pub async fn run(
         Action::Receive(opts) => receive::run(opts).await,
         Action::Qr(opts) => qr::run(*opts, pass).await,
         Action::Protect { dir, ca } => keys::protect(&dir, ca.as_deref(), &pass),
-        Action::Serve { dir, ca } => serve(&dir.canonicalize()?, ca.as_deref(), &pass).await,
+        Action::Serve { dir, ca } => {
+            let dir = dir.canonicalize()?;
+            tenant::require_standalone(&dir)?;
+            serve(&dir, ca.as_deref(), &pass).await
+        }
         Action::Retire {
             dir,
             owner,
             generation,
         } => {
-            let site = load_site(&dir)?;
-            if site.owner != owner || site.generation != generation {
-                return Err("owner or generation does not match".into());
-            }
-            fs::rename(dir.join("gateaegis.toml"), dir.join("retired.toml"))?;
+            tenant::require_standalone(&dir)?;
+            archive_site(&dir, &owner, &generation)?;
             println!(
                 "Site retired. Wait for the managed process to exit before reassigning the host."
             );
@@ -769,9 +807,14 @@ pub async fn run(
             &dir,
             &pass,
             name,
-            Some((&out, password_file.as_deref(), replace)),
+            Some((
+                &out,
+                DevicePassword::FileOrPrompt(password_file.as_deref()),
+                replace,
+            )),
         ),
         Action::Revoke { dir, name } => edit_device(&dir, &pass, name, None),
         Action::Status { dir } => status(&dir),
+        Action::Tenant(command) => tenant::run(command, &pass).await,
     }
 }

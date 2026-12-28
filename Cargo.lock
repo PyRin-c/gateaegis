@@ -849,6 +849,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "base64ct",
  "bytes",
+ "cap-primitives",
  "clap",
  "fs2",
  "gateaegis-core",
