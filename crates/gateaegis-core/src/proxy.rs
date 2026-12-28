@@ -45,6 +45,7 @@ use crate::cache::{
 use crate::config::Http2TuningConfig;
 use crate::continuity::Attempt as ContinuityAttempt;
 use crate::handler::{ConnectionInfo, RequestMeta};
+use crate::inference::routing::RoutingRequest;
 use crate::lb::{
     CircuitBreaker, CircuitBreakerState, CircuitPermit, EndpointSpec, InFlightGuard,
     LbSelectionKey, LoadBalancer, SelectedEndpoint, SelectedTarget, UpstreamEndpointStatus,
@@ -1449,6 +1450,7 @@ impl UpstreamRuntime {
         let can_retry_method = is_idempotent_method(req.method())
             && req.extensions().get::<ContinuityAttempt>().is_none();
         let (parts, body) = req.into_parts();
+        let routing = parts.extensions.get::<RoutingRequest>();
         let header_hash_val = self.extract_consistent_hash_header(&parts.headers);
         let pinned_addr = parts
             .extensions
@@ -1473,7 +1475,8 @@ impl UpstreamRuntime {
         let body_is_empty = body.is_known_empty();
         // A QUIC attempt and its optional unsent TLS fallback share one exchange.
         // Neither retries nor adaptive hedging may replay it.
-        let retryable = can_retry_method
+        let retryable = routing.is_none()
+            && can_retry_method
             && body_is_empty
             && self.retry.max_retries > 0
             && !self.http_version.uses_quic();
@@ -1646,9 +1649,12 @@ impl UpstreamRuntime {
                 continue;
             }
 
-            let Some(mut selected) =
-                self.select_upstream_target(pinned_addr.as_deref(), &sel_key, &[])
-            else {
+            let selected = match routing {
+                Some(routing) if self.custom_lb.is_none() => routing.select(&self.pool),
+                Some(_) => None,
+                None => self.select_upstream_target(pinned_addr.as_deref(), &sel_key, &[]),
+            };
+            let Some(mut selected) = selected else {
                 metrics.inc_upstream_error();
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             };
@@ -1988,6 +1994,7 @@ impl UpstreamRuntime {
                     &upstream_req,
                     NegotiatedHttpProto::Http3,
                 );
+                self.check_inference_target(orig_parts, &selected)?;
                 let mut response = h3_client::exchange(
                     reservation,
                     upstream_req,
@@ -2045,6 +2052,7 @@ impl UpstreamRuntime {
                         &upstream_req,
                         NegotiatedHttpProto::Http2,
                     );
+                    self.check_inference_target(orig_parts, &selected)?;
                     let raw_resp = match self
                         .execute_h2_request(&mut h2_sender, upstream_req, header_timeout, is_grpc)
                         .await
@@ -2105,6 +2113,7 @@ impl UpstreamRuntime {
                         &upstream_req,
                         NegotiatedHttpProto::Http1,
                     );
+                    self.check_inference_target(orig_parts, &selected)?;
                     let raw_resp = match self
                         .execute_h1_request(&mut h1_sender, upstream_req, header_timeout)
                         .await
@@ -2192,6 +2201,7 @@ impl UpstreamRuntime {
                     &upstream_req,
                     NegotiatedHttpProto::Http2,
                 );
+                self.check_inference_target(orig_parts, &selected)?;
                 let raw_resp = match self
                     .execute_h2_request(&mut h2_sender, upstream_req, header_timeout, is_grpc)
                     .await
@@ -2345,6 +2355,7 @@ impl UpstreamRuntime {
                 };
                 drop(h2_dial_guard);
                 let (upstream_req, post_snap) = build_request()?;
+                self.check_inference_target(orig_parts, &selected)?;
                 let raw_resp = match self
                     .execute_h2_request(&mut sender, upstream_req, header_timeout, is_grpc)
                     .await
@@ -2381,6 +2392,7 @@ impl UpstreamRuntime {
                     }
                 };
                 let (upstream_req, post_snap) = build_request()?;
+                self.check_inference_target(orig_parts, &selected)?;
                 let raw_resp = match self
                     .execute_h1_request(&mut sender, upstream_req, header_timeout)
                     .await
@@ -2412,6 +2424,23 @@ impl UpstreamRuntime {
             }
             NegotiatedHttpProto::Http3 => unreachable!("HTTP/3 is sent over QUIC"),
         }
+    }
+
+    fn check_inference_target(
+        &self,
+        parts: &http::request::Parts,
+        selected: &SelectedTarget,
+    ) -> Result<(), AttemptError> {
+        if let Some(routing) = parts.extensions.get::<RoutingRequest>()
+            && !routing.dispatch(&self.pool, selected)
+        {
+            return Err(AttemptError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                reason: "inference worker became unavailable before dispatch",
+                retryable_failure: false,
+            });
+        }
+        Ok(())
     }
 
     /// Keep admission and health guards with the body, including retryable responses.
@@ -2481,6 +2510,9 @@ impl UpstreamRuntime {
         } else {
             None
         };
+        if let Some(dispatch) = req.extensions().get::<crate::inference::quota::Dispatch>() {
+            dispatch.mark();
+        }
         let mut resp = tokio::time::timeout(header_timeout, sender.send_request(req))
             .await
             .map_err(|_| AttemptError {
@@ -2527,6 +2559,9 @@ impl UpstreamRuntime {
         } else {
             None
         };
+        if let Some(dispatch) = req.extensions().get::<crate::inference::quota::Dispatch>() {
+            dispatch.mark();
+        }
         let mut resp = tokio::time::timeout(header_timeout, sender.send_request(req))
             .await
             .map_err(|_| AttemptError {
@@ -3281,6 +3316,73 @@ impl UpstreamRuntime {
         else {
             return false;
         };
+        self.send_probe(dialed, address, path)
+            .await
+            .is_some_and(|response| {
+                response.status().is_success() || response.status().is_redirection()
+            })
+    }
+
+    /// Scrapes a configured literal worker without ordinary request admission, endpoint
+    /// selection, passive health outcomes, or pooled data-plane connections.
+    pub(crate) async fn inference_metrics(
+        &self,
+        endpoint: &str,
+        path: &str,
+        timeout: Duration,
+        metrics: &ServerMetrics,
+    ) -> Option<Vec<u8>> {
+        const MAX_METRICS_BYTES: usize = 1024 * 1024;
+        tokio::time::timeout(timeout, async {
+            let addr = endpoint.parse::<SocketAddr>().ok()?;
+            self.ssrf.check_ip(addr.ip()).ok()?;
+            let dialed = self
+                .dial_transport(
+                    addr,
+                    timeout.min(self.connect_timeout),
+                    false,
+                    None,
+                    metrics,
+                )
+                .await
+                .ok()?;
+            let mut response = self.send_probe(dialed, endpoint, path).await?;
+            if !response.status().is_success()
+                || response
+                    .headers()
+                    .get_all(http::header::CONTENT_ENCODING)
+                    .iter()
+                    .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+                || response
+                    .body()
+                    .size_hint()
+                    .upper()
+                    .is_some_and(|len| len > MAX_METRICS_BYTES as u64)
+            {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            while let Some(frame) = http_body_util::BodyExt::frame(response.body_mut()).await {
+                if let Ok(data) = frame.ok()?.into_data() {
+                    if data.len() > MAX_METRICS_BYTES - bytes.len() {
+                        return None;
+                    }
+                    bytes.extend_from_slice(&data);
+                }
+            }
+            Some(bytes)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn send_probe(
+        &self,
+        dialed: DialedTransport,
+        address: &str,
+        path: &str,
+    ) -> Option<Response<hyper::body::Incoming>> {
         let use_h2 = match (&dialed, self.http_version) {
             (_, UpstreamHttpVersion::H2) => true,
             (DialedTransport::Tls { alpn, .. }, UpstreamHttpVersion::Auto) => {
@@ -3292,49 +3394,33 @@ impl UpstreamRuntime {
             .tls
             .as_ref()
             .map_or(address, |t| t.authority_str.as_str());
+        let mut req = Request::new(RequestBody::empty(0));
+        *req.method_mut() = Method::GET;
+        req.headers_mut().insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
 
         if use_h2 {
-            let Ok(mut sender) = handshake_h2_client(dialed, &self.http2).await else {
-                return false;
-            };
+            let mut sender = handshake_h2_client(dialed, &self.http2).await.ok()?;
             let scheme_str = match self.scheme {
                 UpstreamScheme::Http => "http",
                 UpstreamScheme::Https => "https",
             };
-            let Ok(uri) = Uri::builder()
+            *req.uri_mut() = Uri::builder()
                 .scheme(scheme_str)
                 .authority(host)
                 .path_and_query(path)
                 .build()
-            else {
-                return false;
-            };
-            let mut req = Request::new(RequestBody::empty(0));
-            *req.method_mut() = Method::GET;
-            *req.uri_mut() = uri;
+                .ok()?;
             *req.version_mut() = Version::HTTP_2;
-            match tokio::time::timeout(timeout, sender.send_request(req)).await {
-                Ok(Ok(resp)) => resp.status().is_success() || resp.status().is_redirection(),
-                _ => false,
-            }
+            sender.send_request(req).await.ok()
         } else {
-            let Ok(mut sender) = handshake_h1_client(dialed, H1Mode::Http).await else {
-                return false;
-            };
-            let Ok(uri) = path.parse::<Uri>() else {
-                return false;
-            };
-            let Ok(host_hdr) = HeaderValue::from_str(host) else {
-                return false;
-            };
-            let mut req = Request::new(RequestBody::empty(0));
-            *req.method_mut() = Method::GET;
-            *req.uri_mut() = uri;
+            let mut sender = handshake_h1_client(dialed, H1Mode::Http).await.ok()?;
+            *req.uri_mut() = path.parse().ok()?;
+            let host_hdr = HeaderValue::from_str(host).ok()?;
             req.headers_mut().insert(HOST, host_hdr);
-            match tokio::time::timeout(timeout, sender.send_request(req)).await {
-                Ok(Ok(resp)) => resp.status().is_success() || resp.status().is_redirection(),
-                _ => false,
-            }
+            sender.send_request(req).await.ok()
         }
     }
 }
@@ -3786,6 +3872,9 @@ fn build_upstream_request(
     };
     if orig.extensions.get::<CaptureEarlyHints>().is_some() {
         req.extensions_mut().insert(CaptureEarlyHints);
+    }
+    if let Some(dispatch) = orig.extensions.get::<crate::inference::quota::Dispatch>() {
+        req.extensions_mut().insert(dispatch.clone());
     }
 
     copy_end_to_end_headers(

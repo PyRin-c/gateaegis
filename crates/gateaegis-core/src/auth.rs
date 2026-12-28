@@ -657,7 +657,7 @@ pub async fn evaluate_auth_request(
     metrics: &ServerMetrics,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), Response<GateBody>> {
-    evaluate_auth_request_with_role(
+    evaluate_auth_request_with_output(
         cfg,
         upstream,
         conn_info,
@@ -669,12 +669,13 @@ pub async fn evaluate_auth_request(
         from_trusted_proxy,
         metrics,
         shutdown,
+        None,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn evaluate_auth_request_with_role(
+pub(crate) async fn evaluate_auth_request_with_output(
     cfg: &AuthRequestConfig,
     upstream: &Arc<UpstreamRuntime>,
     conn_info: &ConnectionInfo,
@@ -686,6 +687,7 @@ pub(crate) async fn evaluate_auth_request_with_role(
     from_trusted_proxy: bool,
     metrics: &ServerMetrics,
     shutdown: watch::Receiver<bool>,
+    strict_output: Option<&str>,
 ) -> Result<(), Response<GateBody>> {
     // Strip any client-spoofed target headers BEFORE calling the auth subrequest.
     let copy_names: Vec<HeaderName> = cfg
@@ -766,18 +768,19 @@ pub(crate) async fn evaluate_auth_request_with_role(
     };
     let status = auth_resp.status();
     if status.is_success() {
-        for name in &copy_names {
-            // A role is usable only if the auth service returned one field value.
-            if role_header.is_some_and(|role| name.as_str().eq_ignore_ascii_case(role))
-                && auth_resp.headers().get_all(name).iter().nth(1).is_some()
-            {
-                continue;
-            }
-            if let Some(val) = auth_resp.headers().get(name) {
-                client_headers.insert(name.clone(), val.clone());
-            }
+        if copy_auth_response_headers(
+            auth_resp.headers(),
+            client_headers,
+            &copy_names,
+            role_header,
+            strict_output,
+        ) {
+            return Ok(());
         }
-        return Ok(());
+        return Err(auth_error_response(
+            StatusCode::BAD_GATEWAY,
+            "invalid authentication service response",
+        ));
     }
     if status == StatusCode::UNAUTHORIZED {
         let mut resp = auth_error_response(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -793,6 +796,35 @@ pub(crate) async fn evaluate_auth_request_with_role(
         StatusCode::INTERNAL_SERVER_ERROR,
         "auth_request upstream returned unexpected status",
     ))
+}
+
+fn copy_auth_response_headers(
+    auth_headers: &HeaderMap,
+    client_headers: &mut HeaderMap,
+    copy_names: &[HeaderName],
+    role_header: Option<&str>,
+    strict_output: Option<&str>,
+) -> bool {
+    if let Some(name) = strict_output
+        && copy_names
+            .iter()
+            .any(|target| target.as_str().eq_ignore_ascii_case(name))
+        && auth_headers.get_all(name).iter().count() != 1
+    {
+        return false;
+    }
+    for name in copy_names {
+        // A role is usable only if the auth service returned one field value.
+        if role_header.is_some_and(|role| name.as_str().eq_ignore_ascii_case(role))
+            && auth_headers.get_all(name).iter().nth(1).is_some()
+        {
+            continue;
+        }
+        if let Some(value) = auth_headers.get(name) {
+            client_headers.insert(name.clone(), value.clone());
+        }
+    }
+    true
 }
 
 // ================================================================================================

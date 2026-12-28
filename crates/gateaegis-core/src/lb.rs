@@ -17,6 +17,7 @@ use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
+use crate::inference::MAX_WORKERS_PER_POOL;
 
 /// Supported load balancing policy kinds.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
@@ -707,6 +708,10 @@ pub(crate) struct SelectedTarget {
 impl SelectedTarget {
     pub(crate) fn address(&self) -> &str {
         &self.guard.state.address
+    }
+
+    pub(crate) fn state(&self) -> &Arc<EndpointState> {
+        &self.guard.state
     }
 
     fn into_owned(self) -> SelectedEndpoint {
@@ -1563,6 +1568,72 @@ impl UpstreamPool {
         self.select_from_snapshot(&snap, key, excluded, now_ms)
     }
 
+    /// Selects from the same primary/backup tier and with the same weighted P2C baseline.
+    /// The ranking callback sees only the caller's authorized, currently available workers.
+    pub(crate) fn select_ranked_p2c(
+        &self,
+        authorized: impl Fn(&Arc<EndpointState>) -> bool,
+        mut rank: impl FnMut(&[Arc<EndpointState>], &[usize], usize, u64) -> usize,
+    ) -> Option<SelectedTarget> {
+        if self.policy != LbPolicyKind::P2cLeastRequests {
+            return None;
+        }
+        let snap = self.inner.load();
+        let now_ms = self.now_ms();
+        let mut scratch = [0; MAX_WORKERS_PER_POOL];
+        let mut len = 0;
+        for backup in [false, true] {
+            for index in Self::available_in_tier(&snap, &[], now_ms, backup, &authorized) {
+                // Exceeding the configured worker limit is a caller error. Never rank a subset.
+                *scratch.get_mut(len)? = index;
+                len += 1;
+            }
+            if len != 0 {
+                break;
+            }
+        }
+        let candidates = &scratch[..len];
+        let baseline = self.select_p2c_least_requests(&snap, candidates, now_ms)?;
+        let ranked = rank(&snap.endpoints, candidates, baseline, now_ms);
+        for index in [ranked, baseline] {
+            if candidates.contains(&index)
+                && let Some(state) = snap.endpoints.get(index)
+                && state.is_available(now_ms)
+                && let Some(half_open_probe) = state.try_claim_half_open_probe(now_ms)
+            {
+                return Some(self.claim(&snap, index, half_open_probe));
+            }
+        }
+        None
+    }
+
+    /// Revalidates a ranked choice against the live endpoint set immediately before dispatch.
+    pub(crate) fn ranked_target_available(
+        &self,
+        target: &SelectedTarget,
+        authorized: impl Fn(&Arc<EndpointState>) -> bool,
+    ) -> bool {
+        let state = target.state();
+        let now_ms = self.now_ms();
+        let available = if target.guard.half_open_probe {
+            !state.is_down()
+                && state.is_active_healthy()
+                && now_ms >= state.ejected_until_ms.load(Ordering::Acquire)
+        } else {
+            state.is_available(now_ms)
+        };
+        if !available || !authorized(state) {
+            return false;
+        }
+        let snap = self.inner.load();
+        snap.endpoints.iter().any(|ep| Arc::ptr_eq(ep, state))
+            && (!state.is_backup()
+                || !snap
+                    .endpoints
+                    .iter()
+                    .any(|ep| !ep.is_backup() && ep.is_available(now_ms) && authorized(ep)))
+    }
+
     fn claim(&self, snap: &PoolSnapshot, index: usize, half_open_probe: bool) -> SelectedTarget {
         let state = Arc::clone(&snap.endpoints[index]);
         state.in_flight.fetch_add(1, Ordering::AcqRel);
@@ -1597,29 +1668,7 @@ impl UpstreamPool {
         excluded: &[usize],
         now_ms: u64,
     ) -> Vec<usize> {
-        // 1. Prefer available primary (non-backup, non-down) endpoints.
-        let mut candidates: Vec<usize> = snap
-            .endpoints
-            .iter()
-            .enumerate()
-            .filter(|(idx, ep)| {
-                !excluded.contains(idx) && !ep.is_backup() && ep.is_available(now_ms)
-            })
-            .map(|(idx, _)| idx)
-            .collect();
-
-        // 2. Fall back to available `backup` endpoints when all primary endpoints are unavailable.
-        if candidates.is_empty() {
-            candidates = snap
-                .endpoints
-                .iter()
-                .enumerate()
-                .filter(|(idx, ep)| {
-                    !excluded.contains(idx) && ep.is_backup() && ep.is_available(now_ms)
-                })
-                .map(|(idx, _)| idx)
-                .collect();
-        }
+        let mut candidates = Self::available_candidate_indices(snap, excluded, now_ms, |_| true);
 
         // 3. Fail-open fallback when every non-excluded endpoint is temporarily passively ejected
         // (but still active-healthy and not administratively `down`), unless `ejection_fail_closed`
@@ -1664,6 +1713,41 @@ impl UpstreamPool {
             }
         }
         candidates
+    }
+
+    fn available_candidate_indices(
+        snap: &PoolSnapshot,
+        excluded: &[usize],
+        now_ms: u64,
+        authorized: impl Fn(&Arc<EndpointState>) -> bool,
+    ) -> Vec<usize> {
+        for backup in [false, true] {
+            let candidates: Vec<_> =
+                Self::available_in_tier(snap, excluded, now_ms, backup, &authorized).collect();
+            if !candidates.is_empty() {
+                return candidates;
+            }
+        }
+        Vec::new()
+    }
+
+    fn available_in_tier<'a>(
+        snap: &'a PoolSnapshot,
+        excluded: &'a [usize],
+        now_ms: u64,
+        backup: bool,
+        authorized: &'a impl Fn(&Arc<EndpointState>) -> bool,
+    ) -> impl Iterator<Item = usize> + 'a {
+        snap.endpoints
+            .iter()
+            .enumerate()
+            .filter(move |(index, endpoint)| {
+                !excluded.contains(index)
+                    && endpoint.is_backup() == backup
+                    && endpoint.is_available(now_ms)
+                    && authorized(endpoint)
+            })
+            .map(|(index, _)| index)
     }
 
     fn select_smooth_wrr(snap: &PoolSnapshot, candidates: &[usize], now_ms: u64) -> Option<usize> {
@@ -1889,6 +1973,55 @@ mod tests {
 
     fn sample_specs() -> Vec<EndpointSpec> {
         vec![ep("10.0.0.1:8080", 3), ep("10.0.0.2:8080", 1)]
+    }
+
+    #[test]
+    fn ranked_p2c_bounds_the_authorized_tier_without_truncating() {
+        let mut specs = vec![ep("192.0.2.1:8000", 1)];
+        specs.extend((0..=MAX_WORKERS_PER_POOL).map(|i| EndpointSpec {
+            backup: true,
+            ..ep(&format!("192.0.2.2:{}", 8000 + i), 1)
+        }));
+        let pool = UpstreamPool::new(
+            LbPolicyKind::P2cLeastRequests,
+            ConsistentHashKey::Path,
+            specs,
+            PassiveHealthPolicy::default(),
+        );
+
+        let primary = pool
+            .select_ranked_p2c(
+                |_| true,
+                |_, candidates, _, _| {
+                    assert_eq!(candidates, [0]);
+                    1 // Returning a backup outside the selected tier must preserve the baseline.
+                },
+            )
+            .expect("primary baseline");
+        assert_eq!(primary.index, 0);
+
+        let mut ranked = false;
+        let overflow = pool.select_ranked_p2c(
+            |endpoint| endpoint.is_backup(),
+            |_, _, baseline, _| {
+                ranked = true;
+                baseline
+            },
+        );
+        assert!(overflow.is_none());
+        assert!(!ranked);
+
+        let at_capacity = pool
+            .select_ranked_p2c(
+                |endpoint| endpoint.is_backup() && endpoint.address != "192.0.2.2:8000",
+                |_, candidates, _, _| {
+                    assert_eq!(candidates.len(), MAX_WORKERS_PER_POOL);
+                    assert!(candidates.iter().copied().eq(2..=MAX_WORKERS_PER_POOL + 1));
+                    MAX_WORKERS_PER_POOL + 1
+                },
+            )
+            .expect("authorized backup at capacity");
+        assert_eq!(at_capacity.index, MAX_WORKERS_PER_POOL + 1);
     }
 
     #[test]

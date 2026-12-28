@@ -25,6 +25,7 @@ pub mod gateway;
 pub mod h3_server;
 pub mod handler;
 pub mod http_sec;
+pub mod inference;
 pub mod lb;
 pub mod media;
 mod method_rules;

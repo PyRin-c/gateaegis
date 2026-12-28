@@ -376,6 +376,29 @@ impl NginxConverter {
         });
     }
 
+    fn diag_proxy_buffering(&mut self, stmt: &Statement) {
+        let guidance = if stmt.name == "proxy_buffering" {
+            concat!(
+                "For SSE, return `Content-Type: text/event-stream` so GateAegis bypasses response ",
+                "compression. Review response buffering and caching through every intermediary, and ",
+                "check that events reach clients before EOF. Opt in explicitly with ",
+                "`[server.inference.routes.<route-id>]` for inference admission and stream deadlines.",
+            )
+        } else {
+            concat!(
+                "For inference, opt in with `[server.inference.routes.<route-id>]` and set ",
+                "`max_body_bytes` for bounded request buffering before model authorization and ",
+                "upstream dispatch. Review the inherited request buffering policy on other routes.",
+            )
+        };
+        self.diag(
+            stmt.line,
+            MigrationSeverity::ManualActionRequired,
+            &stmt.name,
+            format!("`{}` requires manual migration. {guidance}", stmt.name),
+        );
+    }
+
     fn convert_top_level(&mut self, stmts: Vec<Statement>) {
         // Also support standalone vhost files (e.g. `sites-enabled/*.conf`) containing top-level
         // `server` / `upstream` / `proxy_cache_path` / `limit_req_zone` directives directly.
@@ -499,6 +522,7 @@ impl NginxConverter {
                         ),
                     );
                 }
+                "proxy_buffering" | "proxy_request_buffering" => self.diag_proxy_buffering(stmt),
                 "include" => {
                     self.diag(
                         stmt.line,
@@ -1105,6 +1129,7 @@ impl NginxConverter {
                         "GateAegis emits structured runtime diagnostics via `tracing`",
                     );
                 }
+                "proxy_buffering" | "proxy_request_buffering" => self.diag_proxy_buffering(stmt),
                 other => {
                     self.diag(
                         stmt.line,
@@ -1702,8 +1727,7 @@ impl NginxConverter {
                 "proxy_http_version"
                 | "proxy_connect_timeout"
                 | "proxy_read_timeout"
-                | "proxy_send_timeout"
-                | "proxy_buffering" => {
+                | "proxy_send_timeout" => {
                     self.diag(
                         sub.line,
                         MigrationSeverity::ManualActionRequired,
@@ -1715,6 +1739,7 @@ impl NginxConverter {
                         ),
                     );
                 }
+                "proxy_buffering" | "proxy_request_buffering" => self.diag_proxy_buffering(sub),
                 "fastcgi_pass" => {
                     if let Some(ep) = sub.args.first() {
                         fastcgi_pass = Some((ep.clone(), sub.line));
@@ -3632,6 +3657,47 @@ mod tests {
         assert!(
             matches!(migrate_nginx_conf("server {\nreturn 200 }"), Err(Error::ConfigParse(e)) if e.contains("missing ';'") && e.ends_with('2'))
         );
+    }
+
+    #[test]
+    fn proxy_buffering_requires_manual_review_with_sse_and_inference_guidance() {
+        let report = migrate_nginx_conf(
+            r"
+http {
+    proxy_buffering off;
+    server {
+        listen 80;
+        proxy_request_buffering on;
+        location /v1/chat/completions {
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_pass http://127.0.0.1:8000;
+        }
+    }
+}",
+        )
+        .expect("migrate inference location");
+        let buffering: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|item| item.directive.ends_with("buffering"))
+            .collect();
+        assert_eq!(buffering.len(), 4);
+        for item in buffering {
+            assert_eq!(item.severity, MigrationSeverity::ManualActionRequired);
+            assert!(!item.message.contains('+'));
+            assert!(
+                item.message
+                    .contains("[server.inference.routes.<route-id>]")
+            );
+            if item.directive == "proxy_buffering" {
+                assert!(item.message.contains("text/event-stream"));
+                assert!(item.message.contains("before EOF"));
+            } else {
+                assert!(item.message.contains("max_body_bytes"));
+            }
+        }
+        assert!(report.config.server.inference.is_none());
     }
 
     #[test]
