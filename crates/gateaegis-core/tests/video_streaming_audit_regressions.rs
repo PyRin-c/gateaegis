@@ -21587,3 +21587,1154 @@ async fn distributed_invalidation_detects_whole_table_routing_drift_and_status_t
     origin_task.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn distributed_invalidation_suppresses_redundant_handler_followups_and_coalesces_drift_checks()
+ {
+    use gateaegis_core::body::RequestBody;
+    use gateaegis_core::handler::{
+        BoxFuture, ConnectionInfo, ProxyHandler, RequestMeta, UpstreamPeerOverride,
+    };
+
+    #[derive(Default)]
+    struct OptLocCtx {
+        add_loc: Option<String>,
+    }
+
+    struct OptLocHandler;
+
+    impl ProxyHandler for OptLocHandler {
+        type Ctx = OptLocCtx;
+
+        fn new_ctx(&self) -> Self::Ctx {
+            OptLocCtx::default()
+        }
+
+        fn handle_request<'a>(
+            &'a self,
+            _conn: &'a ConnectionInfo,
+            _meta: &'a RequestMeta,
+            _ctx: &'a mut Self::Ctx,
+            _req: Request<RequestBody>,
+        ) -> BoxFuture<'a, Response<GateBody>> {
+            Box::pin(async { Response::new(GateBody::empty()) })
+        }
+
+        fn upstream_peer<'a>(
+            &'a self,
+            _conn: &'a ConnectionInfo,
+            _meta: &'a RequestMeta,
+            ctx: &'a mut Self::Ctx,
+            req: &'a Request<RequestBody>,
+            _default_upstream: &'a str,
+        ) -> BoxFuture<'a, Option<UpstreamPeerOverride>> {
+            ctx.add_loc = req
+                .headers()
+                .get("x-filter-add-location")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            Box::pin(async { None })
+        }
+
+        fn response_filter<'a>(
+            &'a self,
+            _conn: &'a ConnectionInfo,
+            _meta: &'a RequestMeta,
+            ctx: &'a mut Self::Ctx,
+            resp: &'a mut Response<GateBody>,
+        ) -> BoxFuture<'a, ()> {
+            let loc = ctx.add_loc.clone();
+            Box::pin(async move {
+                if let Some(val) = loc
+                    && let Ok(hv) = HeaderValue::from_str(&val)
+                {
+                    resp.headers_mut().insert(http::header::LOCATION, hv);
+                }
+            })
+        }
+    }
+
+    let dir = unique_temp_dir("dist-inv-followup-coalesce");
+    let purge_dir = dir.join("purge");
+    let root_a = dir.join("static-a");
+    let root_b = dir.join("static-b");
+    std::fs::create_dir_all(&purge_dir).expect("mkdir purge");
+    std::fs::create_dir_all(&root_a).expect("mkdir a");
+    std::fs::create_dir_all(&root_b).expect("mkdir b");
+
+    let ver = Arc::new(AtomicUsize::new(1));
+    let ver_srv = Arc::clone(&ver);
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin_listener.local_addr().expect("origin addr");
+    let origin_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = origin_listener.accept().await else {
+                break;
+            };
+            let ver_c = Arc::clone(&ver_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let ver_h = Arc::clone(&ver_c);
+                    async move {
+                        let method = req.method().clone();
+                        let path = req.uri().path().to_string();
+                        let cloc = req
+                            .headers()
+                            .get("x-test-content-location")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        if method == http::Method::PUT {
+                            let v = ver_h.fetch_add(1, Ordering::AcqRel) + 1;
+                            let mut b = Response::builder().status(StatusCode::OK);
+                            if let Some(cl) = cloc {
+                                b = b.header(http::header::CONTENT_LOCATION, cl);
+                            }
+                            return Ok::<_, hyper::Error>(
+                                b.body(Full::new(Bytes::from(format!("put-{v}"))))
+                                    .expect("put resp"),
+                            );
+                        }
+                        let v = ver_h.load(Ordering::Acquire);
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CACHE_CONTROL, "public, max-age=120")
+                                .body(Full::new(Bytes::from(format!("v{v}:{path}"))))
+                                .expect("get resp"),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let make_cfg = |static_root: PathBuf, spa_fallback: &str| {
+        let mut caches = BTreeMap::new();
+        caches.insert(
+            "c1".to_string(),
+            CacheConfig {
+                memory_max_bytes: 16 * 1024 * 1024,
+                disk_dir: None,
+                disk_max_bytes: 0,
+                max_object_bytes: 1024 * 1024,
+                collapsed_forwarding: true,
+                read_while_writer: false,
+                l2_write_policy: CacheL2WritePolicy::Never,
+                max_vary_variants: 4,
+                encrypt_l2_at_rest: false,
+                l2_key_file: None,
+                origin_shield_upstream: None,
+                distributed_purge_dir: Some(purge_dir.clone()),
+            },
+        );
+        let mut routes = Vec::new();
+        for (idx, host_name) in ["inv.example", "other.example"].iter().enumerate() {
+            routes.push(RouteConfig {
+                id: Some(format!("obj_{idx}")),
+                listener: "http".into(),
+                host: (*host_name).into(),
+                path_prefix: Some("/obj/".into()),
+                action: RouteAction::Proxy {
+                    upstream: "up".into(),
+                    cache: Some("c1".into()),
+                },
+                ..RouteConfig::default()
+            });
+            routes.push(RouteConfig {
+                id: Some(format!("api_{idx}")),
+                listener: "http".into(),
+                host: (*host_name).into(),
+                path_prefix: Some("/api/".into()),
+                action: RouteAction::Proxy {
+                    upstream: "up".into(),
+                    cache: None,
+                },
+                ..RouteConfig::default()
+            });
+            routes.push(RouteConfig {
+                id: Some(format!("spa_{idx}")),
+                listener: "http".into(),
+                host: (*host_name).into(),
+                path_prefix: Some("/spa/".into()),
+                strip_prefix: Some("/spa".into()),
+                try_files: vec!["$uri".into(), spa_fallback.into()],
+                action: RouteAction::StaticFiles {
+                    root: static_root.clone(),
+                    index: "index.html".into(),
+                    precompressed: false,
+                    dynamic_compression: false,
+                    autoindex: AutoIndexFormat::Off,
+                    mime_types: BTreeMap::new(),
+                    default_type: None,
+                },
+                ..RouteConfig::default()
+            });
+        }
+        Config {
+            listeners: vec![ListenerConfig {
+                id: "http".into(),
+                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+                protocol: ListenerProtocol::Http,
+                ..ListenerConfig::default()
+            }],
+            upstreams: vec![make_http_upstream("up", origin_addr)],
+            caches,
+            routes,
+            ..Config::default()
+        }
+    };
+
+    let read_head_gen = || -> u64 {
+        let head_file = std::fs::read_dir(&purge_dir)
+            .expect("read purge_dir")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("purge-head-"))
+                    && p.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            })
+            .expect("head file must exist");
+        let val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(head_file).expect("read head")).expect("json");
+        val["generation"].as_u64().expect("generation u64")
+    };
+
+    let node_a = ServerBuilder::new(make_cfg(root_a.clone(), "=404"))
+        .with_handler(OptLocHandler)
+        .build()
+        .expect("build a")
+        .start()
+        .await
+        .expect("start a");
+    let node_a_plain = ServerBuilder::new(make_cfg(root_a.clone(), "=404"))
+        .build()
+        .expect("build a plain")
+        .start()
+        .await
+        .expect("start a plain");
+    let node_b = ServerBuilder::new(make_cfg(root_b.clone(), "=404"))
+        .build()
+        .expect("build b")
+        .start()
+        .await
+        .expect("start b");
+    let addr_a = node_a.bound_listeners()[0].local_addr;
+    let addr_a_plain = node_a_plain.bound_listeners()[0].local_addr;
+    let addr_b = node_b.bound_listeners()[0].local_addr;
+
+    // Prime cache entries on B (target + controls).
+    for (host_hdr, uri) in [
+        ("inv.example", "/obj/change"),
+        ("inv.example", "/obj/added"),
+        ("inv.example", "/obj/gap_keep"),
+        ("inv.example:8081", "/obj/gap_keep"),
+        ("other.example", "/obj/gap_keep"),
+    ] {
+        let (p1, _) = send_h1(
+            addr_b,
+            Request::builder()
+                .uri(uri)
+                .header(HOST, host_hdr)
+                .body(Full::new(Bytes::new()))
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(p1.status, StatusCode::OK);
+        let (p2, _) = send_h1(
+            addr_b,
+            Request::builder()
+                .uri(uri)
+                .header(HOST, host_hdr)
+                .body(Full::new(Bytes::new()))
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(
+            p2.headers.get("x-cache").and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+    }
+
+    // 1. Cached PUT with no-op handler and `Content-Location: /spa/missing` (`=404`) must
+    //    publish ONLY 1 generation (no redundant drift-check follow-up).
+    let (p_put1, _) = send_h1(
+        addr_a,
+        Request::builder()
+            .method("PUT")
+            .uri("/obj/change")
+            .header(HOST, "inv.example")
+            .header("x-test-content-location", "/spa/missing")
+            .body(Full::new(Bytes::new()))
+            .expect("put1"),
+    )
+    .await;
+    assert_eq!(p_put1.status, StatusCode::OK);
+    assert_eq!(
+        read_head_gen(),
+        1,
+        "no-op handler must not emit a redundant follow-up drift-check generation"
+    );
+    let (p_b1, b_b1) = send_h1(
+        addr_b,
+        Request::builder()
+            .uri("/obj/change")
+            .header(HOST, "inv.example")
+            .body(Full::new(Bytes::new()))
+            .expect("get1"),
+    )
+    .await;
+    assert_eq!(
+        p_b1.headers.get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    assert_eq!(b_b1.as_ref(), b"v2:/obj/change");
+
+    // 2. Control without handler: also increments generation by +1.
+    let (p_put2, _) = send_h1(
+        addr_a_plain,
+        Request::builder()
+            .method("PUT")
+            .uri("/obj/change")
+            .header(HOST, "inv.example")
+            .header("x-test-content-location", "/spa/missing")
+            .body(Full::new(Bytes::new()))
+            .expect("put2"),
+    )
+    .await;
+    assert_eq!(p_put2.status, StatusCode::OK);
+    assert_eq!(read_head_gen(), 2);
+    let (p_b2, b_b2) = send_h1(
+        addr_b,
+        Request::builder()
+            .uri("/obj/change")
+            .header(HOST, "inv.example")
+            .body(Full::new(Bytes::new()))
+            .expect("get2"),
+    )
+    .await;
+    assert_eq!(
+        p_b2.headers.get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    assert_eq!(b_b2.as_ref(), b"v3:/obj/change");
+
+    // 3. Control with handler adding a genuinely new `Location: /obj/added`: increments by +2
+    //    (cumulative follow-up) and invalidates BOTH `/obj/change` and `/obj/added` on B.
+    let (p_put3, _) = send_h1(
+        addr_a,
+        Request::builder()
+            .method("PUT")
+            .uri("/obj/change")
+            .header(HOST, "inv.example")
+            .header("x-test-content-location", "/spa/missing")
+            .header("x-filter-add-location", "/obj/added")
+            .body(Full::new(Bytes::new()))
+            .expect("put3"),
+    )
+    .await;
+    assert_eq!(p_put3.status, StatusCode::OK);
+    assert_eq!(read_head_gen(), 4);
+    for uri in ["/obj/change", "/obj/added"] {
+        let (p_res, b_res) = send_h1(
+            addr_b,
+            Request::builder()
+                .uri(uri)
+                .header(HOST, "inv.example")
+                .body(Full::new(Bytes::new()))
+                .expect("get3"),
+        )
+        .await;
+        assert_eq!(
+            p_res.headers.get("x-cache").and_then(|v| v.to_str().ok()),
+            Some("MISS"),
+            "{uri} must be invalidated by cumulative follow-up"
+        );
+        assert_eq!(b_res.as_ref(), format!("v4:{uri}").as_bytes());
+    }
+
+    // 4a. Three consecutive uncached PUTs with `Content-Location: /spa/missing` (`=404`) before
+    //     B polls must coalesce drift checks so matching-config B keeps ALL entries HIT.
+    for _ in 0..3 {
+        let (p_d, _) = send_h1(
+            addr_a_plain,
+            Request::builder()
+                .method("PUT")
+                .uri("/api/update")
+                .header(HOST, "inv.example")
+                .header("x-test-content-location", "/spa/missing")
+                .body(Full::new(Bytes::new()))
+                .expect("put drift"),
+        )
+        .await;
+        assert_eq!(p_d.status, StatusCode::OK);
+    }
+    assert_eq!(read_head_gen(), 7);
+    for host_hdr in ["inv.example", "inv.example:8081", "other.example"] {
+        let (p_k, b_k) = send_h1(
+            addr_b,
+            Request::builder()
+                .uri("/obj/gap_keep")
+                .header(HOST, host_hdr)
+                .body(Full::new(Bytes::new()))
+                .expect("get keep"),
+        )
+        .await;
+        assert_eq!(
+            p_k.headers.get("x-cache").and_then(|v| v.to_str().ok()),
+            Some("HIT"),
+            "coalesced drift-check-only notifications must not flush matching peer {host_hdr}"
+        );
+        assert_eq!(b_k.as_ref(), b"v1:/obj/gap_keep");
+    }
+
+    // 4b. Reload B to drifted `try_files = ["$uri", "/obj/peer2"]`, prime `/spa/missing`, send
+    //     2 consecutive drift-check PUTs on A before B polls -> B's `/spa/missing` becomes MISS,
+    //     while `:8081` and `other.example` stay HIT.
+    node_b
+        .reload_config(make_cfg(root_b.clone(), "/obj/peer2"), false)
+        .await
+        .expect("reload b drifted");
+    let (_, b_prime) = send_h1(
+        addr_b,
+        Request::builder()
+            .uri("/spa/missing")
+            .header(HOST, "inv.example")
+            .body(Full::new(Bytes::new()))
+            .expect("prime drift"),
+    )
+    .await;
+    assert_eq!(b_prime.as_ref(), b"v7:/obj/peer2");
+    for _ in 0..2 {
+        let (p_d2, _) = send_h1(
+            addr_a_plain,
+            Request::builder()
+                .method("PUT")
+                .uri("/api/update")
+                .header(HOST, "inv.example")
+                .header("x-test-content-location", "/spa/missing")
+                .body(Full::new(Bytes::new()))
+                .expect("put drift2"),
+        )
+        .await;
+        assert_eq!(p_d2.status, StatusCode::OK);
+    }
+    assert_eq!(read_head_gen(), 9);
+    let (p_b_drift, b_b_drift) = send_h1(
+        addr_b,
+        Request::builder()
+            .uri("/spa/missing")
+            .header(HOST, "inv.example")
+            .body(Full::new(Bytes::new()))
+            .expect("get drift"),
+    )
+    .await;
+    assert_eq!(
+        p_b_drift
+            .headers
+            .get("x-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS"),
+        "coalesced drift-check-only notifications must still evict drifted peer"
+    );
+    assert_eq!(b_b_drift.as_ref(), b"v9:/obj/peer2");
+    for host_hdr in ["inv.example:8081", "other.example"] {
+        let (p_k, b_k) = send_h1(
+            addr_b,
+            Request::builder()
+                .uri("/obj/gap_keep")
+                .header(HOST, host_hdr)
+                .body(Full::new(Bytes::new()))
+                .expect("get keep after drift"),
+        )
+        .await;
+        assert_eq!(
+            p_k.headers.get("x-cache").and_then(|v| v.to_str().ok()),
+            Some("HIT"),
+            "{host_hdr} must remain isolated during coalesced drift-check eviction"
+        );
+        assert_eq!(b_k.as_ref(), b"v1:/obj/gap_keep");
+    }
+
+    node_a.shutdown_gracefully().await.expect("sd a");
+    node_a_plain
+        .shutdown_gracefully()
+        .await
+        .expect("sd a plain");
+    node_b.shutdown_gracefully().await.expect("sd b");
+    origin_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn distributed_invalidation_handles_filter_reload_race_and_per_origin_drift_cursor() {
+    use gateaegis_core::body::RequestBody;
+    use gateaegis_core::handler::{
+        BoxFuture, ConnectionInfo, ProxyHandler, RequestMeta, UpstreamPeerOverride,
+    };
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct PauseLocCtx {
+        pause: bool,
+        set_loc: Option<String>,
+        replace_loc: bool,
+    }
+
+    struct PauseLocHandler {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl ProxyHandler for PauseLocHandler {
+        type Ctx = PauseLocCtx;
+
+        fn new_ctx(&self) -> Self::Ctx {
+            PauseLocCtx::default()
+        }
+
+        fn handle_request<'a>(
+            &'a self,
+            _conn: &'a ConnectionInfo,
+            _meta: &'a RequestMeta,
+            _ctx: &'a mut Self::Ctx,
+            _req: Request<RequestBody>,
+        ) -> BoxFuture<'a, Response<GateBody>> {
+            Box::pin(async { Response::new(GateBody::empty()) })
+        }
+
+        fn upstream_peer<'a>(
+            &'a self,
+            _conn: &'a ConnectionInfo,
+            _meta: &'a RequestMeta,
+            ctx: &'a mut Self::Ctx,
+            req: &'a Request<RequestBody>,
+            _default_upstream: &'a str,
+        ) -> BoxFuture<'a, Option<UpstreamPeerOverride>> {
+            ctx.pause = req.headers().contains_key("x-pause-filter");
+            ctx.set_loc = req
+                .headers()
+                .get("x-filter-set-location")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            ctx.replace_loc = req.headers().contains_key("x-filter-replace");
+            Box::pin(async { None })
+        }
+
+        fn response_filter<'a>(
+            &'a self,
+            _conn: &'a ConnectionInfo,
+            _meta: &'a RequestMeta,
+            ctx: &'a mut Self::Ctx,
+            resp: &'a mut Response<GateBody>,
+        ) -> BoxFuture<'a, ()> {
+            let pause = ctx.pause;
+            let set_loc = ctx.set_loc.clone();
+            let replace_loc = ctx.replace_loc;
+            let entered = Arc::clone(&self.entered);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                if pause {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                if replace_loc {
+                    resp.headers_mut().remove(http::header::LOCATION);
+                    resp.headers_mut().remove(http::header::CONTENT_LOCATION);
+                }
+                if let Some(val) = set_loc
+                    && let Ok(hv) = HeaderValue::from_str(&val)
+                {
+                    resp.headers_mut().insert(http::header::LOCATION, hv);
+                }
+            })
+        }
+    }
+
+    let dir = unique_temp_dir("dist-inv-filter-reload-cursor");
+    let purge_dir = dir.join("purge");
+    let root_a = dir.join("static-a");
+    let root_b = dir.join("static-b");
+    std::fs::create_dir_all(&purge_dir).expect("mkdir purge");
+    std::fs::create_dir_all(&root_a).expect("mkdir a");
+    std::fs::create_dir_all(&root_b).expect("mkdir b");
+
+    let ver = Arc::new(AtomicUsize::new(1));
+    let ver_srv = Arc::clone(&ver);
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin_listener.local_addr().expect("origin addr");
+    let origin_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = origin_listener.accept().await else {
+                break;
+            };
+            let ver_c = Arc::clone(&ver_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let ver_h = Arc::clone(&ver_c);
+                    async move {
+                        let method = req.method().clone();
+                        let path = req.uri().path().to_string();
+                        let loc = req
+                            .headers()
+                            .get("x-test-location")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        if method == http::Method::PUT {
+                            let v = ver_h.fetch_add(1, Ordering::AcqRel) + 1;
+                            let mut b = Response::builder().status(StatusCode::OK);
+                            if let Some(l) = loc {
+                                b = b.header(http::header::LOCATION, l);
+                            }
+                            return Ok::<_, hyper::Error>(
+                                b.body(Full::new(Bytes::from(format!("put-{v}"))))
+                                    .expect("put resp"),
+                            );
+                        }
+                        let v = ver_h.load(Ordering::Acquire);
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CACHE_CONTROL, "public, max-age=120")
+                                .body(Full::new(Bytes::from(format!("v{v}:{path}"))))
+                                .expect("get resp"),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let make_cfg = |static_root: PathBuf, spa_fallback: &str| {
+        let mut caches = BTreeMap::new();
+        caches.insert(
+            "c1".to_string(),
+            CacheConfig {
+                memory_max_bytes: 16 * 1024 * 1024,
+                disk_dir: None,
+                disk_max_bytes: 0,
+                max_object_bytes: 1024 * 1024,
+                collapsed_forwarding: true,
+                read_while_writer: false,
+                l2_write_policy: CacheL2WritePolicy::Never,
+                max_vary_variants: 4,
+                encrypt_l2_at_rest: false,
+                l2_key_file: None,
+                origin_shield_upstream: None,
+                distributed_purge_dir: Some(purge_dir.clone()),
+            },
+        );
+        let mut routes = Vec::new();
+        for (idx, host_name) in ["inv.example", "other.example"].iter().enumerate() {
+            routes.push(RouteConfig {
+                id: Some(format!("obj_{idx}")),
+                listener: "http".into(),
+                host: (*host_name).into(),
+                path_prefix: Some("/obj/".into()),
+                action: RouteAction::Proxy {
+                    upstream: "up".into(),
+                    cache: Some("c1".into()),
+                },
+                ..RouteConfig::default()
+            });
+            routes.push(RouteConfig {
+                id: Some(format!("api_{idx}")),
+                listener: "http".into(),
+                host: (*host_name).into(),
+                path_prefix: Some("/api/".into()),
+                action: RouteAction::Proxy {
+                    upstream: "up".into(),
+                    cache: None,
+                },
+                ..RouteConfig::default()
+            });
+            routes.push(RouteConfig {
+                id: Some(format!("spa_{idx}")),
+                listener: "http".into(),
+                host: (*host_name).into(),
+                path_prefix: Some("/spa/".into()),
+                strip_prefix: Some("/spa".into()),
+                try_files: vec!["$uri".into(), spa_fallback.into()],
+                action: RouteAction::StaticFiles {
+                    root: static_root.clone(),
+                    index: "index.html".into(),
+                    precompressed: false,
+                    dynamic_compression: false,
+                    autoindex: AutoIndexFormat::Off,
+                    mime_types: BTreeMap::new(),
+                    default_type: None,
+                },
+                ..RouteConfig::default()
+            });
+        }
+        Config {
+            listeners: vec![ListenerConfig {
+                id: "http".into(),
+                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+                protocol: ListenerProtocol::Http,
+                ..ListenerConfig::default()
+            }],
+            upstreams: vec![make_http_upstream("up", origin_addr)],
+            caches,
+            routes,
+            ..Config::default()
+        }
+    };
+
+    let read_head_gen = || -> u64 {
+        let head_file = std::fs::read_dir(&purge_dir)
+            .expect("read purge_dir")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("purge-head-"))
+                    && p.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            })
+            .expect("head file must exist");
+        let val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(head_file).expect("read head")).expect("json");
+        val["generation"].as_u64().expect("generation u64")
+    };
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let node_a = ServerBuilder::new(make_cfg(root_a.clone(), "=404"))
+        .with_handler(PauseLocHandler {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        })
+        .build()
+        .expect("build a")
+        .start()
+        .await
+        .expect("start a");
+    let node_b = ServerBuilder::new(make_cfg(root_b.clone(), "=404"))
+        .build()
+        .expect("build b")
+        .start()
+        .await
+        .expect("start b");
+    let addr_a = node_a.bound_listeners()[0].local_addr;
+    let addr_b = node_b.bound_listeners()[0].local_addr;
+
+    // Part 1: Filter-added or filter-replaced Location to status-terminal `/spa/missing` while
+    // peer B polls the upstream generation and then reloads `spa_0` to `/obj/targetN`.
+    for (case_idx, (put_uri, upstream_loc, replace_flag, expected_ver)) in [
+        ("/obj/changed", None, false, 2usize),
+        ("/api/update", None, false, 3usize),
+        ("/obj/changed", Some("/obj/original"), true, 4usize),
+        ("/api/update", Some("/obj/original"), true, 5usize),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let target_path = format!("/obj/target{case_idx}");
+        node_b
+            .reload_config(make_cfg(root_b.clone(), "=404"), false)
+            .await
+            .expect("reset b =404");
+        let (_, _) = send_h1(
+            addr_b,
+            Request::builder()
+                .uri(&target_path)
+                .header(HOST, "inv.example")
+                .body(Full::new(Bytes::new()))
+                .expect("prime1"),
+        )
+        .await;
+        let (p_hit, _) = send_h1(
+            addr_b,
+            Request::builder()
+                .uri(&target_path)
+                .header(HOST, "inv.example")
+                .body(Full::new(Bytes::new()))
+                .expect("prime2"),
+        )
+        .await;
+        assert_eq!(
+            p_hit.headers.get("x-cache").and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+
+        let mut req_b = Request::builder()
+            .method("PUT")
+            .uri(put_uri)
+            .header(HOST, "inv.example")
+            .header("x-pause-filter", "1")
+            .header("x-filter-set-location", "/spa/missing");
+        if let Some(ul) = upstream_loc {
+            req_b = req_b.header("x-test-location", ul);
+        }
+        if replace_flag {
+            req_b = req_b.header("x-filter-replace", "1");
+        }
+        let put_req = req_b.body(Full::new(Bytes::new())).expect("put req");
+        let put_task = tokio::spawn(async move { send_h1(addr_a, put_req).await });
+        entered.notified().await;
+
+        let (_, _) = send_h1(
+            addr_b,
+            Request::builder()
+                .uri("/obj/poll_sync")
+                .header(HOST, "inv.example")
+                .body(Full::new(Bytes::new()))
+                .expect("poll sync"),
+        )
+        .await;
+        node_b
+            .reload_config(make_cfg(root_b.clone(), &target_path), false)
+            .await
+            .expect("reload b target");
+
+        release.notify_one();
+        let (p_put, _) = put_task.await.expect("join put");
+        assert_eq!(p_put.status, StatusCode::OK);
+
+        let (p_after, b_after) = send_h1(
+            addr_b,
+            Request::builder()
+                .uri("/spa/missing")
+                .header(HOST, "inv.example")
+                .body(Full::new(Bytes::new()))
+                .expect("get after"),
+        )
+        .await;
+        assert_eq!(
+            p_after.headers.get("x-cache").and_then(|v| v.to_str().ok()),
+            Some("MISS"),
+            "case {case_idx}: newly added/replaced status-terminal Location must invalidate reloaded peer"
+        );
+        assert_eq!(
+            b_after.as_ref(),
+            format!("v{expected_ver}:{target_path}").as_bytes()
+        );
+    }
+
+    // Equivalent relative -> absolute Location rewrite without introducing a new canonical target
+    // must still publish only 1 generation.
+    let gen_before_equiv = read_head_gen();
+    let (p_equiv, _) = send_h1(
+        addr_a,
+        Request::builder()
+            .method("PUT")
+            .uri("/obj/changed")
+            .header(HOST, "inv.example")
+            .header("x-test-location", "/spa/missing")
+            .header("x-filter-replace", "1")
+            .header("x-filter-set-location", "http://inv.example/spa/missing")
+            .body(Full::new(Bytes::new()))
+            .expect("equiv put"),
+    )
+    .await;
+    assert_eq!(p_equiv.status, StatusCode::OK);
+    assert_eq!(
+        read_head_gen(),
+        gen_before_equiv + 1,
+        "equivalent relative-to-absolute Location rewrite must not emit an extra generation"
+    );
+
+    // Part 2: Per-origin cursor filtering on multi-generation drift history.
+    node_b
+        .reload_config(make_cfg(root_b.clone(), "/obj/peer_drift"), false)
+        .await
+        .expect("reload b drift");
+    let (p_inv_drift, _) = send_h1(
+        addr_a,
+        Request::builder()
+            .method("PUT")
+            .uri("/api/update")
+            .header(HOST, "inv.example")
+            .header("x-test-location", "/spa/missing")
+            .body(Full::new(Bytes::new()))
+            .expect("inv drift"),
+    )
+    .await;
+    assert_eq!(p_inv_drift.status, StatusCode::OK);
+    for (host_hdr, uri) in [
+        ("inv.example", "/obj/stay_inv"),
+        ("inv.example:8081", "/obj/stay_port"),
+        ("other.example", "/obj/evict_other"),
+    ] {
+        let (_, _) = send_h1(
+            addr_b,
+            Request::builder()
+                .uri(uri)
+                .header(HOST, host_hdr)
+                .body(Full::new(Bytes::new()))
+                .expect("prime"),
+        )
+        .await;
+        let (p2, _) = send_h1(
+            addr_b,
+            Request::builder()
+                .uri(uri)
+                .header(HOST, host_hdr)
+                .body(Full::new(Bytes::new()))
+                .expect("prime hit"),
+        )
+        .await;
+        assert_eq!(
+            p2.headers.get("x-cache").and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+    }
+
+    for _ in 0..2 {
+        let (p_oth, _) = send_h1(
+            addr_a,
+            Request::builder()
+                .method("PUT")
+                .uri("/api/update")
+                .header(HOST, "other.example")
+                .header("x-test-location", "/spa/missing")
+                .body(Full::new(Bytes::new()))
+                .expect("other drift"),
+        )
+        .await;
+        assert_eq!(p_oth.status, StatusCode::OK);
+    }
+
+    let (p_oth_after, _) = send_h1(
+        addr_b,
+        Request::builder()
+            .uri("/obj/evict_other")
+            .header(HOST, "other.example")
+            .body(Full::new(Bytes::new()))
+            .expect("get other"),
+    )
+    .await;
+    assert_eq!(
+        p_oth_after
+            .headers
+            .get("x-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS"),
+        "other.example must be evicted by its new drift checks"
+    );
+    for (host_hdr, uri) in [
+        ("inv.example", "/obj/stay_inv"),
+        ("inv.example:8081", "/obj/stay_port"),
+    ] {
+        let (pk, _) = send_h1(
+            addr_b,
+            Request::builder()
+                .uri(uri)
+                .header(HOST, host_hdr)
+                .body(Full::new(Bytes::new()))
+                .expect("get inv"),
+        )
+        .await;
+        assert_eq!(
+            pk.headers.get("x-cache").and_then(|v| v.to_str().ok()),
+            Some("HIT"),
+            "{host_hdr} must NOT replay already-consumed drift check from an earlier generation"
+        );
+    }
+
+    // Part 3: Distinct public URI added/replaced in `response_filter` resolving to an
+    // already-committed publisher Exact key across a peer `rewrite ... last` reload.
+    let make_alias_cfg = |static_root: PathBuf, alias_target: &str| {
+        let mut cfg = make_cfg(static_root, "=404");
+        for route in &mut cfg.routes {
+            if route.id.as_deref() == Some("obj_0") {
+                route.rewrites = vec![gateaegis_core::acl::RewriteRuleConfig {
+                    pattern: "^/obj/alias$".into(),
+                    replacement: alias_target.into(),
+                    flag: gateaegis_core::acl::RewriteFlag::Last,
+                }];
+            }
+        }
+        cfg
+    };
+    node_a
+        .reload_config(make_alias_cfg(root_a.clone(), "/obj/original"), false)
+        .await
+        .expect("reload a alias");
+    for (case_idx, (put_uri, upstream_loc, replace_flag)) in [
+        ("/obj/original", None, false),
+        ("/api/update", None, false),
+        ("/obj/changed", Some("/obj/original"), true),
+        ("/api/update", Some("/obj/original"), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let target_path = format!("/obj/alias_target{case_idx}");
+        node_b
+            .reload_config(make_alias_cfg(root_b.clone(), "/obj/original"), false)
+            .await
+            .expect("reset b alias");
+        let (_, _) = send_h1(
+            addr_b,
+            Request::builder()
+                .uri(&target_path)
+                .header(HOST, "inv.example")
+                .body(Full::new(Bytes::new()))
+                .expect("prime alias 1"),
+        )
+        .await;
+        let (p_hit, _) = send_h1(
+            addr_b,
+            Request::builder()
+                .uri(&target_path)
+                .header(HOST, "inv.example")
+                .body(Full::new(Bytes::new()))
+                .expect("prime alias 2"),
+        )
+        .await;
+        assert_eq!(
+            p_hit.headers.get("x-cache").and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+
+        let ver_before = ver.load(Ordering::Acquire);
+        let mut req_b = Request::builder()
+            .method("PUT")
+            .uri(put_uri)
+            .header(HOST, "inv.example")
+            .header("x-pause-filter", "1")
+            .header("x-filter-set-location", "/obj/alias");
+        if let Some(ul) = upstream_loc {
+            req_b = req_b.header("x-test-location", ul);
+        }
+        if replace_flag {
+            req_b = req_b.header("x-filter-replace", "1");
+        }
+        let put_req = req_b.body(Full::new(Bytes::new())).expect("put alias");
+        let put_task = tokio::spawn(async move { send_h1(addr_a, put_req).await });
+        entered.notified().await;
+
+        let (_, _) = send_h1(
+            addr_b,
+            Request::builder()
+                .uri("/obj/poll_sync_alias")
+                .header(HOST, "inv.example")
+                .body(Full::new(Bytes::new()))
+                .expect("poll sync alias"),
+        )
+        .await;
+        node_b
+            .reload_config(make_alias_cfg(root_b.clone(), &target_path), false)
+            .await
+            .expect("reload b alias target");
+
+        release.notify_one();
+        let (p_put, _) = put_task.await.expect("join put alias");
+        assert_eq!(p_put.status, StatusCode::OK);
+
+        let (p_after, b_after) = send_h1(
+            addr_b,
+            Request::builder()
+                .uri("/obj/alias")
+                .header(HOST, "inv.example")
+                .body(Full::new(Bytes::new()))
+                .expect("get alias after"),
+        )
+        .await;
+        assert_eq!(
+            p_after.headers.get("x-cache").and_then(|v| v.to_str().ok()),
+            Some("MISS"),
+            "alias case {case_idx}: newly added/replaced distinct public URI resolving to same publisher key must invalidate reloaded peer"
+        );
+        assert_eq!(
+            b_after.as_ref(),
+            format!("v{}:{target_path}", ver_before + 1).as_bytes()
+        );
+    }
+
+    // Part 4: Pure drift-check-only follow-up across 3 consecutive drift generations must NOT
+    // break drift history or flush unrelated ports on a matching-config peer.
+    node_a
+        .reload_config(make_cfg(root_a.clone(), "=404"), false)
+        .await
+        .expect("reload a p4");
+    node_b
+        .reload_config(make_cfg(root_b.clone(), "=404"), false)
+        .await
+        .expect("reload b p4");
+    let (_, _) = send_h1(
+        addr_b,
+        Request::builder()
+            .uri("/obj/keep_p4")
+            .header(HOST, "inv.example:8081")
+            .body(Full::new(Bytes::new()))
+            .expect("prime p4 1"),
+    )
+    .await;
+    let (p4_hit, _) = send_h1(
+        addr_b,
+        Request::builder()
+            .uri("/obj/keep_p4")
+            .header(HOST, "inv.example:8081")
+            .body(Full::new(Bytes::new()))
+            .expect("prime p4 2"),
+    )
+    .await;
+    assert_eq!(
+        p4_hit.headers.get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    let gen_p4_start = read_head_gen();
+    let (p_d1, _) = send_h1(
+        addr_a,
+        Request::builder()
+            .method("PUT")
+            .uri("/api/update")
+            .header(HOST, "inv.example")
+            .header("x-test-location", "/spa/a")
+            .body(Full::new(Bytes::new()))
+            .expect("p4 put1"),
+    )
+    .await;
+    assert_eq!(p_d1.status, StatusCode::OK);
+    let (p_d2, _) = send_h1(
+        addr_a,
+        Request::builder()
+            .method("PUT")
+            .uri("/api/update")
+            .header(HOST, "inv.example")
+            .header("x-test-location", "/spa/a")
+            .header("x-filter-replace", "1")
+            .header("x-filter-set-location", "/spa/b")
+            .body(Full::new(Bytes::new()))
+            .expect("p4 put2"),
+    )
+    .await;
+    assert_eq!(p_d2.status, StatusCode::OK);
+    assert_eq!(read_head_gen(), gen_p4_start + 3);
+    let (p4_after, _) = send_h1(
+        addr_b,
+        Request::builder()
+            .uri("/obj/keep_p4")
+            .header(HOST, "inv.example:8081")
+            .body(Full::new(Bytes::new()))
+            .expect("get p4 keep"),
+    )
+    .await;
+    assert_eq!(
+        p4_after
+            .headers
+            .get("x-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT"),
+        "pure drift-check follow-up across 3 generations must preserve drift history and keep :8081 HIT"
+    );
+
+    node_a.shutdown_gracefully().await.expect("sd a");
+    node_b.shutdown_gracefully().await.expect("sd b");
+    origin_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
