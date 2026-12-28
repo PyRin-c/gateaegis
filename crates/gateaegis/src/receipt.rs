@@ -8,7 +8,7 @@ use gateaegis_core::receipts::{Receipt, ReceiptPhase, ReceiptReason};
     after_long_help = "Enable issuance with [server.receipts] and route_ids = [\"support\"]. Each entry must name a unique explicit route ID (1–64 ASCII letters, digits, '-' or '_'; up to 256 IDs). Use fixed identifiers without personal data. ttl_secs defaults to 900 (1–86400) and max_entries defaults to 2048 (1–16384). The local [admin] endpoint is required for lookup. Receipts expire in memory and are cleared on configuration reload."
 )]
 pub(crate) struct Args {
-    /// Configuration file containing the [admin] endpoint.
+    /// Configuration file containing the admin endpoint.
     #[arg(short, long)]
     config: PathBuf,
     /// The 32 hexadecimal digits from the x-gateaegis-receipt response header.
