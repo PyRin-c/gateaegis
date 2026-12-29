@@ -24,6 +24,23 @@ impl PolicyPaths {
         let mut paths = config_file_destinations(config);
         if let Some(audit) = &config.server.audit_log {
             paths.extend([(audit.path.as_path(), 0), (audit.key_file.as_path(), 0)]);
+            if let Some(lifecycle) = &audit.lifecycle {
+                paths.push((lifecycle.checkpoint_file.as_path(), 0));
+                paths.extend(lifecycle.key_history.iter().map(|key| (key.as_path(), 0)));
+                // Segments, locks, and atomic checkpoint writes use the surrounding directories.
+                paths.extend(
+                    [&audit.path, &lifecycle.checkpoint_file]
+                        .into_iter()
+                        .map(|file| {
+                            let parent = file
+                                .parent()
+                                .filter(|path| !path.as_os_str().is_empty())
+                                .unwrap_or_else(|| Path::new("."));
+                            (parent, 0)
+                        }),
+                );
+                paths.extend(lifecycle.archive_directory.as_deref().map(|path| (path, 0)));
+            }
         }
         let security = config
             .server

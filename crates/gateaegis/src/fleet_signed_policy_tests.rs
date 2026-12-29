@@ -302,6 +302,38 @@ async fn settled_signed_release_survives_restart_and_planned_rotation() -> io::R
 }
 
 #[tokio::test]
+async fn signed_fleet_direct_rollback_records_the_restarted_instance() -> io::Result<()> {
+    let fixture = NodeFixture::new("edge", None)?;
+    let server = fixture.start().await?;
+    let target = fixture.target(1, fixture.identity.clone())?;
+    fixture.agent.reconcile(&target).await?;
+    let deployed: Journal = load(&fixture.agent.journal)?;
+    server
+        .shutdown_gracefully()
+        .await
+        .map_err(io::Error::other)?;
+
+    let restarted = fixture.start().await?;
+    let rollback = Target {
+        rollback: true,
+        ..target
+    };
+    let restored = fixture.agent.reconcile(&rollback).await?;
+    let rolled_back: Journal = load(&fixture.agent.journal)?;
+    let client = Agent::client(fixture.config.as_bytes())?;
+    let live = active(&client).await?;
+    assert_eq!(rolled_back.policy, live.policy);
+    assert_ne!(rolled_back.policy, deployed.policy);
+    assert_eq!(rolled_back.generation, restored);
+    assert_eq!(fs::read_to_string(&fixture.agent.cfg)?, fixture.config);
+    assert_eq!(fixture.agent.reconcile(&rollback).await?, restored);
+    restarted
+        .shutdown_gracefully()
+        .await
+        .map_err(io::Error::other)
+}
+
+#[tokio::test]
 async fn signed_fleet_canary_rolls_back_after_later_node_refuses() -> io::Result<()> {
     let store = tempfile::tempdir()?;
     let first = NodeFixture::new("canary", Some(store.path()))?;

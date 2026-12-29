@@ -759,7 +759,7 @@ impl Agent {
         Ok(published.generation)
     }
 
-    async fn restore(&self, client: &AdminClient, j: &Journal) -> io::Result<u64> {
+    async fn restore(&self, client: &AdminClient, j: &Journal) -> io::Result<Live> {
         let bytes = read(&self.backup)?;
         if digest(&bytes) != j.previous_sha256 {
             return Err(invalid("backup digest mismatch"));
@@ -788,7 +788,7 @@ impl Agent {
                 return Err(invalid("restored configuration drift"));
             }
             self.verify(client, &observed).await?;
-            return Ok(generation);
+            return Ok(observed);
         }
         if j.result == Some(true) && disk != j.target.config_digest()? {
             return Err(invalid("deployed configuration drift"));
@@ -796,6 +796,7 @@ impl Agent {
         let pending = Journal {
             generation,
             result: None,
+            policy: observed.policy.clone(),
             ..j.clone()
         };
         save(&self.journal, &pending)?;
@@ -803,7 +804,10 @@ impl Agent {
         // response can also leave its successor live. Re-publish the backup
         // conditionally so the running and on-disk versions converge.
         match self.install(client, &observed, &disk, &bytes, None).await {
-            Ok(next) => Ok(next),
+            Ok(generation) => Ok(Live {
+                generation,
+                ..observed
+            }),
             Err(error) => {
                 if let InstallFailure::Refused {
                     generation: rejected,
@@ -925,7 +929,9 @@ impl Agent {
             }
             // Recover an interrupted switch before doing anything else.
             // If the controller has advanced, the next poll starts its revision.
-            j.generation = self.restore(client, &j).await?;
+            let restored = self.restore(client, &j).await?;
+            j.generation = restored.generation;
+            j.policy = restored.policy;
             j.target.rollback = true;
             j.result = Some(true);
             save(&self.journal, &j)?;
@@ -1028,7 +1034,9 @@ impl Agent {
                     .await?;
                     j.refusal = Some(*reason);
                 } else {
-                    j.generation = self.restore(client, &j).await?;
+                    let restored = self.restore(client, &j).await?;
+                    j.generation = restored.generation;
+                    j.policy = restored.policy;
                 }
                 j.result = Some(false);
                 save(&self.journal, &j)?;

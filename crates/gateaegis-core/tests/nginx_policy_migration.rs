@@ -335,6 +335,33 @@ fn nginx_security_diff_flags_global_error_page_transitions() {
 }
 
 #[test]
+fn nginx_security_diff_flags_the_winning_directory_index_transition() {
+    let config = converted(
+        "server { listen 127.0.0.1:18443 default_server; server_name fallback.test; location /docs/ { root /synthetic; index index.html; } }",
+    );
+    let selected = config
+        .routes
+        .iter()
+        .position(|route| route.path_prefix.as_deref() == Some("/docs/"))
+        .expect("directory route");
+    let guard = AegisPolicy::from_toml_str(
+        "version = 1\nmode = 'strict'\n[[scopes]]\nhost = 'unlisted.test'\npath_exact = '/docs/'\nrequire_path_masking = true",
+    ).expect("directory policy");
+    let decision = guard.evaluate(&config);
+    assert!(!decision.allowed);
+    assert!(decision.findings.iter().any(|finding| {
+        finding.code == "internal_route_transition" && finding.kind == FindingKind::Unknown
+    }));
+    let diff = compare(&config, &config).expect("security comparison");
+    assert!(diff.changes.iter().any(|change| {
+        change.control == "dynamic_request_handling"
+            && change.kind == ChangeKind::Unknown
+            && change.location.before_route == Some(selected)
+            && change.location.after_route == Some(selected)
+    }));
+}
+
+#[test]
 fn nginx_security_diff_compares_effective_method_sets_and_root_matchers() {
     let source = "http { server { listen 127.0.0.1:18443; location / { limit_except GET { deny all; } return 200 ok; } } }";
     let restricted = converted(source);

@@ -1328,6 +1328,39 @@ async fn signed_strict_preset_audits_conditional_refusals_across_segments() {
     let preflight = fixture.json(&[check.as_slice(), &flags].concat(), 0);
     assert_eq!(preflight["aegis_guard"]["verified"], identity);
 
+    let revision_history = fixture.path("state/revisions.jsonl");
+    let before = fs::read(&revision_history).unwrap();
+    for (checkpoint, archive) in [
+        ("state/managed-checkpoints/current", None),
+        ("pins/current", Some(fixture.path("trust/archived-audit"))),
+    ] {
+        let mut overlapping = config.clone();
+        let lifecycle = overlapping
+            .server
+            .audit_log
+            .as_mut()
+            .unwrap()
+            .lifecycle
+            .as_mut()
+            .unwrap();
+        lifecycle.checkpoint_file = fixture.path(checkpoint);
+        lifecycle.archive_directory = archive;
+        fixture.write(
+            "overlapping.toml",
+            toml::to_string_pretty(&overlapping).unwrap(),
+        );
+        let failed = fixture.json(
+            &[
+                &["check", "--config", "overlapping.toml", "--syntax-only"][..],
+                &flags,
+            ]
+            .concat(),
+            1,
+        );
+        assert_eq!(failed["error"], "config_validation");
+    }
+    assert_eq!(fs::read(revision_history).unwrap(), before);
+
     let mut weaker = config.clone();
     weaker.server.audit_log = None;
     let weaker = toml::to_string_pretty(&weaker).unwrap();

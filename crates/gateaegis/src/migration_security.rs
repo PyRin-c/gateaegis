@@ -91,6 +91,11 @@ impl Report {
         // Validate exactly what will be handed to GateAegis. Converter defaults and the
         // serialization boundary must be included in the gate.
         let candidate = Config::from_toml_str(&migration.toml).map_err(|err| err.log_code())?;
+        if let Some(policy) = policy {
+            policy
+                .validate_destinations(&candidate)
+                .map_err(|err| err.log_code())?;
+        }
         self.aegis_guard = policy.map(|policy| policy.evaluate(&candidate));
         self.security_diff = baseline
             .map(|before| compare(before, &candidate))

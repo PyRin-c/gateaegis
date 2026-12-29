@@ -723,6 +723,7 @@ fn dynamic_route(route: &RouteConfig) -> bool {
         || !route.error_pages.is_empty()
         || !route.wasm_plugins.is_empty()
         || route.upstream_var.is_some()
+        || (route.nginx.is_some() && matches!(route.action, RouteAction::StaticFiles { .. }))
 }
 
 fn same_matcher(old: &RouteConfig, new: &RouteConfig) -> bool {

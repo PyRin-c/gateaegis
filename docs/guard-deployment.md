@@ -9,6 +9,8 @@
 
 ## Use a signed policy during nginx migration
 
+Keep the managed journal directory, checkpoint directory and archive outside the policy, signature, trust and revision-state locations. Signed preflight and activation reject overlapping destinations. After a settled deployment restarts under the same verified policy, Fleet can roll it back using the fresh instance. A restart during an unresolved switch still requires operator reconciliation. [Fleet rollout](fleet-rollout.md)
+
 Run conversion against an independently trusted baseline. Use a separate output path outside the policy and trust stores.
 
 ```sh

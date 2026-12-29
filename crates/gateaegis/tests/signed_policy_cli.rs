@@ -315,6 +315,20 @@ fn signed_nginx_migration_gates_output_without_advancing_revision() {
     let raw = String::from_utf8(cli.read("nginx.conf")).expect("synthetic nginx source");
     cli.write(
         "nginx.conf",
+        raw.replace(
+            "server_name fallback.test;",
+            "server_name fallback.test; root state;",
+        )
+        .as_bytes(),
+    );
+    let overlap = cli.run(&migrate("candidate.toml"));
+    assert_eq!(overlap.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&overlap.stdout).expect("overlap JSON");
+    assert_eq!(report["error"], "config_validation");
+    assert_eq!(cli.read("candidate.toml"), candidate);
+
+    cli.write(
+        "nginx.conf",
         raw.replace("auth_basic fixture; auth_basic_user_file users; ", "")
             .as_bytes(),
     );
