@@ -2356,10 +2356,17 @@ http {
 ";
     let report = migrate_nginx_conf(conf).expect("migrate");
     assert!(
-        !report.has_manual_actions(),
-        "unexpected manual actions: {:?}",
+        report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity
+                == gateaegis_core::MigrationSeverity::ManualActionRequired
+                && diagnostic.directive == "listen"
+                && diagnostic.message.contains("trusted_proxies")),
+        "missing the strict-mode diagnostic for the required trust policy: {:?}",
         report.diagnostics
     );
+    assert!(report.config.validate().is_err());
     let l = &report.config.listeners[0];
     assert!(l.proxy_protocol);
     assert!(l.socket_options.reuseport);

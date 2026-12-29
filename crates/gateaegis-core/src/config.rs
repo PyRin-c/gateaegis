@@ -139,6 +139,9 @@ pub struct ServerConfigSection {
     /// Optional admission and resource policy for protected inference routes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference: Option<crate::inference::InferenceConfig>,
+    /// Optional bounded buffering by explicit ordinary HTTP proxy route ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub proxy_buffers: BTreeMap<String, ProxyBufferPolicy>,
     /// Maximum graceful drain timeout in milliseconds during shutdown.
     #[serde(default = "default_graceful_shutdown_timeout_ms")]
     pub graceful_shutdown_timeout_ms: u64,
@@ -183,6 +186,7 @@ impl Default for ServerConfigSection {
         Self {
             publication: BTreeMap::new(),
             inference: None,
+            proxy_buffers: BTreeMap::new(),
             graceful_shutdown_timeout_ms: default_graceful_shutdown_timeout_ms(),
             trusted_proxies: Vec::new(),
             access_log: None,
@@ -197,6 +201,26 @@ impl Default for ServerConfigSection {
             receipts: None,
         }
     }
+}
+
+/// Complete-message buffering for selected ordinary HTTP proxy routes.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyBufferPolicy {
+    /// Collect a finite client upload before dispatch to the upstream.
+    pub request: Option<HttpBufferLimit>,
+    /// Collect a finite origin response before sending downstream headers.
+    pub response: Option<HttpBufferLimit>,
+}
+
+/// A byte cap and total time allowed to read one buffered HTTP message body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpBufferLimit {
+    /// The maximum body bytes held in this buffer.
+    pub max_bytes: usize,
+    /// The whole collection deadline in milliseconds.
+    pub timeout_ms: u64,
 }
 
 /// Mandatory bounded resource limits.
@@ -942,6 +966,51 @@ pub struct FastCgiUpstreamConfig {
     pub max_response_body_bytes: usize,
 }
 
+/// Virtual-server and HTTP behavior carried by an nginx migration.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // Independent nginx on/off directives.
+pub struct NginxRouteConfig {
+    /// Virtual server identifier shared by its locations and host aliases.
+    pub server: String,
+    /// Primary server name, used when the request supplies no host.
+    #[serde(default)]
+    pub server_name: String,
+    /// Select this server for unrecognized hosts on the route's listener.
+    #[serde(default)]
+    pub default_server: bool,
+    /// Server context used when no location matches.
+    #[serde(default)]
+    pub fallback: bool,
+    /// Run the server return before matching locations.
+    #[serde(default)]
+    pub server_return: bool,
+    /// Literal index names searched after the static action's first index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub index_fallbacks: Vec<String>,
+    /// Use the migrated nginx MIME table and gzip-only static representation negotiation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub static_representations: bool,
+    /// Effective migrated `client_max_body_size`, capped by the server-wide limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_body_bytes: Option<usize>,
+    /// Default proxy Host, taken from the authority in `proxy_pass`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_host: Option<String>,
+    /// Apply configured error pages to origin responses.
+    #[serde(default)]
+    pub proxy_intercept_errors: bool,
+    /// Keep local redirects relative.
+    #[serde(default)]
+    pub relative_redirects: bool,
+    /// Omit the listener port in absolute redirects.
+    #[serde(default)]
+    pub omit_redirect_port: bool,
+    /// Use the primary server name in absolute redirects.
+    #[serde(default)]
+    pub server_name_in_redirect: bool,
+}
+
 /// Declarative routing rule.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -953,6 +1022,9 @@ pub struct RouteConfig {
     pub listener: String,
     /// Expected HTTP `Host` / `:authority` (exact, `*.example.com`, or `*`).
     pub host: String,
+    /// Optional virtual-server routing and HTTP behavior from nginx migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nginx: Option<NginxRouteConfig>,
     /// Exact URL path match (Nginx `location = /path`; highest path priority).
     #[serde(default)]
     pub path_exact: Option<String>,
@@ -1639,6 +1711,7 @@ impl Config {
         if let Some(inference) = &self.server.inference {
             inference.validate(self)?;
         }
+        self.validate_proxy_buffers()?;
         let tls_profile_names: HashSet<&str> =
             self.tls_profiles.keys().map(String::as_str).collect();
         let wasm_plugin_ids: HashSet<&str> = self.wasm_plugins.keys().map(String::as_str).collect();
@@ -1651,6 +1724,52 @@ impl Config {
             &wasm_plugin_ids,
         )?;
 
+        Ok(())
+    }
+
+    fn validate_proxy_buffers(&self) -> Result<(), Error> {
+        for (id, policy) in &self.server.proxy_buffers {
+            let Some(route) = self.routes.iter().find(|r| r.id.as_deref() == Some(id)) else {
+                return Err(Error::ConfigParse(format!(
+                    "server.proxy_buffers.{id} must reference an explicit route ID"
+                )));
+            };
+            if !matches!(route.action, RouteAction::Proxy { .. })
+                || self
+                    .server
+                    .inference
+                    .as_ref()
+                    .is_some_and(|c| c.routes.contains_key(id))
+            {
+                return Err(Error::ConfigParse(format!(
+                    "server.proxy_buffers.{id} applies to ordinary HTTP proxy routes only"
+                )));
+            }
+            if policy.request.is_none() && policy.response.is_none() {
+                return Err(Error::ConfigParse(format!(
+                    "server.proxy_buffers.{id} requires a request or response limit"
+                )));
+            }
+            for (direction, limit) in [("request", policy.request), ("response", policy.response)] {
+                if let Some(limit) = limit
+                    && (!(1..=crate::body::MAX_HTTP_BUFFER_BYTES).contains(&limit.max_bytes)
+                        || !(1..=3_600_000).contains(&limit.timeout_ms))
+                {
+                    return Err(Error::ConfigParse(format!(
+                        "server.proxy_buffers.{id}.{direction} requires max_bytes from 1 to 67108864 and timeout_ms from 1 to 3600000"
+                    )));
+                }
+            }
+        }
+        for route in &self.routes {
+            if let Some(limit) = route.nginx.as_ref().and_then(|cfg| cfg.max_body_bytes)
+                && !(1..=crate::body::MAX_HTTP_BUFFER_BYTES).contains(&limit)
+            {
+                return Err(Error::ConfigParse(
+                    "routes.nginx.max_body_bytes must be from 1 to 67108864".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -2605,6 +2724,9 @@ impl Config {
         memcached_ids: &HashSet<&str>,
     ) -> Result<(), Error> {
         let mut route_ids: HashSet<Cow<'_, str>> = HashSet::with_capacity(self.routes.len());
+        let mut listener_modes = BTreeMap::new();
+        let mut nginx_defaults = BTreeMap::new();
+        let mut nginx_contexts = HashSet::new();
         for (idx, route) in self.routes.iter().enumerate() {
             let effective_id = match &route.id {
                 Some(id) => {
@@ -2639,10 +2761,57 @@ impl Config {
                     "route[{idx}] host must not be empty"
                 )));
             }
+            let migrated = route.nginx.is_some();
+            if listener_modes
+                .insert(&route.listener, migrated)
+                .is_some_and(|mode| mode != migrated)
+            {
+                return Err(Error::ConfigValidation(format!(
+                    "route[{idx}] cannot mix nginx virtual servers and native routes on one listener"
+                )));
+            }
             if route.host.trim() != "*" {
-                gateaegis_tls::validate_server_name(&route.host).map_err(|err| {
+                let name = if migrated {
+                    route.host.strip_prefix("*.").unwrap_or(&route.host)
+                } else {
+                    &route.host
+                };
+                gateaegis_tls::validate_server_name(name).map_err(|err| {
                     Error::ConfigValidation(format!("route[{idx}] has invalid host: {err}"))
                 })?;
+            }
+            if let Some(nginx) = &route.nginx {
+                let invalid_context = (nginx.fallback || nginx.server_return)
+                    && !nginx_contexts.insert((
+                        &route.listener,
+                        &nginx.server,
+                        route.host.to_ascii_lowercase(),
+                    ));
+                let conflicting_default = nginx.default_server
+                    && nginx_defaults
+                        .insert(&route.listener, &nginx.server)
+                        .is_some_and(|server| server != &nginx.server);
+                if nginx.server.trim().is_empty() || invalid_context || conflicting_default {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}] has an invalid or conflicting nginx server context/default"
+                    )));
+                }
+                if let Some(host) = &nginx.proxy_host
+                    && (host.parse::<http::uri::Authority>().is_err()
+                        || host.contains('@')
+                        || !matches!(route.action, RouteAction::Proxy { .. }))
+                {
+                    return Err(Error::ConfigValidation(format!(
+                        "route[{idx}].nginx.proxy_host must be a valid upstream authority on a proxy route"
+                    )));
+                }
+                for index in &nginx.index_fallbacks {
+                    crate::fastcgi::validate_safe_fs_segment(index).map_err(|err| {
+                        Error::ConfigValidation(format!(
+                            "route[{idx}] invalid nginx index candidate: {err}"
+                        ))
+                    })?;
+                }
             }
 
             let matcher_count = usize::from(route.path_exact.is_some())

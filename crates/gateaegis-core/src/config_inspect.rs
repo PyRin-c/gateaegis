@@ -12,7 +12,7 @@ use http::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::acl::{CompiledAccessList, RequestVars, RewriteOutcome, evaluate_rewrites};
+use crate::acl::{CompiledAccessList, RequestVars, RewriteOutcome, evaluate_route_rewrites};
 use crate::config::{Config, ListenerProtocol, RouteAction, RouteConfig};
 use crate::error::Error;
 use crate::http_sec::validate_and_normalize_path;
@@ -342,8 +342,8 @@ fn explain_request_with_context(
         .find(|listener| listener.id == listener_id)
         .ok_or_else(|| Error::ConfigValidation(format!("unknown listener '{listener_id}'")))?;
     let listener_tls = tls_summary(config, listener);
-    let matched = table.match_request(&listener_id, &normalized_host, &normalized_path);
-    let Some(matched) = matched else {
+    let matched = table.match_compiled(&listener_id, &normalized_host, &normalized_path);
+    let Some(compiled) = matched else {
         warnings
             .push("no declarative route matched; runtime ProxyHandler behavior is unknown".into());
         return Ok(RequestExplanation {
@@ -357,6 +357,7 @@ fn explain_request_with_context(
             warnings,
         });
     };
+    let matched = crate::router::build_matched_route(compiled, &normalized_path);
     let route = *context.routes.get(matched.id).ok_or_else(|| {
         Error::ConfigValidation("matched route is absent from configuration".into())
     })?;
@@ -369,7 +370,7 @@ fn explain_request_with_context(
     }
     let (rewrite, rewrite_dynamic) = explain_rewrite(
         &matched,
-        &route.rewrites,
+        route,
         if listener.protocol == ListenerProtocol::Https {
             "https"
         } else {
@@ -381,8 +382,12 @@ fn explain_request_with_context(
         request,
     );
     let mut dynamic = rewrite_dynamic;
-    let action = action_summary(&route.action);
-    append_dynamic_controls(route, &mut dynamic);
+    let action = if compiled.nginx_slash_redirect(&normalized_path) {
+        "redirect status=301 (nginx trailing slash)".into()
+    } else {
+        append_dynamic_controls(route, &mut dynamic);
+        action_summary(&route.action)
+    };
     let inference_limits = config.server.inference.as_ref().and_then(|inference| {
         let profile = inference.routes.get(matched.id)?;
         dynamic.push(
@@ -556,10 +561,18 @@ fn inspect_config_validated(config: &Config) -> Vec<ConfigInspectionDiagnostic> 
         (
             r.listener.clone(),
             r.host.trim().trim_end_matches('.').to_ascii_lowercase(),
+            r.nginx.as_ref().map(|nginx| nginx.server.clone()),
         )
     };
     for (index, route) in config.routes.iter().enumerate() {
         let id = effective_route_id(route, index);
+        if route
+            .nginx
+            .as_ref()
+            .is_some_and(|nginx| nginx.fallback || nginx.server_return)
+        {
+            continue;
+        }
         let key = (host_key(route), route_matcher_key(route));
         if let Some(previous) = first.get(&key) {
             diagnostics.push(ConfigInspectionDiagnostic {
@@ -867,7 +880,7 @@ fn rate_summary(config: &Config, route: &RouteConfig, inference_limits: Option<S
 
 fn explain_rewrite(
     matched: &crate::router::MatchedRoute<'_>,
-    rewrite_configs: &[crate::acl::RewriteRuleConfig],
+    route: &RouteConfig,
     scheme: &str,
     path: &str,
     query: Option<&str>,
@@ -890,17 +903,17 @@ fn explain_rewrite(
         request_uri: &request.path,
         ..RequestVars::default()
     };
-    match evaluate_rewrites(matched.rewrites, path, query, &vars) {
+    match evaluate_route_rewrites(matched.rewrites, path, query, &vars, route.nginx.is_some()) {
         RewriteOutcome::NoMatch => ("configured, no match".into(), Vec::new()),
         RewriteOutcome::Break { path, .. } => {
-            let (path, dynamic) = sanitize_rewrite_path(&path, rewrite_configs);
+            let (path, dynamic) = sanitize_rewrite_path(&path, &route.rewrites);
             (
                 format!("break -> {path}"),
                 [vec!["rewrite result is declarative only".into()], dynamic].concat(),
             )
         }
         RewriteOutcome::Last { path, .. } => {
-            let (path, dynamic) = sanitize_rewrite_path(&path, rewrite_configs);
+            let (path, dynamic) = sanitize_rewrite_path(&path, &route.rewrites);
             (
                 format!("last -> {path} (re-route not executed)"),
                 [
@@ -942,6 +955,15 @@ fn append_dynamic_controls(route: &RouteConfig, dynamic: &mut Vec<String>) {
         }
         RouteAction::StaticFiles { .. } => {
             dynamic.push("filesystem contents and existence are unknown".into());
+            if route.nginx.is_some() {
+                dynamic.push(
+                    "directory redirects and index location selection require filesystem access"
+                        .into(),
+                );
+            }
+        }
+        RouteAction::FixedResponse { body, .. } if route.nginx.is_some() && body.contains('$') => {
+            dynamic.push("fixed response variable expansion is unknown".into());
         }
         RouteAction::Redirect { location, .. } if location.contains('$') => {
             dynamic.push("redirect variable expansion is unknown".into());

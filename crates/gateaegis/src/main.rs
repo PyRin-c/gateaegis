@@ -283,7 +283,7 @@ enum MigrateSource {
         /// Optional output file path for `gateaegis.toml` (defaults to stdout).
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Exit with non-zero status if any directive requires manual follow-up.
+        /// Write only if the generated TOML validates and no manual follow-up is required.
         #[arg(long)]
         strict: bool,
     },
@@ -292,7 +292,7 @@ enum MigrateSource {
     VerifyNginx {
         /// Source `nginx.conf` used for conversion and optional syntax validation.
         input: PathBuf,
-        /// GateAegis configuration to verify.  Defaults to the in-memory migration result.
+        /// GateAegis configuration to verify. Defaults to the round-tripped migration output.
         #[arg(long)]
         config: Option<PathBuf>,
         /// JSONL request cases with optional `expect` fields.
@@ -901,8 +901,8 @@ fn run_migrate_nginx(input: &Path, output: Option<&Path>, strict: bool) -> ExitC
         );
     }
 
-    // Check `--strict` BEFORE writing/overwriting the destination file so an existing config
-    // is never clobbered on a failed strict migration (G14).
+    // The report includes semantic validation of the serialized TOML. Check it before
+    // touching the destination, including when the destination already exists.
     if strict && report.has_manual_actions() {
         eprintln!("migration aborted due to manual-action items (--strict enabled)");
         return ExitCode::FAILURE;
@@ -1266,17 +1266,23 @@ fn run_verify_nginx(
         eprintln!("nginx verification FAILED: {err}");
         return ExitCode::FAILURE;
     }
-    let report = match verify_expectations(&config, &replay) {
-        Ok(report) => report,
-        Err(err) => {
-            eprintln!("nginx verification FAILED during replay: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
     let migration_failed = migration
         .diagnostics
         .iter()
         .any(|diagnostic| diagnostic.severity == MigrationSeverity::ManualActionRequired);
+    let report = match verify_expectations(&config, &replay) {
+        Ok(report) => report,
+        Err(err) => {
+            for diagnostic in &migration.diagnostics {
+                eprintln!(
+                    "  line {} [{:?}] `{}` — {}",
+                    diagnostic.line, diagnostic.severity, diagnostic.directive, diagnostic.message
+                );
+            }
+            eprintln!("nginx verification FAILED during replay: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let replay_failed = report.checks.iter().any(|check| !check.passed);
     if json {
         let status = print_json_report(
@@ -1297,13 +1303,13 @@ fn run_verify_nginx(
         "nginx migration diagnostics: {}",
         migration.diagnostics.len()
     );
-    println!("replay cases: {}", report.cases);
     for diagnostic in &migration.diagnostics {
         println!(
-            "  line {} [{:?}] {}",
-            diagnostic.line, diagnostic.severity, diagnostic.message
+            "  line {} [{:?}] `{}` — {}",
+            diagnostic.line, diagnostic.severity, diagnostic.directive, diagnostic.message
         );
     }
+    println!("replay cases: {}", report.cases);
     for check in &report.checks {
         if check.passed {
             println!("  [{}] PASS", check.index);

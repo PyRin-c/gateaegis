@@ -434,11 +434,15 @@ pub struct RequestVars<'a> {
 
 /// Expands Nginx-style `$var` placeholders in a declarative string value.
 pub fn expand_request_vars(template: &str, vars: &RequestVars<'_>) -> String {
+    expand_route_vars(template, vars, false)
+}
+
+pub(crate) fn expand_route_vars(template: &str, vars: &RequestVars<'_>, nginx: bool) -> String {
     if !template.contains('$') {
         return template.to_string();
     }
     let mut out = String::with_capacity(template.len() + 32);
-    let _ = visit_request_vars(template, vars, |part| {
+    let _ = visit_route_vars(template, vars, nginx, |part| {
         out.push_str(part);
         Some(())
     });
@@ -449,6 +453,15 @@ pub fn expand_request_vars(template: &str, vars: &RequestVars<'_>) -> String {
 pub(crate) fn visit_request_vars(
     template: &str,
     vars: &RequestVars<'_>,
+    append: impl FnMut(&str) -> Option<()>,
+) -> Option<()> {
+    visit_route_vars(template, vars, false, append)
+}
+
+fn visit_route_vars(
+    template: &str,
+    vars: &RequestVars<'_>,
+    nginx: bool,
     mut append: impl FnMut(&str) -> Option<()>,
 ) -> Option<()> {
     let bytes = template.as_bytes();
@@ -484,6 +497,8 @@ pub(crate) fn visit_request_vars(
             "remote_addr" => vars.remote_addr,
             "uri" => vars.uri,
             "args" | "query_string" => vars.args,
+            "is_args" if nginx && vars.args.is_empty() => "",
+            "is_args" if nginx => "?",
             "request_uri" => vars.request_uri,
             "proxy_add_x_forwarded_for" => {
                 if let Some(existing) = vars.x_forwarded_for
@@ -504,6 +519,12 @@ pub(crate) fn visit_request_vars(
             other => {
                 if let Some(val) = vars.custom_vars.and_then(|custom| custom.get(other)) {
                     val.as_str()
+                } else if nginx && let Some(name) = other.strip_prefix("arg_") {
+                    vars.args
+                        .split('&')
+                        .filter_map(|arg| arg.split_once('='))
+                        .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value))
+                        .unwrap_or("")
                 } else if let Some(suffix) = other.strip_prefix("http_")
                     && let Some(headers) = vars.req_headers
                 {
@@ -532,13 +553,23 @@ pub fn evaluate_rewrites(
     existing_query: Option<&str>,
     vars: &RequestVars<'_>,
 ) -> RewriteOutcome {
+    evaluate_route_rewrites(rules, path, existing_query, vars, false)
+}
+
+pub(crate) fn evaluate_route_rewrites(
+    rules: &[CompiledRewriteRule],
+    path: &str,
+    existing_query: Option<&str>,
+    vars: &RequestVars<'_>,
+    nginx: bool,
+) -> RewriteOutcome {
     for rule in rules {
         // Constant replacements need neither captures nor a second buffer.
         let target = if rule.replacement.contains('$') {
             let Some(caps) = rule.regex.captures(path) else {
                 continue;
             };
-            let expanded = expand_request_vars(&rule.replacement, vars);
+            let expanded = expand_route_vars(&rule.replacement, vars, nginx);
             if expanded.contains('$') {
                 let mut target = String::with_capacity(expanded.len() + 16);
                 caps.expand(&expanded, &mut target);
@@ -748,9 +779,9 @@ pub const fn is_add_header_default_status(status: StatusCode) -> bool {
     )
 }
 
-fn expand_or_borrow<'a>(tmpl: &'a str, vars: &RequestVars<'_>) -> Cow<'a, str> {
+fn expand_or_borrow<'a>(tmpl: &'a str, vars: &RequestVars<'_>, nginx: bool) -> Cow<'a, str> {
     if tmpl.contains('$') {
-        Cow::Owned(expand_request_vars(tmpl, vars))
+        Cow::Owned(expand_route_vars(tmpl, vars, nginx))
     } else {
         Cow::Borrowed(tmpl)
     }
@@ -776,6 +807,17 @@ pub fn apply_response_header_mutations(
     expires: Option<&ExpiresConfig>,
     vars: &RequestVars<'_>,
 ) {
+    apply_route_response_headers(status, headers, add_headers, expires, vars, false);
+}
+
+pub(crate) fn apply_route_response_headers(
+    status: StatusCode,
+    headers: &mut HeaderMap,
+    add_headers: &[AddHeaderConfig],
+    expires: Option<&ExpiresConfig>,
+    vars: &RequestVars<'_>,
+    nginx: bool,
+) {
     let default_ok = is_add_header_default_status(status);
     for rule in add_headers {
         if !rule.always && !default_ok {
@@ -784,7 +826,11 @@ pub fn apply_response_header_mutations(
         let Ok(name) = HeaderName::from_bytes(rule.name.as_bytes()) else {
             continue;
         };
-        let Some(val) = expanded_header(expand_or_borrow(&rule.value, vars)) else {
+        let value = expand_or_borrow(&rule.value, vars, nginx);
+        if nginx && value.is_empty() {
+            continue;
+        }
+        let Some(val) = expanded_header(value) else {
             continue;
         };
         if rule.overwrite {
@@ -842,7 +888,7 @@ pub fn apply_proxy_request_headers(
         let Ok(name) = HeaderName::from_bytes(raw_name.as_bytes()) else {
             continue;
         };
-        let expanded = expand_or_borrow(tmpl, vars);
+        let expanded = expand_or_borrow(tmpl, vars, false);
         if expanded.is_empty() {
             headers.remove(&name);
         } else if let Some(val) = expanded_header(expanded) {
@@ -862,6 +908,29 @@ pub fn apply_proxy_response_mutations(
     cookie_flags: &[CookieFlagRule],
     vars: &RequestVars<'_>,
 ) {
+    apply_route_proxy_response_mutations(
+        headers,
+        hide_headers,
+        redirect_rules,
+        cookie_domains,
+        cookie_paths,
+        cookie_flags,
+        vars,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_route_proxy_response_mutations(
+    headers: &mut HeaderMap,
+    hide_headers: &[String],
+    redirect_rules: &[RewritePrefixRule],
+    cookie_domains: &[RewritePrefixRule],
+    cookie_paths: &[RewritePrefixRule],
+    cookie_flags: &[CookieFlagRule],
+    vars: &RequestVars<'_>,
+    nginx: bool,
+) {
     // 1. `proxy_hide_header`
     for raw_name in hide_headers {
         if let Ok(name) = HeaderName::from_bytes(raw_name.as_bytes()) {
@@ -874,11 +943,11 @@ pub fn apply_proxy_response_mutations(
         && let Some(loc_val) = headers.get(LOCATION).and_then(|v| v.to_str().ok())
     {
         for rule in redirect_rules {
-            let from = expand_or_borrow(&rule.from, vars);
+            let from = expand_or_borrow(&rule.from, vars, nginx);
             if !from.is_empty()
                 && let Some(rest) = loc_val.strip_prefix(from.as_ref())
             {
-                let mut rewritten = expand_request_vars(&rule.to, vars);
+                let mut rewritten = expand_route_vars(&rule.to, vars, nginx);
                 rewritten.push_str(rest);
                 if let Some(hv) = expanded_header(Cow::Owned(rewritten)) {
                     headers.insert(LOCATION, hv);
@@ -905,6 +974,7 @@ pub fn apply_proxy_response_mutations(
                     cookie_paths,
                     cookie_flags,
                     vars,
+                    nginx,
                 );
                 if let Ok(hv) = HeaderValue::from_maybe_shared(Bytes::from(mutated)) {
                     headers.append(SET_COOKIE, hv);
@@ -920,6 +990,7 @@ fn mutate_set_cookie(
     paths: &[RewritePrefixRule],
     flag_rules: &[CookieFlagRule],
     vars: &RequestVars<'_>,
+    nginx: bool,
 ) -> String {
     let mut fields = raw.split(';').map(str::trim);
     let head = fields.next().unwrap_or_default();
@@ -933,18 +1004,18 @@ fn mutate_set_cookie(
             let v_trim = v.trim();
             if k_trim.eq_ignore_ascii_case("domain") {
                 for rule in domains {
-                    let from = expand_or_borrow(&rule.from, vars);
+                    let from = expand_or_borrow(&rule.from, vars, nginx);
                     if v_trim.eq_ignore_ascii_case(from.as_ref()) {
-                        let to = expand_or_borrow(&rule.to, vars);
+                        let to = expand_or_borrow(&rule.to, vars, nginx);
                         *attr = Cow::Owned(format!("Domain={to}"));
                         break;
                     }
                 }
             } else if k_trim.eq_ignore_ascii_case("path") {
                 for rule in paths {
-                    let from = expand_or_borrow(&rule.from, vars);
+                    let from = expand_or_borrow(&rule.from, vars, nginx);
                     if let Some(rest) = v_trim.strip_prefix(from.as_ref()) {
-                        let to = expand_or_borrow(&rule.to, vars);
+                        let to = expand_or_borrow(&rule.to, vars, nginx);
                         *attr = Cow::Owned(format!("Path={to}{rest}"));
                         break;
                     }
@@ -1261,4 +1332,24 @@ mod tests {
         assert!(cookie.contains("HttpOnly"));
         assert!(cookie.contains("SameSite=Lax"));
     }
+}
+#[test]
+fn nginx_query_variables_are_route_scoped() {
+    let vars = RequestVars {
+        args: "Q=one%20two&q=three",
+        ..RequestVars::default()
+    };
+    let template = "${arg_q}|$arg_missing|$is_args|$args";
+    assert_eq!(
+        expand_request_vars(template, &vars),
+        "${arg_q}|$arg_missing|$is_args|Q=one%20two&q=three"
+    );
+    assert_eq!(
+        expand_route_vars(template, &vars, true),
+        "one%20two||?|Q=one%20two&q=three"
+    );
+    assert_eq!(
+        expand_route_vars(template, &RequestVars::default(), true),
+        "|||"
+    );
 }
