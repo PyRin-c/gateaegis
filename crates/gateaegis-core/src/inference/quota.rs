@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -43,20 +43,6 @@ pub struct Budget {
     pub input_cost_per_token: u64,
     /// Cost units charged per output token.
     pub output_cost_per_token: u64,
-}
-
-/// Tracks when the proxy has reached an actual upstream send attempt.
-#[derive(Clone, Default)]
-pub(crate) struct Dispatch(Arc<AtomicBool>);
-
-impl Dispatch {
-    pub(crate) fn mark(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    pub(crate) fn sent(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
 }
 
 pub(crate) struct Ledger(Backend);

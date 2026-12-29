@@ -29,6 +29,8 @@ stale_after_ms = 3000
 - The default `observe` mode records the recommendation and sends the weighted power-of-two-choices (P2C) decision. Use `enforce` only after validating a benefit for the intended workload. Neither mode sends a second inference request.
 - The gateway polls the fixed path on each worker separately. GET requests carry no client credentials or prompt. Polling reuses the upstream transport policy and limits concurrency to eight scrapes per server. A response must fit within 1 MiB without compression. The poll interval may be 100–60,000 ms. The scrape deadline must be positive and at most one poll interval. Staleness starts no earlier than the interval plus the deadline and no later than 300,000 ms.
 
+- For `h3`, each scrape uses a separate QUIC connection. With `prefer_h3`, the QUIC handshake can use up to half of the scrape timeout, capped by the upstream connect timeout. Only a handshake timeout allows a retry over TLS with negotiated HTTP/2, within the same scrape deadline.
+
 ## Decision and failure behavior
 
 Pin the [vLLM production metrics](https://docs.vllm.ai/en/stable/usage/metrics/) contract to the deployed version. Check for these three series per engine.
@@ -65,6 +67,8 @@ The [adjustments](../crates/gateaegis-core/src/inference/routing.rs) together co
 ### Fallback and exclusion
 
 Missing, invalid, stale or reset telemetry returns selection to P2C within the healthy authorized tier. A confirmed different model excludes that peer until a valid matching sample arrives. When no authorized live candidate remains the gateway rejects the request. An unsampled pool still relies on the operator's deployment boundary. Drain workloads before repurposing addresses and update the declared configuration when changing membership.
+
+Both modes honor `ejection_fail_closed`. By default, when passive ejection leaves no available worker, baseline P2C can still select an authorized worker that passes active health checks and is not marked `down`. Set `ejection_fail_closed = true` to return 503 in that case. A recovered primary takes priority for new requests. An already selected backup can proceed if it still passes the dispatch checks.
 
 ### Scheduling by estimated completion time
 

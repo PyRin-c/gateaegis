@@ -2510,9 +2510,7 @@ impl UpstreamRuntime {
         } else {
             None
         };
-        if let Some(dispatch) = req.extensions().get::<crate::inference::quota::Dispatch>() {
-            dispatch.mark();
-        }
+        SendProgress::mark_submission(req.extensions());
         let mut resp = tokio::time::timeout(header_timeout, sender.send_request(req))
             .await
             .map_err(|_| AttemptError {
@@ -2559,9 +2557,7 @@ impl UpstreamRuntime {
         } else {
             None
         };
-        if let Some(dispatch) = req.extensions().get::<crate::inference::quota::Dispatch>() {
-            dispatch.mark();
-        }
+        SendProgress::mark_submission(req.extensions());
         let mut resp = tokio::time::timeout(header_timeout, sender.send_request(req))
             .await
             .map_err(|_| AttemptError {
@@ -3332,10 +3328,19 @@ impl UpstreamRuntime {
         timeout: Duration,
         metrics: &ServerMetrics,
     ) -> Option<Vec<u8>> {
-        const MAX_METRICS_BYTES: usize = 1024 * 1024;
         tokio::time::timeout(timeout, async {
             let addr = endpoint.parse::<SocketAddr>().ok()?;
             self.ssrf.check_ip(addr.ip()).ok()?;
+            if self.http_version.uses_quic() {
+                match h3_client::inference_metrics(self, addr, path, timeout, metrics)
+                    .await
+                    .ok()?
+                {
+                    Some(bytes) => return Some(bytes),
+                    None if self.http_version == UpstreamHttpVersion::PreferH3 => {}
+                    None => return None,
+                }
+            }
             let dialed = self
                 .dial_transport(
                     addr,
@@ -3347,18 +3352,7 @@ impl UpstreamRuntime {
                 .await
                 .ok()?;
             let mut response = self.send_probe(dialed, endpoint, path).await?;
-            if !response.status().is_success()
-                || response
-                    .headers()
-                    .get_all(http::header::CONTENT_ENCODING)
-                    .iter()
-                    .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
-                || response
-                    .body()
-                    .size_hint()
-                    .upper()
-                    .is_some_and(|len| len > MAX_METRICS_BYTES as u64)
-            {
+            if !valid_metrics_response(&response, response.body().size_hint().upper()) {
                 return None;
             }
             let mut bytes = Vec::new();
@@ -3385,6 +3379,12 @@ impl UpstreamRuntime {
     ) -> Option<Response<hyper::body::Incoming>> {
         let use_h2 = match (&dialed, self.http_version) {
             (_, UpstreamHttpVersion::H2) => true,
+            (DialedTransport::Tls { alpn, .. }, UpstreamHttpVersion::PreferH3)
+                if alpn.as_deref() == Some("h2") =>
+            {
+                true
+            }
+            (_, UpstreamHttpVersion::H3 | UpstreamHttpVersion::PreferH3) => return None,
             (DialedTransport::Tls { alpn, .. }, UpstreamHttpVersion::Auto) => {
                 alpn.as_deref() == Some("h2")
             }
@@ -3423,6 +3423,18 @@ impl UpstreamRuntime {
             sender.send_request(req).await.ok()
         }
     }
+}
+
+const MAX_METRICS_BYTES: usize = 1024 * 1024;
+
+fn valid_metrics_response<B>(response: &Response<B>, length: Option<u64>) -> bool {
+    response.status().is_success()
+        && response
+            .headers()
+            .get_all(http::header::CONTENT_ENCODING)
+            .iter()
+            .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"))
+        && length.is_none_or(|len| len <= MAX_METRICS_BYTES as u64)
 }
 
 enum DialedTransport {
@@ -3873,8 +3885,8 @@ fn build_upstream_request(
     if orig.extensions.get::<CaptureEarlyHints>().is_some() {
         req.extensions_mut().insert(CaptureEarlyHints);
     }
-    if let Some(dispatch) = orig.extensions.get::<crate::inference::quota::Dispatch>() {
-        req.extensions_mut().insert(dispatch.clone());
+    if let Some(progress) = orig.extensions.get::<SendProgress>() {
+        req.extensions_mut().insert(progress.clone());
     }
 
     copy_end_to_end_headers(
@@ -3942,6 +3954,13 @@ fn build_upstream_request(
 pub(crate) struct SendProgress(Arc<core::sync::atomic::AtomicBool>);
 
 impl SendProgress {
+    // Receipts, publication deadlines and inference accounting share a send boundary.
+    fn mark_submission(extensions: &http::Extensions) {
+        if let Some(progress) = extensions.get::<Self>() {
+            progress.0.store(true, Ordering::Release);
+        }
+    }
+
     pub(crate) fn track(extensions: &mut http::Extensions) -> Self {
         extensions.get_or_insert_default::<Self>().clone()
     }
@@ -3956,9 +3975,6 @@ fn capture_final_request_snapshot(
     upstream_req: &Request<RequestBody>,
     proto: NegotiatedHttpProto,
 ) -> Option<PostFilterRequestSnapshot> {
-    if let Some(progress) = orig_parts.extensions.get::<SendProgress>() {
-        progress.0.store(true, Ordering::Release);
-    }
     orig_parts.extensions.get::<CaptureFinalRequestHeaders>()?;
     let mut headers = upstream_req.headers().clone();
     if proto != NegotiatedHttpProto::Http1
@@ -5565,6 +5581,8 @@ endpoints = [{{addr = "{stalled_addr}"}}]
         assert!(
             capture_final_request_snapshot(&parts, &upstream, NegotiatedHttpProto::Http1).is_none()
         );
+        assert!(!observer.started());
+        SendProgress::mark_submission(&parts.extensions);
         assert!(observer.started());
         assert!(SendProgress::track(&mut parts.extensions).started());
     }

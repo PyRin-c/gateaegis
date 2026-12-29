@@ -42,6 +42,13 @@ POST with `Content-Type: application/json` to
   mapping or external authentication result. Use `fixed_tenant` for one
   authenticated group. The tenant's exact model allowlist applies across
   routes. An optional route `models` list further restricts it.
+- JWT tenant IDs must be strings. Duplicate top-level keys in the JWT
+  header or payload are rejected when a JWT supplies an identity.
+- A POST continuity rule on a protected inference route fails configuration
+  validation. Publication windows are supported. When a window closes
+  before the upstream HTTP/2 request can start, the gateway preserves the
+  publication response and releases the reservation. Support receipts
+  distinguish an unsent request from a send without response headers.
 - Use one static upstream per protected route. Configuration validation
   limits transformations and dynamic routing. Custom Rust `ProxyHandler`
   instances cannot be combined with this profile. Make the model private

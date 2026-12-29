@@ -21,11 +21,12 @@ use crate::{
 
 use super::kv::{KvHints, KvQuery, MAX_HINT_RESPONSE_BYTES};
 use super::policy::{self, Limits};
-use super::quota::{Dispatch, Ledger, Reservation};
+use super::quota::{Ledger, Reservation};
 use super::routing::{RoutingPool, RoutingRequest};
 use super::scheduler::{Permit, Scheduler};
 use super::stream::{self, StreamContext};
 use super::{InferenceConfig, InferenceRoute, Outcome, Service, Tenant, Usage};
+use crate::proxy::SendProgress;
 
 const BUFFER_UNIT_BYTES: usize = 1024;
 const BUFFER_UNITS: usize = 32 * 1024;
@@ -254,7 +255,7 @@ pub(crate) async fn run(
     upstream: &Arc<UpstreamRuntime>,
     conn: &ConnectionInfo,
     meta: &RequestMeta,
-    request: Request<RequestBody>,
+    mut request: Request<RequestBody>,
     metrics: &Arc<ServerMetrics>,
     mut shutdown: watch::Receiver<bool>,
     routing: Option<&Arc<RoutingPool>>,
@@ -281,7 +282,8 @@ pub(crate) async fn run(
     let mut completion = Completion {
         metrics: Arc::clone(metrics),
         gateway: Arc::clone(gateway),
-        dispatch: Dispatch::default(),
+        dispatch: SendProgress::track(request.extensions_mut()),
+        received_headers: false,
         running: None,
         reservation: None,
         routing: None,
@@ -306,6 +308,10 @@ pub(crate) async fn run(
         .execute(request, upstream, &mut shutdown, &mut completion)
         .await
     {
+        Ok((response, _)) if response.extensions().get::<crate::DecisionTag>().is_some() => {
+            completion.finish(Outcome::Rejected, None);
+            response
+        }
         Ok((response, streaming)) => stream::observe(
             response,
             StreamContext {
@@ -321,7 +327,13 @@ pub(crate) async fn run(
         ),
         Err(failure) => {
             completion.finish(failure.outcome, None);
-            failure.response()
+            let mut response = failure.response();
+            if !completion.received_headers {
+                response
+                    .extensions_mut()
+                    .insert(crate::cache::DoNotCacheResponse);
+            }
+            response
         }
     }
 }
@@ -401,7 +413,6 @@ impl Preflight<'_> {
             self.request_id.clone(),
             checked.streaming,
         )?;
-        parts.extensions.insert(completion.dispatch.clone());
         if let Some(pool) = self.routing {
             let request =
                 RoutingRequest::for_inference(pool, input_tokens, checked.output_tokens, hints);
@@ -427,6 +438,10 @@ impl Preflight<'_> {
         )
         .await?
         .map_err(|(code, _)| Failure::engine(code))?;
+        if response.extensions().get::<crate::DecisionTag>().is_some() {
+            return Ok((response, false));
+        }
+        completion.received_headers = true;
         if !response.status().is_success() {
             return Err(Failure::engine(response.status()));
         }
@@ -872,7 +887,8 @@ impl ControlCall {
 struct Completion {
     metrics: Arc<ServerMetrics>,
     gateway: Arc<Gateway>,
-    dispatch: Dispatch,
+    dispatch: SendProgress,
+    received_headers: bool,
     running: Option<Permit>,
     reservation: Option<Reservation>,
     routing: Option<RoutingRequest>,
@@ -887,7 +903,7 @@ impl Completion {
             return;
         }
         self.finished = true;
-        let sent = self.dispatch.sent();
+        let sent = self.dispatch.started();
         self.metrics
             .inference
             .record_outcome(outcome, self.started.elapsed(), usage.as_ref());

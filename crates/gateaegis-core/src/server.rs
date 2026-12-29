@@ -5714,13 +5714,16 @@ pub(crate) async fn dispatch_http_request(
                         .jwks_upstream_id()
                         .and_then(|id| snap.upstreams.get(id));
                     if let Err(unauth) = jwt_auth
-                        .verify_request_with_role(
+                        .verify_request_with_identity(
                             &mut parts.headers,
                             remote_jwks_up,
                             conn_info,
                             &runtime.metrics,
                             shutdown.clone(),
-                            role_header,
+                            [
+                                role_header,
+                                inference.and_then(|(_, profile)| profile.tenant_header.as_deref()),
+                            ],
                         )
                         .await
                     {

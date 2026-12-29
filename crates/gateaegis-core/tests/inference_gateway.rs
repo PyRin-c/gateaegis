@@ -11,9 +11,12 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use gateaegis_core::AdminClient;
 use gateaegis_core::handler::DefaultHandler;
 use gateaegis_core::inference::Service;
+use gateaegis_core::receipts::ReceiptPhase;
 use gateaegis_core::{BodyError, Config, GateBody, ServerBuilder, ServerHandle};
+use gateaegis_platform::AdminEndpoint;
 use http::{Request, Response, StatusCode, header};
 use http_body::{Body, Frame};
 use http_body_util::{BodyExt, Full};
@@ -660,12 +663,31 @@ async fn inference_stream_timeout_and_disconnect_cancel_upstream() {
         .expect("gateway shutdown");
 }
 
+async fn receipt_phase(client: &AdminClient, response: &Response<Incoming>) -> ReceiptPhase {
+    let number = response.headers()["x-gateaegis-receipt"]
+        .to_str()
+        .expect("receipt");
+    client
+        .receipt(number)
+        .await
+        .expect("lookup")
+        .expect("issued receipt")
+        .phase
+}
+
 #[tokio::test]
 async fn inference_sheds_overload_and_releases_slot_after_header_timeout() {
     let auth = identity().await;
     let (engine, mut engines) = engine_with_header_gate(true).await;
     let (control, mut cancels) = control().await;
     let mut cfg = config(auth.addr, engine.addr, control.addr, 100, 3500);
+    let temp = tempfile::tempdir().expect("private admin directory");
+    let token_file = temp.path().join("admin.token");
+    cfg.admin = Some(AdminEndpoint::LoopbackToken {
+        bind: "127.0.0.1:0".parse().expect("loopback"),
+        token_file: token_file.clone(),
+    });
+    cfg.server.receipts = Some(toml::from_str("route_ids = ['chat']").expect("receipts"));
     let limits = cfg.server.inference.as_mut().expect("inference");
     limits.max_in_flight = 1;
     limits.max_pending = 0;
@@ -677,15 +699,27 @@ async fn inference_sheds_overload_and_releases_slot_after_header_timeout() {
     let gateway = start(cfg).await;
     let addr = gateway.bound_listeners()[0].local_addr;
 
+    let admin = AdminClient::new(AdminEndpoint::LoopbackToken {
+        bind: gateway
+            .bound_admin()
+            .expect("admin")
+            .local_addr
+            .expect("loopback"),
+        token_file,
+    })
+    .expect("admin client");
     let first = tokio::spawn(send(addr, PATH, "Bearer first-test-key", "beta", "mock"));
     let stalled = within(engines.recv()).await.expect("admitted engine call");
-    assert_eq!(
-        send_status(addr, "Bearer second-test-key", "acme", "mock").await,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    let (denied, _) = within(send(addr, PATH, "Bearer second-test-key", "acme", "mock")).await;
+    assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(receipt_phase(&admin, &denied).await, ReceiptPhase::NotSent);
     assert!(engines.try_recv().is_err());
     let (timed_out, _) = within(first).await.expect("header timeout response");
     assert_eq!(timed_out.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        receipt_phase(&admin, &timed_out).await,
+        ReceiptPhase::Unknown
+    );
     within(timed_out.collect())
         .await
         .expect("complete timeout response");
@@ -705,6 +739,10 @@ async fn inference_sheds_overload_and_releases_slot_after_header_timeout() {
     drop(admitted);
     let (response, _) = within(next).await.expect("next response");
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        receipt_phase(&admin, &response).await,
+        ReceiptPhase::ResponseHeaders
+    );
     within(response.collect())
         .await
         .expect("next response complete");

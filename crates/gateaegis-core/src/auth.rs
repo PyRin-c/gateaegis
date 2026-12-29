@@ -965,19 +965,26 @@ impl CompiledJwtAuth {
         metrics: &ServerMetrics,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(), Response<GateBody>> {
-        self.verify_request_with_role(headers, remote_upstream, conn_info, metrics, shutdown, None)
-            .await
+        self.verify_request_with_identity(
+            headers,
+            remote_upstream,
+            conn_info,
+            metrics,
+            shutdown,
+            [None, None],
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn verify_request_with_role(
+    pub(crate) async fn verify_request_with_identity(
         &self,
         headers: &mut HeaderMap,
         remote_upstream: Option<&Arc<UpstreamRuntime>>,
         conn_info: &ConnectionInfo,
         metrics: &ServerMetrics,
         shutdown: watch::Receiver<bool>,
-        role_header: Option<&str>,
+        identity_headers: [Option<&str>; 2],
     ) -> Result<(), Response<GateBody>> {
         // Always strip client-spoofed forwarded claim headers before verification.
         for (_, hname) in &self.forward_claims {
@@ -1009,7 +1016,8 @@ impl CompiledJwtAuth {
             return Err(self.unauthorized_response("invalid_token"));
         };
 
-        let Ok(hdr_val) = parse_jwt_object(&header_bytes, role_header.is_some()) else {
+        let strict_identity = identity_headers.iter().any(Option::is_some);
+        let Ok(hdr_val) = parse_jwt_object(&header_bytes, strict_identity) else {
             return Err(self.unauthorized_response("invalid_token"));
         };
         drop(header_bytes);
@@ -1060,7 +1068,7 @@ impl CompiledJwtAuth {
             return Err(self.unauthorized_response("invalid_token"));
         }
 
-        let Ok(claims) = parse_jwt_object(&payload_bytes, role_header.is_some()) else {
+        let Ok(claims) = parse_jwt_object(&payload_bytes, strict_identity) else {
             return Err(self.unauthorized_response("invalid_token"));
         };
         drop(payload_bytes);
@@ -1068,7 +1076,7 @@ impl CompiledJwtAuth {
             return Err(self.unauthorized_response("invalid_token"));
         }
 
-        self.forward_verified_claims(&claims, headers, role_header);
+        self.forward_verified_claims(&claims, headers, identity_headers);
         Ok(())
     }
 
@@ -1076,13 +1084,16 @@ impl CompiledJwtAuth {
         &self,
         claims: &serde_json::Value,
         headers: &mut HeaderMap,
-        role_header: Option<&str>,
+        identity_headers: [Option<&str>; 2],
     ) {
         for (claim_key, hname) in &self.forward_claims {
             if let Some(val) = claims.get(claim_key) {
-                // Authorization roles must be single strings. Keep ordinary header forwarding
+                // Roles and tenant identifiers must be single strings. Keep ordinary header forwarding
                 // compatible with numeric and boolean claims.
-                if role_header.is_some_and(|role| hname.as_str().eq_ignore_ascii_case(role))
+                if identity_headers
+                    .iter()
+                    .flatten()
+                    .any(|name| hname.as_str().eq_ignore_ascii_case(name))
                     && !val.is_string()
                 {
                     continue;

@@ -273,6 +273,13 @@ impl InferenceConfig {
                 .iter()
                 .find(|route| route.id.as_deref() == Some(id))
                 .ok_or_else(|| invalid(&context, "profile must reference an explicit route ID"))?;
+            if crate::continuity::rule(&config.server.continuity, id, &http::Method::POST).is_some()
+            {
+                return Err(invalid(
+                    &context,
+                    "POST continuity rules are incompatible with inference routes",
+                ));
+            }
             let engine = validate_route(&context, route, config)?;
             self.validate_identity(&context, profile, route)?;
             validate_limits(&context, profile, config.limits.max_body_bytes)?;
@@ -800,6 +807,28 @@ mod tests {
     const CONFIG: &str = include_str!("../../../../examples/gateaegis.inference.toml");
     const ROUTING_CONFIG: &str =
         include_str!("../../../../examples/gateaegis.inference-routing.toml");
+
+    #[test]
+    fn inference_rejects_ignored_post_continuity_rules() -> Result<(), Box<dyn std::error::Error>> {
+        let mut config: Config = toml::from_str(ROUTING_CONFIG)?;
+        config
+            .server
+            .continuity
+            .entry("chat".into())
+            .or_default()
+            .insert("POST".into(), crate::continuity::ContinuityRule::default());
+        let inference = config
+            .server
+            .inference
+            .as_ref()
+            .ok_or("missing inference")?;
+        let err = inference
+            .validate(&config)
+            .err()
+            .ok_or("ignored POST continuity rule")?;
+        assert!(err.to_string().contains("POST continuity"));
+        Ok(())
+    }
 
     #[test]
     fn estimated_time_validates_calibration_and_requires_tokenizer_for_kv()

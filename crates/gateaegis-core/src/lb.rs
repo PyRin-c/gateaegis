@@ -694,6 +694,7 @@ impl SelectedEndpoint {
     pub(crate) fn into_target(self) -> SelectedTarget {
         SelectedTarget {
             index: self.index,
+            fail_open: false,
             guard: self.guard,
         }
     }
@@ -701,6 +702,7 @@ impl SelectedEndpoint {
 
 /// Internal selection borrows its address from the state already held by the guard.
 pub(crate) struct SelectedTarget {
+    fail_open: bool,
     pub index: usize,
     pub guard: InFlightGuard,
 }
@@ -1592,6 +1594,18 @@ impl UpstreamPool {
                 break;
             }
         }
+        if len == 0 && !self.passive.fail_closed {
+            // Keep passive fail-open on the baseline, never ranking ejected workers.
+            let candidates =
+                Self::fail_open_candidates(&snap, &[], authorized, MAX_WORKERS_PER_POOL + 1);
+            if candidates.len() > MAX_WORKERS_PER_POOL {
+                return None;
+            }
+            let index = self.select_p2c_least_requests(&snap, &candidates, now_ms)?;
+            let mut target = self.claim(&snap, index, false);
+            target.fail_open = true;
+            return Some(target);
+        }
         let candidates = &scratch[..len];
         let baseline = self.select_p2c_least_requests(&snap, candidates, now_ms)?;
         let ranked = rank(&snap.endpoints, candidates, baseline, now_ms);
@@ -1615,23 +1629,24 @@ impl UpstreamPool {
     ) -> bool {
         let state = target.state();
         let now_ms = self.now_ms();
-        let available = if target.guard.half_open_probe {
-            !state.is_down()
-                && state.is_active_healthy()
-                && now_ms >= state.ejected_until_ms.load(Ordering::Acquire)
-        } else {
-            state.is_available(now_ms)
-        };
-        if !available || !authorized(state) {
+        if state.is_down() || !state.is_active_healthy() || !authorized(state) {
             return false;
         }
+        // Recovery of another worker must not invalidate a still-eligible backup.
         let snap = self.inner.load();
-        snap.endpoints.iter().any(|ep| Arc::ptr_eq(ep, state))
-            && (!state.is_backup()
-                || !snap
+        if !snap.endpoints.iter().any(|ep| Arc::ptr_eq(ep, state)) {
+            return false;
+        }
+        if target.guard.half_open_probe {
+            return now_ms >= state.ejected_until_ms.load(Ordering::Acquire);
+        }
+        state.is_available(now_ms)
+            || (target.fail_open
+                && !self.passive.fail_closed
+                && !snap
                     .endpoints
                     .iter()
-                    .any(|ep| !ep.is_backup() && ep.is_available(now_ms) && authorized(ep)))
+                    .any(|ep| ep.is_available(now_ms) && authorized(ep)))
     }
 
     fn claim(&self, snap: &PoolSnapshot, index: usize, half_open_probe: bool) -> SelectedTarget {
@@ -1639,6 +1654,7 @@ impl UpstreamPool {
         state.in_flight.fetch_add(1, Ordering::AcqRel);
         SelectedTarget {
             index,
+            fail_open: false,
             guard: InFlightGuard {
                 state,
                 pool_endpoints: Arc::clone(&snap.endpoints),
@@ -1668,51 +1684,43 @@ impl UpstreamPool {
         excluded: &[usize],
         now_ms: u64,
     ) -> Vec<usize> {
-        let mut candidates = Self::available_candidate_indices(snap, excluded, now_ms, |_| true);
-
-        // 3. Fail-open fallback when every non-excluded endpoint is temporarily passively ejected
-        // (but still active-healthy and not administratively `down`), unless `ejection_fail_closed`
-        // is explicitly enabled. Primary endpoints remain preferred over backup endpoints.
+        let candidates = Self::available_candidate_indices(snap, excluded, now_ms, |_| true);
         if candidates.is_empty() && !self.passive.fail_closed {
-            for want_backup in [false, true] {
-                candidates = snap
-                    .endpoints
-                    .iter()
-                    .enumerate()
-                    .filter(|(idx, ep)| {
-                        !excluded.contains(idx)
-                            && ep.is_backup() == want_backup
-                            && !ep.is_down()
-                            && ep.is_active_healthy()
-                            && !ep.half_open_probing.load(Ordering::Acquire)
-                    })
-                    .map(|(idx, _)| idx)
-                    .collect();
-                if !candidates.is_empty() {
-                    break;
-                }
-            }
-        }
-        if candidates.is_empty() && !self.passive.fail_closed {
-            for want_backup in [false, true] {
-                candidates = snap
-                    .endpoints
-                    .iter()
-                    .enumerate()
-                    .filter(|(idx, ep)| {
-                        !excluded.contains(idx)
-                            && ep.is_backup() == want_backup
-                            && !ep.is_down()
-                            && ep.is_active_healthy()
-                    })
-                    .map(|(idx, _)| idx)
-                    .collect();
-                if !candidates.is_empty() {
-                    break;
-                }
-            }
+            return Self::fail_open_candidates(snap, excluded, |_| true, usize::MAX);
         }
         candidates
+    }
+
+    // Relax only passive ejection. Prefer non-probing endpoints, then primary over backup.
+    fn fail_open_candidates(
+        snap: &PoolSnapshot,
+        excluded: &[usize],
+        authorized: impl Fn(&Arc<EndpointState>) -> bool,
+        limit: usize,
+    ) -> Vec<usize> {
+        for include_probing in [false, true] {
+            for backup in [false, true] {
+                let candidates: Vec<_> = snap
+                    .endpoints
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, ep)| {
+                        !excluded.contains(idx)
+                            && ep.is_backup() == backup
+                            && !ep.is_down()
+                            && ep.is_active_healthy()
+                            && (include_probing || !ep.half_open_probing.load(Ordering::Acquire))
+                            && authorized(ep)
+                    })
+                    .map(|(idx, _)| idx)
+                    .take(limit)
+                    .collect();
+                if !candidates.is_empty() {
+                    return candidates;
+                }
+            }
+        }
+        Vec::new()
     }
 
     fn available_candidate_indices(
@@ -1973,6 +1981,79 @@ mod tests {
 
     fn sample_specs() -> Vec<EndpointSpec> {
         vec![ep("10.0.0.1:8080", 3), ep("10.0.0.2:8080", 1)]
+    }
+
+    #[test]
+    fn ranked_p2c_preserves_passive_fail_open_without_relaxing_hard_limits() {
+        for fail_closed in [false, true] {
+            let pool = UpstreamPool::new(
+                LbPolicyKind::P2cLeastRequests,
+                ConsistentHashKey::Path,
+                vec![ep("192.0.2.1:8000", 1), ep("192.0.2.2:8000", 1)],
+                PassiveHealthPolicy {
+                    fail_closed,
+                    ..Default::default()
+                },
+            );
+            let first = &pool.inner.load().endpoints[0];
+            first.ejected_until_ms.store(u64::MAX, Ordering::Release);
+            let authorized = |ep: &Arc<EndpointState>| Arc::ptr_eq(ep, first);
+            let mut ranked = false;
+            let mut select = || {
+                pool.select_ranked_p2c(authorized, |_, _, baseline, _| {
+                    ranked = true;
+                    baseline
+                })
+            };
+            if fail_closed {
+                assert!(select().is_none());
+                continue;
+            }
+            let target = select().expect("only eligible endpoint");
+            assert_eq!(target.index, 0);
+            assert!(pool.ranked_target_available(&target, authorized));
+            assert!(!pool.ranked_target_available(&target, |_| false));
+            assert!(!pool.ranked_target_available(&target, |_| true));
+            first.down.store(true, Ordering::Release);
+            assert!(!pool.ranked_target_available(&target, authorized));
+            assert!(select().is_none());
+            first.down.store(false, Ordering::Release);
+            first.record_active_probe(false, 1, 1);
+            assert!(select().is_none());
+            assert!(!ranked);
+        }
+    }
+
+    #[test]
+    fn ranked_backup_remains_valid_when_primary_recovers_before_dispatch() {
+        let pool = UpstreamPool::new(
+            LbPolicyKind::P2cLeastRequests,
+            ConsistentHashKey::Path,
+            vec![
+                ep("192.0.2.1:8000", 1),
+                EndpointSpec {
+                    backup: true,
+                    ..ep("192.0.2.2:8000", 1)
+                },
+            ],
+            PassiveHealthPolicy::default(),
+        );
+        let primary = &pool.inner.load().endpoints[0];
+        primary.record_active_probe(false, 1, 1);
+        let select = || {
+            pool.select_ranked_p2c(|_| true, |_, _, baseline, _| baseline)
+                .expect("selection")
+        };
+        let target = select();
+        assert_eq!(target.index, 1);
+        primary.record_active_probe(true, 1, 1);
+        assert!(pool.ranked_target_available(&target, |_| true));
+        assert_eq!(select().index, 0);
+        target
+            .state()
+            .ejected_until_ms
+            .store(u64::MAX, Ordering::Release);
+        assert!(!pool.ranked_target_available(&target, |_| true));
     }
 
     #[test]

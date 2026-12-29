@@ -255,10 +255,12 @@ impl Pool {
                     // The dialing request was cancelled. No timeout was confirmed.
                 }
                 Checkout::Dial(dial) => {
-                    let result =
-                        tokio::time::timeout_at(request_deadline, self.dial(up, addr, metrics))
-                            .await
-                            .map_err(|_| expired())?;
+                    let result = tokio::time::timeout_at(
+                        request_deadline,
+                        self.dial(up, addr, metrics, up.connect_timeout),
+                    )
+                    .await
+                    .map_err(|_| expired())?;
                     return dial.finish(result);
                 }
             }
@@ -270,6 +272,7 @@ impl Pool {
         up: &UpstreamRuntime,
         addr: SocketAddr,
         metrics: &ServerMetrics,
+        connect_timeout: Duration,
     ) -> DialResult {
         let permit = Arc::clone(&self.connections)
             .try_acquire_owned()
@@ -281,7 +284,7 @@ impl Pool {
             })?;
         let endpoint = self.endpoint(addr)?;
         let expires = TokioInstant::now()
-            .checked_add(up.connect_timeout)
+            .checked_add(connect_timeout)
             .ok_or_else(|| timeout("upstream HTTP/3 connection deadline out of range"))?;
         // Only an observed QUIC handshake timeout can make a request eligible for fallback.
         let Some(connection) = connect(up, &endpoint, addr, expires, metrics).await? else {
@@ -448,6 +451,83 @@ async fn connect(
     Ok(Some(connection))
 }
 
+/// One private session per scrape. Only a QUIC handshake timeout permits H2 fallback.
+/// The caller enforces one deadline across both transports and the entire response.
+pub(super) async fn inference_metrics(
+    up: &UpstreamRuntime,
+    addr: SocketAddr,
+    path: &str,
+    budget: Duration,
+    metrics: &ServerMetrics,
+) -> Result<Option<Vec<u8>>, AttemptError> {
+    let deadline = Instant::now() + budget;
+    let connect_budget = if up.http_version == UpstreamHttpVersion::PreferH3 {
+        up.connect_timeout.min(budget / 2)
+    } else {
+        up.connect_timeout.min(budget)
+    };
+    let pool = Pool::default();
+    let Some(session) = pool.dial(up, addr, metrics, connect_budget).await? else {
+        return Ok(None);
+    };
+    let invalid = || unavailable("invalid HTTP/3 metrics request");
+    let host = &up.tls.as_ref().ok_or_else(invalid)?.authority_str;
+    let uri = http::Uri::builder()
+        .scheme("https")
+        .authority(host.as_str())
+        .path_and_query(path)
+        .build()
+        .map_err(|_| invalid())?;
+    let request = Request::get(uri)
+        .version(Version::HTTP_3)
+        .header(http::header::ACCEPT_ENCODING, "identity")
+        .body(())
+        .map_err(|_| invalid())?;
+    let slot = session.reserve(deadline).await?;
+    let (_session, stream) = slot.send(request, TokioInstant::from_std(deadline)).await?;
+    let (tx, rx) = stream.split();
+    send_body(
+        SendStream {
+            inner: tx,
+            finished: false,
+        },
+        RequestBody::empty(0),
+        budget,
+    )
+    .await?;
+    let mut recv = ReceiveStream {
+        inner: rx,
+        finished: false,
+    };
+    let response = receive_headers(&mut recv, false).await?;
+    let length = content_length(response.headers())?;
+    let bad_response = || unavailable("invalid HTTP/3 metrics response");
+    if !super::valid_metrics_response(&response, length) {
+        return Err(bad_response());
+    }
+    let mut bytes = Vec::new();
+    while let Some(mut chunk) = DISCARD_EMPTY_DATA
+        .scope((), recv.inner.recv_data())
+        .await
+        .map_err(|_| bad_response())?
+    {
+        let size = chunk.remaining();
+        if size > super::MAX_METRICS_BYTES - bytes.len() {
+            return Err(bad_response());
+        }
+        bytes.extend_from_slice(&chunk.copy_to_bytes(size));
+    }
+    recv.inner
+        .recv_trailers()
+        .await
+        .map_err(|_| bad_response())?;
+    recv.finished = true;
+    if length.is_some_and(|len| len != bytes.len() as u64) {
+        return Err(bad_response());
+    }
+    Ok(Some(bytes))
+}
+
 pub(super) struct RequestSlot {
     session: Arc<Session>,
     stream: ReservedStream,
@@ -471,6 +551,7 @@ impl RequestSlot {
         if TokioInstant::now() >= deadline {
             return Err(timed_out());
         }
+        super::SendProgress::mark_submission(request.extensions());
         let stream = tokio::time::timeout_at(
             deadline,
             REQUEST_STREAM.scope(RefCell::new(stream), sender.send_request(request)),
