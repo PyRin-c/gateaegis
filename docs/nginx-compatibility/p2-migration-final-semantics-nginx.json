@@ -1,0 +1,246 @@
+{
+  "engine": "nginx",
+  "sha256": "e531d16d9633f0fe7c8915d490a9c7cebc3521227d407d4eb1580ff39a4a3ae0",
+  "version": {
+    "exit": 0,
+    "stdout": "",
+    "stderr": "nginx version: nginx/1.30.9\n"
+  },
+  "failures": [],
+  "cases": {
+    "sub-explicit-types/single": {
+      "source": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:52675;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' 'filtered';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": [
+        {
+          "target": "/probe.html",
+          "x_marker": "before",
+          "status": 200,
+          "body": "filtered and filtered\n",
+          "content_type": "text/html",
+          "expected_body": "filtered and filtered\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        },
+        {
+          "target": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "filtered and filtered\n",
+          "content_type": "text/plain",
+          "expected_body": "filtered and filtered\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        }
+      ]
+    },
+    "sub-explicit-types/mixed": {
+      "source": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:51549;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' 'filtered';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:50335;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": null
+    },
+    "map-literal-case/single": {
+      "source": "events {}\nhttp {\n    map $http_x_marker $result { before matched; default other; }\n    server {\n        listen 127.0.0.1:34783;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": [
+        {
+          "target": "/probe.txt",
+          "x_marker": "BeFoRe",
+          "status": 200,
+          "body": "matched and matched\n",
+          "content_type": "text/plain",
+          "expected_body": "matched and matched\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        },
+        {
+          "target": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "matched and matched\n",
+          "content_type": "text/plain",
+          "expected_body": "matched and matched\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        }
+      ]
+    },
+    "map-literal-case/mixed": {
+      "source": "events {}\nhttp {\n    map $http_x_marker $result { before matched; default other; }\n    server {\n        listen 127.0.0.1:34087;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:39557;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": null
+    },
+    "map-match-priority/single": {
+      "source": "events {}\nhttp {\n    map $http_x_marker $result { ~^before first; before exact; ~before later; default other; }\n    server {\n        listen 127.0.0.1:53643;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": [
+        {
+          "target": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "exact and exact\n",
+          "content_type": "text/plain",
+          "expected_body": "exact and exact\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        },
+        {
+          "target": "/probe.txt",
+          "x_marker": "before-and-after",
+          "status": 200,
+          "body": "first and first\n",
+          "content_type": "text/plain",
+          "expected_body": "first and first\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        }
+      ]
+    },
+    "map-match-priority/mixed": {
+      "source": "events {}\nhttp {\n    map $http_x_marker $result { ~^before first; before exact; ~before later; default other; }\n    server {\n        listen 127.0.0.1:41477;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:57799;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": null
+    },
+    "map-hostnames/single": {
+      "source": "events {}\nhttp {\n    map $http_x_marker $result { hostnames; *.example.test wide; .nested.example.test narrow; default other; }\n    server {\n        listen 127.0.0.1:60835;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": [
+        {
+          "target": "/probe.txt",
+          "x_marker": "nested.example.test",
+          "status": 200,
+          "body": "narrow and narrow\n",
+          "content_type": "text/plain",
+          "expected_body": "narrow and narrow\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        },
+        {
+          "target": "/probe.txt",
+          "x_marker": "deep.nested.example.test",
+          "status": 200,
+          "body": "narrow and narrow\n",
+          "content_type": "text/plain",
+          "expected_body": "narrow and narrow\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        },
+        {
+          "target": "/probe.txt",
+          "x_marker": "other.example.test",
+          "status": 200,
+          "body": "wide and wide\n",
+          "content_type": "text/plain",
+          "expected_body": "wide and wide\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        }
+      ]
+    },
+    "map-hostnames/mixed": {
+      "source": "events {}\nhttp {\n    map $http_x_marker $result { hostnames; *.example.test wide; .nested.example.test narrow; default other; }\n    server {\n        listen 127.0.0.1:37653;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:36563;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": null
+    },
+    "map-volatile-diagnostic/single": {
+      "source": "events {}\nhttp {\n    map $uri $result { volatile; /probe.txt matched; default other; }\n    server {\n        listen 127.0.0.1:37621;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": [
+        {
+          "target": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "matched and matched\n",
+          "content_type": "text/plain",
+          "expected_body": "matched and matched\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        },
+        {
+          "target": "/default.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "other and other\n",
+          "content_type": "text/plain",
+          "expected_body": "other and other\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        }
+      ]
+    },
+    "map-volatile-diagnostic/mixed": {
+      "source": "events {}\nhttp {\n    map $uri $result { volatile; /probe.txt matched; default other; }\n    server {\n        listen 127.0.0.1:57037;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:47503;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": null
+    },
+    "geo-volatile-diagnostic/single": {
+      "source": "events {}\nhttp {\n    geo $area { volatile; default other; 127.0.0.0/8 local; }\n    server {\n        listen 127.0.0.1:51885;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$area';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": [
+        {
+          "target": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "local and local\n",
+          "content_type": "text/plain",
+          "expected_body": "local and local\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        }
+      ]
+    },
+    "geo-volatile-diagnostic/mixed": {
+      "source": "events {}\nhttp {\n    geo $area { volatile; default other; 127.0.0.0/8 local; }\n    server {\n        listen 127.0.0.1:33105;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$area';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:54863;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": null
+    }
+  }
+}

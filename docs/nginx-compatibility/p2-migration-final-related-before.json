@@ -1,0 +1,1523 @@
+{
+  "engine": "gateaegis",
+  "sha256": "c0c87a2a48fac10bc93607c7ad3ad68e114c9f57e77a484044a7d7317cea3d97",
+  "version": {
+    "exit": 0,
+    "stdout": "gateaegis 0.1.0-alpha.1\n",
+    "stderr": ""
+  },
+  "failures": [
+    "reverse-map-order/single",
+    "reverse-map-order/mixed",
+    "map-before-split/single",
+    "map-before-split/mixed",
+    "map-numeric-capture/single",
+    "map-numeric-capture/mixed",
+    "sub-args-alias/single",
+    "sub-args-alias/mixed"
+  ],
+  "cases": {
+    "ordered-map-chain/single": {
+      "source": "events {}\nhttp {\n    map \"${alpha}-${uri}\" $result { \"special.test-local-/probe.txt\" \"hit-${area}\"; default \"fallback-${alpha}\"; }\n    map $host $alpha { default \"${host}-${area}\"; }\n    geo $remote_addr $area { default unknown; 127.0.0.0/8 local; 192.0.2.0/24 example; }\n    split_clients $host $bucket { * stable; }\n    server {\n        listen 127.0.0.1:54237;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '${result}/$bucket/${http_x_marker}';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "nginx_input": "events {}\nhttp {\n    map \"${alpha}-${uri}\" $result { \"special.test-local-/probe.txt\" \"hit-${area}\"; default \"fallback-${alpha}\"; }\n    map $host $alpha { default \"${host}-${area}\"; }\n    geo $remote_addr $area { default unknown; 127.0.0.0/8 local; 192.0.2.0/24 example; }\n    split_clients $host $bucket { * stable; }\n    server {\n        listen 127.0.0.1:54237;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '${result}/$bucket/${http_x_marker}';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "nginx_syntax_checked": false,
+      "expected_manual_sites": [],
+      "observed_manual_sites": {
+        "normal": [],
+        "strict_new": [],
+        "strict_existing": []
+      },
+      "normal": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'normal.toml'\n"
+      },
+      "normal_check": {
+        "exit": 0,
+        "stdout": "configuration OK: 1 listener(s), 0 tls profile(s), 0 certificate(s), 1 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+        "stderr": ""
+      },
+      "expected_invalid_draft": null,
+      "draft": {
+        "listeners": [
+          "127.0.0.1:54237"
+        ],
+        "stream_listeners": [],
+        "routes": [
+          {
+            "host": "special.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "types": [
+                "text/plain"
+              ],
+              "max_body_bytes": 4194304,
+              "rules": [
+                {
+                  "pattern": "before",
+                  "replacement": "${result}/$bucket/${http_x_marker}",
+                  "case_insensitive": true,
+                  "once": false
+                }
+              ]
+            }
+          }
+        ],
+        "maps": {
+          "alpha": {
+            "source": "$host",
+            "default": "${host}-${area}",
+            "entries": []
+          },
+          "result": {
+            "source": "${alpha}-${uri}",
+            "default": "fallback-${alpha}",
+            "entries": [
+              {
+                "pattern": "special.test-local-/probe.txt",
+                "value": "hit-${area}"
+              }
+            ]
+          }
+        },
+        "geos": {
+          "area": {
+            "default": "unknown",
+            "entries": [
+              {
+                "cidr": "127.0.0.0/8",
+                "value": "local"
+              },
+              {
+                "cidr": "192.0.2.0/24",
+                "value": "example"
+              }
+            ]
+          }
+        }
+      },
+      "strict_new": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "strict_existing": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'existing.toml'\n"
+      },
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "strict_outputs_match_draft": true,
+      "strict_observed": "accepted",
+      "failures": [],
+      "gateaegis_responses": [
+        {
+          "target": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "hit-local/stable/before and hit-local/stable/before\n",
+          "content_type": "text/plain",
+          "expected_body": "hit-local/stable/before and hit-local/stable/before\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        },
+        {
+          "target": "/default.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "fallback-special.test-local/stable/before and fallback-special.test-local/stable/before\n",
+          "content_type": "text/plain",
+          "expected_body": "fallback-special.test-local/stable/before and fallback-special.test-local/stable/before\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        }
+      ]
+    },
+    "ordered-map-chain/mixed": {
+      "source": "events {}\nhttp {\n    map \"${alpha}-${uri}\" $result { \"special.test-local-/probe.txt\" \"hit-${area}\"; default \"fallback-${alpha}\"; }\n    map $host $alpha { default \"${host}-${area}\"; }\n    geo $remote_addr $area { default unknown; 127.0.0.0/8 local; 192.0.2.0/24 example; }\n    split_clients $host $bucket { * stable; }\n    server {\n        listen 127.0.0.1:54288;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '${result}/$bucket/${http_x_marker}';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:54289;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "nginx_input": "events {}\nhttp {\n    map \"${alpha}-${uri}\" $result { \"special.test-local-/probe.txt\" \"hit-${area}\"; default \"fallback-${alpha}\"; }\n    map $host $alpha { default \"${host}-${area}\"; }\n    geo $remote_addr $area { default unknown; 127.0.0.0/8 local; 192.0.2.0/24 example; }\n    split_clients $host $bucket { * stable; }\n    server {\n        listen 127.0.0.1:54288;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '${result}/$bucket/${http_x_marker}';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:54289;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "nginx_syntax_checked": false,
+      "expected_manual_sites": [],
+      "observed_manual_sites": {
+        "normal": [],
+        "strict_new": [],
+        "strict_existing": []
+      },
+      "normal": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'normal.toml'\n"
+      },
+      "normal_check": {
+        "exit": 0,
+        "stdout": "configuration OK: 2 listener(s), 0 tls profile(s), 0 certificate(s), 3 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+        "stderr": ""
+      },
+      "expected_invalid_draft": null,
+      "draft": {
+        "listeners": [
+          "127.0.0.1:54288",
+          "127.0.0.1:54289"
+        ],
+        "stream_listeners": [],
+        "routes": [
+          {
+            "host": "special.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "types": [
+                "text/plain"
+              ],
+              "max_body_bytes": 4194304,
+              "rules": [
+                {
+                  "pattern": "before",
+                  "replacement": "${result}/$bucket/${http_x_marker}",
+                  "case_insensitive": true,
+                  "once": false
+                }
+              ]
+            }
+          },
+          {
+            "host": "control.test",
+            "path_exact": "/control",
+            "action": {
+              "type": "fixed_response",
+              "status": 200,
+              "body": "control",
+              "content_type": "text/plain"
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "rules": [],
+              "types": [],
+              "max_body_bytes": 4194304
+            }
+          },
+          {
+            "host": "control.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "rules": [],
+              "types": [],
+              "max_body_bytes": 0
+            }
+          }
+        ],
+        "maps": {
+          "alpha": {
+            "source": "$host",
+            "default": "${host}-${area}",
+            "entries": []
+          },
+          "result": {
+            "source": "${alpha}-${uri}",
+            "default": "fallback-${alpha}",
+            "entries": [
+              {
+                "pattern": "special.test-local-/probe.txt",
+                "value": "hit-${area}"
+              }
+            ]
+          }
+        },
+        "geos": {
+          "area": {
+            "default": "unknown",
+            "entries": [
+              {
+                "cidr": "127.0.0.0/8",
+                "value": "local"
+              },
+              {
+                "cidr": "192.0.2.0/24",
+                "value": "example"
+              }
+            ]
+          }
+        }
+      },
+      "strict_new": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "strict_existing": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'existing.toml'\n"
+      },
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "strict_outputs_match_draft": true,
+      "strict_observed": "accepted",
+      "failures": [],
+      "gateaegis_responses": null
+    },
+    "known-request-variables/single": {
+      "source": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:54299;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '${http_host}|${remote_addr}|${query_string}|${http_x_marker}';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "nginx_input": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:54299;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '${http_host}|${remote_addr}|${query_string}|${http_x_marker}';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "nginx_syntax_checked": false,
+      "expected_manual_sites": [],
+      "observed_manual_sites": {
+        "normal": [],
+        "strict_new": [],
+        "strict_existing": []
+      },
+      "normal": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'normal.toml'\n"
+      },
+      "normal_check": {
+        "exit": 0,
+        "stdout": "configuration OK: 1 listener(s), 0 tls profile(s), 0 certificate(s), 1 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+        "stderr": ""
+      },
+      "expected_invalid_draft": null,
+      "draft": {
+        "listeners": [
+          "127.0.0.1:54299"
+        ],
+        "stream_listeners": [],
+        "routes": [
+          {
+            "host": "special.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "types": [
+                "text/plain"
+              ],
+              "max_body_bytes": 4194304,
+              "rules": [
+                {
+                  "pattern": "before",
+                  "replacement": "${http_host}|${remote_addr}|${query_string}|${http_x_marker}",
+                  "case_insensitive": true,
+                  "once": false
+                }
+              ]
+            }
+          }
+        ],
+        "maps": {},
+        "geos": {}
+      },
+      "strict_new": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "strict_existing": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'existing.toml'\n"
+      },
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "strict_outputs_match_draft": true,
+      "strict_observed": "accepted",
+      "failures": [],
+      "gateaegis_responses": [
+        {
+          "target": "/probe.txt?key=value",
+          "x_marker": "before",
+          "status": 200,
+          "body": "special.test|127.0.0.1|key=value|before and special.test|127.0.0.1|key=value|before\n",
+          "content_type": "text/plain",
+          "expected_body": "special.test|127.0.0.1|key=value|before and special.test|127.0.0.1|key=value|before\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        }
+      ]
+    },
+    "known-request-variables/mixed": {
+      "source": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:54331;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '${http_host}|${remote_addr}|${query_string}|${http_x_marker}';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:54332;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "nginx_input": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:54331;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '${http_host}|${remote_addr}|${query_string}|${http_x_marker}';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:54332;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "nginx_syntax_checked": false,
+      "expected_manual_sites": [],
+      "observed_manual_sites": {
+        "normal": [],
+        "strict_new": [],
+        "strict_existing": []
+      },
+      "normal": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'normal.toml'\n"
+      },
+      "normal_check": {
+        "exit": 0,
+        "stdout": "configuration OK: 2 listener(s), 0 tls profile(s), 0 certificate(s), 3 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+        "stderr": ""
+      },
+      "expected_invalid_draft": null,
+      "draft": {
+        "listeners": [
+          "127.0.0.1:54331",
+          "127.0.0.1:54332"
+        ],
+        "stream_listeners": [],
+        "routes": [
+          {
+            "host": "special.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "types": [
+                "text/plain"
+              ],
+              "max_body_bytes": 4194304,
+              "rules": [
+                {
+                  "pattern": "before",
+                  "replacement": "${http_host}|${remote_addr}|${query_string}|${http_x_marker}",
+                  "case_insensitive": true,
+                  "once": false
+                }
+              ]
+            }
+          },
+          {
+            "host": "control.test",
+            "path_exact": "/control",
+            "action": {
+              "type": "fixed_response",
+              "status": 200,
+              "body": "control",
+              "content_type": "text/plain"
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "rules": [],
+              "types": [],
+              "max_body_bytes": 4194304
+            }
+          },
+          {
+            "host": "control.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "rules": [],
+              "types": [],
+              "max_body_bytes": 0
+            }
+          }
+        ],
+        "maps": {},
+        "geos": {}
+      },
+      "strict_new": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "strict_existing": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'existing.toml'\n"
+      },
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "strict_outputs_match_draft": true,
+      "strict_observed": "accepted",
+      "failures": [],
+      "gateaegis_responses": null
+    },
+    "reverse-map-order/single": {
+      "source": "events {}\nhttp {\n    map $host $zeta { default available; } map ${zeta} $alpha { available used; default fallback; }\n    server {\n        listen 127.0.0.1:54334;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$alpha';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "nginx_input": "events {}\nhttp {\n    map $host $zeta { default available; } map ${zeta} $alpha { available used; default fallback; }\n    server {\n        listen 127.0.0.1:54334;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$alpha';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "nginx_syntax_checked": false,
+      "expected_manual_sites": [
+        [
+          3,
+          "map"
+        ]
+      ],
+      "observed_manual_sites": {
+        "normal": [],
+        "strict_new": [],
+        "strict_existing": []
+      },
+      "normal": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'normal.toml'\n"
+      },
+      "normal_check": {
+        "exit": 0,
+        "stdout": "configuration OK: 1 listener(s), 0 tls profile(s), 0 certificate(s), 1 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+        "stderr": ""
+      },
+      "expected_invalid_draft": null,
+      "draft": {
+        "listeners": [
+          "127.0.0.1:54334"
+        ],
+        "stream_listeners": [],
+        "routes": [
+          {
+            "host": "special.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "types": [
+                "text/plain"
+              ],
+              "max_body_bytes": 4194304,
+              "rules": [
+                {
+                  "pattern": "before",
+                  "replacement": "$alpha",
+                  "case_insensitive": true,
+                  "once": false
+                }
+              ]
+            }
+          }
+        ],
+        "maps": {
+          "alpha": {
+            "source": "${zeta}",
+            "default": "fallback",
+            "entries": [
+              {
+                "pattern": "available",
+                "value": "used"
+              }
+            ]
+          },
+          "zeta": {
+            "source": "$host",
+            "default": "available",
+            "entries": []
+          }
+        },
+        "geos": {}
+      },
+      "strict_new": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "strict_existing": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'existing.toml'\n"
+      },
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "strict_outputs_match_draft": true,
+      "strict_observed": "accepted",
+      "failures": [
+        "missing MANUAL diagnostic on the source line",
+        "strict did not refuse the unsupported configuration with MANUAL diagnostics",
+        "strict did not protect new and existing destinations"
+      ],
+      "gateaegis_responses": [
+        {
+          "target": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "fallback and fallback\n",
+          "content_type": "text/plain",
+          "expected_body": "used and used\n",
+          "expected_is_regex": false,
+          "matches_expected": false
+        }
+      ]
+    },
+    "reverse-map-order/mixed": {
+      "source": "events {}\nhttp {\n    map $host $zeta { default available; } map ${zeta} $alpha { available used; default fallback; }\n    server {\n        listen 127.0.0.1:54360;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$alpha';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:54361;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "nginx_input": "events {}\nhttp {\n    map $host $zeta { default available; } map ${zeta} $alpha { available used; default fallback; }\n    server {\n        listen 127.0.0.1:54360;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$alpha';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:54361;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "nginx_syntax_checked": false,
+      "expected_manual_sites": [
+        [
+          3,
+          "map"
+        ]
+      ],
+      "observed_manual_sites": {
+        "normal": [],
+        "strict_new": [],
+        "strict_existing": []
+      },
+      "normal": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'normal.toml'\n"
+      },
+      "normal_check": {
+        "exit": 0,
+        "stdout": "configuration OK: 2 listener(s), 0 tls profile(s), 0 certificate(s), 3 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+        "stderr": ""
+      },
+      "expected_invalid_draft": null,
+      "draft": {
+        "listeners": [
+          "127.0.0.1:54360",
+          "127.0.0.1:54361"
+        ],
+        "stream_listeners": [],
+        "routes": [
+          {
+            "host": "special.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "types": [
+                "text/plain"
+              ],
+              "max_body_bytes": 4194304,
+              "rules": [
+                {
+                  "pattern": "before",
+                  "replacement": "$alpha",
+                  "case_insensitive": true,
+                  "once": false
+                }
+              ]
+            }
+          },
+          {
+            "host": "control.test",
+            "path_exact": "/control",
+            "action": {
+              "type": "fixed_response",
+              "status": 200,
+              "body": "control",
+              "content_type": "text/plain"
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "rules": [],
+              "types": [],
+              "max_body_bytes": 4194304
+            }
+          },
+          {
+            "host": "control.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "rules": [],
+              "types": [],
+              "max_body_bytes": 0
+            }
+          }
+        ],
+        "maps": {
+          "alpha": {
+            "source": "${zeta}",
+            "default": "fallback",
+            "entries": [
+              {
+                "pattern": "available",
+                "value": "used"
+              }
+            ]
+          },
+          "zeta": {
+            "source": "$host",
+            "default": "available",
+            "entries": []
+          }
+        },
+        "geos": {}
+      },
+      "strict_new": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "strict_existing": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'existing.toml'\n"
+      },
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "strict_outputs_match_draft": true,
+      "strict_observed": "accepted",
+      "failures": [
+        "missing MANUAL diagnostic on the source line",
+        "strict did not refuse the unsupported configuration with MANUAL diagnostics",
+        "strict did not protect new and existing destinations"
+      ],
+      "gateaegis_responses": null
+    },
+    "map-before-split/single": {
+      "source": "events {}\nhttp {\n    split_clients $host $bucket { * stable; }\n    map $bucket $result { stable used; default fallback; }\n    server {\n        listen 127.0.0.1:54367;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "nginx_input": "events {}\nhttp {\n    split_clients $host $bucket { * stable; }\n    map $bucket $result { stable used; default fallback; }\n    server {\n        listen 127.0.0.1:54367;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "nginx_syntax_checked": false,
+      "expected_manual_sites": [
+        [
+          4,
+          "map"
+        ]
+      ],
+      "observed_manual_sites": {
+        "normal": [],
+        "strict_new": [],
+        "strict_existing": []
+      },
+      "normal": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'normal.toml'\n"
+      },
+      "normal_check": {
+        "exit": 0,
+        "stdout": "configuration OK: 1 listener(s), 0 tls profile(s), 0 certificate(s), 1 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+        "stderr": ""
+      },
+      "expected_invalid_draft": null,
+      "draft": {
+        "listeners": [
+          "127.0.0.1:54367"
+        ],
+        "stream_listeners": [],
+        "routes": [
+          {
+            "host": "special.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "types": [
+                "text/plain"
+              ],
+              "max_body_bytes": 4194304,
+              "rules": [
+                {
+                  "pattern": "before",
+                  "replacement": "$result",
+                  "case_insensitive": true,
+                  "once": false
+                }
+              ]
+            }
+          }
+        ],
+        "maps": {
+          "result": {
+            "source": "$bucket",
+            "default": "fallback",
+            "entries": [
+              {
+                "pattern": "stable",
+                "value": "used"
+              }
+            ]
+          }
+        },
+        "geos": {}
+      },
+      "strict_new": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "strict_existing": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'existing.toml'\n"
+      },
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "strict_outputs_match_draft": true,
+      "strict_observed": "accepted",
+      "failures": [
+        "missing MANUAL diagnostic on the source line",
+        "strict did not refuse the unsupported configuration with MANUAL diagnostics",
+        "strict did not protect new and existing destinations"
+      ],
+      "gateaegis_responses": [
+        {
+          "target": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "fallback and fallback\n",
+          "content_type": "text/plain",
+          "expected_body": "used and used\n",
+          "expected_is_regex": false,
+          "matches_expected": false
+        }
+      ]
+    },
+    "map-before-split/mixed": {
+      "source": "events {}\nhttp {\n    split_clients $host $bucket { * stable; }\n    map $bucket $result { stable used; default fallback; }\n    server {\n        listen 127.0.0.1:54388;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:54389;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "nginx_input": "events {}\nhttp {\n    split_clients $host $bucket { * stable; }\n    map $bucket $result { stable used; default fallback; }\n    server {\n        listen 127.0.0.1:54388;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:54389;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "nginx_syntax_checked": false,
+      "expected_manual_sites": [
+        [
+          4,
+          "map"
+        ]
+      ],
+      "observed_manual_sites": {
+        "normal": [],
+        "strict_new": [],
+        "strict_existing": []
+      },
+      "normal": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'normal.toml'\n"
+      },
+      "normal_check": {
+        "exit": 0,
+        "stdout": "configuration OK: 2 listener(s), 0 tls profile(s), 0 certificate(s), 3 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+        "stderr": ""
+      },
+      "expected_invalid_draft": null,
+      "draft": {
+        "listeners": [
+          "127.0.0.1:54388",
+          "127.0.0.1:54389"
+        ],
+        "stream_listeners": [],
+        "routes": [
+          {
+            "host": "special.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "types": [
+                "text/plain"
+              ],
+              "max_body_bytes": 4194304,
+              "rules": [
+                {
+                  "pattern": "before",
+                  "replacement": "$result",
+                  "case_insensitive": true,
+                  "once": false
+                }
+              ]
+            }
+          },
+          {
+            "host": "control.test",
+            "path_exact": "/control",
+            "action": {
+              "type": "fixed_response",
+              "status": 200,
+              "body": "control",
+              "content_type": "text/plain"
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "rules": [],
+              "types": [],
+              "max_body_bytes": 4194304
+            }
+          },
+          {
+            "host": "control.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "rules": [],
+              "types": [],
+              "max_body_bytes": 0
+            }
+          }
+        ],
+        "maps": {
+          "result": {
+            "source": "$bucket",
+            "default": "fallback",
+            "entries": [
+              {
+                "pattern": "stable",
+                "value": "used"
+              }
+            ]
+          }
+        },
+        "geos": {}
+      },
+      "strict_new": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "strict_existing": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'existing.toml'\n"
+      },
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "strict_outputs_match_draft": true,
+      "strict_observed": "accepted",
+      "failures": [
+        "missing MANUAL diagnostic on the source line",
+        "strict did not refuse the unsupported configuration with MANUAL diagnostics",
+        "strict did not protect new and existing destinations"
+      ],
+      "gateaegis_responses": null
+    },
+    "map-numeric-capture/single": {
+      "source": "events {}\nhttp {\n    map $host $result { '~^(.+)$' '$1-tail'; default fallback; }\n    server {\n        listen 127.0.0.1:54407;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "nginx_input": "events {}\nhttp {\n    map $host $result { '~^(.+)$' '$1-tail'; default fallback; }\n    server {\n        listen 127.0.0.1:54407;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "nginx_syntax_checked": false,
+      "expected_manual_sites": [
+        [
+          3,
+          "map"
+        ]
+      ],
+      "observed_manual_sites": {
+        "normal": [],
+        "strict_new": [],
+        "strict_existing": []
+      },
+      "normal": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'normal.toml'\n"
+      },
+      "normal_check": {
+        "exit": 0,
+        "stdout": "configuration OK: 1 listener(s), 0 tls profile(s), 0 certificate(s), 1 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+        "stderr": ""
+      },
+      "expected_invalid_draft": null,
+      "draft": {
+        "listeners": [
+          "127.0.0.1:54407"
+        ],
+        "stream_listeners": [],
+        "routes": [
+          {
+            "host": "special.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "types": [
+                "text/plain"
+              ],
+              "max_body_bytes": 4194304,
+              "rules": [
+                {
+                  "pattern": "before",
+                  "replacement": "$result",
+                  "case_insensitive": true,
+                  "once": false
+                }
+              ]
+            }
+          }
+        ],
+        "maps": {
+          "result": {
+            "source": "$host",
+            "default": "fallback",
+            "entries": [
+              {
+                "pattern": "~^(.+)$",
+                "value": "$1-tail"
+              }
+            ]
+          }
+        },
+        "geos": {}
+      },
+      "strict_new": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "strict_existing": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'existing.toml'\n"
+      },
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "strict_outputs_match_draft": true,
+      "strict_observed": "accepted",
+      "failures": [
+        "missing MANUAL diagnostic on the source line",
+        "strict did not refuse the unsupported configuration with MANUAL diagnostics",
+        "strict did not protect new and existing destinations"
+      ],
+      "gateaegis_responses": [
+        {
+          "target": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "$1-tail and $1-tail\n",
+          "content_type": "text/plain",
+          "expected_body": "special.test-tail and special.test-tail\n",
+          "expected_is_regex": false,
+          "matches_expected": false
+        }
+      ]
+    },
+    "map-numeric-capture/mixed": {
+      "source": "events {}\nhttp {\n    map $host $result { '~^(.+)$' '$1-tail'; default fallback; }\n    server {\n        listen 127.0.0.1:54432;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:54433;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "nginx_input": "events {}\nhttp {\n    map $host $result { '~^(.+)$' '$1-tail'; default fallback; }\n    server {\n        listen 127.0.0.1:54432;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:54433;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "nginx_syntax_checked": false,
+      "expected_manual_sites": [
+        [
+          3,
+          "map"
+        ]
+      ],
+      "observed_manual_sites": {
+        "normal": [],
+        "strict_new": [],
+        "strict_existing": []
+      },
+      "normal": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'normal.toml'\n"
+      },
+      "normal_check": {
+        "exit": 0,
+        "stdout": "configuration OK: 2 listener(s), 0 tls profile(s), 0 certificate(s), 3 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+        "stderr": ""
+      },
+      "expected_invalid_draft": null,
+      "draft": {
+        "listeners": [
+          "127.0.0.1:54432",
+          "127.0.0.1:54433"
+        ],
+        "stream_listeners": [],
+        "routes": [
+          {
+            "host": "special.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "types": [
+                "text/plain"
+              ],
+              "max_body_bytes": 4194304,
+              "rules": [
+                {
+                  "pattern": "before",
+                  "replacement": "$result",
+                  "case_insensitive": true,
+                  "once": false
+                }
+              ]
+            }
+          },
+          {
+            "host": "control.test",
+            "path_exact": "/control",
+            "action": {
+              "type": "fixed_response",
+              "status": 200,
+              "body": "control",
+              "content_type": "text/plain"
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "rules": [],
+              "types": [],
+              "max_body_bytes": 4194304
+            }
+          },
+          {
+            "host": "control.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "rules": [],
+              "types": [],
+              "max_body_bytes": 0
+            }
+          }
+        ],
+        "maps": {
+          "result": {
+            "source": "$host",
+            "default": "fallback",
+            "entries": [
+              {
+                "pattern": "~^(.+)$",
+                "value": "$1-tail"
+              }
+            ]
+          }
+        },
+        "geos": {}
+      },
+      "strict_new": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "strict_existing": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'existing.toml'\n"
+      },
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "strict_outputs_match_draft": true,
+      "strict_observed": "accepted",
+      "failures": [
+        "missing MANUAL diagnostic on the source line",
+        "strict did not refuse the unsupported configuration with MANUAL diagnostics",
+        "strict did not protect new and existing destinations"
+      ],
+      "gateaegis_responses": null
+    },
+    "sub-args-alias/single": {
+      "source": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:54434;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '${is_args}${args}';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "nginx_input": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:54434;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '${is_args}${args}';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "nginx_syntax_checked": false,
+      "expected_manual_sites": [
+        [
+          8,
+          "sub_filter"
+        ]
+      ],
+      "observed_manual_sites": {
+        "normal": [],
+        "strict_new": [],
+        "strict_existing": []
+      },
+      "normal": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'normal.toml'\n"
+      },
+      "normal_check": {
+        "exit": 0,
+        "stdout": "configuration OK: 1 listener(s), 0 tls profile(s), 0 certificate(s), 1 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+        "stderr": ""
+      },
+      "expected_invalid_draft": null,
+      "draft": {
+        "listeners": [
+          "127.0.0.1:54434"
+        ],
+        "stream_listeners": [],
+        "routes": [
+          {
+            "host": "special.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "types": [
+                "text/plain"
+              ],
+              "max_body_bytes": 4194304,
+              "rules": [
+                {
+                  "pattern": "before",
+                  "replacement": "${is_args}${args}",
+                  "case_insensitive": true,
+                  "once": false
+                }
+              ]
+            }
+          }
+        ],
+        "maps": {},
+        "geos": {}
+      },
+      "strict_new": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "strict_existing": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'existing.toml'\n"
+      },
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "strict_outputs_match_draft": true,
+      "strict_observed": "accepted",
+      "failures": [
+        "missing MANUAL diagnostic on the source line",
+        "strict did not refuse the unsupported configuration with MANUAL diagnostics",
+        "strict did not protect new and existing destinations"
+      ],
+      "gateaegis_responses": [
+        {
+          "target": "/probe.txt?key=value",
+          "x_marker": "before",
+          "status": 200,
+          "body": "${is_args}key=value and ${is_args}key=value\n",
+          "content_type": "text/plain",
+          "expected_body": "?key=value and ?key=value\n",
+          "expected_is_regex": false,
+          "matches_expected": false
+        }
+      ]
+    },
+    "sub-args-alias/mixed": {
+      "source": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:54460;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '${is_args}${args}';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:54461;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "nginx_input": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:54460;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '${is_args}${args}';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:54461;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "nginx_syntax_checked": false,
+      "expected_manual_sites": [
+        [
+          8,
+          "sub_filter"
+        ]
+      ],
+      "observed_manual_sites": {
+        "normal": [],
+        "strict_new": [],
+        "strict_existing": []
+      },
+      "normal": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'normal.toml'\n"
+      },
+      "normal_check": {
+        "exit": 0,
+        "stdout": "configuration OK: 2 listener(s), 0 tls profile(s), 0 certificate(s), 3 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+        "stderr": ""
+      },
+      "expected_invalid_draft": null,
+      "draft": {
+        "listeners": [
+          "127.0.0.1:54460",
+          "127.0.0.1:54461"
+        ],
+        "stream_listeners": [],
+        "routes": [
+          {
+            "host": "special.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "types": [
+                "text/plain"
+              ],
+              "max_body_bytes": 4194304,
+              "rules": [
+                {
+                  "pattern": "before",
+                  "replacement": "${is_args}${args}",
+                  "case_insensitive": true,
+                  "once": false
+                }
+              ]
+            }
+          },
+          {
+            "host": "control.test",
+            "path_exact": "/control",
+            "action": {
+              "type": "fixed_response",
+              "status": 200,
+              "body": "control",
+              "content_type": "text/plain"
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "rules": [],
+              "types": [],
+              "max_body_bytes": 4194304
+            }
+          },
+          {
+            "host": "control.test",
+            "path_prefix": "/",
+            "action": {
+              "type": "static_files",
+              "root": "html",
+              "index": "index.html",
+              "precompressed": false,
+              "dynamic_compression": false,
+              "autoindex": "off",
+              "default_type": "text/plain",
+              "mime_types": {
+                "gif": "image/gif",
+                "html": "text/html",
+                "jpg": "image/jpeg"
+              }
+            },
+            "add_headers": [],
+            "sub_filter": {
+              "rules": [],
+              "types": [],
+              "max_body_bytes": 0
+            }
+          }
+        ],
+        "maps": {},
+        "geos": {}
+      },
+      "strict_new": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "strict_existing": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'existing.toml'\n"
+      },
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "strict_outputs_match_draft": true,
+      "strict_observed": "accepted",
+      "failures": [
+        "missing MANUAL diagnostic on the source line",
+        "strict did not refuse the unsupported configuration with MANUAL diagnostics",
+        "strict did not protect new and existing destinations"
+      ],
+      "gateaegis_responses": null
+    }
+  }
+}

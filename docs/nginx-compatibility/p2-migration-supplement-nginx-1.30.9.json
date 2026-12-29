@@ -1,0 +1,355 @@
+{
+  "engine": "nginx",
+  "sha256": "e531d16d9633f0fe7c8915d490a9c7cebc3521227d407d4eb1580ff39a4a3ae0",
+  "version": {
+    "exit": 0,
+    "stdout": "",
+    "stderr": "nginx version: nginx/1.30.9\n"
+  },
+  "failures": [],
+  "cases": {
+    "geo-peer-control/single": {
+      "source": "events {}\nhttp {\n    geo $p2_zone { default unknown; 127.0.0.0/8 local; 192.0.2.0/24 example; }\n    server {\n        listen 127.0.0.1:48551;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$p2_zone';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": [
+        {
+          "target": "/probe.txt?addr=192.0.2.8",
+          "status": 200,
+          "body": "local and local\n",
+          "content_type": "text/plain",
+          "expected_body": "local and local\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        },
+        {
+          "target": "/probe.txt?addr=127.0.0.1",
+          "status": 200,
+          "body": "local and local\n",
+          "content_type": "text/plain",
+          "expected_body": "local and local\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        },
+        {
+          "target": "/probe.txt",
+          "status": 200,
+          "body": "local and local\n",
+          "content_type": "text/plain",
+          "expected_body": "local and local\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        }
+      ]
+    },
+    "geo-peer-control/mixed": {
+      "source": "events {}\nhttp {\n    geo $p2_zone { default unknown; 127.0.0.0/8 local; 192.0.2.0/24 example; }\n    server {\n        listen 127.0.0.1:44149;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$p2_zone';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:55015;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": null
+    },
+    "geo-explicit-arg/single": {
+      "source": "events {}\nhttp {\n    geo $arg_addr $p2_zone { default unknown; 127.0.0.0/8 local; 192.0.2.0/24 example; }\n    server {\n        listen 127.0.0.1:41701;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$p2_zone';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": [
+        {
+          "target": "/probe.txt?addr=192.0.2.8",
+          "status": 200,
+          "body": "example and example\n",
+          "content_type": "text/plain",
+          "expected_body": "example and example\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        },
+        {
+          "target": "/probe.txt?addr=127.0.0.1",
+          "status": 200,
+          "body": "local and local\n",
+          "content_type": "text/plain",
+          "expected_body": "local and local\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        },
+        {
+          "target": "/probe.txt",
+          "status": 200,
+          "body": "unknown and unknown\n",
+          "content_type": "text/plain",
+          "expected_body": "unknown and unknown\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        }
+      ]
+    },
+    "geo-explicit-arg/mixed": {
+      "source": "events {}\nhttp {\n    geo $arg_addr $p2_zone { default unknown; 127.0.0.0/8 local; 192.0.2.0/24 example; }\n    server {\n        listen 127.0.0.1:45205;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$p2_zone';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:55027;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": null
+    },
+    "map-supported-control/single": {
+      "source": "events {}\nhttp {\n    map $uri $p2_map { /probe.txt \"$host-hit\"; default \"$host-default\"; }\n    server {\n        listen 127.0.0.1:45959;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$p2_map';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": [
+        {
+          "target": "/probe.txt",
+          "status": 200,
+          "body": "special.test-hit and special.test-hit\n",
+          "content_type": "text/plain",
+          "expected_body": "special.test-hit and special.test-hit\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        },
+        {
+          "target": "/default.txt",
+          "status": 200,
+          "body": "special.test-default and special.test-default\n",
+          "content_type": "text/plain",
+          "expected_body": "special.test-default and special.test-default\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        }
+      ]
+    },
+    "map-supported-control/mixed": {
+      "source": "events {}\nhttp {\n    map $uri $p2_map { /probe.txt \"$host-hit\"; default \"$host-default\"; }\n    server {\n        listen 127.0.0.1:50319;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$p2_map';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:41485;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": null
+    },
+    "map-ssi-input/single": {
+      "source": "events {}\nhttp {\n    map $date_local $p2_map { ~^[A-Za-z] input-matched; default fallback; }\n    server {\n        listen 127.0.0.1:54145;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$p2_map';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": [
+        {
+          "target": "/probe.txt",
+          "status": 200,
+          "body": "input-matched and input-matched\n",
+          "content_type": "text/plain",
+          "expected_body": "input-matched and input-matched\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        }
+      ]
+    },
+    "map-ssi-input/mixed": {
+      "source": "events {}\nhttp {\n    map $date_local $p2_map { ~^[A-Za-z] input-matched; default fallback; }\n    server {\n        listen 127.0.0.1:54741;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$p2_map';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:60817;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": null
+    },
+    "map-ssi-entry/single": {
+      "source": "events {}\nhttp {\n    map $uri $p2_map { /probe.txt $date_gmt; default fallback; }\n    server {\n        listen 127.0.0.1:46377;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$p2_map';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": [
+        {
+          "target": "/probe.txt",
+          "status": 200,
+          "body": "Tuesday, 29-Dec-2026 08:23:02 GMT and Tuesday, 29-Dec-2026 08:23:02 GMT\n",
+          "content_type": "text/plain",
+          "expected_body": "[A-Za-z]+, \\d{2}-[A-Za-z]{3}-\\d{4} \\d{2}:\\d{2}:\\d{2} GMT and [A-Za-z]+, \\d{2}-[A-Za-z]{3}-\\d{4} \\d{2}:\\d{2}:\\d{2} GMT\n",
+          "expected_is_regex": true,
+          "matches_expected": true
+        },
+        {
+          "target": "/default.txt",
+          "status": 200,
+          "body": "fallback and fallback\n",
+          "content_type": "text/plain",
+          "expected_body": "fallback and fallback\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        }
+      ]
+    },
+    "map-ssi-entry/mixed": {
+      "source": "events {}\nhttp {\n    map $uri $p2_map { /probe.txt $date_gmt; default fallback; }\n    server {\n        listen 127.0.0.1:59643;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$p2_map';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:42919;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": null
+    },
+    "map-ssi-default/single": {
+      "source": "events {}\nhttp {\n    map $uri $p2_map { /probe.txt explicit; default $date_gmt; }\n    server {\n        listen 127.0.0.1:55597;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$p2_map';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": [
+        {
+          "target": "/probe.txt",
+          "status": 200,
+          "body": "explicit and explicit\n",
+          "content_type": "text/plain",
+          "expected_body": "explicit and explicit\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        },
+        {
+          "target": "/default.txt",
+          "status": 200,
+          "body": "Tuesday, 29-Dec-2026 08:23:02 GMT and Tuesday, 29-Dec-2026 08:23:02 GMT\n",
+          "content_type": "text/plain",
+          "expected_body": "[A-Za-z]+, \\d{2}-[A-Za-z]{3}-\\d{4} \\d{2}:\\d{2}:\\d{2} GMT and [A-Za-z]+, \\d{2}-[A-Za-z]{3}-\\d{4} \\d{2}:\\d{2}:\\d{2} GMT\n",
+          "expected_is_regex": true,
+          "matches_expected": true
+        }
+      ]
+    },
+    "map-ssi-default/mixed": {
+      "source": "events {}\nhttp {\n    map $uri $p2_map { /probe.txt explicit; default $date_gmt; }\n    server {\n        listen 127.0.0.1:45935;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$p2_map';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:50701;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": null
+    },
+    "sub-literal-control/single": {
+      "source": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:39359;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' 'fixed';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": [
+        {
+          "target": "/probe.txt",
+          "status": 200,
+          "body": "fixed and fixed\n",
+          "content_type": "text/plain",
+          "expected_body": "fixed and fixed\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        }
+      ]
+    },
+    "sub-literal-control/mixed": {
+      "source": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:50657;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' 'fixed';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:56029;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": null
+    },
+    "sub-supported-replacement/single": {
+      "source": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:60339;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '${host}/ok';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": [
+        {
+          "target": "/probe.txt",
+          "status": 200,
+          "body": "special.test/ok and special.test/ok\n",
+          "content_type": "text/plain",
+          "expected_body": "special.test/ok and special.test/ok\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        }
+      ]
+    },
+    "sub-supported-replacement/mixed": {
+      "source": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:60939;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '${host}/ok';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:60015;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": null
+    },
+    "sub-dynamic-search/single": {
+      "source": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:54923;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter '$http_x_marker' 'found';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": [
+        {
+          "target": "/probe.txt",
+          "status": 200,
+          "body": "found and found\n",
+          "content_type": "text/plain",
+          "expected_body": "found and found\n",
+          "expected_is_regex": false,
+          "matches_expected": true
+        }
+      ]
+    },
+    "sub-dynamic-search/mixed": {
+      "source": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:51775;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter '$http_x_marker' 'found';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:57175;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": null
+    },
+    "sub-ssi-replacement/single": {
+      "source": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:40063;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$date_gmt';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": [
+        {
+          "target": "/probe.txt",
+          "status": 200,
+          "body": "Tuesday, 29-Dec-2026 08:23:03 GMT and Tuesday, 29-Dec-2026 08:23:03 GMT\n",
+          "content_type": "text/plain",
+          "expected_body": "[A-Za-z]+, \\d{2}-[A-Za-z]{3}-\\d{4} \\d{2}:\\d{2}:\\d{2} GMT and [A-Za-z]+, \\d{2}-[A-Za-z]{3}-\\d{4} \\d{2}:\\d{2}:\\d{2} GMT\n",
+          "expected_is_regex": true,
+          "matches_expected": true
+        }
+      ]
+    },
+    "sub-ssi-replacement/mixed": {
+      "source": "events {}\nhttp {\n    server {\n        listen 127.0.0.1:46053;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$date_gmt';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n    server {\n        listen 127.0.0.1:55463;\n        server_name control.test;\n        root html;\n        location = /control { return 200 control; }\n    }\n}\n",
+      "syntax": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <case>/nginx.conf syntax is ok\nnginx: configuration file <case>/nginx.conf test is successful\n"
+      },
+      "responses": null
+    }
+  }
+}
