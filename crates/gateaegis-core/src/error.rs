@@ -19,6 +19,13 @@ pub enum Error {
     ConfigValidation(String),
     /// Candidate rejected by independently configured Aegis Guard requirements.
     AegisPolicy(Box<crate::aegis_guard::PolicyReport>),
+    /// Signed Aegis Guard startup input or durable revision state was refused.
+    SignedPolicy(crate::signed_policy::SignedPolicyError),
+    /// The active signed-policy identity did not match a reload precondition.
+    PolicyIdentityChanged {
+        /// Generation retained after refusal.
+        active_generation: u64,
+    },
     /// A guarded configuration was refused before publication because its audit could not be persisted.
     AegisAuditUnavailable {
         /// Active generation during reload. Initial startup has no active generation.
@@ -45,6 +52,8 @@ impl Error {
             Self::ConfigParse(_) => "config_parse",
             Self::ConfigValidation(_) => "config_validation",
             Self::AegisPolicy(_) | Self::AdminPolicyRejected { .. } => "aegis_policy_rejected",
+            Self::SignedPolicy(err) => err.code,
+            Self::PolicyIdentityChanged { .. } => "aegis_policy_identity_changed",
             Self::AegisAuditUnavailable { .. } => "audit_unavailable",
             Self::Tls(_) => "tls",
             Self::Platform(_) => "platform",
@@ -61,6 +70,10 @@ impl fmt::Display for Error {
             Self::ConfigValidation(msg) => write!(f, "configuration validation error: {msg}"),
             Self::AegisPolicy(_) | Self::AdminPolicyRejected { .. } => {
                 f.write_str("configuration rejected by Aegis Guard")
+            }
+            Self::SignedPolicy(err) => write!(f, "signed Aegis Guard policy refused ({err})"),
+            Self::PolicyIdentityChanged { .. } => {
+                f.write_str("active Aegis Guard signature identity changed")
             }
             Self::AegisAuditUnavailable { .. } => f.write_str(
                 "configuration refused before publication because the audit journal is unavailable",

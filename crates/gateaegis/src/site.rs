@@ -820,6 +820,6 @@ pub async fn run(
         ),
         Action::Revoke { dir, name } => edit_device(&dir, &pass, name, None),
         Action::Status { dir } => status(&dir),
-        Action::Tenant(command) => tenant::run(command, &pass).await,
+        Action::Tenant(command) => Box::pin(tenant::run(command, &pass)).await,
     }
 }

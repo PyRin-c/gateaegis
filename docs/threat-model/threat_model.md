@@ -32,6 +32,8 @@ Aegis Guard treats an ordinary configuration editor or Fleet publisher as a sepa
 
 The trust boundary includes the policy's file and directory permissions, the service manager, and the integrity of referenced trust roots, authentication data and log material. Scope selection identifies entry points by listener, normalized host and path. Backend aliases, external authentication decisions, and L4 stream listeners are outside this assessment. Strict mode rejects unknowns when rewrites or other dynamic behavior prevents a static conclusion. [Aegis Guard operations](../aegis-guard.md)
 
+Signed-policy mode checks Ed25519 signatures and binds the raw policy bytes to a protected policy ID, key and strictly increasing local revision floor. A deployer who replaces or replays distributed artifacts cannot override these checks through ordinary configuration or Fleet. The service reads administrator-owned trust and syncs its protected revision state before activation. The Fleet reload precondition binds a candidate to a verified policy and the observed startup instance. Stolen signing keys, host or administrative compromise, and restoration of older protected storage require operator response. [Signed policy operations](../signed-aegis-policy.md)
+
 ```text
   [Untrusted Internet]
           │  (Boundary 1: Listener / TLS / QUIC / HTTP Parser)

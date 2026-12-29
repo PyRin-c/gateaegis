@@ -194,3 +194,32 @@ tests = [
 evidence = "cargo test --workspace --all-targets --locked"
 scope = "Static HTTP ingress assessment and local configuration publication. The service operator owns policy permissions and referenced assets."
 verification = "cargo-tests"
+
+[[requirements]]
+id = "SEC-010"
+title = "Signed Aegis Guard policy and revision protection"
+status = "implemented"
+control = "Required mode verifies Ed25519 policy identity, bytes, revision and key against separately administered trust and local revision state before serving. Fleet can condition publication on the active signed identity."
+implementation = [
+  "crates/gateaegis-core/src/signed_policy.rs",
+  "crates/gateaegis-core/src/signed_policy/store.rs",
+  "crates/gateaegis-core/src/server.rs",
+  "crates/gateaegis-core/src/admin.rs",
+  "crates/gateaegis/src/policy.rs",
+  "crates/gateaegis/src/fleet.rs",
+]
+tests = [
+  "crates/gateaegis-core/tests/signed_policy.rs::signatures_bind_raw_policy_identity_revision_and_key",
+  "crates/gateaegis-core/tests/signed_policy.rs::malformed_untrusted_and_wrong_stream_inputs_fail_closed",
+  "crates/gateaegis-core/tests/signed_policy.rs::a_valid_signature_cannot_enable_an_invalid_policy_document",
+  "crates/gateaegis-core/tests/signed_policy.rs::signed_revision_restarts_replays_conflicts_and_exclusive_activation",
+  "crates/gateaegis-core/tests/signed_policy.rs::failed_preparation_and_state_writes_do_not_activate_a_policy",
+  "crates/gateaegis-core/tests/signed_policy.rs::key_rotation_revocation_and_forward_rollback_keep_revision_floor",
+  "crates/gateaegis/tests/signed_policy_cli.rs::signed_cli_management_check_and_diff_never_advance_revision",
+  "crates/gateaegis/tests/signed_policy_cli.rs::signed_cli_run_activation_advances_state_and_survives_restart",
+  "crates/gateaegis/src/fleet_signed_policy_tests.rs::fleet::signed_policy_tests::signed_fleet_refusal_restores_disk_and_reports_active_policy",
+  "crates/gateaegis/src/fleet_signed_policy_tests.rs::fleet::signed_policy_tests::signed_fleet_does_not_resume_an_ambiguous_switch_after_restart",
+]
+evidence = "cargo test --workspace --all-targets --locked"
+scope = "AG-5.1 through AG-5.5. Per-instance durable local state and startup-fixed trust assume protected service arguments, local filesystem permissions and trustworthy signing keys."
+verification = "cargo-tests"

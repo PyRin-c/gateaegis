@@ -18,6 +18,8 @@ gateaegis run --config /etc/gateaegis/gateaegis.toml --aegis-policy /etc/gateaeg
 
 サービスの起動定義で `--aegis-policy` を指定します。ポリシーは上限 64 KiB の単一 TOML です。指定したファイルの読み込みと検証は、どのモードでも必須です。読み込んだポリシーはプロセスの存続中に固定されます。変更には、権限を持つ管理者による再起動が必要です。指定を省略した場合は、既存の動作を維持します。ライブラリからは `ServerBuilder::with_aegis_policy` に検証済みポリシーを渡せます。
 
+署名を必須にするには `--require-signed-policy` を指定し、検証用の信頼鍵とリビジョン状態を別々に管理します。[署名付きポリシーの運用](signed-aegis-policy_ja.md)
+
 | モード | 動作 |
 | --- | --- |
 | `observe` | 違反と判定不能を報告します。通常の設定検証を通過すれば反映します。 |

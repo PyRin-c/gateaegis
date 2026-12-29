@@ -43,7 +43,7 @@ use crate::http_sec::mark_sensitive_headers;
 use crate::lb::{UpstreamMutationOp, UpstreamSummary};
 use crate::metrics::ServerMetrics;
 use crate::receipts::{NUMBER_LEN, Receipt, parse_number};
-use crate::server::{ReloadController, ReloadOutcome};
+use crate::server::{ReloadController, ReloadFailure, ReloadOutcome};
 
 const ADMIN_MAX_CONCURRENT_CONNS: usize = 16;
 const ADMIN_MAX_MUTATIONS: u16 = 16;
@@ -92,6 +92,8 @@ struct ReloadRequestBody {
     expected_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected_config_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_policy: Option<crate::signed_policy::PolicyPrecondition>,
 }
 
 #[derive(Deserialize)]
@@ -116,9 +118,13 @@ struct MutateUpstreamRequestBody {
 }
 
 #[derive(Serialize)]
-struct HealthzResponse {
+struct HealthzResponse<'a> {
     status: &'static str,
     generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_policy: Option<&'a crate::signed_policy::PolicyIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_instance: Option<&'a str>,
 }
 
 /// Decoded response returned by `GET /healthz` on the isolated administrative control plane.
@@ -128,6 +134,12 @@ pub struct AdminHealthz {
     pub status: String,
     /// Currently active atomic configuration generation.
     pub generation: u64,
+    /// Verified policy fixed for the server lifetime, when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_policy: Option<crate::signed_policy::PolicyIdentity>,
+    /// Instance identifier for detecting restarts of a signed-policy server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_instance: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -550,6 +562,9 @@ async fn serve_admin_io<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    if !ctx.controller.wait_policy_activation().await {
+        return;
+    }
     let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
         let ctx = Arc::clone(&ctx);
         async move { Ok::<_, core::convert::Infallible>(handle_admin_request(ctx, actor, req).await) }
@@ -693,6 +708,8 @@ async fn dispatch_and_audit(
             let body = serde_json::to_string(&HealthzResponse {
                 status: "ok",
                 generation: event.generation,
+                verified_policy: ctx.controller.verified_policy(),
+                policy_instance: ctx.controller.policy_instance(),
             })
             .unwrap_or_else(|_| r#"{"status":"ok"}"#.to_string());
             admin_json_response(StatusCode::OK, body)
@@ -830,6 +847,7 @@ async fn handle_admin_reload(
             force_ticket_rotation: query_force,
             expected_generation: None,
             expected_config_sha256: None,
+            expected_policy: None,
         }
     } else {
         match serde_json::from_slice(&bytes) {
@@ -855,7 +873,13 @@ async fn handle_admin_reload(
 
     drop(bytes);
     let force = parsed.force_ticket_rotation || query_force;
-    if parsed.expected_generation.is_some() != parsed.expected_config_sha256.is_some() {
+    if parsed.expected_generation.is_some() != parsed.expected_config_sha256.is_some()
+        || (parsed.expected_policy.is_some() && parsed.expected_generation.is_none())
+        || parsed
+            .expected_policy
+            .as_ref()
+            .is_some_and(|policy| !policy.is_valid())
+    {
         event.reason = "incomplete_reload_preconditions";
         return admin_json_response(
             StatusCode::BAD_REQUEST,
@@ -869,7 +893,14 @@ async fn handle_admin_reload(
     let result = match (parsed.expected_generation, parsed.expected_config_sha256) {
         (Some(generation), Some(hash)) => {
             ctx.controller
-                .reload_if_current(cfg_path, generation, hash, force, event)
+                .reload_if_current(
+                    cfg_path,
+                    generation,
+                    hash,
+                    parsed.expected_policy,
+                    force,
+                    event,
+                )
                 .await
         }
         _ => {
@@ -878,6 +909,14 @@ async fn handle_admin_reload(
                 .await
         }
     };
+    reload_response(ctx, event, result)
+}
+
+fn reload_response(
+    ctx: &AdminContext,
+    event: &mut AuditEvent,
+    result: Result<ReloadOutcome, ReloadFailure>,
+) -> Response<Full<Bytes>> {
     match result {
         Ok(outcome) => {
             event.generation = outcome.generation;
@@ -903,6 +942,11 @@ async fn handle_admin_reload(
                     "error": failure.error.log_code(),
                     "active_generation": failure.active_generation,
                     "policy": report,
+                }),
+                Error::PolicyIdentityChanged { .. } => serde_json::json!({
+                    "error": failure.error.log_code(),
+                    "active_generation": failure.active_generation,
+                    "verified_policy": ctx.controller.verified_policy(),
                 }),
                 error if ctx.controller.has_aegis_policy() => {
                     serde_json::json!({ "error": error.log_code() })
@@ -1259,7 +1303,7 @@ impl AdminClient {
 
     /// Triggers an atomic zero-downtime reload via `POST /reload`.
     pub async fn reload(&self, force_ticket_rotation: bool) -> Result<ReloadOutcome, Error> {
-        self.reload_with_preconditions(force_ticket_rotation, None, None)
+        self.reload_with_preconditions(force_ticket_rotation, None, None, None)
             .await
     }
 
@@ -1270,7 +1314,18 @@ impl AdminClient {
         generation: u64,
         digest: String,
     ) -> Result<ReloadOutcome, Error> {
-        self.reload_with_preconditions(false, Some(generation), Some(digest))
+        self.reload_with_preconditions(false, Some(generation), Some(digest), None)
+            .await
+    }
+
+    /// Also require that the server is running under the named verified policy.
+    pub async fn reload_if_current_with_policy(
+        &self,
+        generation: u64,
+        digest: String,
+        policy: crate::signed_policy::PolicyPrecondition,
+    ) -> Result<ReloadOutcome, Error> {
+        self.reload_with_preconditions(false, Some(generation), Some(digest), Some(policy))
             .await
     }
 
@@ -1279,11 +1334,13 @@ impl AdminClient {
         force_ticket_rotation: bool,
         expected_generation: Option<u64>,
         expected_config_sha256: Option<String>,
+        expected_policy: Option<crate::signed_policy::PolicyPrecondition>,
     ) -> Result<ReloadOutcome, Error> {
         let payload = serde_json::to_vec(&ReloadRequestBody {
             force_ticket_rotation,
             expected_generation,
             expected_config_sha256,
+            expected_policy,
         })
         .map_err(|err| Error::Admin(format!("serializing admin /reload request: {err}")))?;
         let (status, body) = self
@@ -1300,6 +1357,11 @@ impl AdminClient {
                     (StatusCode::SERVICE_UNAVAILABLE, "audit_unavailable") => {
                         return Err(Error::AegisAuditUnavailable {
                             active_generation: Some(refusal.active_generation),
+                        });
+                    }
+                    (StatusCode::UNPROCESSABLE_ENTITY, "aegis_policy_identity_changed") => {
+                        return Err(Error::PolicyIdentityChanged {
+                            active_generation: refusal.active_generation,
                         });
                     }
                     _ => {}
