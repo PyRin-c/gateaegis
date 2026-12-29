@@ -25,7 +25,18 @@ class EvidenceTests(unittest.TestCase):
         by_id = {r["id"]: r["result"] for r in result["requirements"]}
         self.assertEqual(by_id["SEC-007"], "requires-tag-verification")
         self.assertEqual(by_id["SEC-009"], "passed")
-        self.assertEqual(sum(s == "passed" for s in by_id.values()), 8)
+        self.assertEqual(by_id["SEC-011"], "passed")
+        self.assertEqual(sum(s == "passed" for s in by_id.values()), len(self.records) - 1)
+
+    def test_preset_requirement_needs_every_mapped_test(self):
+        preset = next(item for item in self.records if item["id"] == "SEC-011")
+        for ref in preset["tests"]:
+            with self.subTest(test=ref):
+                name = ref.partition("::")[2]
+                log = self.log.replace(f"test {name} ... ok", "") + self.summary
+                result = assess(self.records, log, 0, 0)
+                self.assertFalse(result["ci_checks_passed"])
+                self.assertEqual(next(r for r in result["requirements"] if r["id"] == "SEC-011")["result"], "failed")
 
     def test_missing_duplicate_ignored_or_different_module_fails(self):
         name = self.names[0]

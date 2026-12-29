@@ -1,0 +1,42 @@
+# Preset inputs for an OpenAI-compatible Chat Completions backend.
+# Chat Completions 対応バックエンド用のプリセット入力です。
+# Replace the hostname, address, paths, and entitlements before deployment.
+# 導入前にホスト名、アドレス、ファイルパス、テナント権限を置き換えてください。
+
+[scope]
+host = "chat.example.net"
+
+[server]
+bind = "127.0.0.1:8443"
+certificate = "/etc/gateaegis/chat.pem"
+private_key = "/etc/gateaegis/chat.key"
+security_log = "/var/log/gateaegis/chat-security.jsonl"
+
+[upstream]
+address = "192.0.2.20:443"
+server_name = "engine.example.net"
+trust_bundle = "/etc/gateaegis/engines-ca.pem"
+
+[jwt]
+issuer = "https://accounts.example.net"
+audience = "chat-gateway"
+algorithm = "ES256"
+jwks_file = "/etc/gateaegis/accounts-jwks.json"
+
+[inference.limits]
+max_in_flight = 32
+max_pending = 16
+max_body_bytes = 262144
+max_input_tokens = 8192
+max_output_tokens = 1024
+
+[inference.tenants.research]
+models = ["chat-small"]
+
+[inference.tenants.research.budget]
+requests_per_minute = 60
+tokens_per_minute = 30000
+max_concurrent = 4
+daily_cost_limit = 100000
+input_cost_per_token = 1
+output_cost_per_token = 3

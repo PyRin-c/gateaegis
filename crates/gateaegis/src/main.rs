@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod fleet;
+mod preset;
 mod receipt;
 mod site;
 
@@ -70,6 +71,11 @@ enum Commands {
     },
     /// Create local HTTPS sites, issue device identities and renew server certificates.
     Site(Box<site::Command>),
+    /// Select, generate, check, and compare Aegis Guard deployment presets.
+    Preset {
+        #[command(subcommand)]
+        action: Box<preset::Action>,
+    },
     /// Run GateAegis in the foreground using the specified configuration file.
     Run {
         /// Path to `gateaegis.toml`.
@@ -470,6 +476,7 @@ async fn main() -> ExitCode {
     match cli.command {
         Commands::Fleet { action } => Box::pin(fleet::execute(action)).await,
         Commands::Site(command) => report("site", Box::pin(site::run(*command)).await),
+        Commands::Preset { action } => preset::execute(*action),
         Commands::Version => {
             println!("gateaegis {}", env!("CARGO_PKG_VERSION"));
             println!(

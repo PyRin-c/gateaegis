@@ -1,0 +1,718 @@
+//! Preset CLI and loopback runtime coverage with disposable fixtures.
+#![allow(clippy::unwrap_used)]
+
+use std::fs;
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64ct::{Base64UrlUnpadded, Encoding as _};
+use bytes::Bytes;
+use gateaegis_core::acme::local::{Authority, Purpose};
+use gateaegis_core::aegis_guard::AegisPolicy;
+use gateaegis_core::config::Config;
+use gateaegis_core::server::{ServerBuilder, ServerHandle};
+use gateaegis_tls::{
+    LoadedCertificate, TlsPolicySpec, build_tcp_client_config, load_certificate_from_files,
+    load_client_identity_from_files, load_trust_roots_from_pem_file, parse_sni_server_name,
+};
+use http::{Request, StatusCode};
+use http_body_util::{BodyExt as _, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::SignatureScheme;
+use x509_parser::der_parser::der::parse_der_sequence;
+
+const PRESETS: [&str; 5] = [
+    "public-web",
+    "api-gateway",
+    "internal",
+    "inference",
+    "strict",
+];
+const AUDIENCE: &str = "synthetic-gateway";
+const ISSUER: &str = "https://issuer.test";
+const SECRET_MARKER: &str = "fixture-sensitive-marker";
+const SERVER_FILE: &str = "gateaegis.toml";
+const POLICY_FILE: &str = "aegis-policy.toml";
+const CHAT: &str = "/v1/chat/completions";
+const BODY: &str =
+    r#"{"model":"toy","messages":[{"role":"user","content":"hello"}],"max_tokens":16}"#;
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    signer: LoadedCertificate,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Authority::create(Purpose::Server).unwrap();
+        let server_ca = Authority::open(Purpose::Server, &root.certificate, root.key).unwrap();
+        fs::write(
+            dir.path().join("roots.pem"),
+            Authority::trust_pem(&root.certificate),
+        )
+        .unwrap();
+
+        let leaf = server_ca
+            .server(&["gateway.test".into(), "origin.test".into()])
+            .unwrap();
+        fs::write(dir.path().join("edge.pem"), leaf.bundle().as_bytes()).unwrap();
+        let issuer = server_ca.server(&["issuer.test".into()]).unwrap();
+        let issuer_path = dir.path().join("issuer.pem");
+        fs::write(&issuer_path, issuer.bundle().as_bytes()).unwrap();
+        let signer = load_certificate_from_files(
+            "fixture",
+            &issuer_path,
+            &issuer_path,
+            &TlsPolicySpec::default(),
+        )
+        .unwrap();
+
+        let root = Authority::create(Purpose::Device).unwrap();
+        let device_ca = Authority::open(Purpose::Device, &root.certificate, root.key).unwrap();
+        fs::write(
+            dir.path().join("client-ca.pem"),
+            Authority::trust_pem(&root.certificate),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("device.pem"),
+            device_ca.device("test-device").unwrap().bundle().as_bytes(),
+        )
+        .unwrap();
+
+        let fixture = Self { dir, signer };
+        fixture.write("jwks.json", fixture.jwks().to_string());
+        // A test-only audit key in a disposable file with the same mode as production.
+        let mut key_file = fs::OpenOptions::new();
+        key_file.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            key_file.mode(0o600);
+        }
+        key_file
+            .open(fixture.path("audit.key"))
+            .unwrap()
+            .write_all(&[0x42; 32])
+            .unwrap();
+        fixture
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.dir.path().join(path)
+    }
+
+    fn write(&self, path: &str, contents: impl AsRef<[u8]>) {
+        fs::write(self.path(path), contents).unwrap();
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gateaegis"));
+        command.current_dir(self.dir.path()).args(args);
+        command
+    }
+
+    fn cli(&self, args: &[&str], code: i32) -> Output {
+        let output = self.command(args).output().unwrap();
+        verify_output(&output, args, code);
+        output
+    }
+
+    fn json(&self, args: &[&str], code: i32) -> Value {
+        let output = self.command(args).arg("--json").output().unwrap();
+        verify_output(&output, args, code);
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn spec(&self, name: &str, origin: SocketAddr) -> Value {
+        let mut spec = json!({
+            "scope": {"host": "gateway.test"},
+            "server": {
+                "bind": "127.0.0.1:0", "certificate": self.path("edge.pem"),
+                "private_key": self.path("edge.pem"), "security_log": self.path("security.jsonl"),
+            },
+            "upstream": {
+                "address": origin, "server_name": "origin.test", "trust_bundle": self.path("roots.pem"),
+            },
+        });
+        if matches!(name, "internal" | "strict") {
+            spec["scope"]["client_cidrs"] = json!(["127.0.0.1/32"]);
+            spec["server"]["client_ca"] = json!(self.path("client-ca.pem"));
+        }
+        if matches!(name, "api-gateway" | "inference" | "strict") {
+            spec["jwt"] = json!({
+                "algorithm": "ES256", "issuer": ISSUER, "audience": AUDIENCE,
+                "jwks_file": self.path("jwks.json"),
+            });
+        }
+        if name == "strict" {
+            spec["server"]["audit_log"] = json!(self.path("audit.jsonl"));
+            spec["server"]["audit_key_file"] = json!(self.path("audit.key"));
+        }
+        if name == "inference" {
+            spec["inference"] = json!({
+                "limits": {"max_output_tokens": 32},
+                "tenants": {"test-team": {
+                    "models": ["toy"],
+                    "budget": {"requests_per_minute": 1, "tokens_per_minute": 10_000, "max_concurrent": 1},
+                }},
+            });
+        }
+        spec
+    }
+
+    fn write_spec(&self, name: &str, spec: &Value) {
+        self.write(
+            &format!("{name}.toml"),
+            toml::to_string_pretty(spec).unwrap(),
+        );
+    }
+
+    fn generate(&self, name: &str, origin: SocketAddr) -> Value {
+        self.write_spec(name, &self.spec(name, origin));
+        self.json(
+            &[
+                "preset",
+                "generate",
+                name,
+                "--spec",
+                &format!("{name}.toml"),
+                "--output-dir",
+                name,
+                "--preflight",
+            ],
+            0,
+        )
+    }
+
+    fn jwks(&self) -> Value {
+        let (_, cert) =
+            x509_parser::parse_x509_certificate(&self.signer.certified_key.cert[0]).unwrap();
+        let point = &cert.public_key().subject_public_key.data;
+        assert_eq!((point[0], point.len()), (4, 65));
+        json!({"keys": [{
+            "kty": "EC", "crv": "P-256", "alg": "ES256", "kid": "fixture",
+            "x": Base64UrlUnpadded::encode_string(&point[1..33]),
+            "y": Base64UrlUnpadded::encode_string(&point[33..]),
+        }]})
+    }
+
+    fn jwt(&self, subject: &str, audience: &str) -> String {
+        let header = json!({"alg": "ES256", "kid": "fixture"}).to_string();
+        let claims = json!({"iss": ISSUER, "aud": audience, "sub": subject,
+            "exp": time::OffsetDateTime::now_utc().unix_timestamp() + 300})
+        .to_string();
+        let message = format!(
+            "{}.{}",
+            Base64UrlUnpadded::encode_string(header.as_bytes()),
+            Base64UrlUnpadded::encode_string(claims.as_bytes())
+        );
+        let signer = self
+            .signer
+            .certified_key
+            .key
+            .choose_scheme(&[SignatureScheme::ECDSA_NISTP256_SHA256])
+            .unwrap();
+        let der = signer.sign(message.as_bytes()).unwrap();
+        // The TLS provider returns DER. JOSE encodes the same r and s as fixed-width octets.
+        let (_, sequence) = parse_der_sequence(&der).unwrap();
+        let mut signature = [0; 64];
+        for (integer, slot) in sequence
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .zip(signature.as_chunks_mut::<32>().0)
+        {
+            let bytes = integer.as_slice().unwrap();
+            let bytes = bytes.strip_prefix(&[0]).unwrap_or(bytes);
+            slot[32 - bytes.len()..].copy_from_slice(bytes);
+        }
+        format!("{message}.{}", Base64UrlUnpadded::encode_string(&signature))
+    }
+
+    async fn origin(&self) -> ServerHandle {
+        let config = json!({
+            "tls_profiles": {"edge": {"policy":"compatible", "min_version":"1.2"}},
+            "certificates": [{"id":"edge", "server_names":["origin.test"], "source":{
+                "type":"files", "certificate": self.path("edge.pem"), "private_key":self.path("edge.pem"),
+            }}],
+            "listeners": [{"id":"origin", "bind":"127.0.0.1:0","protocol":"https","tls_profile":"edge"}],
+            "routes": [{"listener":"origin","path_prefix":"/","host":"*","action":{
+                "type":"fixed_response","status":200,"content_type":"application/json",
+                "body": r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#,
+            }}],
+        });
+        start(
+            Config::from_toml_str(&toml::to_string(&config).unwrap()).unwrap(),
+            None,
+        )
+        .await
+    }
+
+    async fn request(
+        &self,
+        gateway: &ServerHandle,
+        mtls: bool,
+        token: Option<&str>,
+        path: &str,
+        body: &str,
+    ) -> Option<StatusCode> {
+        timeout(Duration::from_secs(8), async {
+            let roots = load_trust_roots_from_pem_file(&self.path("roots.pem")).unwrap();
+            let profile = TlsPolicySpec::default();
+            let device_path = self.path("device.pem");
+            let device = mtls.then(|| {
+                load_client_identity_from_files(&device_path, &device_path, &profile).unwrap()
+            });
+            let (tls, _) = build_tcp_client_config(
+                &profile,
+                &roots,
+                device.as_ref(),
+                vec![b"http/1.1".to_vec()],
+            )
+            .unwrap();
+            let socket = TcpStream::connect(gateway.bound_listeners()[0].local_addr)
+                .await
+                .unwrap();
+            let connection = TlsConnector::from(Arc::new(tls))
+                .connect(parse_sni_server_name("gateway.test").unwrap(), socket)
+                .await
+                .ok()?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(connection))
+                    .await
+                    .ok()?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+
+            let mut request = Request::builder().uri(path).header("host", "gateway.test");
+            if !body.is_empty() {
+                request = request
+                    .method("POST")
+                    .header("content-type", "application/json");
+            }
+            request = request.header("x-verified-tenant", "test-team");
+            if let Some(token) = token {
+                request = request.header("authorization", format!("Bearer {token}"));
+            }
+            let response = sender
+                .send_request(
+                    request
+                        .body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
+                        .unwrap(),
+                )
+                .await
+                .ok()?;
+            let status = response.status();
+            response.into_body().collect().await.unwrap();
+            Some(status)
+        })
+        .await
+        .unwrap()
+    }
+}
+
+async fn start(config: Config, policy: Option<AegisPolicy>) -> ServerHandle {
+    let mut builder = ServerBuilder::new(config);
+    if let Some(policy) = policy {
+        builder = builder.with_aegis_policy(policy);
+    }
+    builder.build().unwrap().start().await.unwrap()
+}
+
+fn verify_output(output: &Output, args: &[&str], code: i32) {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains(SECRET_MARKER));
+    }
+}
+
+fn origin_address() -> SocketAddr {
+    "127.0.0.1:8444".parse().unwrap()
+}
+
+#[test]
+fn preset_matrix_generates_and_checks_all_five() {
+    let fixture = Fixture::new();
+    let names = fixture.json(&["preset", "list"], 0);
+    assert_eq!(names.as_array().unwrap().len(), PRESETS.len());
+    for name in PRESETS {
+        let generated = fixture.generate(name, origin_address());
+        let shown = fixture.json(
+            &["preset", "show", name, "--spec", &format!("{name}.toml")],
+            0,
+        );
+        assert_eq!(generated["target"], shown["target"]);
+        assert_eq!(shown["preset"]["name"], name);
+        assert_eq!(generated["disk_preflight"], true);
+        let server = format!("{name}/{SERVER_FILE}");
+        let policy = format!("{name}/{POLICY_FILE}");
+        let config = Config::load_file(&fixture.path(&server)).unwrap();
+        assert_eq!(
+            config.routes[0].auth_jwt.is_some(),
+            matches!(name, "api-gateway" | "inference" | "strict")
+        );
+        assert_eq!(
+            config.listeners[0].client_auth_trust_bundle.is_some(),
+            matches!(name, "internal" | "strict")
+        );
+        assert_eq!(config.server.inference.is_some(), name == "inference");
+        assert_eq!(config.server.audit_log.is_some(), name == "strict");
+        fixture.json(&["check", "-c", &server, "--aegis-policy", &policy], 0);
+        let report = fixture.json(
+            &[
+                "preset",
+                "check",
+                name,
+                "--spec",
+                &format!("{name}.toml"),
+                "-c",
+                &server,
+            ],
+            0,
+        );
+        assert_eq!(report["disk_preflight"], true);
+        assert_eq!(report["aegis_guard"]["findings"], json!([]));
+        assert_eq!(report["preset_findings"], json!([]));
+    }
+    assert!(!fixture.path("security.jsonl").exists());
+    assert!(!fixture.path("audit.jsonl").exists());
+}
+
+#[test]
+fn preset_matrix_diffs_and_rejects_all_five() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "current.toml",
+        format!(
+            r#"
+[[listeners]]
+id = "edge"
+bind = "127.0.0.1:0"
+protocol = "http"
+[[routes]]
+listener = "edge"
+host = "gateway.test"
+path_prefix = "/"
+action = {{type = "fixed_response", status = 200, body = "{SECRET_MARKER}"}}
+"#
+        ),
+    );
+    for name in PRESETS {
+        fixture.write_spec(name, &fixture.spec(name, origin_address()));
+        let spec = format!("{name}.toml");
+        let check = [
+            "preset",
+            "check",
+            name,
+            "--spec",
+            &spec,
+            "-c",
+            "current.toml",
+            "--syntax-only",
+        ];
+        let rejected = fixture.json(&check, 2);
+        assert_eq!(rejected["status"], "rejected");
+        assert!(
+            rejected["aegis_guard"]["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|finding| finding["code"] == "ingress_tls_required")
+        );
+        let diff = [
+            "preset",
+            "diff",
+            name,
+            "--spec",
+            &spec,
+            "--current",
+            "current.toml",
+        ];
+        let comparison = fixture.json(&diff, 0);
+        assert_eq!(comparison["aegis_guard"]["before"]["allowed"], false);
+        assert_eq!(comparison["aegis_guard"]["after"]["allowed"], true);
+        assert!(comparison["changes"].get("listeners[0].protocol").is_some());
+        let rejected = fixture.json(
+            &[diff.as_slice(), &["--candidate", "current.toml"]].concat(),
+            2,
+        );
+        assert_eq!(rejected["aegis_guard"]["after"]["allowed"], false);
+        let observed = fixture.json(&[check.as_slice(), &["--mode", "observe"]].concat(), 0);
+        assert_eq!(observed["aegis_guard"]["mode"], "observe");
+        assert_ne!(observed["aegis_guard"]["findings"], json!([]));
+        fixture.cli(&diff, 0);
+    }
+}
+
+#[test]
+fn preset_policy_only_and_no_clobber_are_safe_under_concurrency() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "only.toml",
+        "[scope]\nhost = 'gateway.test'\nclient_cidrs = ['127.0.0.1/32']\n",
+    );
+    let only = [
+        "preset",
+        "generate",
+        "strict",
+        "--spec",
+        "only.toml",
+        "--policy-only",
+        "--mode",
+        "enforce",
+        "--output-dir",
+        "policy",
+    ];
+    let output = fixture.json(&only, 0);
+    assert_eq!(output["mode"], "enforce");
+    let path = fixture.path("policy").join(POLICY_FILE);
+    AegisPolicy::load_file(&path).unwrap();
+    assert!(!fixture.path("policy").join(SERVER_FILE).exists());
+    let original = fs::read(&path).unwrap();
+    assert_eq!(
+        fixture.json(&only, 1)["error"]["code"],
+        "output_directory_exists"
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    fixture.write_spec("public-web", &fixture.spec("public-web", origin_address()));
+    let generate = [
+        "preset",
+        "generate",
+        "public-web",
+        "--spec",
+        "public-web.toml",
+        "--output-dir",
+        "race",
+        "--preflight",
+        "--json",
+    ];
+    let spawn = || {
+        fixture
+            .command(&generate)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let (first, second) = (spawn(), spawn());
+    let mut outcomes = [
+        first.wait_with_output().unwrap(),
+        second.wait_with_output().unwrap(),
+    ];
+    outcomes.sort_by_key(|output| output.status.code());
+    verify_output(&outcomes[0], &generate, 0);
+    verify_output(&outcomes[1], &generate, 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&outcomes[1].stdout).unwrap()["error"]["code"],
+        "output_directory_exists"
+    );
+    assert_eq!(fs::read_dir(fixture.path("race")).unwrap().count(), 2);
+    fixture.json(
+        &[
+            "check",
+            "-c",
+            "race/gateaegis.toml",
+            "--aegis-policy",
+            "race/aegis-policy.toml",
+        ],
+        0,
+    );
+}
+
+#[test]
+fn preset_preflight_refuses_invalid_resources_and_recovers() {
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec("strict", origin_address());
+    spec["jwt"]["algorithm"] = json!("HS256");
+    fixture.write_spec("strict", &spec);
+    let generate = [
+        "preset",
+        "generate",
+        "strict",
+        "--spec",
+        "strict.toml",
+        "--output-dir",
+        "result",
+        "--preflight",
+    ];
+    assert_eq!(
+        fixture.json(&generate, 1)["error"]["code"],
+        "jwt_asymmetric_algorithm_required"
+    );
+
+    spec["jwt"]["algorithm"] = json!("ES256");
+    spec["scope"]["client_cidrs"] = json!(["0.0.0.0/0"]);
+    fixture.write_spec("strict", &spec);
+    assert_eq!(
+        fixture.json(&generate, 1)["error"]["code"],
+        "scope_client_cidr_invalid_or_too_broad"
+    );
+
+    spec["scope"]["client_cidrs"] = json!(["127.0.0.1/32"]);
+    spec["server"]["client_ca"] = json!(fixture.path("missing-client-ca.pem"));
+    fixture.write_spec("strict", &spec);
+    assert_eq!(fixture.json(&generate, 1)["error"]["phase"], "preflight");
+    assert!(!fixture.path("result").exists());
+
+    fs::copy(
+        fixture.path("client-ca.pem"),
+        fixture.path("missing-client-ca.pem"),
+    )
+    .unwrap();
+    fixture.write("jwks.json", SECRET_MARKER);
+    assert_eq!(fixture.json(&generate, 1)["error"]["phase"], "preflight");
+    assert!(!fixture.path("result").exists());
+    fixture.write("jwks.json", fixture.jwks().to_string());
+    fs::rename(fixture.path("audit.key"), fixture.path("audit.key.saved")).unwrap();
+    assert_eq!(fixture.json(&generate, 1)["error"]["phase"], "preflight");
+    assert!(!fixture.path("result").exists());
+    fs::rename(fixture.path("audit.key.saved"), fixture.path("audit.key")).unwrap();
+    fixture.json(&generate, 0);
+
+    let contents = fs::read(fixture.path("result").join(SERVER_FILE)).unwrap();
+    assert_eq!(
+        fixture.json(&generate, 1)["error"]["code"],
+        "output_directory_exists"
+    );
+    assert_eq!(
+        fs::read(fixture.path("result").join(SERVER_FILE)).unwrap(),
+        contents
+    );
+    fixture.write("invalid.toml", format!("malformed = {SECRET_MARKER}"));
+    assert_eq!(
+        fixture.json(&["preset", "show", "strict", "--spec", "invalid.toml"], 1)["error"]["code"],
+        "spec_invalid_toml_or_schema"
+    );
+}
+
+#[test]
+fn inference_preset_detects_missing_admission_and_weaker_entitlements() {
+    let fixture = Fixture::new();
+    fixture.generate("inference", origin_address());
+    let raw = fs::read_to_string(fixture.path("inference").join(SERVER_FILE)).unwrap();
+    let mut candidate: toml::Value = toml::from_str(&raw).unwrap();
+    let before = candidate.clone();
+    candidate["server"]
+        .as_table_mut()
+        .unwrap()
+        .remove("inference");
+    let args = [
+        "preset",
+        "check",
+        "inference",
+        "--spec",
+        "inference.toml",
+        "-c",
+        "candidate.toml",
+    ];
+    fixture.write("candidate.toml", toml::to_string(&candidate).unwrap());
+    let result = fixture.json(&args, 2);
+    assert_eq!(result["aegis_guard"]["allowed"], true);
+    assert_eq!(
+        result["preset_findings"],
+        json!(["inference_admission_required"])
+    );
+
+    let mut candidate = before;
+    let inference = &mut candidate["server"]["inference"];
+    inference["routes"]["application"]["max_output_tokens"] = toml::Value::Integer(33);
+    inference["tenants"]["test-team"]["budget"]["requests_per_minute"] = toml::Value::Integer(0);
+    fixture.write("candidate.toml", toml::to_string(&candidate).unwrap());
+    let result = fixture.json(&args, 2);
+    assert_eq!(
+        result["preset_findings"],
+        json!([
+            "inference_generation_or_admission_limit_exceeded",
+            "inference_entitlement_or_budget_exceeded",
+        ])
+    );
+}
+
+#[tokio::test]
+async fn preset_matrix_runs_with_tls_and_enforces_controls_on_loopback() {
+    let fixture = Fixture::new();
+    let origin = fixture.origin().await;
+    for name in PRESETS {
+        fixture.generate(name, origin.bound_listeners()[0].local_addr);
+        let dir = fixture.path(name);
+        let config = Config::load_file(&dir.join(SERVER_FILE)).unwrap();
+        let policy = AegisPolicy::load_file(&dir.join(POLICY_FILE)).unwrap();
+        let gateway = start(config, Some(policy)).await;
+        let mtls = matches!(name, "internal" | "strict");
+        if mtls {
+            assert_eq!(fixture.request(&gateway, false, None, "/", "").await, None);
+        }
+        let jwt = matches!(name, "api-gateway" | "inference" | "strict");
+        let (path, body) = if name == "inference" {
+            (CHAT, BODY)
+        } else {
+            ("/", "")
+        };
+        if jwt {
+            assert_eq!(
+                fixture.request(&gateway, mtls, None, path, body).await,
+                Some(StatusCode::UNAUTHORIZED),
+                "{name}"
+            );
+            let wrong_audience = fixture.jwt("test-team", "wrong-audience");
+            assert_eq!(
+                fixture
+                    .request(&gateway, mtls, Some(&wrong_audience), path, body)
+                    .await,
+                Some(StatusCode::UNAUTHORIZED),
+                "{name}"
+            );
+        }
+        let token = jwt.then(|| fixture.jwt("test-team", AUDIENCE));
+        if name == "inference" {
+            let unauthorized = fixture.jwt("other-team", AUDIENCE);
+            assert_eq!(
+                fixture
+                    .request(&gateway, mtls, Some(&unauthorized), path, body)
+                    .await,
+                Some(StatusCode::FORBIDDEN)
+            );
+            let over_limit = body.replace("16", "33");
+            assert_eq!(
+                fixture
+                    .request(&gateway, mtls, token.as_deref(), path, &over_limit)
+                    .await,
+                Some(StatusCode::PAYLOAD_TOO_LARGE)
+            );
+        }
+        assert_eq!(
+            fixture
+                .request(&gateway, mtls, token.as_deref(), path, body)
+                .await,
+            Some(StatusCode::OK),
+            "{name}"
+        );
+        if name == "inference" {
+            assert_eq!(
+                fixture
+                    .request(&gateway, mtls, token.as_deref(), path, body)
+                    .await,
+                Some(StatusCode::TOO_MANY_REQUESTS)
+            );
+        }
+        gateway.shutdown_gracefully().await.unwrap();
+    }
+    origin.shutdown_gracefully().await.unwrap();
+}
