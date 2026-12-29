@@ -11250,19 +11250,33 @@ async fn cache_vary_scope_and_mp4_regressions() {
                 .as_ref(),
             b"fr-v1"
         );
-        let l2_deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
-        while c1.usage_bytes().1 == 0 && tokio::time::Instant::now() < l2_deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            c1.usage_bytes().1 > 0,
-            "R3: c1 L2 write must finish before cold restart"
-        );
+        // The fixture's secondary key is for upstream `up` and `Accept-Language: fr`.
+        let read_fr_from_l2 = |cache: &HierarchicalCache| {
+            cache.read_l2_range(
+                "http://r3.example/v",
+                "056450f27b6ccda82fc382f1af1f1fbb316af97c49cfe180c0a7b7564c193e27",
+                0,
+                b"fr-v1".len() - 1,
+            )
+        };
+        // Charged disk bytes include reservations before the index entry is published.
+        by_deadline("R3: seed must be readable from L2 before shutdown", async {
+            loop {
+                if let Some(body) = read_fr_from_l2(&c1) {
+                    assert_eq!(body.as_ref(), b"fr-v1");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
         c1.shutdown().await;
         drop(c1);
 
         // Cold restart — L1 is empty, L2 restores FR and MUST rebuild `family_vary_spec`!
         let c2 = Arc::new(HierarchicalCache::new(spec()).expect("c2"));
+        assert_eq!(read_fr_from_l2(&c2).as_deref(), Some(b"fr-v1".as_slice()));
+        assert_eq!(c2.usage_bytes().0, 0, "R3 starts with a cold L1");
         // Two consecutive EN `no-cache` -> `no-store` WITHOUT `Vary` MUST preserve FR (`twoneg` + `cold-vary3`)!
         for _ in 0..2 {
             let r = c2
@@ -11333,10 +11347,13 @@ async fn cache_vary_scope_and_mp4_regressions() {
                 .as_ref(),
             b"fr-v1"
         );
+        c2.shutdown().await;
         drop(c2);
 
         // Cold restart again and test explicit Vary change (`Vary: Accept-Encoding`, `cold-change3`)!
         let c3 = Arc::new(HierarchicalCache::new(spec()).expect("c3"));
+        assert_eq!(read_fr_from_l2(&c3).as_deref(), Some(b"fr-v1".as_slice()));
+        assert_eq!(c3.usage_bytes().0, 0, "R3b starts with a cold L1");
         let r_chg = c3
             .handle_cached_request_with_rules(
                 "up",

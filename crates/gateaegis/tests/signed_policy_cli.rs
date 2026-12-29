@@ -243,8 +243,7 @@ fn signed_cli_management_check_and_diff_never_advance_revision() {
     assert!(!cli.0.path().join("invalid.sig").exists());
 }
 
-#[test]
-fn signed_nginx_migration_gates_output_without_advancing_revision() {
+fn nginx_fixture() -> Cli {
     let cli = Cli::new();
     cli.write(
         "policy.toml",
@@ -260,6 +259,12 @@ fn signed_nginx_migration_gates_output_without_advancing_revision() {
             }
         } }",
     );
+    cli
+}
+
+#[test]
+fn signed_nginx_migration_gates_output_without_advancing_revision() {
+    let cli = nginx_fixture();
     let identity = cli.sign("policy.sig", "42");
     let state = cli.read("state/revisions.jsonl");
     let args = ["migrate", "nginx", "nginx.conf", "--json"];
@@ -339,6 +344,37 @@ fn signed_nginx_migration_gates_output_without_advancing_revision() {
     assert_eq!(report["aegis_guard"]["allowed"], false);
     assert_eq!(cli.read("candidate.toml"), candidate);
     assert_eq!(cli.read("state/revisions.jsonl"), state);
+}
+
+#[test]
+fn signed_nginx_migration_preserves_signature_trust_and_revision_inputs() {
+    let cli = nginx_fixture();
+    cli.sign("policy.sig", "42");
+    let inputs = ["policy.sig", "trust/keys.jsonl", "state/revisions.jsonl"];
+    let original = inputs.map(|path| cli.read(path));
+    for destination in inputs {
+        let output = cli.run(
+            &[
+                &["migrate", "nginx", "nginx.conf", "--json"][..],
+                SIGNED,
+                &["--output", destination],
+            ]
+            .concat(),
+        );
+        assert_eq!(output.status.code(), Some(1), "{destination}");
+        let report: Value = serde_json::from_slice(&output.stdout).expect("conflict JSON");
+        assert_eq!(
+            report["error"], "migration_output_conflicts_with_input",
+            "{destination}"
+        );
+        for (path, bytes) in inputs.iter().zip(&original) {
+            assert_eq!(
+                &cli.read(path),
+                bytes,
+                "{path} changed targeting {destination}"
+            );
+        }
+    }
 }
 
 struct Running(Child);

@@ -4,6 +4,7 @@
 
 use std::net::TcpListener;
 
+use gateaegis_core::audit_log;
 use gateaegis_core::server::{ServerBuilder, ServerHandle};
 use gateaegis_core::signed_policy::{
     RevisionState, TrustStore, VerifiedPolicy, generate_keypair, sign_file,
@@ -12,7 +13,7 @@ use gateaegis_core::signed_policy::{
 use super::*;
 
 struct NodeFixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     agent: Agent,
     config: String,
     trust: TrustStore,
@@ -90,7 +91,7 @@ content_type = 'text/plain'
             healthy_seconds: 0,
         };
         Ok(Self {
-            _dir: dir,
+            dir,
             agent,
             config,
             trust,
@@ -100,6 +101,39 @@ content_type = 'text/plain'
             identity,
             audit,
         })
+    }
+
+    fn enable_managed_audit(&mut self) -> io::Result<PathBuf> {
+        let root = self.dir.path();
+        let journal_dir = root.join("audit");
+        let checkpoint_dir = root.join("checkpoints");
+        for dir in [&journal_dir, &checkpoint_dir] {
+            super::audit_tests::restricted_dir(dir)?;
+        }
+        let checkpoint = checkpoint_dir.join("head");
+        let journal = journal_dir.join("audit.jsonl");
+        self.config = self
+            .config
+            .replace(
+                &format!("path = '{}'", self.audit.display()),
+                &format!("path = '{}'", journal.display()),
+            )
+            .replace(
+                "[admin]",
+                &format!(
+                    "[server.audit_log.lifecycle]\nmax_segment_bytes = 16384\n\
+                     max_age_seconds = 3600\ncheckpoint_file = '{}'\n[admin]",
+                    checkpoint.display(),
+                ),
+            );
+        self.audit = journal;
+        let config = parse(self.config.as_bytes())?;
+        audit_log::initialize(
+            config.server.audit_log.as_ref().expect("audit config"),
+            None,
+        )?;
+        fs::write(&self.agent.cfg, &self.config)?;
+        Ok(checkpoint)
     }
 
     async fn start(&self) -> io::Result<ServerHandle> {
@@ -231,6 +265,59 @@ async fn assert_staged_refusal_restores(
     assert_eq!(fs::read_to_string(&fixture.agent.cfg)?, fixture.config);
     assert_eq!(&active(client).await?, original);
     Ok(())
+}
+
+#[tokio::test]
+async fn signed_fleet_audit_refusal_preserves_config_and_generation() -> io::Result<()> {
+    let mut fixture = NodeFixture::new("edge", None)?;
+    let checkpoint = fixture.enable_managed_audit()?;
+    let server = fixture.start().await?;
+    let client = Agent::client(fixture.config.as_bytes())?;
+    let original = active(&client).await?;
+    assert_eq!(
+        original.policy.as_ref().expect("signed status").identity,
+        fixture.identity,
+    );
+    fs::rename(&checkpoint, checkpoint.with_file_name("saved-head"))?;
+    fs::create_dir(&checkpoint)?;
+
+    let mut mismatched = fixture.identity.clone();
+    mismatched.revision += 1;
+    for (revision, expected) in [(1, mismatched), (2, fixture.identity.clone())] {
+        let staged = expected == fixture.identity;
+        let target = fixture.target(revision, expected)?;
+        save(&desired(&fixture.agent.store, &fixture.agent.node), &target)?;
+        let failure = fixture.agent.sync(true).await.expect_err("audit refusal");
+        assert!(matches!(
+            failure
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<Refusal>()),
+            Some(Refusal::AuditUnavailable)
+        ));
+        assert_eq!(fs::read(&fixture.agent.cfg)?, fixture.config.as_bytes());
+        assert_eq!(active(&client).await?, original);
+        assert_eq!(server.current_generation(), original.generation);
+        let receipt: Receipt = load(&ack(&fixture.agent.store, &fixture.agent.node))?;
+        assert_eq!(receipt.target, target);
+        assert!(!receipt.ok);
+        assert_eq!(receipt.generation, None);
+        assert_eq!(receipt.reason.as_deref(), Some("audit_unavailable"));
+        assert_eq!(receipt.verified_policy, Some(fixture.identity.clone()));
+        assert_eq!(receipt.observed_generation, Some(original.generation));
+        if staged {
+            let journal: Journal = load(&fixture.agent.journal)?;
+            assert_eq!(journal.target, target);
+            assert_eq!(journal.result, Some(false));
+            assert!(matches!(journal.refusal, Some(Refusal::AuditUnavailable)));
+            assert_eq!(journal.generation, original.generation);
+            assert_eq!(journal.policy, original.policy);
+            assert_eq!(fs::read(&fixture.agent.backup)?, fixture.config.as_bytes());
+        } else {
+            assert!(!fixture.agent.journal.exists(), "pre-staging refusal");
+            assert!(!fixture.agent.backup.exists(), "pre-staging refusal");
+        }
+    }
+    server.shutdown_gracefully().await.map_err(io::Error::other)
 }
 
 #[tokio::test]

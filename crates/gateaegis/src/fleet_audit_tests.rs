@@ -142,7 +142,7 @@ struct LiveAuditNode {
     target: Target,
 }
 
-fn restricted_dir(path: &Path) -> io::Result<()> {
+pub(super) fn restricted_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
