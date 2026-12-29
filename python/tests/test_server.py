@@ -516,6 +516,32 @@ class ServerTests(unittest.TestCase):
             server.start()
             self.assertTrue(server.running)
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux worker stacks")
+    def test_lifecycle_on_a_small_python_worker_stack(self):
+        # Exercise the musl-sized worker stack on glibc CI too. Isolate the
+        # stack setting and any stack-overflow regression from the test runner.
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from gateaegis import Server, proxy_config
+
+def exercise():
+    with Server(proxy_config(8000, bind="127.0.0.1:0")) as server:
+        server.reload()
+
+threading.stack_size(128 * 1024)
+with ThreadPoolExecutor(max_workers=1) as pool:
+    pool.submit(exercise).result()
+""",
+            ],
+            check=True,
+            timeout=30,
+        )
+
     def test_asyncio_can_drain_an_in_flight_request(self):
         entered = threading.Event()
         release = threading.Event()

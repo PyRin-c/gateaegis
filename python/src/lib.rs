@@ -60,6 +60,23 @@ fn check_control_thread() -> PyResult<()> {
     Ok(())
 }
 
+// Python executor threads can have a 128 KiB stack on musl. Building the
+// configuration and polling the lifecycle futures can exceed that even in
+// release builds. Keep the caller's Tokio check and release the GIL before
+// waiting for a scoped thread, without changing Python's global stack size.
+fn lifecycle<T: Send>(py: Python<'_>, op: impl FnOnce() -> PyResult<T> + Send) -> PyResult<T> {
+    py.detach(move || {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("gateaegis-control".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, op)?
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+        })
+    })
+}
+
 struct Running {
     handle: ServerHandle,
     runtime: Runtime,
@@ -96,7 +113,7 @@ impl NativeServer {
         if self.running.is_some() {
             return Err(PyRuntimeError::new_err("server is already running"));
         }
-        let running = py.detach(move || -> PyResult<Running> {
+        lifecycle(py, move || {
             let mut builder = source.builder()?;
             if let Some(callback) = callback {
                 builder = builder.with_handler(handler::PythonHandler::new(callback));
@@ -105,16 +122,15 @@ impl NativeServer {
             let handle = runtime
                 .block_on(async { builder.build()?.start().await })
                 .map_err(|err| server_error(&err))?;
-            Ok(Running { handle, runtime })
-        })?;
-        self.running = Some(running);
-        Ok(())
+            self.running = Some(Running { handle, runtime });
+            Ok(())
+        })
     }
 
     fn reload(&mut self, py: Python<'_>, source: Source) -> PyResult<u64> {
         check_control_thread()?;
         let running = self.active()?;
-        py.detach(move || {
+        lifecycle(py, move || {
             let result = match source {
                 Source::File(path) => running
                     .runtime
@@ -131,15 +147,15 @@ impl NativeServer {
 
     fn stop(&mut self, py: Python<'_>) -> PyResult<()> {
         check_control_thread()?;
-        if let Some(Running { handle, runtime }) = self.running.take() {
-            py.detach(move || {
+        lifecycle(py, move || {
+            if let Some(Running { handle, runtime }) = self.running.take() {
                 let result = runtime.block_on(handle.shutdown_gracefully());
                 // A Python callback can outlive the core's graceful shutdown deadline.
                 runtime.shutdown_background();
-                result.map_err(|err| server_error(&err))
-            })?;
-        }
-        Ok(())
+                result.map_err(|err| server_error(&err))?;
+            }
+            Ok(())
+        })
     }
 
     #[getter]
