@@ -1,6 +1,6 @@
 # GateAegis for Python
 
-**English** | [日本語](README_ja.md)
+**English** | [日本語](https://github.com/PyRin-c/gateaegis/blob/main/python/README_ja.md)
 
 From an active virtual environment in the repository root, run the following commands. Building from source requires CPython 3.11+, Rust 1.88+ and a linker. Installing a matching prebuilt wheel needs no Rust toolchain.
 
@@ -24,7 +24,7 @@ Requests to `http://127.0.0.1:8080/` now reach the app. Press Ctrl+C to stop.
 
 ## Embed the proxy
 
-Stop the CLI before running the [self-contained example](../examples/python_proxy.py) with `python examples/python_proxy.py`. The app and proxy share a process and communicate over loopback HTTP. You can keep using your own application server.
+Stop the CLI before running the [self-contained example](https://github.com/PyRin-c/gateaegis/blob/main/examples/python_proxy.py) with `python examples/python_proxy.py`. The app and proxy share a process and communicate over loopback HTTP. You can keep using your own application server.
 
 ```python
 from gateaegis import Response, Server, Upstream, proxy_config

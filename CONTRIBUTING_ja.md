@@ -21,6 +21,8 @@ GateAegis は [`quantaegis`](https://github.com/PyRin-c/quantaegis) および [`
 
 検証記録と配布用のスクリプトには Python 3.11 以降の標準ライブラリを使用します。対策やテスト名を変更したら[要件台帳](docs/security/requirements_ja.md)も更新してください。検証記録の作成時にワークスペースのテストと全ターゲットの Policy B 検査を実行します。
 
+Python パッケージについては[配布物のビルド・検証と PyPI 公開手順](docs/pypi_ja.md)を参照してください。
+
 ```sh
 cargo fmt --all -- --check
 cargo fmt --manifest-path benches/Cargo.toml -- --check

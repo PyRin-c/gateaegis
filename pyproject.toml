@@ -11,6 +11,11 @@ readme = "python/README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "crates/gateaegis/LICENSE-webpki-roots"]
 
+[project.urls]
+Repository = "https://github.com/PyRin-c/gateaegis"
+Documentation = "https://github.com/PyRin-c/gateaegis/blob/main/python/README.md"
+Issues = "https://github.com/PyRin-c/gateaegis/issues"
+
 [tool.setuptools]
 package-dir = {"" = "python"}
 packages = ["gateaegis"]

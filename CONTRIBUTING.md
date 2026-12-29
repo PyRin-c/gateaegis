@@ -19,6 +19,8 @@ When modifying protocol parsing, TLS policy defaults, caching isolation, authent
 
 ## Standard Verification Commands
 
+For the Python package, see [building, testing and publishing the distributions](docs/pypi.md).
+
 Security evidence and release scripts use the Python 3.11+ standard library. Update the [requirements register](docs/security/requirements.md) when renaming tests or changing controls. The evidence command below runs the locked workspace tests and all-target Policy B check.
 
 ```sh
