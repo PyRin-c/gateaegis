@@ -992,7 +992,7 @@ fn route_candidates<'a>(
     router: &'a RouteTable,
     listener: &str,
     host: &str,
-    routes: &[(usize, &'a RouteConfig, Host)],
+    listener_routes: &[(usize, &'a RouteConfig, Host)],
 ) -> Vec<RouteCandidate<'a>> {
     if router.is_nginx_listener(listener) {
         return router
@@ -1007,7 +1007,7 @@ fn route_candidates<'a>(
             })
             .collect();
     }
-    routes
+    listener_routes
         .iter()
         .filter_map(|(index, route, matcher)| {
             matcher.rank(host).map(|host_rank| RouteCandidate {
