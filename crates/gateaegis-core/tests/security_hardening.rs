@@ -791,6 +791,7 @@ async fn error_page_internal_uri_enforces_acl_and_handler_and_logs_early_rejecti
                 },
                 min_status: None,
                 exclude_paths: Vec::new(),
+                redact_path: false,
             }),
             ..ServerConfigSection::default()
         },

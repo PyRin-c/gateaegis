@@ -37,6 +37,11 @@ The optional loopback probe requires HTTP 200 on /healthz and a complete
 header within a small response (16 KiB maximum). Set the timeout above the
 sum of preflight, reload, propagation and observation time.
 
+With `[server.audit_log]` enabled, each node records the Fleet request as a
+`conditional_reload` with the expected generation and the result. Keep each
+node's audit and security log settings stable in the candidate files. A change
+to either requires a server restart. [Audit log configuration](security-logging.md)
+
 Use a private shared directory with coherent reads, working cross-host
 exclusive file locks and atomic same-directory rename. Set restrictive ACLs,
 including on the writable local config directory with its backup and journal.

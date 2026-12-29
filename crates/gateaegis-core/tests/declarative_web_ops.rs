@@ -542,6 +542,7 @@ async fn headers_trailers_expires_proxy_mutations_error_pages_acl_limits_and_acc
                 },
                 min_status: None,
                 exclude_paths: vec!["/quiet-health".to_string()],
+                redact_path: false,
             }),
             error_pages: global_error_pages,
             add_headers: vec![AddHeaderConfig {

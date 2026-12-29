@@ -727,6 +727,7 @@ dependencies = [
  "gateaegis-tls",
  "h3",
  "h3-quinn",
+ "hmac",
  "http",
  "http-body",
  "http-body-util",

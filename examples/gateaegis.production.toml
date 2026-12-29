@@ -22,6 +22,27 @@ graceful_shutdown_timeout_ms = 30000
 # External clients outside these CIDRs have forwarding headers stripped automatically.
 trusted_proxies = ["10.0.0.0/8", "fd00::/8"]
 
+# Optional security logging. Provision restricted directories and the 32-byte
+# audit key before enabling. Use separate files per instance.
+# See docs/security-logging.md and docs/security-logging_ja.md for verification and retention.
+# [server.audit_log]
+# path = "/var/lib/gateaegis/audit/admin.jsonl"
+# key_file = "/var/lib/gateaegis/audit-key"
+#
+# [server.security_log]
+# path = "/var/log/gateaegis/security.jsonl"
+# queue_records = 4096
+# queue_bytes = 4194304
+# drain_timeout_ms = 2000
+# max_bytes = 67108864
+# max_backups = 5
+#
+# [server.access_log]
+# redact_path = true  # Use when URL path segments may carry credentials.
+# [server.access_log.sink]
+# type = "file"
+# path = "/var/log/gateaegis/access.jsonl"
+
 [admin]
 # Isolated from public data-plane listeners. Alternatives:
 #   type = "unix_socket", path = "/run/gateaegis/admin.sock"

@@ -85,6 +85,30 @@ pub enum LogOverflow {
 }
 
 impl AccessLogSink {
+    pub(crate) fn file_destination(&self) -> Option<(&Path, usize)> {
+        match self {
+            Self::File {
+                path,
+                max_bytes,
+                max_backups,
+            }
+            | Self::AsyncFile {
+                path,
+                max_bytes,
+                max_backups,
+                ..
+            } => Some((
+                path,
+                if max_bytes.unwrap_or(0) > 0 {
+                    *max_backups
+                } else {
+                    0
+                },
+            )),
+            _ => None,
+        }
+    }
+
     pub(crate) fn validate(&self, ctx: impl std::fmt::Display) -> Result<(), Error> {
         if let Self::File { path, .. } | Self::AsyncFile { path, .. } = self
             && path.as_os_str().is_empty()
@@ -134,6 +158,9 @@ pub struct AccessLogConfig {
     /// Skip logging for exact normalized paths listed here (e.g. `["/healthz"]`).
     #[serde(default)]
     pub exclude_paths: Vec<String>,
+    /// Omit paths in every output format for deployments with secrets in path segments.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redact_path: bool,
 }
 
 const fn default_true() -> bool {
@@ -148,6 +175,7 @@ impl Default for AccessLogConfig {
             sink: AccessLogSink::Tracing,
             min_status: None,
             exclude_paths: Vec::new(),
+            redact_path: false,
         }
     }
 }
@@ -168,8 +196,10 @@ pub struct AccessLogRecord {
     /// HTTP method (`GET`, `POST`, ...).
     pub method: String,
     /// Normalized path without query string.
+    #[serde(serialize_with = "serialize_path")]
     pub uri: String,
-    /// Full request URI (path + optional query).
+    /// Original request path (queries, fragments and authority are omitted at output).
+    #[serde(serialize_with = "serialize_path")]
     pub request_uri: String,
     /// HTTP protocol label (`HTTP/1.1`, `HTTP/2.0`, `HTTP/3.0`).
     pub protocol: String,
@@ -181,7 +211,8 @@ pub struct AccessLogRecord {
     pub duration_ms: f64,
     /// Request `User-Agent` header (sanitized).
     pub user_agent: String,
-    /// Request `Referer` header (sanitized).
+    /// Request `Referer` presence (the value is masked at output).
+    #[serde(serialize_with = "serialize_referer")]
     pub referer: String,
     /// Negotiated TLS protocol version (`"TLSv1.3"`, `"TLSv1.2"`, or `""`).
     pub tls_protocol: String,
@@ -216,10 +247,51 @@ struct RotatingFileWriter {
     written: u64,
     needs_reopen: bool,
     file: File,
+    kind: FileLogKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FileLogKind {
+    Access,
+    Security,
+}
+
+fn open_log_file(path: &Path, kind: FileLogKind, truncate: bool) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true);
+    if truncate {
+        options.write(true).truncate(true);
+    } else {
+        options.append(true);
+    }
+    if kind == FileLogKind::Security {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "security log requires a direct regular file",
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+    }
+    options.open(path)
 }
 
 impl RotatingFileWriter {
-    fn open(path: &Path, max_bytes: Option<u64>, max_backups: usize) -> Result<Self, Error> {
+    fn open(
+        path: &Path,
+        max_bytes: Option<u64>,
+        max_backups: usize,
+        kind: FileLogKind,
+    ) -> Result<Self, Error> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -228,14 +300,10 @@ impl RotatingFileWriter {
                 source,
             })?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|source| Error::Io {
-                context: format!("opening access_log file '{}'", path.display()),
-                source,
-            })?;
+        let file = open_log_file(path, kind, false).map_err(|source| Error::Io {
+            context: format!("opening {kind:?} log file"),
+            source,
+        })?;
         let written = file.metadata().map_or(0, |m| m.len());
         Ok(Self {
             path: path.to_path_buf(),
@@ -244,6 +312,7 @@ impl RotatingFileWriter {
             written,
             needs_reopen: false,
             file,
+            kind,
         })
     }
 
@@ -254,7 +323,7 @@ impl RotatingFileWriter {
         })
     }
 
-    fn write_line(&mut self, line: &str) {
+    fn write_line(&mut self, line: &str) -> std::io::Result<()> {
         if self.needs_reopen {
             self.reopen();
         }
@@ -266,11 +335,11 @@ impl RotatingFileWriter {
         {
             self.rotate();
         }
-        if let Err(error) = writeln!(self.file, "{line}") {
-            tracing::error!(%error, path = %self.path.display(), "access log write failed");
-        } else {
-            self.written = self.written.saturating_add(bytes_len);
-        }
+        let mut bytes = line.as_bytes().to_vec();
+        bytes.push(b'\n');
+        self.file.write_all(&bytes)?;
+        self.written = self.written.saturating_add(bytes_len);
+        Ok(())
     }
 
     fn rotate(&mut self) {
@@ -279,12 +348,7 @@ impl RotatingFileWriter {
         }
         if self.max_backups == 0 {
             // Truncate only when explicitly configured to retain no backups.
-            if let Ok(file) = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&self.path)
-            {
+            if let Ok(file) = open_log_file(&self.path, self.kind, true) {
                 self.file = file;
                 self.written = 0;
             }
@@ -320,11 +384,7 @@ impl RotatingFileWriter {
 
     fn reopen(&mut self) {
         let _ = self.file.flush();
-        if let Ok(new_file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-        {
+        if let Ok(new_file) = open_log_file(&self.path, self.kind, false) {
             self.needs_reopen = false;
             self.written = new_file.metadata().map_or(0, |m| m.len());
             self.file = new_file;
@@ -364,7 +424,7 @@ struct SyncFile {
 
 impl SyncFile {
     fn open(path: &Path, max_bytes: Option<u64>, max_backups: usize) -> Result<Self, Error> {
-        let file = RotatingFileWriter::open(path, max_bytes, max_backups)?;
+        let file = RotatingFileWriter::open(path, max_bytes, max_backups, FileLogKind::Access)?;
         let key = (
             file.identity()?,
             if max_bytes.unwrap_or(0) > 0 {
@@ -408,10 +468,11 @@ impl Drop for SyncFile {
 const MAX_LOG_WORKERS: usize = 32;
 
 #[derive(Debug)]
-struct AsyncFile(Arc<LogWorker>);
+pub(crate) struct AsyncFile(Arc<LogWorker>);
 
 #[derive(Debug)]
 struct LogWorker {
+    kind: FileLogKind,
     sink: AccessLogSink,
     path: PathBuf,
     backups: usize,
@@ -430,12 +491,13 @@ struct LogQueue {
     records: usize,
     bytes: usize,
     rejected: u64,
+    write_failures: u64,
     clients: usize,
     done: bool,
 }
 
 impl AsyncFile {
-    fn open(sink: &AccessLogSink) -> Result<Self, Error> {
+    pub(crate) fn open(sink: &AccessLogSink, kind: FileLogKind) -> Result<Self, Error> {
         let AccessLogSink::AsyncFile {
             path,
             max_bytes,
@@ -455,7 +517,7 @@ impl AsyncFile {
                 "async_file requires a direct file path".into(),
             ));
         }
-        let file = RotatingFileWriter::open(path, *max_bytes, *max_backups)?;
+        let file = RotatingFileWriter::open(path, *max_bytes, *max_backups, kind)?;
         let path = file.identity()?;
         let mut registry = log_files();
         let backups = if max_bytes.unwrap_or(0) > 0 {
@@ -478,7 +540,11 @@ impl AsyncFile {
                 if state.done {
                     continue;
                 }
-                if worker.path != path || state.clients == 0 || &worker.sink != sink {
+                if worker.path != path
+                    || worker.kind != kind
+                    || state.clients == 0
+                    || &worker.sink != sink
+                {
                     return Err(Error::ConfigValidation(format!(
                         "access log '{}' conflicts with an active or draining async writer or its backups",
                         path.display()
@@ -495,6 +561,7 @@ impl AsyncFile {
             )));
         }
         let worker = Arc::new(LogWorker {
+            kind,
             sink: sink.clone(),
             path,
             backups,
@@ -509,7 +576,7 @@ impl AsyncFile {
         });
         let task = Arc::clone(&worker);
         std::thread::Builder::new()
-            .name("access-log".into())
+            .name(format!("{kind:?}-log"))
             .spawn(move || task.run(file))
             .map_err(|source| Error::Io {
                 context: "starting access log worker".into(),
@@ -518,10 +585,29 @@ impl AsyncFile {
         registry.workers.push(Arc::downgrade(&worker));
         Ok(Self(worker))
     }
+
+    pub(crate) fn enqueue_json(&self, record: &impl Serialize) {
+        let mut out = LimitedLine {
+            data: Vec::with_capacity(self.0.bytes.min(256)),
+            limit: self.0.bytes - 1,
+        };
+        match serde_json::to_writer(&mut out, record)
+            .ok()
+            .and_then(|()| String::from_utf8(out.data).ok())
+        {
+            Some(line) => self.0.enqueue(Some(line.into_boxed_str())),
+            None => self.0.reject(self.0.lock()),
+        }
+    }
+
+    pub(crate) fn loss_counts(&self) -> (u64, u64) {
+        let state = self.0.lock();
+        (state.rejected, state.write_failures)
+    }
 }
 
 // Check both directions without looping through every possible backup.
-fn is_backup(candidate: &Path, base: &Path, count: usize) -> bool {
+pub(crate) fn is_backup(candidate: &Path, base: &Path, count: usize) -> bool {
     count > 0
         && candidate
             .extension()
@@ -548,7 +634,7 @@ impl LogWorker {
         let rejected = state.rejected;
         drop(state);
         if rejected.is_power_of_two() {
-            tracing::warn!(rejected, path = %self.path.display(), "async access log queue full or record too large");
+            tracing::warn!(log = ?self.kind, rejected, "async log queue full or record too large");
         }
     }
 
@@ -576,11 +662,20 @@ impl LogWorker {
                 drop(state);
                 if let Some(value) = line {
                     let bytes = value.len() + 1;
-                    file.write_line(&value);
+                    let result = file.write_line(&value);
                     drop(value);
                     state = self.lock();
                     state.records -= 1;
                     state.bytes -= bytes;
+                    if let Err(err) = result {
+                        state.write_failures = state.write_failures.saturating_add(1);
+                        let failures = state.write_failures;
+                        drop(state);
+                        if failures.is_power_of_two() {
+                            report_write_failure(self.kind, &err, failures);
+                        }
+                        state = self.lock();
+                    }
                 } else {
                     file.reopen();
                     state = self.lock();
@@ -635,7 +730,7 @@ impl LogWorker {
         if !state.done {
             let outstanding = state.records;
             drop(state);
-            tracing::warn!(outstanding, path = %self.path.display(), "access log drain deadline reached; worker continues in background");
+            tracing::warn!(log = ?self.kind, outstanding, "log drain deadline reached; worker continues in background");
         }
     }
 }
@@ -654,7 +749,7 @@ impl AccessLogger {
                     max_backups,
                 } => Some(SyncFile::open(path, *max_bytes, *max_backups)?),
                 AccessLogSink::AsyncFile { .. } => {
-                    background = Some(AsyncFile::open(&config.sink)?);
+                    background = Some(AsyncFile::open(&config.sink, FileLogKind::Access)?);
                     None
                 }
                 AccessLogSink::Tracing | AccessLogSink::Stdout => None,
@@ -708,6 +803,17 @@ impl AccessLogger {
 
     // The immutable config was checked before attaching a body observer.
     pub(crate) fn log_accepted(&self, record: &AccessLogRecord) {
+        let masked;
+        let record = if self.config.redact_path {
+            masked = AccessLogRecord {
+                uri: "-".into(),
+                request_uri: "-".into(),
+                ..record.clone()
+            };
+            &masked
+        } else {
+            record
+        };
         match &self.config.sink {
             AccessLogSink::Tracing => {
                 // Let the tracing callsite decide whether this record needs formatting.
@@ -734,12 +840,42 @@ impl AccessLogger {
                 let line = format_record(&self.config.format, record);
                 if let Some(mtx) = &self.file_writer
                     && let Ok(mut writer) = mtx.writer.lock()
+                    && let Err(err) = writer.write_line(&line)
                 {
-                    writer.write_line(&line);
+                    report_write_failure(FileLogKind::Access, &err, 1);
                 }
             }
         }
     }
+}
+
+fn report_write_failure(log: FileLogKind, error: &std::io::Error, failures: u64) {
+    tracing::error!(?log, kind = ?error.kind(), failures, "log record write failed");
+}
+
+pub(crate) fn log_path(raw: &str) -> &str {
+    if raw.starts_with("/.well-known/acme-challenge/") {
+        "/.well-known/acme-challenge/[redacted]"
+    } else if (raw.starts_with('/') && !raw.starts_with("//")) || matches!(raw, "*" | "-" | "") {
+        raw.split(['?', '#']).next().unwrap_or("")
+    } else {
+        "-"
+    }
+}
+
+pub(crate) fn log_referer(raw: &str) -> &'static str {
+    if raw.is_empty() { "" } else { "[redacted]" }
+}
+
+fn serialize_path<S: serde::Serializer>(path: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(log_path(path))
+}
+
+fn serialize_referer<S: serde::Serializer>(
+    referer: &str,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(log_referer(referer))
 }
 
 /// Sanitizes untrusted header strings before embedding into plain-text access log lines so
@@ -829,7 +965,7 @@ fn write_combined(out: &mut impl std::fmt::Write, r: &AccessLogRecord) -> std::f
     let referer = if r.referer.is_empty() {
         "-"
     } else {
-        r.referer.as_str()
+        log_referer(&r.referer)
     };
     let ua = if r.user_agent.is_empty() {
         "-"
@@ -841,7 +977,7 @@ fn write_combined(out: &mut impl std::fmt::Write, r: &AccessLogRecord) -> std::f
         "{} - - [{}] \"{} ",
         r.remote_addr, r.timestamp_ms, r.method
     )?;
-    push_safe_field(out, &r.request_uri)?;
+    push_safe_field(out, log_path(&r.request_uri))?;
     write!(
         out,
         " {}\" {} {} \"",
@@ -878,8 +1014,8 @@ fn write_template(
             match var {
                 "remote_addr" => out.write_str(&r.remote_addr)?,
                 "request_method" => out.write_str(&r.method)?,
-                "request_uri" => push_safe_field(out, &r.request_uri)?,
-                "uri" => push_safe_field(out, &r.uri)?,
+                "request_uri" => push_safe_field(out, log_path(&r.request_uri))?,
+                "uri" => push_safe_field(out, log_path(&r.uri))?,
                 "status" => {
                     write!(out, "{}", r.status)?;
                 }
@@ -892,7 +1028,7 @@ fn write_template(
                 "host" => push_safe_field(out, &r.host)?,
                 "protocol" | "server_protocol" => out.write_str(&r.protocol)?,
                 "http_user_agent" => push_safe_field(out, &r.user_agent)?,
-                "http_referer" => push_safe_field(out, &r.referer)?,
+                "http_referer" => out.write_str(log_referer(&r.referer))?,
                 "route_id" => out.write_str(r.route_id.as_deref().unwrap_or("-"))?,
                 "tls_protocol" | "ssl_protocol" => out.write_str(&r.tls_protocol)?,
                 "tls_kx" => out.write_str(&r.tls_kx)?,
@@ -948,6 +1084,7 @@ mod tests {
     #[test]
     fn async_file_bounds_queue_with_stalled_writer_and_deadline() {
         let worker = Arc::new(LogWorker {
+            kind: FileLogKind::Access,
             sink: AccessLogSink::Stdout,
             path: "slow.log".into(),
             backups: 0,
@@ -982,6 +1119,30 @@ mod tests {
         let state = worker.lock();
         assert_eq!((state.clients, state.rejected), (0, 4));
         assert!(!state.done);
+    }
+
+    #[test]
+    fn async_writer_counts_disk_failure_and_releases_queue_capacity() {
+        let file = tempfile::NamedTempFile::new().expect("log file");
+        let mut writer =
+            RotatingFileWriter::open(file.path(), None, 0, FileLogKind::Security).expect("writer");
+        writer.file = File::open(file.path()).expect("read-only file");
+        let worker = LogWorker {
+            kind: FileLogKind::Security,
+            sink: AccessLogSink::Stdout,
+            path: file.path().into(),
+            backups: 0,
+            records: 1,
+            bytes: 64,
+            drain: Duration::from_millis(10),
+            queue: Mutex::new(LogQueue::default()),
+            changed: Condvar::new(),
+        };
+        worker.enqueue(Some("row".into()));
+        worker.run(writer);
+        let state = worker.lock();
+        assert_eq!(state.write_failures, 1);
+        assert_eq!((state.records, state.bytes), (0, 0));
     }
 
     #[test]
@@ -1046,7 +1207,7 @@ drain_timeout_ms=5000
         assert!(AccessLogger::from_config(cfg).is_err());
         old.log(&sample_record(200, "/a"));
         next.reopen();
-        old.log(&sample_record(200, &"x".repeat(129)));
+        old.log(&sample_record(200, &format!("/{}", "x".repeat(129))));
         assert_eq!(next.rejected_records(), 1);
         drop(old);
         next.log(&sample_record(200, "/b"));
@@ -1085,6 +1246,7 @@ drain_timeout_ms=5000
             },
             min_status: Some(200),
             exclude_paths: vec!["/healthz".to_string()],
+            redact_path: false,
         })
         .expect("logger");
 
@@ -1110,25 +1272,27 @@ drain_timeout_ms=5000
             crate::telemetry::now_unix_nanos()
         ));
         let path = dir.join("access.log");
-        let mut sink = RotatingFileWriter::open(&path, Some(5), 3).expect("file");
+        let mut sink =
+            RotatingFileWriter::open(&path, Some(5), 3, FileLogKind::Access).expect("file");
         let backup = rotated_path(&path, 1);
         std::fs::create_dir(&backup).expect("block rename");
         let older = rotated_path(&path, 2);
         std::fs::write(&older, "older").expect("older");
-        sink.write_line("one");
-        sink.write_line("two");
+        sink.write_line("one").expect("write");
+        sink.write_line("two").expect("write");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "one\ntwo\n");
         assert_eq!(std::fs::read_to_string(&older).expect("not moved"), "older");
         std::fs::remove_dir(&backup).expect("unblock");
-        sink.write_line("end");
+        sink.write_line("end").expect("write");
         assert_eq!(
             std::fs::read_to_string(&backup).expect("backup"),
             "one\ntwo\n"
         );
         assert_eq!(std::fs::read_to_string(&path).expect("active"), "end\n");
         drop(sink);
-        let mut no_backup = RotatingFileWriter::open(&path, Some(5), 0).expect("file");
-        no_backup.write_line("new");
+        let mut no_backup =
+            RotatingFileWriter::open(&path, Some(5), 0, FileLogKind::Access).expect("file");
+        no_backup.write_line("new").expect("write");
         drop(no_backup);
         assert_eq!(std::fs::read_to_string(&path).expect("active"), "new\n");
         std::fs::remove_dir_all(&dir).expect("clean");
@@ -1161,7 +1325,7 @@ drain_timeout_ms=5000
         r.user_agent = "a\r\n\"".into();
         assert_eq!(
             format_record(&AccessLogFormat::Combined, &r),
-            "203.0.113.10 - - [1766700000000] \"GET /日?q=1 HTTP/2.0\" 200 1234 \"-\" \"a   \""
+            "203.0.113.10 - - [1766700000000] \"GET /日 HTTP/2.0\" 200 1234 \"-\" \"a   \""
         );
         assert_eq!(
             expand_log_template(

@@ -126,6 +126,8 @@ impl LatencyHistogram {
 /// Atomic runtime counters and latency histograms exposed by [`crate::ServerHandle::metrics`].
 #[derive(Debug, Default)]
 pub struct ServerMetrics {
+    pub(crate) security_log: Option<crate::security_log::SecurityLog>,
+    pub(crate) audit_log: Option<std::sync::Arc<crate::audit_log::AuditLog>>,
     connections_accepted: AtomicU64,
     connections_shed: AtomicU64,
     handshakes_succeeded: AtomicU64,
@@ -309,6 +311,22 @@ pub struct MetricsSnapshot {
 }
 
 impl ServerMetrics {
+    pub(crate) fn security<'a>(
+        &'a self,
+        plane: &'static str,
+        listener: &'a str,
+        generation: u64,
+        source_ip: Option<std::net::IpAddr>,
+    ) -> crate::security_log::SecurityContext<'a> {
+        crate::security_log::SecurityContext {
+            logger: self.security_log.as_ref(),
+            plane,
+            listener,
+            generation,
+            source_ip,
+        }
+    }
+
     pub(crate) fn with_inference(config: Option<&crate::inference::InferenceConfig>) -> Self {
         let metrics = Self {
             inference_gateway: config
@@ -319,6 +337,16 @@ impl ServerMetrics {
             metrics.inference.activate();
         }
         metrics
+    }
+
+    pub(crate) fn with_logs(
+        mut self,
+        audit_log: Option<Arc<crate::audit_log::AuditLog>>,
+        security_log: Option<crate::security_log::SecurityLog>,
+    ) -> Self {
+        self.audit_log = audit_log;
+        self.security_log = security_log;
+        self
     }
 
     pub(crate) fn publish_inference_routing(&self, telemetry: Option<Arc<InferenceTelemetry>>) {
@@ -710,6 +738,24 @@ impl ServerMetrics {
     pub fn render_prometheus_with_upstreams(&self, upstreams: &[UpstreamSummary]) -> String {
         let s = self.snapshot();
         let mut out = String::with_capacity(12_288);
+        if let Some(log) = &self.audit_log {
+            let _ = writeln!(
+                out,
+                "# TYPE gateaegis_audit_log_failures_total counter\ngateaegis_audit_log_failures_total {}",
+                log.failures()
+            );
+        }
+        if let Some(log) = &self.security_log {
+            let (dropped, failures) = log.loss_counts();
+            let _ = writeln!(
+                out,
+                "# TYPE gateaegis_security_log_dropped_total counter\ngateaegis_security_log_dropped_total {dropped}"
+            );
+            let _ = writeln!(
+                out,
+                "# TYPE gateaegis_security_log_write_failures_total counter\ngateaegis_security_log_write_failures_total {failures}"
+            );
+        }
         let _ = writeln!(out, "# TYPE gateaegis_connections_accepted_total counter");
         let _ = writeln!(
             out,

@@ -408,6 +408,7 @@ impl ServerBuilder {
             &in_memory,
             &acme_challenges,
             Arc::clone(&wasm_plugins),
+            1,
             None,
         )?;
 
@@ -903,6 +904,7 @@ fn build_stream_data_plane(
     in_memory: &InMemoryTlsOverrides,
     acme_challenges: &Arc<AcmeChallengeStore>,
     wasm_plugins: Arc<HashMap<String, Arc<WasmPluginRuntime>>>,
+    generation: u64,
     prev: Option<&StreamDataPlane>,
 ) -> Result<StreamDataPlane, Error> {
     let mut listener_tls = HashMap::new();
@@ -919,6 +921,7 @@ fn build_stream_data_plane(
         &listener_tls,
         trusted_proxies,
         wasm_plugins,
+        generation,
         prev,
     )
 }
@@ -1198,12 +1201,19 @@ fn build_data_plane_snapshot(
     let mut route_basic_auth = HashMap::new();
     let mut route_jwt_auth = HashMap::new();
     let mut mirror_semaphores = HashMap::new();
+    let redact_paths = config
+        .server
+        .access_log
+        .as_ref()
+        .is_some_and(|cfg| cfg.redact_path);
     for (idx, route) in config.routes.iter().enumerate() {
         let route_id = route.id.clone().unwrap_or_else(|| format!("route_{idx}"));
         if let Some(log_cfg) = &route.access_log {
+            let mut log_cfg = log_cfg.clone();
+            log_cfg.redact_path |= redact_paths;
             route_access_loggers.insert(
                 route_id.clone(),
-                Arc::new(AccessLogger::from_config(log_cfg.clone())?),
+                Arc::new(AccessLogger::from_config(log_cfg)?),
             );
         }
         if let Some(basic_cfg) = &route.auth_basic {
@@ -2451,6 +2461,18 @@ pub struct ReloadController {
 }
 
 impl ReloadController {
+    pub(crate) async fn lock_management_generation(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.reload_lock.lock().await
+    }
+
+    pub(crate) fn has_cache(&self, id: &str) -> bool {
+        self.snapshot.load().caches.contains_key(id)
+    }
+
+    pub(crate) fn has_upstream(&self, id: &str) -> bool {
+        self.snapshot.load().upstreams.contains_key(id)
+    }
+
     /// Returns the currently active configuration generation.
     pub fn current_generation(&self) -> u64 {
         self.snapshot.load().generation
@@ -2587,11 +2609,11 @@ impl ReloadController {
 
     /// Serialize disk input with other disk reads, including while a cancelled caller's
     /// blocking read is still running. Only an awaiting caller can publish a result.
-    pub(crate) async fn reload_from_file(
+    pub(crate) async fn reload_from_file_detailed(
         &self,
         path: &std::path::Path,
         force_ticket_rotation: bool,
-    ) -> Result<ReloadOutcome, Error> {
+    ) -> Result<ReloadOutcome, ReloadFailure> {
         let path = path.to_path_buf();
         self.reload_with_reader(move || Config::load_file(&path), force_ticket_rotation)
             .await
@@ -2605,7 +2627,7 @@ impl ReloadController {
         generation: u64,
         digest: String,
         force: bool,
-    ) -> Result<ReloadOutcome, Error> {
+    ) -> Result<ReloadOutcome, ReloadFailure> {
         use std::io::Read;
         let path = path.to_owned();
         self.reload_checked(
@@ -2640,7 +2662,7 @@ impl ReloadController {
         &self,
         read_validated: impl FnOnce() -> Result<Config, Error> + Send + 'static,
         force_ticket_rotation: bool,
-    ) -> Result<ReloadOutcome, Error> {
+    ) -> Result<ReloadOutcome, ReloadFailure> {
         self.reload_checked(None, read_validated, force_ticket_rotation)
             .await
     }
@@ -2650,31 +2672,36 @@ impl ReloadController {
         generation: Option<u64>,
         read_validated: impl FnOnce() -> Result<Config, Error> + Send + 'static,
         force_ticket_rotation: bool,
-    ) -> Result<ReloadOutcome, Error> {
+    ) -> Result<ReloadOutcome, ReloadFailure> {
         // Only the reader permit follows non-interruptible filesystem work.
         // Cancellation releases the publication lock for in-memory and ACME updates.
         let reader = Arc::clone(&self.disk_reader).lock_owned().await;
         let reload_guard = Arc::clone(&self.reload_lock).lock_owned().await;
-        if generation.is_some_and(|expected| expected != self.current_generation()) {
-            return Err(Error::ConfigValidation(
+        let active_generation = self.current_generation();
+        let reject = |error| ReloadFailure {
+            published: false,
+            active_generation,
+            error,
+        };
+        if generation.is_some_and(|expected| expected != active_generation) {
+            return Err(reject(Error::ConfigValidation(
                 "configuration generation changed".into(),
-            ));
+            )));
         }
         let next_config = tokio::task::spawn_blocking(move || {
             let _reader = reader;
             read_validated()
         })
         .await
-        .map_err(|err| Error::ConfigValidation(format!("config reader failed: {err}")))?;
+        .map_err(|_| reject(Error::ConfigValidation("config reader task failed".into())))?;
         // load_file has validated the same disk-only configuration as startup.
         self.publish_validated_config_detailed(
-            next_config?,
+            next_config.map_err(reject)?,
             force_ticket_rotation,
             reload_guard,
             true,
         )
         .await
-        .map_err(|failure| failure.error)
     }
 
     /// Detailed counterpart of [`Self::reload_config`] returning a lock-synchronized
@@ -2712,6 +2739,13 @@ impl ReloadController {
         if next_config.admin != prev_snap.config.admin {
             return Err(reject(Error::ConfigValidation(
                 "hot reload cannot change [admin] endpoint configuration (restart required)".into(),
+            )));
+        }
+        if next_config.server.audit_log != prev_snap.config.server.audit_log
+            || next_config.server.security_log != prev_snap.config.server.security_log
+        {
+            return Err(reject(Error::ConfigValidation(
+                "hot reload cannot change audit or security log settings (restart required)".into(),
             )));
         }
         let inference_changed = match (
@@ -2863,6 +2897,7 @@ impl ReloadController {
                     &in_memory_bg,
                     &acme_bg,
                     Arc::clone(&wasm_plugins),
+                    next_gen,
                     Some(&prev_stream_bg),
                 )?;
 
@@ -3195,7 +3230,7 @@ impl ReloadController {
                     let joined = pre_errors.join("; ");
                     tracing::error!(
                         retained_generation = prev_gen,
-                        error = %joined,
+                        error_count = pre_errors.len(),
                         "hot reload rejected before publication; retaining previous generation"
                     );
                     return Err(ReloadFailure {
@@ -3340,7 +3375,6 @@ impl ReloadController {
                 tracing::error!(
                     generation = next_gen,
                     error_count = flush_errors.len(),
-                    error = %joined,
                     "L2 disk flush/invalidation failed during reload; generation published fail-closed"
                 );
                 return Err(ReloadFailure {
@@ -3452,6 +3486,7 @@ impl ReloadController {
                 &self.in_memory,
                 &self.acme_challenges,
                 Arc::clone(&prev_snap.wasm_plugins),
+                prev_snap.generation,
                 Some(&prev_stream),
             ) {
                 self.stream_plane.store(Arc::new(next_stream_plane));
@@ -3527,7 +3562,7 @@ impl ReloadController {
                     tracing::warn!(
                         cert_id = %cert.id,
                         provider = %provider,
-                        error = %err,
+                        reason = err.log_code(),
                         "ACME certificate issuance failed; continuing remaining certificates"
                     );
                     if first_err.is_none() {
@@ -3805,8 +3840,50 @@ impl ServerHandle {
         force_ticket_rotation: bool,
     ) -> Result<ReloadOutcome, Error> {
         self.controller
-            .reload_from_file(path, force_ticket_rotation)
+            .reload_from_file_detailed(path, force_ticket_rotation)
             .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// Reloads the startup configuration in response to a local runtime signal.
+    pub async fn reload_from_signal(&self, path: &std::path::Path) -> Result<ReloadOutcome, Error> {
+        use crate::audit_log::{AuditActor, AuditEvent};
+        let Some(journal) = &self.controller.metrics.audit_log else {
+            return self.reload_from_file(path, false).await;
+        };
+        let mut event = AuditEvent {
+            actor: AuditActor {
+                transport: "os_signal",
+                peer: None,
+                unix_uid: None,
+            },
+            authentication: "os_signal",
+            endpoint: "signal_reload",
+            operation: "reload",
+            target: "configuration",
+            target_id: None,
+            result: "started",
+            reason: "authorized",
+            generation: self.current_generation(),
+            expected_generation: None,
+            intent_sequence: None,
+            http_status: None,
+        };
+        let unavailable = |_| {
+            Error::Admin("audit journal unavailable; verify operation state before retrying".into())
+        };
+        event.intent_sequence = Some(journal.append(event.clone()).await.map_err(unavailable)?);
+        let outcome = self.controller.reload_from_file_detailed(path, false).await;
+        match &outcome {
+            Ok(outcome) => {
+                event.generation = outcome.generation;
+                event.result = "succeeded";
+                event.reason = "completed";
+            }
+            Err(failure) => event.record_reload_failure(failure),
+        }
+        journal.append(event).await.map_err(unavailable)?;
+        outcome.map_err(|failure| failure.error)
     }
 
     /// Detailed counterpart of [`Self::reload_config`] returning a lock-synchronized
@@ -3918,14 +3995,40 @@ impl ServerHandle {
 impl Server {
     /// Binds all configured data-plane listeners (and optional isolated Admin API) and spawns
     /// accept loops on the caller's Tokio runtime.
+    pub fn start(self) -> impl Future<Output = Result<ServerHandle, Error>> + Send {
+        // Startup carries prepared snapshots and socket setup across await points.
+        Box::pin(self.start_inner())
+    }
+
     #[allow(clippy::too_many_lines)]
-    pub async fn start(self) -> Result<ServerHandle, Error> {
+    async fn start_inner(self) -> Result<ServerHandle, Error> {
         let initial_snap = self.snapshot.load_full();
         let conn_permits = Arc::new(Semaphore::new(initial_snap.config.limits.max_connections));
         let handshake_permits = Arc::new(Semaphore::new(initial_snap.config.limits.max_handshakes));
-        let metrics = Arc::new(ServerMetrics::with_inference(
-            initial_snap.config.server.inference.as_ref(),
-        ));
+        let audit_log = if let Some(config) = initial_snap.config.server.audit_log.clone() {
+            let journal =
+                tokio::task::spawn_blocking(move || crate::audit_log::AuditLog::open(&config))
+                    .await
+                    .map_err(|_| Error::Admin("audit journal open task failed".into()))?
+                    .map_err(|source| Error::Io {
+                        context: "opening or verifying audit journal".into(),
+                        source,
+                    })?;
+            Some(Arc::new(journal))
+        } else {
+            None
+        };
+        let security_log = initial_snap
+            .config
+            .server
+            .security_log
+            .as_ref()
+            .map(crate::security_log::SecurityLog::open)
+            .transpose()?;
+        let metrics = Arc::new(
+            ServerMetrics::with_inference(initial_snap.config.server.inference.as_ref())
+                .with_logs(audit_log, security_log),
+        );
         metrics.publish_inference_routing(initial_snap.inference_routing.clone());
         let moq_relay = MoqRelay::new(MoqRelayConfig::default());
         let next_request_id = Arc::new(AtomicU64::new(1));
@@ -4281,6 +4384,7 @@ struct ListenerLoopContext {
 }
 
 struct AcceptedSetup {
+    generation: u64,
     tcp_nodelay: bool,
     idle_timeout: Duration,
     hs_timeout: Duration,
@@ -4339,6 +4443,7 @@ impl ListenerLoopContext {
         };
         let limits = &snap.config.limits;
         Some(AcceptedSetup {
+            generation: snap.generation,
             tcp_nodelay: cfg.socket_options.tcp_nodelay,
             idle_timeout: Duration::from_millis(limits.idle_timeout_ms),
             hs_timeout: Duration::from_millis(limits.tls_handshake_timeout_ms),
@@ -4425,7 +4530,7 @@ async fn run_listener_loop(
 
                 let Ok(conn_permit) = Arc::clone(&ctx.conn_permits).try_acquire_owned() else {
                     ctx.metrics.inc_connection_shed();
-                    tracing::warn!(listener_id = %ctx.id, peer = %peer_addr, "connection limit reached; shedding load");
+                    ctx.metrics.security("tcp", &ctx.id, ctx.snapshot.load().generation, Some(peer_addr.ip())).limit("connection_limit");
                     drop(stream);
                     continue;
                 };
@@ -4711,6 +4816,7 @@ async fn handle_accepted_stream<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let AcceptedSetup {
+        generation,
         idle_timeout,
         hs_timeout,
         hdr_timeout,
@@ -4723,9 +4829,15 @@ async fn handle_accepted_stream<S>(
     // Scan the accept-time trust list on this connection's task, not in
     // the listener loop. Drop it before reading any untrusted bytes.
     let mut effective_peer_addr = peer_addr;
+    let security = runtime.metrics.security(
+        "tcp",
+        &runtime.listener_id,
+        generation,
+        Some(peer_addr.ip()),
+    );
     if let Some(nets) = proxy_trust {
         if !nets.iter().any(|net| net.contains(peer_addr.ip())) {
-            tracing::warn!(listener_id = %runtime.listener_id, peer = %peer_addr, "rejecting PROXY protocol connection from untrusted peer");
+            security.deny("proxy_peer_untrusted");
             return;
         }
         drop(nets);
@@ -4740,26 +4852,21 @@ async fn handle_accepted_stream<S>(
                     effective_peer_addr = src;
                 }
             }
-            Ok(Err(err)) => {
-                tracing::debug!(
-                    listener_id = %runtime.listener_id,
-                    peer = %peer_addr,
-                    error = %err,
-                    "invalid PROXY protocol header; closing connection"
-                );
+            Ok(Err(_)) => {
+                security.deny("proxy_header_invalid");
                 return;
             }
             Err(_) => {
-                tracing::debug!(
-                    listener_id = %runtime.listener_id,
-                    peer = %peer_addr,
-                    "timed out waiting for PROXY protocol header"
-                );
+                security.deny("proxy_header_timeout");
                 return;
             }
         }
     }
 
+    let security = crate::security_log::SecurityContext {
+        source_ip: Some(effective_peer_addr.ip()),
+        ..security
+    };
     if let Some(HandshakeSetup {
         acceptor,
         permits: handshake_permits,
@@ -4772,11 +4879,7 @@ async fn handle_accepted_stream<S>(
         };
         let Ok(hs_permit) = handshake_permits.try_acquire_owned() else {
             runtime.metrics.inc_handshake_shed();
-            tracing::warn!(
-                listener_id = %runtime.listener_id,
-                peer = %effective_peer_addr,
-                "TLS handshake concurrency limit reached; shedding load"
-            );
+            security.limit("tls_handshake_concurrency_limit");
             return;
         };
         let hs_started = Instant::now();
@@ -4790,12 +4893,12 @@ async fn handle_accepted_stream<S>(
                         Ok(pair) => pair,
                         Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
                             runtime.metrics.inc_handshake_timed_out();
-                            tracing::debug!(listener_id = %runtime.listener_id, peer = %effective_peer_addr, "JA4 ClientHello sniff timed out");
+                            security.deny("tls_client_hello_timeout");
                             return;
                         }
-                        Err(err) => {
+                        Err(_) => {
                             runtime.metrics.inc_handshake_failed();
-                            tracing::debug!(listener_id = %runtime.listener_id, peer = %effective_peer_addr, error = %err, "JA4 ClientHello sniff failed");
+                            security.deny("tls_client_hello_invalid");
                             return;
                         }
                     }
@@ -4810,12 +4913,12 @@ async fn handle_accepted_stream<S>(
                         Ok(Ok(s)) => s,
                         Ok(Err(err)) => {
                             runtime.metrics.inc_handshake_failed();
-                            tracing::debug!(listener_id = %runtime.listener_id, peer = %effective_peer_addr, error = %err, "TLS handshake rejected");
+                            security.deny(crate::security_log::tls_rejection(&err));
                             return;
                         }
                         Err(_) => {
                             runtime.metrics.inc_handshake_timed_out();
-                            tracing::debug!(listener_id = %runtime.listener_id, peer = %effective_peer_addr, "TLS handshake timed out");
+                            security.deny("tls_handshake_timeout");
                             return;
                         }
                     }
@@ -4853,12 +4956,12 @@ async fn handle_accepted_stream<S>(
                         Ok(Ok(stream)) => stream,
                         Ok(Err(err)) => {
                             runtime.metrics.inc_handshake_failed();
-                            tracing::debug!(listener_id = %runtime.listener_id, peer = %effective_peer_addr, error = %err, "TLS handshake rejected");
+                            security.deny(crate::security_log::tls_rejection(&err));
                             return;
                         }
                         Err(_) => {
                             runtime.metrics.inc_handshake_timed_out();
-                            tracing::debug!(listener_id = %runtime.listener_id, peer = %effective_peer_addr, "TLS handshake timed out");
+                            security.deny("tls_handshake_timeout");
                             return;
                         }
                     }
@@ -4897,18 +5000,14 @@ async fn handle_accepted_stream<S>(
 struct HttpConnection {
     info: ConnectionInfo,
     upgraded: AtomicBool,
+    framing_security: Option<(Arc<ConnRuntime>, u64)>,
 }
 
 fn wants_http2(conn_info: &ConnectionInfo) -> Option<bool> {
     match conn_info.tls.as_ref().and_then(|tls| tls.alpn.as_deref()) {
         Some("h2") => Some(true),
         Some("http/1.1") | None => Some(false),
-        // ACME TLS-ALPN-01 validation ends with the handshake.
-        Some("acme-tls/1") => None,
-        Some(other) => {
-            tracing::debug!(alpn = %other, "unsupported negotiated ALPN; closing connection");
-            None
-        }
+        Some(_) => None,
     }
 }
 
@@ -4922,12 +5021,23 @@ async fn serve_http_io<I>(
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let Some(use_http2) = wants_http2(&conn_info) else {
+        if conn_info.tls.as_ref().and_then(|tls| tls.alpn.as_deref()) != Some("acme-tls/1") {
+            runtime
+                .metrics
+                .security(
+                    "tcp",
+                    &runtime.listener_id,
+                    runtime.snapshot.load().generation,
+                    Some(conn_info.peer_addr.ip()),
+                )
+                .deny("tls_alpn_unsupported");
+        }
         return;
     };
 
     // Clone limits and listener HTTP/2 tuning in a narrow scope so retired `DataPlaneSnapshot`s
     // are never pinned across the full lifetime of long-lived H1 keep-alive / H2 connections.
-    let (limits, h2_tuning) = {
+    let (limits, h2_tuning, generation) = {
         let snap = runtime.snapshot.load();
         let h2 = snap
             .config
@@ -4936,12 +5046,14 @@ async fn serve_http_io<I>(
             .find(|l| l.id == runtime.listener_id)
             .map(|l| l.http2.clone())
             .unwrap_or_default();
-        (snap.config.limits.clone(), h2)
+        (snap.config.limits.clone(), h2, snap.generation)
     };
 
     let connection = Arc::new(HttpConnection {
         info: conn_info,
         upgraded: AtomicBool::new(false),
+        framing_security: (!use_http2 && runtime.metrics.security_log.is_some())
+            .then(|| (Arc::clone(&runtime), generation)),
     });
     if !use_http2 {
         io.framing = Some((Arc::clone(&connection), framing::Framing::default()));
@@ -5077,6 +5189,12 @@ pub(crate) async fn dispatch_http_request(
     // Load the latest atomically published data-plane snapshot per request so hot reloads take
     // effect immediately even on long-lived HTTP/2, HTTP/3, and HTTP/1.1 keep-alive connections!
     let snap = runtime.snapshot.load_full();
+    let security = runtime.metrics.security(
+        "http",
+        &runtime.listener_id,
+        snap.generation,
+        Some(conn_info.peer_addr.ip()),
+    );
     let inference_config = snap.config.server.inference.as_ref();
     let max_body_bytes = snap.config.limits.max_body_bytes;
     let logging_active = snap
@@ -5087,6 +5205,7 @@ pub(crate) async fn dispatch_http_request(
 
     // 1. Strict RFC 9110/9112 Content-Length / Transfer-Encoding & size limit check.
     if let Err(rej) = validate_content_length(raw_req.headers(), max_body_bytes) {
+        security.http("invalid_framing_or_body_limit", None, rej.status);
         let resp = simple_text_response(rej.status, rej.reason);
         return attach_early_error_log(
             resp,
@@ -5104,6 +5223,7 @@ pub(crate) async fn dispatch_http_request(
     let host = match extract_and_validate_host(&raw_req) {
         Ok(host) => host,
         Err(rej) => {
+            security.http("invalid_authority", None, rej.status);
             let resp = simple_text_response(rej.status, rej.reason);
             return attach_early_error_log(
                 resp,
@@ -5124,6 +5244,7 @@ pub(crate) async fn dispatch_http_request(
     //    cannot bypass newly enabled/rotated client-CA trust roots or tightened PQC policies (H7).
     if let (Some(tls), Some((resolver, strict_sni))) = (&conn_info.tls, &runtime.tls_resolver) {
         if let Err(rej) = check_sni_host_coalescing(tls, &host, resolver.as_ref(), *strict_sni) {
+            security.http("tls_sni_host_mismatch", None, rej.status);
             let resp = simple_text_response(rej.status, rej.reason);
             return attach_early_error_log(
                 resp,
@@ -5143,6 +5264,7 @@ pub(crate) async fn dispatch_http_request(
                 .tls_policy_kind
                 .is_some_and(|conn_kind| conn_kind != current_tls.policy_kind);
             if trust_or_policy_changed {
+                security.http("tls_policy_changed", None, StatusCode::MISDIRECTED_REQUEST);
                 let resp = simple_text_response(
                     StatusCode::MISDIRECTED_REQUEST,
                     "TLS client authentication or security policy changed; reconnect required",
@@ -5164,6 +5286,7 @@ pub(crate) async fn dispatch_http_request(
                 current_tls.resolver.as_ref(),
                 current_tls.strict_sni,
             ) {
+                security.http("tls_sni_host_mismatch", None, rej.status);
                 let resp = simple_text_response(rej.status, rej.reason);
                 return attach_early_error_log(
                     resp,
@@ -5183,6 +5306,7 @@ pub(crate) async fn dispatch_http_request(
     let initial_normalized_path = match validate_and_normalize_path(raw_req.uri().path()) {
         Ok(path) => path,
         Err(rej) => {
+            security.http("invalid_request_path", None, rej.status);
             let resp = simple_text_response(rej.status, rej.reason);
             return attach_early_error_log(
                 resp,
@@ -5222,15 +5346,14 @@ pub(crate) async fn dispatch_http_request(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string(),
-            (!inference_target)
-                .then(|| raw_req.headers().get(http::header::REFERER))
-                .flatten()
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string(),
+            if !inference_target && raw_req.headers().contains_key(http::header::REFERER) {
+                "[redacted]"
+            } else {
+                ""
+            },
         )
     } else {
-        (String::new(), String::new())
+        (String::new(), "")
     };
     let orig_request_uri =
         if !inference_target && (logging_active || raw_req.uri().query().is_some()) {
@@ -5275,7 +5398,7 @@ pub(crate) async fn dispatch_http_request(
                     &orig_request_uri,
                     req_protocol,
                     &req_ua,
-                    &req_referer,
+                    req_referer,
                     &conn_info.peer_addr.ip().to_string(),
                     req_started,
                     None,
@@ -5294,6 +5417,10 @@ pub(crate) async fn dispatch_http_request(
         &snap.trusted_proxies,
         &parts.headers,
     );
+    let security = crate::security_log::SecurityContext {
+        source_ip: Some(client_ip),
+        ..security
+    };
     let scheme_str = if conn_info.tls.is_some() {
         "https"
     } else {
@@ -5359,6 +5486,7 @@ pub(crate) async fn dispatch_http_request(
 
     // 4b. Global IP/CIDR ACL check (`server.access_rules`).
     if !snap.global_access_list.is_empty() && !snap.global_access_list.is_allowed(client_ip) {
+        security.http("global_acl", None, StatusCode::FORBIDDEN);
         let api_access = &snap.config.server.api_access;
         let protected_api_route = if api_access.is_empty() {
             None
@@ -5445,7 +5573,7 @@ pub(crate) async fn dispatch_http_request(
             &orig_request_uri,
             req_protocol,
             &req_ua,
-            &req_referer,
+            req_referer,
             &remote_addr_str,
             req_started,
             None,
@@ -5558,6 +5686,11 @@ pub(crate) async fn dispatch_http_request(
                         .map(|policy| policy.role_header.as_str());
                 }
                 if api_methods.is_some() && hop != 0 {
+                    security.http(
+                        "protected_api_internal_redirect",
+                        Some(m.id),
+                        StatusCode::FORBIDDEN,
+                    );
                     break 'dispatch (
                         simple_text_response(
                             StatusCode::FORBIDDEN,
@@ -5617,6 +5750,7 @@ pub(crate) async fn dispatch_http_request(
 
                 // 5a. Route-level IP ACL (`allow`/`deny`).
                 if !m.access_list.is_empty() && !m.access_list.is_allowed(client_ip) {
+                    security.http("route_acl", Some(m.id), StatusCode::FORBIDDEN);
                     break 'dispatch (
                         simple_text_response(StatusCode::FORBIDDEN, "access denied"),
                         Some(route),
@@ -5632,11 +5766,18 @@ pub(crate) async fn dispatch_http_request(
                     && !m.allowed_methods.is_empty()
                     && !m.allowed_methods.contains(&parts.method)
                 {
-                    break 'dispatch (crate::api_access::method_denied(methods), Some(route));
+                    let response = crate::api_access::method_denied(methods);
+                    security.http("api_method_denied", Some(m.id), response.status());
+                    break 'dispatch (response, Some(route));
                 }
 
                 // 5b. Route-level HTTP method restriction (`limit_except` / `allowed_methods`).
                 if !m.allowed_methods.is_empty() && !m.allowed_methods.contains(&parts.method) {
+                    security.http(
+                        "route_method_denied",
+                        Some(m.id),
+                        StatusCode::METHOD_NOT_ALLOWED,
+                    );
                     if publication_methods.is_some() {
                         publication_method_denied = true;
                         break 'dispatch (publication::method_denied(), Some(route));
@@ -5663,6 +5804,7 @@ pub(crate) async fn dispatch_http_request(
                 if let Some(vr) = m.valid_referers
                     && let Err(code) = check_valid_referer(vr, &parts.headers, &host)
                 {
+                    security.http("referer_denied", Some(m.id), code);
                     break 'dispatch (simple_text_response(code, "invalid referer"), Some(route));
                 }
 
@@ -5688,6 +5830,7 @@ pub(crate) async fn dispatch_http_request(
                         route_authenticated = true;
                     } else {
                         runtime.metrics.inc_spiffe_denied();
+                        security.http("spiffe_denied", Some(m.id), StatusCode::FORBIDDEN);
                         break 'dispatch (
                             simple_text_response(
                                 StatusCode::FORBIDDEN,
@@ -5702,6 +5845,7 @@ pub(crate) async fn dispatch_http_request(
                 if let Some(basic_auth) = basic_auth_opt {
                     if let Err(unauth) = basic_auth.verify_request(&mut parts.headers).await {
                         runtime.metrics.inc_auth_denied();
+                        security.http("basic_auth_denied", Some(m.id), unauth.status());
                         break 'dispatch (unauth, Some(route));
                     }
                     runtime.metrics.inc_auth_allowed();
@@ -5728,6 +5872,7 @@ pub(crate) async fn dispatch_http_request(
                         .await
                     {
                         runtime.metrics.inc_auth_denied();
+                        security.http("jwt_auth_denied", Some(m.id), unauth.status());
                         break 'dispatch (unauth, Some(route));
                     }
                     runtime.metrics.inc_auth_allowed();
@@ -5766,6 +5911,7 @@ pub(crate) async fn dispatch_http_request(
                     };
                     if let Err(denied) = ar_res {
                         runtime.metrics.inc_auth_denied();
+                        security.http("auth_subrequest_denied", Some(m.id), denied.status());
                         break 'dispatch (denied, Some(route));
                     }
                     runtime.metrics.inc_auth_allowed();
@@ -5910,6 +6056,7 @@ pub(crate) async fn dispatch_http_request(
                 // 5b-4. Route-level Signed Expiring URL Verification (`secure_link`).
                 if let Some(sl_cfg) = m.secure_link {
                     if let Err(denied) = verify_secure_link(sl_cfg, parts.uri.query(), &vars) {
+                        security.http("secure_link_denied", Some(m.id), denied.status());
                         break 'dispatch (denied, Some(route));
                     }
                     route_authenticated = true;
@@ -5927,6 +6074,7 @@ pub(crate) async fn dispatch_http_request(
                     if let Err(denied) =
                         verify_signed_cookie(sc_cfg, &parts.headers, &current_path, sc_ip.as_ref())
                     {
+                        security.http("signed_cookie_denied", Some(m.id), denied.status());
                         break 'dispatch (denied, Some(route));
                     }
                     route_authenticated = true;
@@ -5934,10 +6082,14 @@ pub(crate) async fn dispatch_http_request(
 
                 if let Some(methods) = api_methods {
                     let Some(policy) = api_policy else {
-                        break 'dispatch (crate::api_access::method_denied(methods), Some(route));
+                        let response = crate::api_access::method_denied(methods);
+                        security.http("api_method_denied", Some(m.id), response.status());
+                        break 'dispatch (response, Some(route));
                     };
                     if !crate::api_access::role_allowed(policy, &parts.headers) {
-                        break 'dispatch (crate::api_access::role_denied(), Some(route));
+                        let response = crate::api_access::role_denied();
+                        security.http("api_role_denied", Some(m.id), response.status());
+                        break 'dispatch (response, Some(route));
                     }
                     if runtime.handler.is_some() {
                         break 'dispatch (
@@ -5974,7 +6126,9 @@ pub(crate) async fn dispatch_http_request(
                     let decision = limiter.check(client_ip, &parts.headers);
                     if !decision.allowed {
                         runtime.metrics.inc_rate_limit_rejected();
-                        break 'dispatch (rate_limit_exceeded_response(decision), Some(route));
+                        let response = rate_limit_exceeded_response(decision);
+                        security.http_limit("rate_limit", Some(m.id), response.status());
+                        break 'dispatch (response, Some(route));
                     }
                 }
 
@@ -5986,6 +6140,11 @@ pub(crate) async fn dispatch_http_request(
                     if let Some(permit) = cl.try_acquire(client_ip, &parts.headers) {
                         conn_permit = Some(permit);
                     } else {
+                        security.http_limit(
+                            "request_concurrency_limit",
+                            Some(m.id),
+                            cl.rejection_status(),
+                        );
                         break 'dispatch (
                             simple_text_response(
                                 cl.rejection_status(),
@@ -6003,7 +6162,15 @@ pub(crate) async fn dispatch_http_request(
                     };
                     let admission = match decision {
                         Ok(admission) => admission,
-                        Err(why) => break 'dispatch (why.response(), Some(route)),
+                        Err(why) => {
+                            let reason = match why {
+                                publication::Rejection::NotStarted => "publication_not_started",
+                                publication::Rejection::Closed => "publication_closed",
+                                publication::Rejection::Retired => "publication_retired",
+                            };
+                            security.http(reason, Some(m.id), why.status());
+                            break 'dispatch (why.response(), Some(route));
+                        }
                     };
                     let uses_custom_handler = runtime.handler.is_some()
                         && matches!(
@@ -6117,7 +6284,7 @@ pub(crate) async fn dispatch_http_request(
                                 runtime.metrics.inc_wasm_trap();
                                 tracing::warn!(
                                     plugin = %plugin.id(),
-                                    error = ?err,
+                                    reason = err.log_code(),
                                     "WASM plugin on_request trapped or saturated"
                                 );
                                 if !plugin.fail_open() {
@@ -8035,7 +8202,7 @@ pub(crate) async fn dispatch_http_request(
                 runtime.metrics.inc_wasm_trap();
                 tracing::warn!(
                     plugin = %plugin.id(),
-                    error = ?err,
+                    reason = err.log_code(),
                     "WASM plugin on_response trapped or saturated"
                 );
                 if !plugin.fail_open() {
@@ -8346,7 +8513,7 @@ pub(crate) async fn dispatch_http_request(
         },
         req_protocol,
         &req_ua,
-        if inference_response { "" } else { &req_referer },
+        if inference_response { "" } else { req_referer },
         &remote_addr_str,
         trace_id_for_log,
         req_started,
@@ -9581,22 +9748,16 @@ fn attach_early_error_log(
         return resp;
     }
     let uri = raw_req.uri();
-    let req_uri = if redact_metadata {
-        uri.path()
-    } else {
-        uri.path_and_query()
-            .map_or(uri.path(), http::uri::PathAndQuery::as_str)
-    };
     let ua = raw_req
         .headers()
         .get(http::header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let referer = (!redact_metadata)
-        .then(|| raw_req.headers().get(http::header::REFERER))
-        .flatten()
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let referer = if !redact_metadata && raw_req.headers().contains_key(http::header::REFERER) {
+        "[redacted]"
+    } else {
+        ""
+    };
     let remote = conn_info.peer_addr.ip().to_string();
     attach_access_log_only(
         resp,
@@ -9606,7 +9767,7 @@ fn attach_early_error_log(
         host,
         raw_req.method(),
         raw_req.uri().path(),
-        req_uri,
+        uri.path(),
         protocol,
         ua,
         referer,
@@ -9638,6 +9799,12 @@ async fn maybe_apply_error_page(
         return orig_resp;
     };
     let is_head = *method == Method::HEAD;
+    let security = runtime.metrics.security(
+        "http_error_page",
+        &runtime.listener_id,
+        snap.generation,
+        Some(client_ip),
+    );
 
     match target {
         ErrorPageTarget::Inline {
@@ -9713,6 +9880,11 @@ async fn maybe_apply_error_page(
                 return orig_resp;
             };
             if snap.config.server.publication.contains_key(m.id) {
+                security.http(
+                    "publication_internal_target",
+                    Some(m.id),
+                    StatusCode::FORBIDDEN,
+                );
                 return simple_text_response(
                     StatusCode::FORBIDDEN,
                     "publication does not support internal error-page targets",
@@ -9733,16 +9905,27 @@ async fn maybe_apply_error_page(
             // `auth_jwt`, `auth_request`, `secure_link`, and `rate_limit` — so a protected target
             // route can NEVER be accessed via an error-page internal redirect!
             if snap.config.server.api_access.contains_key(m.id) {
+                security.http(
+                    "protected_api_internal_target",
+                    Some(m.id),
+                    StatusCode::FORBIDDEN,
+                );
                 return simple_text_response(
                     StatusCode::FORBIDDEN,
                     "error page targets protected API",
                 );
             }
             if !m.access_list.is_empty() && !m.access_list.is_allowed(client_ip) {
+                security.http("route_acl", Some(m.id), StatusCode::FORBIDDEN);
                 return simple_text_response(StatusCode::FORBIDDEN, "access denied");
             }
             let effective_method = if is_head { Method::HEAD } else { Method::GET };
             if !m.allowed_methods.is_empty() && !m.allowed_methods.contains(&effective_method) {
+                security.http(
+                    "route_method_denied",
+                    Some(m.id),
+                    StatusCode::METHOD_NOT_ALLOWED,
+                );
                 return simple_text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
             }
 
@@ -9771,6 +9954,7 @@ async fn maybe_apply_error_page(
             if let Some(vr) = m.valid_referers
                 && let Err(code) = check_valid_referer(vr, &clean_headers, host)
             {
+                security.http("referer_denied", Some(m.id), code);
                 return simple_text_response(code, "invalid referer");
             }
             if !m.allowed_spiffe_trust_domains.is_empty() || !m.allowed_spiffe_ids.is_empty() {
@@ -9787,6 +9971,7 @@ async fn maybe_apply_error_page(
                     });
                 if !spiffe_ok {
                     runtime.metrics.inc_spiffe_denied();
+                    security.http("spiffe_denied", Some(m.id), StatusCode::FORBIDDEN);
                     return simple_text_response(
                         StatusCode::FORBIDDEN,
                         "client SPIFFE X.509-SVID identity unauthorized",
@@ -9814,6 +9999,7 @@ async fn maybe_apply_error_page(
             let mut target_authenticated = false;
             if let Some(basic_auth) = basic_auth_opt {
                 if let Err(unauth) = basic_auth.verify_request(&mut clean_headers).await {
+                    security.http("basic_auth_denied", Some(m.id), unauth.status());
                     return unauth;
                 }
                 target_authenticated = true;
@@ -9832,6 +10018,7 @@ async fn maybe_apply_error_page(
                     )
                     .await
                 {
+                    security.http("jwt_auth_denied", Some(m.id), unauth.status());
                     return unauth;
                 }
                 target_authenticated = true;
@@ -9858,6 +10045,7 @@ async fn maybe_apply_error_page(
                     ))
                 };
                 if let Err(denied) = ar_res {
+                    security.http("auth_subrequest_denied", Some(m.id), denied.status());
                     return denied;
                 }
                 target_authenticated = true;
@@ -9883,6 +10071,7 @@ async fn maybe_apply_error_page(
             };
             if let Some(sl_cfg) = m.secure_link {
                 if let Err(denied) = verify_secure_link(sl_cfg, parsed_uri.query(), &target_vars) {
+                    security.http("secure_link_denied", Some(m.id), denied.status());
                     return denied;
                 }
                 target_authenticated = true;
@@ -9894,6 +10083,7 @@ async fn maybe_apply_error_page(
                     target_vars.uri,
                     &client_ip.to_string(),
                 ) {
+                    security.http("signed_cookie_denied", Some(m.id), denied.status());
                     return denied;
                 }
                 target_authenticated = true;
@@ -9904,7 +10094,9 @@ async fn maybe_apply_error_page(
                 let decision = limiter.check(client_ip, &clean_headers);
                 if !decision.allowed {
                     runtime.metrics.inc_rate_limit_rejected();
-                    return rate_limit_exceeded_response(decision);
+                    let response = rate_limit_exceeded_response(decision);
+                    security.http_limit("rate_limit", Some(m.id), response.status());
+                    return response;
                 }
             }
 
@@ -10456,10 +10648,10 @@ fn attach_access_log_with_trace(
     let host_owned = host.to_string();
     let method_owned = method.as_str().to_string();
     let uri_owned = uri.to_string();
-    let req_uri_owned = request_uri.to_string();
+    let req_uri_owned = crate::access_log::log_path(request_uri).to_string();
     let proto_owned = protocol.to_string();
     let ua_owned = user_agent.to_string();
-    let ref_owned = referer.to_string();
+    let ref_owned = crate::access_log::log_referer(referer).to_string();
     let remote_owned = remote_addr.to_string();
     let tls_protocol = conn_info
         .tls
@@ -10634,6 +10826,17 @@ impl<T: AsyncRead + Unpin> AsyncRead for IdleTimeoutIo<T> {
                         if conn.upgraded.load(Ordering::Acquire) {
                             self.framing = None;
                         } else if let Err(err) = guard.check(&buf.filled()[before..]) {
+                            if let Some((runtime, generation)) = &conn.framing_security {
+                                runtime
+                                    .metrics
+                                    .security(
+                                        "http",
+                                        &runtime.listener_id,
+                                        *generation,
+                                        Some(conn.info.peer_addr.ip()),
+                                    )
+                                    .deny("h1_framing_rejected");
+                            }
                             // Never expose a rejected head or any pipelined
                             // bytes behind it to the HTTP dispatcher.
                             buf.set_filled(before);

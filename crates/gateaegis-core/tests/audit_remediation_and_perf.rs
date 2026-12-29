@@ -1570,6 +1570,16 @@ fn generate_ed25519_cert(
 #[tokio::test]
 async fn h7_reload_tls_policy_tightening_421_and_sticky_cookie_continuity() {
     let (srv_cert, srv_ca_der) = generate_ed25519_cert("demo.test");
+    let logs = tempfile::tempdir().expect("security log directory");
+    let security_path = logs.path().join("security.jsonl");
+    let security_config = gateaegis_core::security_log::SecurityLogConfig {
+        path: security_path.clone(),
+        queue_records: 16,
+        queue_bytes: 8192,
+        drain_timeout_ms: 2000,
+        max_bytes: None,
+        max_backups: 0,
+    };
 
     let b1_l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let b1_addr = b1_l.local_addr().expect("addr");
@@ -1624,6 +1634,10 @@ async fn h7_reload_tls_policy_tightening_421_and_sticky_cookie_continuity() {
             same_site: Some("Lax".into()),
         });
         Config {
+            server: gateaegis_core::config::ServerConfigSection {
+                security_log: Some(security_config.clone()),
+                ..gateaegis_core::config::ServerConfigSection::default()
+            },
             tls_profiles: profiles,
             listeners: vec![
                 ListenerConfig {
@@ -1766,6 +1780,23 @@ async fn h7_reload_tls_policy_tightening_421_and_sticky_cookie_continuity() {
         .await
         .expect("after");
     assert_eq!(resp_after.status(), StatusCode::MISDIRECTED_REQUEST);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let events = std::fs::read_to_string(&security_path).expect("security log");
+            if let Some(event) = events
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .find(|event| event["reason"] == "tls_policy_changed")
+            {
+                assert_eq!(event["generation"], 2);
+                assert_eq!(event["status"], 421);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("TLS policy event");
 
     // 5. Sticky cookie issued BEFORE reload still pins to the exact same backend AFTER reload!
     for _ in 0..6 {
