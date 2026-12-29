@@ -311,6 +311,72 @@ fn signed_cli_run_activation_advances_state_and_survives_restart() {
     cli.write("policy.sig", &cli.read("old.sig"));
     let stale = cli.run(&[&["run", "-c", "config.toml"][..], SIGNED].concat());
     assert!(!stale.status.success());
-    assert!(String::from_utf8_lossy(&stale.stderr).contains("policy_state_stale_revision"));
+    let diagnostics = [stale.stdout, stale.stderr].concat();
+    assert!(String::from_utf8_lossy(&diagnostics).contains("policy_state_stale_revision"));
     assert_eq!(cli.read("state/revisions.jsonl"), committed);
+}
+
+#[test]
+fn signed_cli_pkcs8_ed25519_import_and_public_export() {
+    let cli = Cli::new();
+    let seed = zeroize::Zeroizing::new(cli.read("private"));
+    // PKCS#8 v1 with the RFC 8410 Ed25519 OID and a nested 32-byte seed.
+    let mut der = zeroize::Zeroizing::new(
+        hex::decode("302e020100300506032b657004220420").expect("DER prefix"),
+    );
+    der.extend_from_slice(&seed);
+    cli.write("private", &der);
+    cli.sign("pkcs8.sig", "1");
+    cli.ok(&[
+        "policy",
+        "public-key",
+        "--private-key",
+        "private",
+        "--public-key",
+        "der.pub",
+    ]);
+    assert_eq!(cli.read("der.pub"), cli.read("public"));
+    for wrong in [0x6e, 0xff] {
+        // X25519 PKCS#8 and malformed ASN.1 both fail without echoing any bytes.
+        der[11] = wrong;
+        if wrong == 0xff {
+            der[0] = wrong;
+        }
+        cli.write("private", &der);
+        let output = cli.run(&[
+            "policy",
+            "public-key",
+            "--private-key",
+            "private",
+            "--public-key",
+            "rejected.pub",
+        ]);
+        assert!(!output.status.success());
+        let json: Value = serde_json::from_slice(&output.stdout).expect("sanitized error");
+        assert_eq!(json["error"]["code"], "policy_signing_invalid_private_key");
+        assert!(json["error"]["verified"].is_null());
+        assert!(!cli.0.path().join("rejected.pub").exists());
+    }
+}
+
+#[test]
+fn signed_cli_status_describes_active_policy() {
+    let cli = Cli::new();
+    let http = TcpListener::bind("127.0.0.1:0").expect("HTTP port");
+    let admin = TcpListener::bind("127.0.0.1:0").expect("Admin port");
+    let addr = http.local_addr().expect("address");
+    let config = format!(
+        "{}\n[admin]\ntype='loopback_token'\nbind='{}'\ntoken_file='admin.token'\n",
+        CONFIG.replace("127.0.0.1:0", &addr.to_string()),
+        admin.local_addr().expect("admin address")
+    );
+    cli.write("config.toml", config.as_bytes());
+    let identity = cli.sign("policy.sig", "41");
+    drop((http, admin));
+    let _running = serve(&cli, addr);
+    let output = cli.run(&["status", "--config", "config.toml"]);
+    assert!(output.status.success());
+    let status = String::from_utf8_lossy(&output.stdout);
+    assert!(status.contains("signature verified id=edge revision=41"));
+    assert!(status.contains(identity["key_id"].as_str().expect("public fingerprint")));
 }

@@ -1077,6 +1077,14 @@ fn run_config_diff(
             return config_command_error("config diff (new)", &err, policy.is_some(), json);
         }
     };
+    if let Some(policy) = &policy
+        && let Err(err) = policy
+            .policy()
+            .validate_destinations(&old)
+            .and_then(|()| policy.policy().validate_destinations(&new))
+    {
+        return config_command_error("config diff", &err, true, json);
+    }
     let replay = match replay_path.map(parse_replay_file).transpose() {
         Ok(replay) => replay.unwrap_or_default(),
         Err(err) => {
@@ -1523,6 +1531,11 @@ fn run_check(
             return config_command_error("configuration check", &err, policy.is_some(), json);
         }
     };
+    if let Some(policy) = &policy
+        && let Err(err) = policy.policy().validate_destinations(&cfg)
+    {
+        return config_command_error("configuration check", &err, true, json);
+    }
     let policy_report = policy.as_ref().map(|policy| policy.policy().evaluate(&cfg));
     if let Some(report) = &policy_report {
         if !json {
@@ -1618,7 +1631,7 @@ fn print_inspection_diagnostics(config: &Config) {
 async fn run_server(path: &Path, policy_args: policy::PolicyArgs) -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
-    let policy = match policy_args.load(false) {
+    let policy = match policy_args.load_for_run() {
         Ok(policy) => policy,
         Err(status) => return status,
     };

@@ -58,6 +58,10 @@ enum TrustEvent {
 }
 
 impl TrustStore {
+    pub(super) fn root(&self) -> &Path {
+        &self.0
+    }
+
     /// Select a protected directory provisioned independently of application configuration.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self(path.into())
@@ -241,6 +245,10 @@ pub(crate) struct StateLease {
 }
 
 impl RevisionState {
+    pub(super) fn root(&self) -> &Path {
+        &self.0
+    }
+
     /// Select an administrator-provisioned directory outside configuration distribution.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self(path.into())
@@ -274,6 +282,9 @@ impl RevisionState {
     pub(super) fn lease(&self, identity: &PolicyIdentity) -> Result<StateLease> {
         let lock = lock(&self.0, "policy_state_lock_unavailable")?;
         let original = self.head(identity)?;
+        original.record_for(identity)?;
+        open_append(&self.0.join(STATE_FILE), original.size)
+            .map_err(|_| SignedPolicyError::new("policy_state_write_failed"))?;
         Ok(StateLease {
             _lock: lock,
             original,
@@ -329,19 +340,24 @@ impl StateLease {
         if head != self.original {
             return Err(SignedPolicyError::new("policy_state_changed"));
         }
-        let record = if head.identity.as_ref() == Some(candidate) {
-            Vec::new()
-        } else {
-            json_line(candidate, CODE)?
-        };
-        if head.size + record.len() > MAX_STATE_BYTES {
-            return Err(SignedPolicyError::new("policy_state_full"));
-        }
-        // The initialized journal inode and its directory entry are retained. A
-        // write or sync error prevents activation. A torn record fails closed
-        // on the next startup, while an intact one conservatively raises the floor.
+        let record = head.record_for(candidate)?;
+        // A torn record fails closed. An intact record conservatively raises the floor.
         append_synced(&state.0.join(STATE_FILE), head.size, &record)
             .map_err(|_| SignedPolicyError::new(CODE))
+    }
+}
+
+impl Head {
+    fn record_for(&self, candidate: &PolicyIdentity) -> Result<Vec<u8>> {
+        let record = if self.identity.as_ref() == Some(candidate) {
+            Vec::new()
+        } else {
+            json_line(candidate, "policy_state_write_failed")?
+        };
+        if self.size + record.len() > MAX_STATE_BYTES {
+            return Err(SignedPolicyError::new("policy_state_full"));
+        }
+        Ok(record)
     }
 }
 
@@ -350,16 +366,22 @@ fn lines(bytes: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
 }
 
 fn append_synced(path: &Path, len: usize, bytes: &[u8]) -> io::Result<()> {
-    let metadata = path.symlink_metadata()?;
-    if !metadata.is_file() || metadata.permissions().readonly() {
+    let mut file = open_append(path, len)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn open_append(path: &Path, len: usize) -> io::Result<File> {
+    if path.symlink_metadata()?.permissions().readonly() {
         return Err(io::Error::other("expected writable regular journal"));
     }
-    let mut file = OpenOptions::new().append(true).open(path)?;
+    let mut options = OpenOptions::new();
+    options.append(true);
+    let file = open_direct(path, options)?;
     if file.metadata()?.len() != len as u64 {
         return Err(io::Error::other("journal size changed"));
     }
-    file.write_all(bytes)?;
-    file.sync_all()
+    Ok(file)
 }
 
 fn json_line(value: &impl Serialize, code: &'static str) -> Result<Vec<u8>> {
@@ -414,21 +436,41 @@ pub(super) fn read(path: &Path, max: usize) -> io::Result<Vec<u8>> {
 }
 
 fn open_regular(path: &Path) -> io::Result<File> {
-    regular_file(path)?;
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{Mode, OFlags, open};
-        // Ignore final-component symlinks and never block opening a substituted FIFO.
-        File::from(open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?)
-    };
-    #[cfg(not(unix))]
-    let file = File::open(path)?;
-    if !file.metadata()?.is_file() {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    open_direct(path, options)
+}
+
+fn open_direct(path: &Path, mut options: OpenOptions) -> io::Result<File> {
+    let before = path.symlink_metadata()?;
+    if !before.is_file() {
         return Err(io::Error::other("expected regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(
+            i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits())
+                .map_err(io::Error::other)?,
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Err(io::Error::other("expected regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if before.dev() != opened.dev() || before.ino() != opened.ino() {
+            return Err(io::Error::other("file changed during open"));
+        }
     }
     Ok(file)
 }
@@ -459,8 +501,9 @@ fn lock(root: &Path, code: &'static str) -> Result<File> {
     let path = root.join(LOCK_FILE);
     let file = (|| {
         protected_directory(root)?;
-        regular_file(&path)?;
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        let file = open_direct(&path, options)?;
         fs2::FileExt::try_lock_exclusive(&file)?;
         Ok::<_, io::Error>(file)
     })();

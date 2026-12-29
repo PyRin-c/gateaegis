@@ -86,10 +86,120 @@ impl Fixture {
     fn history(&self) -> Vec<u8> {
         fs::read(self.path("state/revisions.jsonl")).expect("state")
     }
+
+    fn register_key(&self, name: &str) -> (PathBuf, String) {
+        let secret = self.path(&format!("{name}.private"));
+        let public = self.path(&format!("{name}.public"));
+        let id = generate_keypair(&secret, &public).expect("new fixture key");
+        assert_eq!(self.trust.add(&public).expect("register key").key_id, id);
+        (secret, id)
+    }
+}
+
+async fn activate(fixture: &Fixture, signature: &Path) -> gateaegis_core::ServerHandle {
+    let config = Config::from_toml_str(CONFIG).expect("config");
+    ServerBuilder::new(config)
+        .with_signed_aegis_policy(fixture.verify(signature).expect("verified policy"))
+        .build()
+        .expect("prepare")
+        .start()
+        .await
+        .expect("activate signed policy")
 }
 
 fn reject<T>(result: Result<T, SignedPolicyError>, code: &str) {
     assert_eq!(result.err().expect("must reject").code, code);
+}
+
+#[test]
+fn trust_capacity_reserves_room_for_revocation() {
+    use ed25519_dalek::SigningKey;
+    use std::fmt::Write as _;
+
+    let fixture = Fixture::new();
+    let mut journal = OpenOptions::new()
+        .append(true)
+        .open(fixture.path("trust/keys.jsonl"))
+        .expect("trust journal");
+    // The fixture initialized one key. Seed 255 valid registrations directly
+    // to avoid reparsing the growing history on every fixture setup write.
+    for seed in 0..u8::MAX {
+        let key = SigningKey::from_bytes(&[seed; 32]).verifying_key();
+        let mut public = String::new();
+        for byte in key.as_bytes() {
+            write!(public, "{byte:02x}").expect("public hex");
+        }
+        let row = serde_json::json!({"operation":"add","key_id":config_digest(key.as_bytes()),"public_key":public});
+        writeln!(journal, "{row}").expect("fixture trust row");
+    }
+    drop(journal);
+    let public = fixture.path("extra.pub");
+    generate_keypair(&fixture.path("extra.private"), &public).expect("extra fixture key");
+    assert_eq!(
+        fixture.trust.add(&public).expect_err("257th key").code,
+        "policy_trust_key_limit"
+    );
+    assert!(
+        fixture
+            .trust
+            .revoke(&fixture.key_id)
+            .expect("revoke at capacity")
+            .revoked
+    );
+    assert_eq!(fixture.trust.list().expect("list").len(), 256);
+}
+
+#[tokio::test]
+async fn revision_capacity_is_checked_before_activation() {
+    let fixture = Fixture::new();
+    let (signature, _) = fixture.sign(&fixture.secret, "next.json", 1);
+    let path = fixture.path("state/revisions.jsonl");
+    let mut bytes = fixture.history();
+    // Pad a valid header to the exact journal boundary.
+    bytes.pop();
+    bytes.resize(8 * 1024 * 1024 - 1, b' ');
+    bytes.push(b'\n');
+    fs::write(&path, &bytes).expect("full journal");
+    let policy = fixture.verify(&signature).expect("read-only validation");
+    let result = ServerBuilder::new(Config::from_toml_str(CONFIG).expect("config"))
+        .with_signed_aegis_policy(policy)
+        .build()
+        .expect("prepare")
+        .start()
+        .await;
+    assert_eq!(
+        result.err().expect("full journal").log_code(),
+        "policy_state_full"
+    );
+    assert_eq!(fixture.history(), bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn writable_store_directories_and_public_private_keys_are_rejected() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::new();
+    let shared = fixture.path("shared");
+    fs::create_dir(&shared).expect("shared directory");
+    for mode in [0o775, 0o777] {
+        fs::set_permissions(&shared, fs::Permissions::from_mode(mode)).expect("chmod");
+        assert!(TrustStore::new(&shared).initialize().is_err());
+        assert!(
+            RevisionState::new(&shared)
+                .initialize("edge".into())
+                .is_err()
+        );
+    }
+    fs::set_permissions(&fixture.secret, fs::Permissions::from_mode(0o644))
+        .expect("chmod private key");
+    reject(
+        gateaegis_core::signed_policy::export_public_key(
+            &fixture.secret,
+            &fixture.path("unexpected.pub"),
+        ),
+        "policy_signing_private_key_unreadable",
+    );
 }
 
 #[test]
@@ -337,26 +447,131 @@ async fn failed_preparation_and_state_writes_do_not_activate_a_policy() {
 }
 
 #[tokio::test]
+async fn late_trust_refusal_preserves_the_admin_token_and_only_audits_preparation() {
+    let fixture = Fixture::new();
+    let (signature, _) = fixture.sign(&fixture.secret, "staged.json", 1);
+    let initial = fixture.history();
+    let key = fixture.path("audit.key");
+    let journal = fixture.path("audit.jsonl");
+    let token = fixture.path("admin.token");
+    #[cfg(unix)]
+    let unix_socket = fixture.path("client.sock");
+    #[cfg(unix)]
+    let startup_config = CONFIG.replace(
+        "id = \"loopback\"",
+        &format!("id = 'loopback'\nunix_bind = '{}'", unix_socket.display()),
+    );
+    #[cfg(not(unix))]
+    let startup_config = CONFIG;
+    generate_keypair(&key, &fixture.path("audit-unused.pub")).expect("fixture audit key");
+    fs::write(&token, b"fixture-old-admin-token").expect("existing token");
+    let config = Config::from_toml_str(&format!(
+        "{startup_config}\n[server.audit_log]\npath='{}'\nkey_file='{}'\n[admin]\ntype='loopback_token'\nbind='127.0.0.1:0'\ntoken_file='{}'\n",
+        journal.display(), key.display(), token.display()
+    )).expect("config");
+    let policy = fixture.verify(&signature).expect("verified");
+    let trust_writer = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fixture.path("trust/writer.lock"))
+        .expect("trust writer");
+    fs2::FileExt::try_lock_exclusive(&trust_writer).expect("concurrent trust update");
+    let startup = ServerBuilder::new(config)
+        .with_signed_aegis_policy(policy)
+        .build()
+        .expect("prepare")
+        .start()
+        .await;
+    assert_eq!(
+        startup.err().expect("fail activation").log_code(),
+        "policy_trust_lock_unavailable"
+    );
+    assert_eq!(fixture.history(), initial);
+    assert_eq!(
+        fs::read(token).expect("read prior token"),
+        b"fixture-old-admin-token"
+    );
+    assert!(
+        fs::read_dir(fixture.dir.path())
+            .expect("read fixture")
+            .all(|entry| {
+                !entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".gateaegis-token-")
+            })
+    );
+    let audit = fs::read_to_string(journal).expect("audit");
+    let rows: Vec<Value> = audit
+        .lines()
+        .map(|row| serde_json::from_str(row).expect("audit row"))
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["record"]["endpoint"], "startup_preparation");
+    assert_eq!(rows[0]["record"]["generation"], 0);
+    #[cfg(unix)]
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while unix_socket.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("socket path cleaned on failed activation");
+    drop(trust_writer);
+}
+
+#[tokio::test]
+async fn protected_paths_are_rejected_at_startup_and_reload() {
+    let fixture = Fixture::new();
+    let (signature, _) = fixture.sign(&fixture.secret, "signature.json", 1);
+    let policy = fixture.verify(&signature).expect("verified");
+    let cache_overlap = format!(
+        "{CONFIG}\n[caches.overlap]\ndisk_dir='{}'\n",
+        fixture.path("state").display()
+    );
+    let log_overlap = format!(
+        "{CONFIG}\n[server.access_log]\nenabled=true\n[server.access_log.sink]\ntype='file'\npath='{}'\n",
+        fixture.path("state/revisions.jsonl").display()
+    );
+    let static_overlap = CONFIG.replace(
+        "type = \"fixed_response\"\nstatus = 200\nbody = \"safe\"\ncontent_type = \"text/plain\"",
+        &format!(
+            "type = 'static_files'\nroot = '{}'",
+            fixture.dir.path().display()
+        ),
+    );
+    for config in [&cache_overlap, &log_overlap, &static_overlap] {
+        let cfg = Config::from_toml_str(config).expect("valid normal configuration");
+        assert!(
+            matches!(policy.policy().validate_destinations(&cfg), Err(Error::ConfigValidation(message)) if message.contains("protected Aegis Guard path"))
+        );
+    }
+    let overlap = Config::from_toml_str(&log_overlap).expect("overlap configuration");
+    let before = fixture.history();
+    assert!(
+        matches!(ServerBuilder::new(overlap.clone()).with_signed_aegis_policy(policy).build(),
+        Err(Error::ConfigValidation(message)) if message.contains("protected Aegis Guard path"))
+    );
+    assert_eq!(fixture.history(), before);
+    let server = activate(&fixture, &signature).await;
+    let committed = fixture.history();
+    assert!(matches!(server.reload_config(overlap, false).await,
+        Err(Error::ConfigValidation(message)) if message.contains("protected Aegis Guard path")));
+    assert_eq!(server.current_generation(), 1);
+    assert_eq!(fixture.history(), committed);
+    server.shutdown_gracefully().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn key_rotation_revocation_and_forward_rollback_keep_revision_floor() {
     let fixture = Fixture::new();
     let config = || Config::from_toml_str(CONFIG).expect("config");
     let (first, _) = fixture.sign(&fixture.secret, "first.json", 1);
-    let one = ServerBuilder::new(config())
-        .with_signed_aegis_policy(fixture.verify(&first).expect("first"))
-        .build()
-        .expect("prepare")
-        .start()
-        .await
-        .expect("start");
+    let one = activate(&fixture, &first).await;
     one.shutdown_gracefully().await.expect("shutdown");
 
-    let public2 = fixture.path("new-public");
-    let secret2 = fixture.path("new-private");
-    let next_key = generate_keypair(&secret2, &public2).expect("new key");
-    fixture
-        .trust
-        .add(&public2)
-        .expect("register new key before revocation");
+    let (secret2, next_key) = fixture.register_key("rotation");
     let (same_revision, _) = fixture.sign(&secret2, "wrong-rotation.json", 1);
     reject(
         fixture.verify(&same_revision),
@@ -365,13 +580,7 @@ async fn key_rotation_revocation_and_forward_rollback_keep_revision_floor() {
 
     fs::write(&fixture.policy, format!("{POLICY}# new approved content\n")).expect("update");
     let (update, _) = fixture.sign(&secret2, "rotated.json", 2);
-    let next = ServerBuilder::new(config())
-        .with_signed_aegis_policy(fixture.verify(&update).expect("migration"))
-        .build()
-        .expect("prepare")
-        .start()
-        .await
-        .expect("start");
+    let next = activate(&fixture, &update).await;
     fixture
         .trust
         .revoke(&fixture.key_id)
@@ -400,13 +609,7 @@ async fn key_rotation_revocation_and_forward_rollback_keep_revision_floor() {
     reject(fixture.verify(&first), "policy_signature_revoked_key");
     let (rollback, identity) = fixture.sign(&secret2, "rollback.json", 3);
     assert_eq!(identity.key_id, next_key);
-    let active = ServerBuilder::new(config())
-        .with_signed_aegis_policy(fixture.verify(&rollback).expect("forward rollback"))
-        .build()
-        .expect("prepare")
-        .start()
-        .await
-        .expect("start");
+    let active = activate(&fixture, &rollback).await;
     active.shutdown_gracefully().await.expect("shutdown");
     fs::write(&fixture.policy, format!("{POLICY}# new approved content\n")).expect("v2 bytes");
     reject(fixture.verify(&update), "policy_state_stale_revision");
@@ -431,20 +634,8 @@ async fn key_rotation_revocation_and_forward_rollback_keep_revision_floor() {
         start.err().expect("recheck trust at activation").log_code(),
         "policy_signature_revoked_key"
     );
-    let recovery_key = fixture.path("recovery-private");
-    let recovery_public = fixture.path("recovery-public");
-    generate_keypair(&recovery_key, &recovery_public).expect("fresh key");
-    fixture
-        .trust
-        .add(&recovery_public)
-        .expect("register recovery key");
+    let (recovery_key, _) = fixture.register_key("recovery");
     let (recovered, _) = fixture.sign(&recovery_key, "recovery.json", 4);
-    let server = ServerBuilder::new(config())
-        .with_signed_aegis_policy(fixture.verify(&recovered).expect("recovery"))
-        .build()
-        .expect("prepare")
-        .start()
-        .await
-        .expect("start");
+    let server = activate(&fixture, &recovered).await;
     server.shutdown_gracefully().await.expect("shutdown");
 }

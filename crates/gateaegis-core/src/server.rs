@@ -58,7 +58,7 @@ use crate::acme::{
     AcmeChallengeStore, AcmeChallengeType, AcmeClient, Dns01Provider, acme_cert_paths,
     http01_challenge_response, persisted_acme_cert_is_fresh, run_acme_renewal_loop,
 };
-use crate::admin::{BoundAdmin, start_admin_server};
+use crate::admin::{BoundAdmin, prepare_admin_server};
 use crate::auth::{
     CompiledBasicAuth, CompiledJwtAuth, evaluate_auth_request, evaluate_auth_request_with_output,
     verify_secure_link, verify_signed_cookie,
@@ -374,6 +374,9 @@ impl ServerBuilder {
             ));
         }
         self.in_memory.validate_config(&self.config)?;
+        if let Some(policy) = &self.aegis_policy {
+            policy.validate_destinations(&self.config)?;
+        }
         let startup_policy = self.aegis_policy.as_ref().map(|policy| {
             self.in_memory
                 .evaluate_policy(policy, &self.config, self.handler.is_some())
@@ -2874,6 +2877,7 @@ impl ReloadController {
                 if !already_validated {
                     overrides.validate_config(&next_config)?;
                 }
+                policy.validate_destinations(&next_config)?;
                 let report = overrides.evaluate_policy(&policy, &next_config, has_handler);
                 Ok::<_, Error>((next_config, report))
             })
@@ -4231,7 +4235,9 @@ impl Server {
             ServerMetrics::with_inference(initial_snap.config.server.inference.as_ref())
                 .with_logs(audit_log, security_log),
         );
-        if let Some(report) = &self.startup_policy {
+        if lease.is_none()
+            && let Some(report) = &self.startup_policy
+        {
             report
                 .record(&metrics, "startup", initial_snap.generation)
                 .await
@@ -4390,12 +4396,13 @@ impl Server {
             };
             #[cfg(unix)]
             if let Some(unix_path) = listener.unix_bind {
-                let unix_listener = bind_client_unix_listener(&unix_path, listener.unix_mode)?;
+                let (unix_listener, cleanup) =
+                    bind_client_unix_listener(&unix_path, listener.unix_mode)?;
                 let u_ctx = ctx.clone();
                 spawn_when_active(
                     &mut tasks,
                     policy_activation.as_ref(),
-                    run_unix_listener_loop(unix_listener, unix_path, u_ctx, shutdown_rx.clone()),
+                    run_unix_listener_loop(unix_listener, cleanup, u_ctx, shutdown_rx.clone()),
                 );
             }
             #[cfg(not(unix))]
@@ -4500,7 +4507,8 @@ impl Server {
         // Perform an immediate initial DNS SRV resolve for any SRV-backed upstreams with empty
         // static endpoint lists so the very first request succeeds without waiting for a tick.
         for up in initial_snap.upstreams.values() {
-            if up.srv_discovery.is_some()
+            if lease.is_none()
+                && up.srv_discovery.is_some()
                 && up.pool.endpoints().is_empty()
                 && let Err(err) = up.refresh_srv_once().await
             {
@@ -4559,30 +4567,42 @@ impl Server {
             );
         }
 
-        let bound_admin = if let Some(admin_ep) = &initial_snap.config.admin {
-            Some(
-                start_admin_server(
-                    admin_ep,
-                    Arc::clone(&controller),
-                    Arc::clone(&metrics),
-                    self.config_path,
-                    &mut tasks,
-                    shutdown_rx.clone(),
-                )
-                .await?,
+        let (bound_admin, pending_admin_token) = if let Some(admin_ep) = &initial_snap.config.admin
+        {
+            let (bound, token) = prepare_admin_server(
+                admin_ep,
+                Arc::clone(&controller),
+                Arc::clone(&metrics),
+                self.config_path,
+                &mut tasks,
+                shutdown_rx.clone(),
+                activate.is_some(),
             )
+            .await?;
+            (Some(bound), token)
         } else {
-            None
+            (None, None)
         };
 
-        // This is the activation point. Every fallible bind/preparation is done.
-        // Keep the synchronous durable commit and opening the gate in one poll.
         if let Some((policy, lease)) = self
             .signed_policy
             .as_ref()
             .zip(controller.signed_policy_lease.as_ref())
         {
+            if let Some(report) = &self.startup_policy {
+                // This audit is a precondition for activation, with no active generation yet.
+                report
+                    .record(&metrics, "startup_preparation", 0)
+                    .await
+                    .map_err(|_| Error::AegisAuditUnavailable {
+                        active_generation: None,
+                    })?;
+            }
+            // Commit and publish credentials synchronously before opening the request gates.
             policy.commit_startup(lease).map_err(Error::SignedPolicy)?;
+            if let Some(token) = pending_admin_token {
+                token.publish()?;
+            }
             for (id, endpoint) in &controller.quic_endpoints {
                 let config = initial_snap
                     .listener_tls
@@ -4986,7 +5006,7 @@ async fn sniff_tls_client_hello_for_ja4<S: AsyncRead + Unpin>(
 fn bind_client_unix_listener(
     path: &std::path::Path,
     mode: Option<u32>,
-) -> Result<tokio::net::UnixListener, Error> {
+) -> Result<(tokio::net::UnixListener, crate::admin::UnixSocketPath), Error> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
     match std::fs::symlink_metadata(path) {
@@ -5022,6 +5042,11 @@ fn bind_client_unix_listener(
         context: format!("binding Unix listener '{}'", path.display()),
         source,
     })?;
+    let cleanup =
+        crate::admin::UnixSocketPath::new(path.to_owned()).map_err(|source| Error::Io {
+            context: "reading bound Unix listener metadata".into(),
+            source,
+        })?;
     let perms = mode.unwrap_or(0o660);
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(perms)).map_err(|source| {
         Error::Io {
@@ -5029,18 +5054,16 @@ fn bind_client_unix_listener(
             source,
         }
     })?;
-    Ok(listener)
+    Ok((listener, cleanup))
 }
 
 #[cfg(unix)]
 async fn run_unix_listener_loop(
     listener: tokio::net::UnixListener,
-    cleanup_path: PathBuf,
+    _cleanup: crate::admin::UnixSocketPath,
     mut ctx: ListenerLoopContext,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    use std::os::unix::fs::FileTypeExt;
-
     let mut conn_tasks = JoinSet::new();
     let synthetic_peer = SocketAddr::from(([127, 0, 0, 1], 0));
     loop {
@@ -5076,9 +5099,6 @@ async fn run_unix_listener_loop(
         }
     }
     while conn_tasks.join_next().await.is_some() {}
-    if std::fs::symlink_metadata(&cleanup_path).is_ok_and(|m| m.file_type().is_socket()) {
-        let _ = std::fs::remove_file(cleanup_path);
-    }
 }
 
 #[allow(clippy::too_many_lines)]

@@ -24,7 +24,7 @@ struct NodeFixture {
 }
 
 impl NodeFixture {
-    fn new() -> io::Result<Self> {
+    fn new(node: &str, store: Option<&Path>) -> io::Result<Self> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         let trust = TrustStore::new(root.join("trust"));
@@ -81,8 +81,8 @@ content_type = 'text/plain'
         let cfg = root.join("node.toml");
         fs::write(&cfg, &config)?;
         let agent = Agent {
-            store: root.to_owned(),
-            node: "edge".into(),
+            store: store.unwrap_or(root).to_owned(),
+            node: node.into(),
             cfg,
             journal: root.join("fleet-state"),
             backup: root.join("fleet-backup"),
@@ -110,7 +110,7 @@ content_type = 'text/plain'
             self.state.clone(),
         )
         .map_err(io::Error::other)?;
-        ServerBuilder::new(parse(self.config.as_bytes())?)
+        ServerBuilder::new(parse(&read(&self.agent.cfg)?)?)
             .with_config_path(&self.agent.cfg)
             .with_signed_aegis_policy(policy)
             .build()
@@ -137,7 +137,7 @@ content_type = 'text/plain'
 
 #[tokio::test]
 async fn signed_fleet_refusal_restores_disk_and_reports_active_policy() -> io::Result<()> {
-    let fixture = NodeFixture::new()?;
+    let fixture = NodeFixture::new("edge", None)?;
     let server = fixture.start().await?;
     let client = Agent::client(fixture.config.as_bytes())?;
     let original = active(&client).await?;
@@ -170,6 +170,11 @@ async fn signed_fleet_refusal_restores_disk_and_reports_active_policy() -> io::R
     assert_eq!(receipt.verified_policy, Some(fixture.identity.clone()));
     assert_eq!(receipt.observed_generation, Some(original.generation));
     assert!(!receipt.ok);
+    assert!(
+        !fixture.agent.journal.exists(),
+        "known mismatch is refused before staging"
+    );
+    assert_staged_refusal_restores(&fixture, &client, &original, target).await?;
 
     let target = fixture.target(2, fixture.identity.clone())?;
     assert_eq!(
@@ -195,9 +200,242 @@ async fn signed_fleet_refusal_restores_disk_and_reports_active_policy() -> io::R
     Ok(())
 }
 
+async fn assert_staged_refusal_restores(
+    fixture: &NodeFixture,
+    client: &AdminClient,
+    original: &Live,
+    target: Target,
+) -> io::Result<()> {
+    let candidate = read(&payload(&fixture.agent.store, 1, &fixture.agent.node))?;
+    atomic(&fixture.agent.cfg, &candidate)?;
+    let expected = PolicyPrecondition {
+        identity: target.expected_policy.clone().expect("pinned target"),
+        instance: original.policy.as_ref().expect("signed").instance.clone(),
+    };
+    assert!(matches!(
+        client
+            .reload_if_current_with_policy(original.generation, digest(&candidate), expected)
+            .await,
+        Err(gateaegis_core::Error::PolicyIdentityChanged { .. })
+    ));
+    let journal = Journal {
+        target,
+        previous_sha256: digest(fixture.config.as_bytes()),
+        generation: original.generation,
+        result: None,
+        policy: original.policy.clone(),
+        refusal: None,
+    };
+    fixture
+        .agent
+        .restore_rejected_candidate(
+            client,
+            &journal,
+            original.generation,
+            fixture.config.as_bytes(),
+        )
+        .await?;
+    assert_eq!(fs::read_to_string(&fixture.agent.cfg)?, fixture.config);
+    assert_eq!(&active(client).await?, original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn settled_signed_release_survives_restart_and_planned_rotation() -> io::Result<()> {
+    let mut fixture = NodeFixture::new("edge", None)?;
+    let server = fixture.start().await?;
+    let wanted = desired(&fixture.agent.store, &fixture.agent.node);
+    let ack_path = ack(&fixture.agent.store, &fixture.agent.node);
+    let target = fixture.target(1, fixture.identity.clone())?;
+    save(&wanted, &target)?;
+    fixture.agent.sync(true).await?;
+    server
+        .shutdown_gracefully()
+        .await
+        .map_err(io::Error::other)?;
+
+    // A fresh watcher invocation reads the existing journal and acknowledges
+    // the same bytes under a fresh signed server instance.
+    let server = fixture.start().await?;
+    fixture.agent.sync(true).await?;
+    let receipt: Receipt = load(&ack_path)?;
+    assert!(receipt.ok);
+    assert_eq!(receipt.observed_generation, Some(1));
+    let rollback = Target {
+        rollback: true,
+        ..target
+    };
+    save(&wanted, &rollback)?;
+    fixture.agent.sync(true).await?;
+    assert_eq!(fs::read_to_string(&fixture.agent.cfg)?, fixture.config);
+    let prior = fixture.target(2, fixture.identity.clone())?;
+    save(&wanted, &prior)?;
+    fixture.agent.sync(true).await?;
+    server
+        .shutdown_gracefully()
+        .await
+        .map_err(io::Error::other)?;
+
+    let private = fixture.agent.store.join("private");
+    fixture.signature = fixture.agent.store.join("rotated.sig");
+    fixture.identity = sign_file(
+        &fixture.policy,
+        &private,
+        &fixture.signature,
+        "edge".into(),
+        9,
+    )
+    .map_err(io::Error::other)?;
+    let server = fixture.start().await?;
+    fixture.agent.sync(true).await?;
+    let receipt: Receipt = load(&ack_path)?;
+    assert!(receipt.ok);
+    assert_eq!(receipt.target, prior);
+    assert_eq!(receipt.verified_policy, Some(fixture.identity.clone()));
+    let next = fixture.target(3, fixture.identity.clone())?;
+    save(&wanted, &next)?;
+    fixture.agent.sync(true).await?;
+    let receipt: Receipt = load(&ack_path)?;
+    assert!(receipt.ok);
+    assert_eq!(receipt.target, next);
+    server.shutdown_gracefully().await.map_err(io::Error::other)
+}
+
+#[tokio::test]
+async fn signed_fleet_canary_rolls_back_after_later_node_refuses() -> io::Result<()> {
+    let store = tempfile::tempdir()?;
+    let first = NodeFixture::new("canary", Some(store.path()))?;
+    let second = NodeFixture::new("next", Some(store.path()))?;
+    let live_first = first.start().await?;
+    let live_second = second.start().await?;
+    fs::write(
+        store.path().join("canary.toml"),
+        first.config.replace("original", "canary-next"),
+    )?;
+    fs::write(
+        store.path().join("next.toml"),
+        second.config.replace("original", "next-payload"),
+    )?;
+    let mut mismatch = second.identity.clone();
+    mismatch.revision += 1;
+    let plan = store.path().join("plan.toml");
+    let table = |name: &str, policy: &PolicyIdentity| {
+        format!(
+            "[[nodes]]\nid='{name}'\ncandidate='{name}.toml'\n[nodes.expected_policy]\nid='{}'\nrevision={}\nkey_id='{}'\nsha256='{}'\n",
+            policy.id, policy.revision, policy.key_id, policy.sha256
+        )
+    };
+    fs::write(
+        &plan,
+        format!(
+            "revision=1\ncanaries=1\nbatch=1\ntimeout_seconds=4\n{}{}",
+            table("canary", &first.identity),
+            table("next", &mismatch)
+        ),
+    )?;
+    tokio::select! {
+        result = deploy(store.path(), &plan) => assert!(result.is_err(), "later node rejects"),
+        result = first.agent.sync(false) => return Err(result.err().unwrap_or_else(|| invalid("canary watcher stopped"))),
+        result = second.agent.sync(false) => return Err(result.err().unwrap_or_else(|| invalid("later watcher stopped"))),
+    }
+    let release: Release = load(&current(store.path()))?;
+    assert_eq!(release.phase, Phase::Reverted);
+    for (fixture, server, expected_generation) in [(first, live_first, 3), (second, live_second, 1)]
+    {
+        let acknowledgement: Receipt = load(&ack(store.path(), &fixture.agent.node))?;
+        assert!(acknowledgement.ok && acknowledgement.target.rollback);
+        assert_eq!(
+            acknowledgement.observed_generation,
+            Some(expected_generation)
+        );
+        assert_eq!(server.current_generation(), expected_generation);
+        assert_eq!(fs::read_to_string(&fixture.agent.cfg)?, fixture.config);
+        server
+            .shutdown_gracefully()
+            .await
+            .map_err(io::Error::other)?;
+    }
+    run(Action::Status {
+        store: store.path().to_owned(),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn pinned_unsigned_node_reports_the_observed_generation() -> io::Result<()> {
+    let fixture = NodeFixture::new("edge", None)?;
+    let server = ServerBuilder::new(parse(fixture.config.as_bytes())?)
+        .with_config_path(&fixture.agent.cfg)
+        .build()
+        .map_err(io::Error::other)?
+        .start()
+        .await
+        .map_err(io::Error::other)?;
+    let target = fixture.target(1, fixture.identity.clone())?;
+    save(&desired(&fixture.agent.store, &fixture.agent.node), &target)?;
+    assert!(fixture.agent.sync(true).await.is_err());
+    let receipt: Receipt = load(&ack(&fixture.agent.store, &fixture.agent.node))?;
+    assert_eq!(receipt.observed_generation, Some(1));
+    assert_eq!(receipt.verified_policy, None);
+    assert_eq!(
+        receipt.reason.as_deref(),
+        Some("aegis_policy_identity_changed")
+    );
+    assert!(!receipt.ok);
+    assert_eq!(fs::read_to_string(&fixture.agent.cfg)?, fixture.config);
+    server.shutdown_gracefully().await.map_err(io::Error::other)
+}
+
+#[test]
+fn bundled_signed_fleet_plan_references_a_valid_admin_candidate() -> io::Result<()> {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let plan = read_plan(&examples.join("fleet-signed-policy.plan.toml"))?;
+    for node in plan.nodes {
+        assert!(node.expected_policy.is_some());
+        assert!(
+            parse(&read(&examples.join(node.candidate))?)?
+                .admin
+                .is_some()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn signed_receipt_observes_the_generation_after_compensation() -> io::Result<()> {
+    let mut fixture = NodeFixture::new("edge", None)?;
+    let server = fixture.start().await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    fixture.agent.probe = Some(listener.local_addr()?);
+    let readiness = tokio::spawn(async move {
+        for status in ["503 Service Unavailable", "200 OK"] {
+            let (mut conn, _) = listener.accept().await?;
+            let mut buffer = vec![0; 1024];
+            let count = conn.read(&mut buffer).await?;
+            if count == 0 {
+                return Err(invalid("readiness request missing"));
+            }
+            let reply =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            conn.write_all(reply.as_bytes()).await?;
+        }
+        Ok::<_, io::Error>(())
+    });
+    let target = fixture.target(1, fixture.identity.clone())?;
+    save(&desired(&fixture.agent.store, &fixture.agent.node), &target)?;
+    assert!(fixture.agent.sync(true).await.is_err());
+    timeout(Duration::from_secs(3), readiness).await???;
+    let receipt: Receipt = load(&ack(&fixture.agent.store, &fixture.agent.node))?;
+    assert!(!receipt.ok);
+    assert_eq!(receipt.observed_generation, Some(3));
+    assert_eq!(server.current_generation(), 3);
+    assert_eq!(fs::read_to_string(&fixture.agent.cfg)?, fixture.config);
+    server.shutdown_gracefully().await.map_err(io::Error::other)
+}
+
 #[tokio::test]
 async fn signed_fleet_does_not_resume_an_ambiguous_switch_after_restart() -> io::Result<()> {
-    let fixture = NodeFixture::new()?;
+    let fixture = NodeFixture::new("edge", None)?;
     let server = fixture.start().await?;
     let client = Agent::client(fixture.config.as_bytes())?;
     let original = active(&client).await?;

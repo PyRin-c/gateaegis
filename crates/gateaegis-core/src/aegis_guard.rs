@@ -183,6 +183,7 @@ struct ProtectedScope {
 
 /// Validated policy loaded from a trusted startup input separate from [`Config`].
 pub struct AegisPolicy {
+    protected_paths: Option<crate::signed_policy::paths::PolicyPaths>,
     verified: Option<PolicyIdentity>,
     mode: PolicyMode,
     require_audit_log: bool,
@@ -327,6 +328,22 @@ pub struct PolicyDiff {
 }
 
 impl AegisPolicy {
+    pub(crate) fn with_protected_paths(
+        mut self,
+        paths: crate::signed_policy::paths::PolicyPaths,
+    ) -> Self {
+        self.protected_paths = Some(paths);
+        self
+    }
+
+    /// Reject configuration destinations that overlap the file-backed policy or its stores.
+    pub fn validate_destinations(&self, config: &Config) -> Result<(), crate::Error> {
+        if let Some(paths) = &self.protected_paths {
+            paths.validate(config)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn with_verified_identity(mut self, identity: PolicyIdentity) -> Self {
         self.verified = Some(identity);
         self
@@ -353,7 +370,10 @@ impl AegisPolicy {
         }
         let text = std::str::from_utf8(&contents)
             .map_err(|_| input_error("policy_invalid_encoding", None))?;
-        Self::from_toml_str(text)
+        let policy = Self::from_toml_str(text)?;
+        let protected = crate::signed_policy::paths::PolicyPaths::new(&[path])
+            .map_err(|_| input_error("policy_protected_path_unavailable", None))?;
+        Ok(policy.with_protected_paths(protected))
     }
 
     /// Parse and statically validate a TOML policy without returning input snippets or paths.
@@ -379,6 +399,7 @@ impl AegisPolicy {
             .map(|(index, scope)| compile_scope(scope, index))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
+            protected_paths: None,
             verified: None,
             mode: doc.mode,
             require_audit_log: doc.require_audit_log,

@@ -56,6 +56,18 @@ impl LoadedPolicy {
 
 impl PolicyArgs {
     pub(super) fn load(&self, json: bool) -> Result<Option<LoadedPolicy>, ExitCode> {
+        self.load_with_diagnostics(json, false)
+    }
+
+    pub(super) fn load_for_run(&self) -> Result<Option<LoadedPolicy>, ExitCode> {
+        self.load_with_diagnostics(false, true)
+    }
+
+    fn load_with_diagnostics(
+        &self,
+        json: bool,
+        startup: bool,
+    ) -> Result<Option<LoadedPolicy>, ExitCode> {
         if self.require_signed_policy {
             let (Some(path), Some(signature), Some(trust), Some(state)) = (
                 &self.aegis_policy,
@@ -73,7 +85,14 @@ impl PolicyArgs {
                 RevisionState::new(state),
             )
             .map(|policy| Some(LoadedPolicy::Signed(Box::new(policy))))
-            .map_err(|err| signed_error(&err, json));
+            .map_err(|err| {
+                if startup {
+                    tracing::error!(reason = err.code, verified = ?err.verified, "Aegis Guard signature verification failed");
+                    ExitCode::FAILURE
+                } else {
+                    signed_error(&err, json)
+                }
+            });
         }
         let Some(path) = &self.aegis_policy else {
             return Ok(None);

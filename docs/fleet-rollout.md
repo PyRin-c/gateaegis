@@ -46,6 +46,8 @@ Each server evaluates a conditional reload with its locally configured Aegis Gua
 
 For signed policies, specify a node's `expected_policy` to require the approved identity during conditional reload. The node verifies the precondition on the server and publishes its observed signed identity and generation in the Fleet receipt. The signed-policy guide covers rollout, restart, and recovery. [Signed policy operations](signed-aegis-policy.md)
 
+A completed signed deployment keeps its acknowledgment after restart when the file matches the journal. The receipt reports the observed policy and generation separately from acceptance of that deployment. An interrupted switch still requires the original startup instance for automatic compensation.
+
 Use a private shared directory with coherent reads, working cross-host
 exclusive file locks and atomic same-directory rename. Set restrictive ACLs,
 including on the writable local config directory with its backup and journal.
