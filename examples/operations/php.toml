@@ -1,0 +1,29 @@
+[[fastcgi_upstreams]]
+id = "php"
+endpoint = "tcp:127.0.0.1:38101"
+allowed_cidrs = ["127.0.0.1/32"]
+max_connections = 8
+keep_conn = false
+response_timeout_ms = 3000
+
+# Only named entry points execute. The fallback never serves PHP source.
+[[routes]]
+id = "php_index"
+listener = "edge"
+host = "php.test"
+path_exact = "/index.php"
+action = { type = "fast_cgi", upstream = "php", root = "www/php", verify_local_root = true, split_path_info = false }
+
+[[routes]]
+id = "php_home"
+listener = "edge"
+host = "php.test"
+path_exact = "/"
+action = { type = "redirect", status = 302, location = "/index.php" }
+
+[[routes]]
+id = "php_missing"
+listener = "edge"
+host = "php.test"
+path_prefix = "/"
+action = { type = "fixed_response", status = 404, body = "unknown PHP route" }

@@ -1,0 +1,41 @@
+# P1 native example. Use a finite body on an isolated ordinary HTTP proxy route.
+[limits]
+max_body_bytes = 1048576
+
+[server.proxy_buffers.upload.request]
+max_bytes = 4096
+timeout_ms = 1500
+
+[server.proxy_buffers.upload.response]
+max_bytes = 8192
+timeout_ms = 1500
+
+[[listeners]]
+id = "upload_edge"
+bind = "127.0.0.1:38081"
+protocol = "http"
+
+[[upstreams]]
+id = "upload_origin"
+allowed_cidrs = ["127.0.0.1/32"]
+http_version = "h1"
+connect_timeout_ms = 1000
+response_header_timeout_ms = 2000
+stream_idle_timeout_ms = 3000
+retry = { max_retries = 0, total_timeout_ms = 2500 }
+endpoints = [{ addr = "127.0.0.1:38100" }]
+
+[[routes]]
+id = "upload"
+listener = "upload_edge"
+host = "upload.test"
+path_exact = "/upload"
+allowed_methods = ["POST"]
+action = { type = "proxy", upstream = "upload_origin" }
+
+[[routes]]
+id = "upload_missing"
+listener = "upload_edge"
+host = "*"
+path_prefix = "/"
+action = { type = "fixed_response", status = 404, body = "unknown upload route" }
