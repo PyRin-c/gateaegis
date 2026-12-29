@@ -218,20 +218,13 @@ async fn assert_staged_refusal_restores(
             .await,
         Err(gateaegis_core::Error::PolicyIdentityChanged { .. })
     ));
-    let journal = Journal {
-        target,
-        previous_sha256: digest(fixture.config.as_bytes()),
-        generation: original.generation,
-        result: None,
-        policy: original.policy.clone(),
-        refusal: None,
-    };
     fixture
         .agent
         .restore_rejected_candidate(
             client,
-            &journal,
+            original,
             original.generation,
+            target.config_digest()?,
             fixture.config.as_bytes(),
         )
         .await?;
