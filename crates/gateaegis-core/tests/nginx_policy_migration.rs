@@ -1,0 +1,405 @@
+//! Compare migration assessments with the HTTP router and publication gate on loopback.
+
+#![allow(clippy::expect_used)]
+
+use std::fs;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gateaegis_core::Error;
+use gateaegis_core::acme::local::{Authority, Purpose};
+use gateaegis_core::aegis_guard::migration_diff::{ChangeKind, compare};
+use gateaegis_core::aegis_guard::{AegisPolicy, FindingKind};
+use gateaegis_core::config::{Config, RouteAction};
+use gateaegis_core::migrate_nginx::migrate_nginx_conf;
+use gateaegis_core::router::RouteTable;
+use gateaegis_core::server::ServerBuilder;
+use gateaegis_tls::{build_tcp_client_config, load_client_identity_from_der};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+const ROUTES: &str = r#"
+http {
+    server {
+        listen 127.0.0.1:0;
+        server_name *.example.test;
+        location /private { return 200 wildcard; }
+    }
+    server {
+        listen 127.0.0.1:0;
+        server_name api.example.test;
+        auth_basic fixture;
+        auth_basic_user_file "AUTH_FILE";
+        allow 127.0.0.1; deny all;
+        location /private { return 200 original; }
+        location /private/deep { return 200 deep; }
+        location = /private/health { return 200 exact; }
+        location = /denied { deny all; allow 127.0.0.1; return 200 unreachable; }
+    }
+    server {
+        listen 127.0.0.1:0;
+        server_name public.example.test;
+        location /private { return 200 public; }
+    }
+}
+"#;
+
+fn converted(source: &str) -> Config {
+    let migration = migrate_nginx_conf(source).expect("convert nginx");
+    Config::from_toml_str(&migration.toml).expect("validate resulting TOML")
+}
+
+fn policy(mode: &str, scope: &str) -> AegisPolicy {
+    AegisPolicy::from_toml_str(&format!(
+        "version = 1\nmode = '{mode}'\n[[scopes]]\nhost = 'api.example.test'\n{scope}"
+    ))
+    .expect("independent policy")
+}
+
+async fn request(addr: SocketAddr, host: &str, path: &str, authenticate: bool) -> String {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let authorization = if authenticate {
+        "Authorization: Basic Zml4dHVyZTpmaXh0dXJl\r\n"
+    } else {
+        ""
+    };
+    stream
+        .write_all(
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\n{authorization}Connection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("request");
+    let mut output = String::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut output))
+        .await
+        .expect("response deadline")
+        .expect("response");
+    output
+}
+
+async fn check_initial_traffic(addr: SocketAddr) {
+    for (host, path, expected) in [
+        ("api.example.test", "/private/health", "exact"),
+        ("api.example.test", "/private/deep/child", "deep"),
+        ("public.example.test", "/private", "public"),
+        ("other.example.test", "/private", "wildcard"),
+    ] {
+        let response = request(addr, host, path, true).await;
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert!(response.ends_with(expected), "{response}");
+    }
+    assert!(
+        request(addr, "api.example.test", "/private/health", false)
+            .await
+            .starts_with("HTTP/1.1 401 ")
+    );
+    assert!(
+        request(addr, "api.example.test", "/denied", true)
+            .await
+            .starts_with("HTTP/1.1 403 ")
+    );
+}
+
+#[tokio::test]
+async fn nginx_policy_matches_router_and_preserves_generation_until_recovery() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let auth = dir.path().join("users");
+    fs::write(&auth, "fixture:plain:fixture\n").expect("fixture user");
+    let source = ROUTES.replace("AUTH_FILE", &auth.to_string_lossy().replace('\\', "/"));
+    let initial = converted(&source);
+    let scope =
+        "path_prefix = '/private'\nrequired_auth = 'basic'\nallowed_client_cidrs = ['127.0.0.1']";
+    let guard = policy("strict", scope);
+    assert!(guard.evaluate(&initial).allowed);
+    let router = RouteTable::compile(&initial.routes);
+    let listener = &initial.listeners[0].id;
+    let exact = router
+        .match_request(listener, "api.example.test", "/private/health")
+        .expect("matched exact route");
+    assert!(matches!(exact.action, RouteAction::FixedResponse { body, .. } if body == "exact"));
+    let wildcard = router
+        .match_request(listener, "other.example.test", "/private/health")
+        .expect("matched wildcard");
+    assert!(
+        matches!(wildcard.action, RouteAction::FixedResponse { body, .. } if body == "wildcard")
+    );
+    let server = ServerBuilder::new(initial.clone())
+        .with_aegis_policy(guard)
+        .build()
+        .expect("accepted startup")
+        .start()
+        .await
+        .expect("start loopback");
+    let addr = server.bound_listeners()[0].local_addr;
+    check_initial_traffic(addr).await;
+
+    let missing =
+        converted(&source.replace("return 200 exact;", "auth_basic off; return 200 exact;"));
+    let broad = converted(&source.replace("allow 127.0.0.1; deny all;", "allow all; deny all;"));
+    let regex = converted(&source.replace(
+        "location /private/deep",
+        "location ~ ^/private/[0-9]+$ { return 200 regex; } location /private/deep",
+    ));
+    let difference = compare(&initial, &missing).expect("security comparison");
+    assert!(
+        difference
+            .changes
+            .iter()
+            .any(|change| change.kind == ChangeKind::Weakened
+                && change.control == "local_authentication")
+    );
+    for (candidate, code, kind) in [
+        (
+            missing,
+            "route_authentication_required",
+            FindingKind::Violation,
+        ),
+        (broad, "client_acl_ceiling_exceeded", FindingKind::Violation),
+        (regex, "dynamic_path_selection", FindingKind::Unknown),
+    ] {
+        let expected = policy("strict", scope).evaluate(&candidate);
+        assert!(
+            expected
+                .findings
+                .iter()
+                .any(|finding| finding.code == code && finding.kind == kind)
+        );
+        let rejected = server.reload_config(candidate, false).await;
+        assert!(matches!(rejected, Err(Error::AegisPolicy(report)) if *report == expected));
+        assert_eq!(server.current_generation(), 1);
+        assert!(
+            request(addr, "api.example.test", "/private", true)
+                .await
+                .ends_with("original")
+        );
+    }
+
+    let recovered = converted(&source.replace("return 200 original;", "return 200 recovered;"));
+    assert_eq!(
+        server
+            .reload_config(recovered, false)
+            .await
+            .expect("accepted recovery")
+            .generation,
+        2
+    );
+    assert!(
+        request(addr, "api.example.test", "/private", true)
+            .await
+            .ends_with("recovered")
+    );
+    assert!(
+        request(addr, "api.example.test", "/private", false)
+            .await
+            .starts_with("HTTP/1.1 401 ")
+    );
+    server.shutdown_gracefully().await.expect("shutdown");
+}
+
+#[test]
+fn nginx_route_access_log_override_replaces_global_masking() {
+    let mut before = converted(
+        r"
+        http { server { listen 127.0.0.1:18443; server_name api.example.test;
+            location / { return 200 ok; } } }
+    ",
+    );
+    before.server.access_log = Some(toml::from_str("redact_path = true").expect("masked logger"));
+    let mut after = before.clone();
+    after.routes[0].access_log =
+        Some(toml::from_str("redact_path = false").expect("unmasked override"));
+    let guard = policy("enforce", "path_exact = '/'\nrequire_path_masking = true");
+    assert!(guard.evaluate(&before).allowed);
+    assert!(
+        guard
+            .evaluate(&after)
+            .findings
+            .iter()
+            .any(|finding| finding.code == "route_access_path_unmasked")
+    );
+    let diff = compare(&before, &after).expect("security comparison");
+    assert!(
+        diff.changes
+            .iter()
+            .any(|change| change.control == "access_path_masking"
+                && change.kind == ChangeKind::Weakened
+                && change.location.after_route == Some(0))
+    );
+}
+
+#[test]
+fn nginx_security_diff_flags_incomplete_upstream_verification_and_analysis_limits() {
+    let incomplete = converted(
+        r"
+        http { server { listen 127.0.0.1:18443 ssl; server_name api.example.test;
+            ssl_certificate fixture-cert.pem; ssl_certificate_key fixture-key.pem;
+            ssl_protocols TLSv1.2 TLSv1.3;
+            location / { proxy_pass https://origin.example.test; } } }
+    ",
+    );
+    let mut baseline = incomplete.clone();
+    baseline.upstreams[0].trust_bundle = Some("fixture-upstream-ca.pem".into());
+    baseline
+        .tls_profiles
+        .get_mut("nginx_compat_tls12")
+        .expect("TLS profile")
+        .min_version = gateaegis_tls::MinTlsVersion::Tls13;
+    let expected = policy(
+        "strict",
+        "path_exact = '/'\nmin_tls_version = '1.3'\nrequire_verified_https = true",
+    );
+    assert!(expected.evaluate(&baseline).allowed);
+    let rejected = expected.evaluate(&incomplete);
+    assert!(rejected.findings.iter().any(|finding| finding.code
+        == "upstream_verification_undetermined"
+        && finding.kind == FindingKind::Unknown));
+    assert!(rejected.findings.iter().any(|finding| finding.code
+        == "ingress_tls_version_below_minimum"
+        && finding.kind == FindingKind::Violation));
+    let diff = compare(&baseline, &incomplete).expect("security comparison");
+    for (kind, control) in [
+        (ChangeKind::Removed, "upstream_trust_bundle"),
+        (ChangeKind::Unknown, "upstream_tls"),
+        (ChangeKind::Weakened, "listener_tls_profile"),
+    ] {
+        assert!(
+            diff.changes
+                .iter()
+                .any(|change| change.kind == kind && change.control == control)
+        );
+    }
+
+    let template = baseline.routes[0].clone();
+    baseline.routes = (0..4096)
+        .map(|index| {
+            let mut route = template.clone();
+            route.path_prefix = None;
+            route.path_exact = Some(format!("/fixture-{index}"));
+            route
+        })
+        .collect();
+    baseline
+        .validate()
+        .expect("large baseline is semantically valid");
+    let diff = compare(&baseline, &incomplete).expect("bounded comparison");
+    assert!(diff.changes.iter().any(
+        |change| change.control == "route_analysis_limit" && change.kind == ChangeKind::Unknown
+    ));
+}
+
+async fn check_tls_traffic(addr: SocketAddr, connector: tokio_rustls::TlsConnector) {
+    let socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let mut tls = connector
+        .connect("api.example.test".try_into().expect("server name"), socket)
+        .await
+        .expect("TLS handshake");
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("TLS request");
+    let mut status = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        BufReader::new(tls).read_line(&mut status),
+    )
+    .await
+    .expect("TLS response deadline")
+    .expect("TLS status");
+    assert!(status.starts_with("HTTP/1.1 200 "), "{status}");
+}
+
+#[tokio::test]
+async fn nginx_policy_distinguishes_nonempty_and_empty_carbon_listener_client_ca() {
+    let dir = tempfile::tempdir().expect("synthetic TLS fixture directory");
+    let edge_path = dir.path().join("edge.pem");
+    let root_path = dir.path().join("clients.pem");
+    let source = r#"
+        http { server { listen 127.0.0.1:0 ssl; server_name api.example.test;
+            ssl_certificate "EDGE"; ssl_certificate_key "EDGE";
+            ssl_client_certificate "CLIENT_ROOT"; ssl_verify_client on;
+            location / { return 200 ok; } } }
+    "#;
+    let candidate = converted(
+        &source
+            .replace("EDGE", &edge_path.to_string_lossy().replace('\\', "/"))
+            .replace(
+                "CLIENT_ROOT",
+                &root_path.to_string_lossy().replace('\\', "/"),
+            ),
+    );
+    let scope = "path_exact = '/'\nmin_tls_version = '1.3'\nrequire_mtls = true";
+    assert!(policy("strict", scope).evaluate(&candidate).allowed);
+    let listener = &candidate.listeners[0];
+    let spec = &candidate.tls_profiles[listener.tls_profile.as_ref().expect("TLS profile")];
+    let edge_root = Authority::create(Purpose::Server).expect("test server root");
+    let edge_ca = Authority::open(Purpose::Server, &edge_root.certificate, edge_root.key)
+        .expect("test server issuer");
+    let hosts = vec!["api.example.test".to_owned()];
+    let edge = edge_ca
+        .server(&hosts)
+        .expect("test server certificate")
+        .bundle();
+    fs::write(&edge_path, edge.as_bytes()).expect("write ephemeral test identity");
+    let root = Authority::create(Purpose::Device).expect("synthetic client root");
+    fs::write(&root_path, Authority::trust_pem(&root.certificate)).expect("write test public root");
+    let client_ca =
+        Authority::open(Purpose::Device, &root.certificate, root.key).expect("test client issuer");
+    let client = client_ca
+        .device("fixture")
+        .expect("test client certificate");
+    let identity = load_client_identity_from_der(
+        vec![client.certificate.into()],
+        PrivatePkcs8KeyDer::from(client.key.to_vec()).into(),
+        spec,
+    )
+    .expect("load client identity");
+    let (client, _) = build_tcp_client_config(
+        spec,
+        &[edge_root.certificate.into()],
+        Some(&identity),
+        vec![b"http/1.1".to_vec()],
+    )
+    .expect("build test client");
+    let builder = || ServerBuilder::new(candidate.clone());
+    assert!(builder().build().is_ok());
+
+    let server = builder()
+        .with_aegis_policy(policy("strict", scope))
+        .with_in_memory_listener_client_ca(&listener.id, vec![root.certificate.into()])
+        .build()
+        .expect("nonempty override satisfies strict mTLS")
+        .start()
+        .await
+        .expect("start TLS listener");
+    assert!(server.bound_listeners()[0].tls_enabled);
+    check_tls_traffic(
+        server.bound_listeners()[0].local_addr,
+        tokio_rustls::TlsConnector::from(Arc::new(client)),
+    )
+    .await;
+    assert_eq!(
+        server
+            .reload_config(candidate.clone(), false)
+            .await
+            .expect("reload mTLS")
+            .generation,
+        2
+    );
+    server.shutdown_gracefully().await.expect("shutdown");
+
+    let empty = || builder().with_in_memory_listener_client_ca(&listener.id, Vec::new());
+    assert!(
+        matches!(empty().with_aegis_policy(policy("strict", scope)).build(),
+        Err(Error::AegisPolicy(report)) if report.findings.iter().any(|finding| finding.kind == FindingKind::Unknown && finding.code == "ingress_mtls_verification_undetermined"))
+    );
+    for mode in ["observe", "enforce"] {
+        assert!(matches!(
+            empty().with_aegis_policy(policy(mode, scope)).build(),
+            Err(Error::Tls(_))
+        ));
+    }
+    assert!(matches!(empty().build(), Err(Error::Tls(_))));
+}

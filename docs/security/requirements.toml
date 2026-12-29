@@ -194,3 +194,27 @@ tests = [
 evidence = "cargo test --workspace --all-targets --locked"
 scope = "Static HTTP ingress assessment and local configuration publication. The service operator owns policy permissions and referenced assets."
 verification = "cargo-tests"
+
+[[requirements]]
+id = "SEC-013"
+title = "Security assessment during nginx migration"
+status = "implemented"
+control = "Validate the serialized candidate against independent Aegis Guard policy before output, compare effective HTTP protections against a trusted baseline, and report source uncertainty with fixed diagnostic codes. Rejected candidates preserve the destination."
+implementation = [
+  "crates/gateaegis/src/migration_security.rs",
+  "crates/gateaegis-core/src/aegis_guard/migration_diff.rs",
+  "crates/gateaegis-core/src/migrate_nginx/security_coverage.rs",
+  "crates/gateaegis-core/src/aegis_guard.rs",
+]
+tests = [
+  "crates/gateaegis/tests/nginx_security_cli.rs::nginx_security_cli_policy_modes_and_atomic_output",
+  "crates/gateaegis/tests/nginx_security_cli.rs::nginx_security_cli_errors_and_manual_actions_keep_destination",
+  "crates/gateaegis/tests/nginx_security_cli.rs::nginx_security_cli_diff_uses_effective_protections_and_masks_values",
+  "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_policy_matches_router_and_preserves_generation_until_recovery",
+  "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_route_access_log_override_replaces_global_masking",
+  "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_security_diff_flags_incomplete_upstream_verification_and_analysis_limits",
+  "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_policy_distinguishes_nonempty_and_empty_carbon_listener_client_ca",
+]
+evidence = "cargo test --workspace --all-targets --locked"
+scope = "NG-2 through NG-4. Declarative HTTP settings and local loopback evidence. Operators verify source nginx behavior and protect the baseline, policy and provisioned assets."
+verification = "cargo-tests"

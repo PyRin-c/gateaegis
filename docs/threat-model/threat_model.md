@@ -32,6 +32,8 @@ Aegis Guard treats an ordinary configuration editor or Fleet publisher as a sepa
 
 The trust boundary includes the policy's file and directory permissions, the service manager, and the integrity of referenced trust roots, authentication data and log material. Scope selection identifies entry points by listener, normalized host and path. Backend aliases, external authentication decisions, and L4 stream listeners are outside this assessment. Strict mode rejects unknowns when rewrites or other dynamic behavior prevents a static conclusion. [Aegis Guard operations](../aegis-guard.md)
 
+The nginx migration gate checks the serialized candidate before writing it. A manipulated, lossy, or ambiguous source can remove a protection or change the winning route. The independently controlled policy can reject the candidate. A separately trusted pre-migration baseline exposes changes in configured protections through runtime routing and ACL evaluation. Diagnostics carry fixed codes, line numbers and indexes to avoid disclosing credentials, paths, origins and log destinations. The candidate file can contain those values and requires restricted storage. Operators must verify nginx-specific behavior, baseline provenance and referenced assets before cutover. [nginx migration security](../nginx-migration-security.md)
+
 ```text
   [Untrusted Internet]
           │  (Boundary 1: Listener / TLS / QUIC / HTTP Parser)
