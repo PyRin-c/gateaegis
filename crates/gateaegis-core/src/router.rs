@@ -182,13 +182,32 @@ impl HostRouteBucket {
         });
     }
 
-    fn match_path(&self, normalized_path: &str) -> Option<&CompiledRoute> {
-        if let Some(route) = &self.server_context
-            && route
+    fn server_return(&self) -> Option<&CompiledRoute> {
+        self.server_context.as_ref().filter(|route| {
+            route
                 .nginx
                 .as_ref()
                 .is_some_and(|nginx| nginx.server_return)
-        {
+        })
+    }
+
+    fn routes(&self) -> impl Iterator<Item = &CompiledRoute> {
+        let count = if self.server_return().is_some() {
+            1
+        } else {
+            usize::MAX
+        };
+        self.server_context
+            .iter()
+            .chain(&self.exact)
+            .chain(&self.prefixes)
+            .chain(&self.regexes)
+            .chain(&self.suffixes)
+            .take(count)
+    }
+
+    fn match_path(&self, normalized_path: &str) -> Option<&CompiledRoute> {
+        if let Some(route) = self.server_return() {
             return Some(route);
         }
         // 1. Exact (`=`) always wins immediately.
@@ -297,7 +316,11 @@ pub(crate) struct CompiledRoute {
 
 impl CompiledRoute {
     pub(crate) fn nginx_slash_redirect(&self, path: &str) -> bool {
-        self.nginx.is_some()
+        self.nginx_slash_redirect_path() == Some(path)
+    }
+
+    pub(crate) fn nginx_slash_redirect_path(&self) -> Option<&str> {
+        if self.nginx.is_some()
             && matches!(
                 self.action,
                 RouteAction::Proxy { .. }
@@ -306,10 +329,14 @@ impl CompiledRoute {
                     | RouteAction::Scgi { .. }
                     | RouteAction::Memcached { .. }
             )
-            && self
+        {
+            return self
                 .path_matcher
-                .prefix_str()
-                .is_some_and(|prefix| prefix.len() > 1 && prefix.strip_suffix('/') == Some(path))
+                .prefix_str()?
+                .strip_suffix('/')
+                .filter(|path| !path.is_empty());
+        }
+        None
     }
 
     fn exact_path(&self) -> &str {
@@ -612,6 +639,16 @@ impl RouteTable {
         self.by_listener
             .get(listener)
             .is_some_and(|index| index.nginx.is_some())
+    }
+
+    /// Routes in the virtual host chosen by nginx host selection.
+    pub(crate) fn nginx_host_routes(
+        &self,
+        listener_id: &str,
+        normalized_host: &str,
+    ) -> Option<impl Iterator<Item = &CompiledRoute>> {
+        let nginx = self.by_listener.get(listener_id)?.nginx.as_ref()?;
+        Some(nginx.select(normalized_host)?.routes())
     }
 
     /// Resolves the highest-priority route matching `(listener_id, normalized_host, normalized_path)`
