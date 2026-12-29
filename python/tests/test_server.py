@@ -1,0 +1,288 @@
+"""Loopback tests using only the standard library and the installed wheel."""
+
+import asyncio
+import os
+import re
+import socket
+import subprocess
+import sys
+import sysconfig
+import tempfile
+import threading
+import time
+import unittest
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from gateaegis import Response, Server, Upstream, proxy_config
+
+TOML = Path(__file__).resolve().parents[2] / "examples" / "gateaegis.python.toml"
+CLI = Path(sysconfig.get_path("scripts")) / (
+    "gateaegis.exe" if os.name == "nt" else "gateaegis"
+)
+
+
+class App(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("content-length", "0")))
+        self.server.requests.append((self.path, body))
+        data = self.server.label + body
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+def request(address, path="/", body=b""):
+    client = HTTPConnection(*address, timeout=5)
+    try:
+        client.request("POST", path, body, {"X-Test": "value"})
+        response = client.getresponse()
+        return response.status, response.read()
+    finally:
+        client.close()
+
+
+class ServerTests(unittest.TestCase):
+    def app(self, label=b"app:"):
+        app = ThreadingHTTPServer(("127.0.0.1", 0), App)
+        app.label = label
+        app.requests = []
+        thread = threading.Thread(target=app.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        self.addCleanup(app.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(app.shutdown)
+        return app
+
+    def setUp(self):
+        self.origin = self.app()
+        self.config = proxy_config(self.origin.server_port, bind="127.0.0.1:0")
+
+    def test_installed_cli_and_python_share_toml(self):
+        """Exercise the executable installed by pip, even when cargo is on PATH."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "proxy.toml"
+            template = TOML.read_text(encoding="utf-8")
+            path.write_text(
+                template.replace("127.0.0.1:8080", "127.0.0.1:0").replace(
+                    "127.0.0.1:8000", f"127.0.0.1:{self.origin.server_port}"
+                ),
+                encoding="utf-8",
+            )
+            with Server(str(path)) as server:
+                self.assertEqual(request(server.addresses["http"]), (200, b"app:"))
+            subprocess.run(
+                [CLI, "check", "--config", path],
+                timeout=10,
+                check=True,
+                capture_output=True,
+            )
+            log = path.with_suffix(".log")
+            with (
+                log.open("wb") as output,
+                subprocess.Popen(
+                    [CLI, "run", "--config", path],
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    env={**os.environ, "RUST_LOG": "info"},
+                ) as proc,
+            ):
+                try:
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline and proc.poll() is None:
+                        match = re.search(rb"127\.0\.0\.1:(\d+)", log.read_bytes())
+                        if match:
+                            self.assertEqual(
+                                request(("127.0.0.1", int(match[1]))), (200, b"app:")
+                            )
+                            break
+                        time.sleep(0.02)
+                    else:
+                        self.fail(f"CLI failed to start: {log.read_bytes()!r}")
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+
+    def test_context_manager_forwards_binary_post_and_releases_port(self):
+        server = Server(self.config)
+        self.assertFalse(server.running)
+        with self.assertRaisesRegex(LookupError, "inside"), server:
+            address = server.addresses["http"]
+            self.assertTrue(server.running)
+            self.assertNotEqual(address[1], 0)
+            with self.assertRaises(RuntimeError):
+                server.start()
+            self.assertEqual(
+                request(address, "/api?q=1", b"\x00\xff"), (200, b"app:\x00\xff")
+            )
+            self.assertEqual(self.origin.requests, [("/api?q=1", b"\x00\xff")])
+            raise LookupError("inside")
+        server.stop()
+        self.assertFalse(server.running)
+        with self.assertRaises(OSError):
+            socket.create_connection(address, timeout=1).close()
+        with self.assertRaises(RuntimeError):
+            server.reload()
+        with server:
+            self.assertEqual(request(server.addresses["http"]), (200, b"app:"))
+
+    def test_reload_rejects_invalid_change_then_switches_upstream(self):
+        other = self.app(b"other:")
+        with Server(self.config) as server:
+            address = server.addresses["http"]
+            original = server.generation
+            self.config["routes"][0]["action"]["upstream"] = "missing"
+            with self.assertRaises(ValueError):
+                server.reload()
+            self.assertEqual(server.generation, original)
+            self.assertEqual(request(address), (200, b"app:"))
+            self.config["routes"][0]["action"]["upstream"] = "app"
+            self.config["upstreams"] = proxy_config(other.server_port)["upstreams"]
+            self.assertGreater(server.reload(), original)
+            self.assertEqual(server.addresses["http"], address)
+            self.assertEqual(request(address), (200, b"other:"))
+
+    def test_file_source_and_includes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "gateaegis.toml"
+            template = TOML.read_text(encoding="utf-8").replace(
+                "127.0.0.1:8080", "127.0.0.1:0"
+            )
+            main, routes = template.split("[[routes]]")
+            path.write_text(
+                'include = ["routes.toml"]\n'
+                + main.replace(
+                    "127.0.0.1:8000", f"127.0.0.1:{self.origin.server_port}"
+                ),
+                encoding="utf-8",
+            )
+            fragment = path.with_name("routes.toml")
+            fragment.write_text("[[routes]]" + routes, encoding="utf-8")
+            with Server(path) as server:
+                address = server.addresses["http"]
+                self.assertEqual(request(address), (200, b"app:"))
+                fragment.write_text(
+                    '[[routes]]\nlistener="http"\nhost="*"\npath_prefix="/"\n'
+                    'action={type="fixed_response",status=200,body="updated"}',
+                    encoding="utf-8",
+                )
+                server.reload()
+                self.assertEqual(request(address), (200, b"updated"))
+
+    def test_request_hook_can_reply_or_select_a_configured_upstream(self):
+        other = self.app(b"other:")
+        canary = proxy_config(other.server_port)["upstreams"][0]
+        canary["id"] = "canary"
+        self.config["upstreams"].append(canary)
+        calls = []
+
+        def dispatch(req):
+            calls.append((os.getpid(), req))
+            if req.path == "/maintenance":
+                return Response(503, "お休み")
+            if req.path == "/preview":
+                return Upstream("canary")
+            return None
+
+        with Server(self.config, on_request=dispatch) as server:
+            address = server.addresses["http"]
+            self.assertEqual(
+                request(address, "/maintenance?a=2"), (503, "お休み".encode())
+            )
+            self.assertEqual(request(address, "/preview"), (200, b"other:"))
+            self.assertEqual(request(address, "/normal"), (200, b"app:"))
+            self.assertEqual(self.origin.requests, [("/normal", b"")])
+            pid, req = calls[0]
+            self.assertEqual(pid, os.getpid())
+            self.assertEqual(
+                (req.method, req.query, req.route_id), ("POST", "a=2", "proxy")
+            )
+            self.assertIn(("x-test", b"value"), req.headers)
+
+    def test_hook_error_is_local_and_does_not_forward(self):
+        def broken(req):
+            if req.path == "/error":
+                raise ValueError("private error details")
+            if req.path == "/wrong":
+                return False
+            return None
+
+        with Server(self.config, on_request=broken) as server:
+            address = server.addresses["http"]
+            with patch.object(sys, "unraisablehook") as errors:
+                for path in ("/error", "/wrong"):
+                    self.assertEqual(
+                        request(address, path), (500, b"request hook failed\n")
+                    )
+                self.assertEqual(errors.call_count, 2)
+            self.assertEqual(self.origin.requests, [])
+            self.assertEqual(request(address), (200, b"app:"))
+
+    def test_no_deadlock_when_callback_attempts_shutdown(self):
+        def dispatch(req):
+            try:
+                server.stop()
+            except RuntimeError:
+                return Response(200, "rejected")
+            return None
+
+        with Server(self.config, on_request=dispatch) as server:
+            self.assertEqual(request(server.addresses["http"]), (200, b"rejected"))
+            self.assertTrue(server.running)
+
+    def test_asyncio_can_drain_an_in_flight_request(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def dispatch(req):
+            entered.set()
+            return (
+                Response(200, "done") if release.wait(5) else Response(503, "timeout")
+            )
+
+        async def exercise():
+            server = Server(self.config, on_request=dispatch)
+            await asyncio.to_thread(server.start)
+            try:
+                response = asyncio.create_task(
+                    asyncio.to_thread(request, server.addresses["http"])
+                )
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                asyncio.get_running_loop().call_later(0.1, release.set)
+                await asyncio.to_thread(server.stop)
+                self.assertEqual(await response, (200, b"done"))
+            finally:
+                release.set()
+                await asyncio.to_thread(server.stop)
+
+        asyncio.run(exercise())
+
+    def test_invalid_config_and_bind_failure(self):
+        for key, value in (("include", ["other.toml"]), ("typo", True)):
+            with self.assertRaises(ValueError):
+                Server({**self.config, key: value}).start()
+        with self.assertRaises(ValueError):
+            proxy_config(0)
+        with self.assertRaises(TypeError):
+            Server(self.config, on_request=True)
+        with socket.socket() as occupied:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                occupied.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            self.config["listeners"][0]["bind"] = (
+                f"127.0.0.1:{occupied.getsockname()[1]}"
+            )
+            server = Server(self.config)
+            with self.assertRaises(OSError):
+                server.start()
+            self.assertFalse(server.running)

@@ -7,7 +7,7 @@ members = [
     "crates/gateaegis",
     "crates/gateaegis-wasm-sdk",
 ]
-exclude = ["benches", "fuzz"]
+exclude = ["benches", "fuzz", "python"]
 
 [workspace.package]
 version = "0.1.0-alpha.1"
@@ -97,3 +97,9 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Keep the CLI's memory use during pip installs close to a default release build.
+[profile.wheel]
+inherits = "release"
+lto = false
+codegen-units = 16

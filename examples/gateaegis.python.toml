@@ -1,0 +1,19 @@
+# Forward requests to a Python HTTP application listening on 127.0.0.1:8000.
+# gateaegis run --config examples/gateaegis.python.toml
+
+[[listeners]]
+id = "http"
+bind = "127.0.0.1:8080"
+protocol = "http"
+
+[[upstreams]]
+id = "app"
+allowed_cidrs = ["127.0.0.1/32"]
+endpoints = [{ addr = "127.0.0.1:8000" }]
+
+[[routes]]
+id = "proxy"
+listener = "http"
+host = "*"
+path_prefix = "/"
+action = { type = "proxy", upstream = "app" }

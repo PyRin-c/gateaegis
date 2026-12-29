@@ -30,11 +30,12 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Check formatting (workspace + benches + fuzz)
+      - name: Check formatting (workspace + benches + fuzz + Python)
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path benches/Cargo.toml -- --check
           cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+          cargo fmt --manifest-path python/Cargo.toml -- --check
 
       - name: Clippy (-D warnings, workspace + benches)
         run: |
@@ -83,6 +84,17 @@ jobs:
           cargo run --locked -p gateaegis -- check --config examples/gateaegis.inference.toml
           cargo run --locked -p gateaegis -- check --config examples/gateaegis.inference-routing.toml
           cargo run --locked -p gateaegis -- check --config examples/gateaegis.inference-estimated.toml
+
+      - name: Install and test the pip CLI and embedded Python API
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          SETUPTOOLS_RUST_CARGO_PROFILE: dev
+          PYTHONUTF8: "1"
+        run: |
+          cargo clippy --manifest-path python/Cargo.toml --all-targets --locked -- -D warnings
+          python -m pip install --no-deps .
+          gateaegis check --config examples/gateaegis.python.toml
+          python -m unittest discover -s python/tests -v
 
       - name: Test Gateway controller, local reload and ADS
         if: matrix.os == 'ubuntu-latest'
