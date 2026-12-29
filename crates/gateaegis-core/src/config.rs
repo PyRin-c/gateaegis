@@ -2794,7 +2794,7 @@ impl Config {
                     && !nginx_contexts.insert((
                         &route.listener,
                         &nginx.server,
-                        route.host.to_ascii_lowercase(),
+                        normalize_route_host(&route.host),
                     ));
                 let conflicting_default = nginx.default_server
                     && nginx_defaults
@@ -3694,6 +3694,10 @@ impl Config {
 
         Ok(PreflightReport { diagnostics })
     }
+}
+
+pub(crate) fn normalize_route_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 fn validate_permit_count(name: impl std::fmt::Display, count: usize) -> Result<(), Error> {

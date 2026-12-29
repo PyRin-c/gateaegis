@@ -528,10 +528,12 @@ async fn migrated_limits_apply_to_chunked_and_declared_bodies_across_route_hops(
             for size in [cap, cap + 1] {
                 let payload = "x".repeat(size);
                 let (headers, wire) = if chunked {
+                    // The excess byte triggers rejection before the terminating chunk.
+                    let end = if size > cap { "" } else { "\r\n0\r\n\r\n" };
                     (
                         "Transfer-Encoding: chunked\r\n".to_owned(),
                         format!(
-                            "2\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                            "2\r\n{}\r\n{:x}\r\n{}{end}",
                             &payload[..2],
                             size - 2,
                             &payload[2..]
@@ -541,18 +543,25 @@ async fn migrated_limits_apply_to_chunked_and_declared_bodies_across_route_hops(
                     (format!("Content-Length: {size}\r\n"), payload.clone())
                 };
                 let before = origin_calls.load(Ordering::SeqCst);
-                let response =
-                    receive(client(addr, &request(path, "POST", &headers, &wire)).await).await;
-                let status = if size > cap { 413 } else { 200 };
-                assert!(
-                    response.starts_with(&format!("HTTP/1.1 {status}")),
-                    "{path}/{chunked}/{size}: {response}"
-                );
-                if size <= cap && path != "/fixed" {
-                    assert!(response.contains(&payload), "{response}");
-                    assert_eq!(origin_calls.load(Ordering::SeqCst), before + 1);
-                } else {
+                let conn = client(addr, &request(path, "POST", &headers, &wire)).await;
+                if size > cap {
+                    let case = format!("{path}/{chunked}/{size}");
+                    let body = receive_upload_response(conn, 413, &case).await;
+                    assert!(!body.is_empty(), "{case}: rejection body");
                     assert_eq!(origin_calls.load(Ordering::SeqCst), before);
+                } else {
+                    let response = receive(conn).await;
+                    assert!(
+                        response.starts_with("HTTP/1.1 200"),
+                        "{path}/{chunked}/{size}: {response}"
+                    );
+                    if path != "/fixed" {
+                        assert!(response.contains(&payload), "{response}");
+                    }
+                    assert_eq!(
+                        origin_calls.load(Ordering::SeqCst),
+                        before + usize::from(path != "/fixed")
+                    );
                 }
             }
         }
@@ -602,8 +611,9 @@ async fn native_buffering_handles_caps_deadlines_disconnects_and_sse() {
     drop(client(addr, &upload("4\r\ndata\r\n")).await);
     let incomplete = client(addr, &upload("4\r\ndata\r\n")).await;
     assert!(receive(incomplete).await.starts_with("HTTP/1.1 408"));
-    let overflow = client(addr, &upload("9\r\n123456789\r\n0\r\n\r\n")).await;
-    assert!(receive(overflow).await.starts_with("HTTP/1.1 413"));
+    let overflow = client(addr, &upload("9\r\n123456789")).await;
+    let body = receive_upload_response(overflow, 413, "native chunked upload over cap").await;
+    assert!(!body.is_empty(), "chunked rejection body");
     assert_eq!(origin_calls.load(Ordering::SeqCst), 0);
     let mut complete = client(addr, &upload("4\r\n1234\r\n")).await;
     assert_eq!(origin_calls.load(Ordering::SeqCst), 0);

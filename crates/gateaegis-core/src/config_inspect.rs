@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::acl::{CompiledAccessList, RequestVars, RewriteOutcome, evaluate_route_rewrites};
-use crate::config::{Config, ListenerProtocol, RouteAction, RouteConfig};
+use crate::config::{Config, ListenerProtocol, RouteAction, RouteConfig, normalize_route_host};
 use crate::error::Error;
 use crate::http_sec::validate_and_normalize_path;
 use crate::router::RouteTable;
@@ -564,7 +564,7 @@ fn inspect_config_validated(config: &Config) -> Vec<ConfigInspectionDiagnostic> 
     let host_key = |r: &RouteConfig| {
         (
             r.listener.clone(),
-            r.host.trim().trim_end_matches('.').to_ascii_lowercase(),
+            normalize_route_host(&r.host),
             r.nginx.as_ref().map(|nginx| nginx.server.clone()),
         )
     };
