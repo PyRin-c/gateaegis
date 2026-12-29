@@ -5,6 +5,7 @@
 mod fleet;
 mod migration_security;
 mod policy;
+mod preset;
 mod receipt;
 mod site;
 
@@ -76,6 +77,11 @@ enum Commands {
     Policy {
         #[command(subcommand)]
         action: policy::Action,
+    },
+    /// Select, generate, check, and compare Aegis Guard deployment presets.
+    Preset {
+        #[command(subcommand)]
+        action: Box<preset::Action>,
     },
     /// Run GateAegis in the foreground using the specified configuration file.
     Run {
@@ -477,6 +483,7 @@ async fn main() -> ExitCode {
         Commands::Fleet { action } => Box::pin(fleet::execute(action)).await,
         Commands::Site(command) => report("site", Box::pin(site::run(*command)).await),
         Commands::Policy { action } => policy::execute(action),
+        Commands::Preset { action } => preset::execute(*action),
         Commands::Version => {
             println!("gateaegis {}", env!("CARGO_PKG_VERSION"));
             println!(

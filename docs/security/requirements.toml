@@ -225,6 +225,29 @@ scope = "AG-5.1 through AG-5.5. Per-instance durable local state and startup-fix
 verification = "cargo-tests"
 
 [[requirements]]
+id = "SEC-011"
+title = "Aegis Guard deployment presets"
+status = "implemented"
+control = "Five use-case presets generate independent policy and server configurations with explicit trust inputs. Preset workflows validate their outputs, report missing controls and redacted field changes, and preserve existing output destinations."
+implementation = [
+  "crates/gateaegis/src/preset.rs",
+  "crates/gateaegis/src/preset/spec.rs",
+  "docs/aegis-presets.md",
+  "docs/aegis-presets_ja.md",
+]
+tests = [
+  "crates/gateaegis/tests/preset_cli.rs::preset_matrix_generates_and_checks_all_five",
+  "crates/gateaegis/tests/preset_cli.rs::preset_matrix_diffs_and_rejects_all_five",
+  "crates/gateaegis/tests/preset_cli.rs::preset_policy_only_and_no_clobber_are_safe_under_concurrency",
+  "crates/gateaegis/tests/preset_cli.rs::preset_preflight_refuses_invalid_resources_and_recovers",
+  "crates/gateaegis/tests/preset_cli.rs::inference_preset_detects_missing_admission_and_weaker_entitlements",
+  "crates/gateaegis/tests/preset_cli.rs::preset_matrix_runs_with_tls_and_enforces_controls_on_loopback",
+]
+evidence = "cargo test --workspace --all-targets --locked"
+scope = "Local preset generation, configured ingress selectors and synthetic HTTPS, JWT, mTLS and inference traffic. Production trust material, network reachability and alternate ingress require deployment verification."
+verification = "cargo-tests"
+
+[[requirements]]
 id = "SEC-013"
 title = "Security assessment during nginx migration"
 status = "implemented"
