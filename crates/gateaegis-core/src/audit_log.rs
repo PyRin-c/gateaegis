@@ -108,6 +108,7 @@ impl AuditEvent {
         } else {
             self.result = "failed";
             self.reason = match &failure.error {
+                crate::Error::AegisPolicy(_) => "aegis_policy_rejected",
                 crate::Error::ConfigParse(_) => "reload_config_parse_failed",
                 crate::Error::ConfigValidation(_) => "reload_config_or_precondition_rejected",
                 crate::Error::Tls(_) => "reload_tls_failed",

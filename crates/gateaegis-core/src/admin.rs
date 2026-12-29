@@ -94,6 +94,12 @@ struct ReloadRequestBody {
     expected_config_sha256: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct PolicyRejection {
+    error: String,
+    active_generation: u64,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PurgeRequestBody {
@@ -881,7 +887,18 @@ async fn handle_admin_reload(
         Err(_) if event.reason == "audit_unavailable" => audit_unavailable(),
         Err(failure) => {
             event.record_reload_failure(&failure);
-            let body = serde_json::json!({ "error": failure.error.to_string() }).to_string();
+            let body = match &failure.error {
+                Error::AegisPolicy(report) => serde_json::json!({
+                    "error": failure.error.log_code(),
+                    "active_generation": failure.active_generation,
+                    "policy": report,
+                }),
+                error if ctx.controller.has_aegis_policy() => {
+                    serde_json::json!({ "error": error.log_code() })
+                }
+                error => serde_json::json!({ "error": error.to_string() }),
+            }
+            .to_string();
             admin_json_response(StatusCode::UNPROCESSABLE_ENTITY, body)
         }
     }
@@ -1258,9 +1275,23 @@ impl AdminClient {
             expected_config_sha256,
         })
         .map_err(|err| Error::Admin(format!("serializing admin /reload request: {err}")))?;
-        let body = self
-            .send_request(Method::POST, "/reload", Some(Bytes::from(payload)))
+        let (status, body) = self
+            .send_request_raw(Method::POST, "/reload", Some(Bytes::from(payload)))
             .await?;
+        if !status.is_success() {
+            if status == StatusCode::UNPROCESSABLE_ENTITY
+                && let Ok(rejection) = serde_json::from_slice::<PolicyRejection>(&body)
+                && rejection.error == "aegis_policy_rejected"
+            {
+                return Err(Error::AdminPolicyRejected {
+                    active_generation: rejection.active_generation,
+                });
+            }
+            return Err(Error::Admin(format!(
+                "admin API returned HTTP {}",
+                status.as_u16()
+            )));
+        }
         serde_json::from_slice(&body)
             .map_err(|err| Error::Admin(format!("decoding admin /reload response: {err}")))
     }

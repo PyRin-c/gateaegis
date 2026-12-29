@@ -11,6 +11,7 @@ pub mod acl;
 pub mod acme;
 pub mod adaptive;
 pub mod admin;
+pub mod aegis_guard;
 pub mod api_access;
 pub mod audit_log;
 pub mod auth;
