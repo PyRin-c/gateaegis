@@ -244,6 +244,8 @@ control = "Five use-case presets generate independent policy and server configur
 implementation = [
   "crates/gateaegis/src/preset.rs",
   "crates/gateaegis/src/preset/spec.rs",
+  "crates/gateaegis-core/src/config_inspect.rs",
+  "crates/gateaegis-core/src/inference/config.rs",
   "docs/aegis-presets.md",
   "docs/aegis-presets_ja.md",
 ]
@@ -255,6 +257,13 @@ tests = [
   "crates/gateaegis/tests/preset_cli.rs::inference_preset_detects_missing_admission_and_weaker_entitlements",
   "crates/gateaegis/tests/preset_cli.rs::preset_matrix_runs_with_tls_and_enforces_controls_on_loopback",
   "crates/gateaegis/tests/preset_cli.rs::signed_strict_preset_audits_conditional_refusals_across_segments",
+  "crates/gateaegis/tests/preset_cli.rs::preset_diff_counts_array_fields_and_redacted_entries",
+  "crates/gateaegis/tests/preset_cli.rs::preset_dns_inputs_match_tls_server_names",
+  "crates/gateaegis/tests/preset_cli.rs::inference_preset_validates_tenants_using_core_constraints",
+  "crates/gateaegis/tests/preset_cli.rs::inference_preset_reports_route_and_identity_findings_in_check_and_diff",
+  "crates/gateaegis/tests/preset_cli.rs::preset_shipped_inference_example_preflights_encrypted_listener_key",
+  "crates/gateaegis/tests/preset_cli.rs::preset_human_output_reports_status_without_sensitive_values",
+  "crates/gateaegis/tests/preset_cli.rs::preset_strict_denies_outside_cidr_and_verifies_startup_journal",
 ]
 evidence = "cargo test --workspace --all-targets --locked"
 scope = "Local preset generation, configured ingress selectors and synthetic HTTPS, JWT, mTLS and inference traffic. Production trust material, network reachability and alternate ingress require deployment verification."

@@ -341,7 +341,10 @@ impl Spec {
             .iter()
             .find(|item| item.id.as_deref() == Some(route.id))
             .and_then(|item| item.auth_jwt.as_ref());
-        if profile.tenant_header.as_deref() != Some(TENANT_HEADER)
+        if !profile
+            .tenant_header
+            .as_deref()
+            .is_some_and(|header| header.eq_ignore_ascii_case(TENANT_HEADER))
             || profile.fixed_tenant.is_some()
             || !jwt.is_some_and(|jwt| tenant_jwt(jwt, self.jwt.as_ref()))
         {
@@ -473,6 +476,11 @@ impl Inference {
         {
             return Err(input("inference_finite_tenant_budgets_and_models_required"));
         }
+        for (id, tenant) in &self.tenants {
+            tenant
+                .validate(id)
+                .map_err(|_| input("inference_tenant_invalid"))?;
+        }
         let limits = &self.limits;
         if !(1..=4096).contains(&limits.max_in_flight)
             || limits.max_pending > 4096
@@ -571,7 +579,12 @@ fn absolute_file(path: &Path) -> Result<()> {
 
 fn dns_name(value: &str, error: &'static str) -> Result<String> {
     let name = gateaegis_tls::validate_server_name(value).map_err(|_| input(error))?;
-    if name.len() > 253 || name.starts_with(['*', '[']) || name.parse::<IpAddr>().is_ok() {
+    if name.len() > 253
+        || !matches!(
+            gateaegis_tls::parse_sni_server_name(&name),
+            Ok(rustls_pki_types::ServerName::DnsName(_))
+        )
+    {
         return Err(input(error));
     }
     Ok(name)
