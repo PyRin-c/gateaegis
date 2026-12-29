@@ -256,7 +256,7 @@ impl InferenceConfig {
             ));
         }
         for (id, tenant) in &self.tenants {
-            validate_tenant(id, tenant)?;
+            tenant.validate(id)?;
         }
         let mut routing_pools = BTreeMap::new();
         let mut routing_workers = 0;
@@ -725,6 +725,13 @@ fn validate_service(
         ));
     }
     Ok(())
+}
+
+impl Tenant {
+    /// Check this tenant's identifier, model grants, and budget constraints.
+    pub fn validate(&self, id: &str) -> Result<(), Error> {
+        validate_tenant(id, self)
+    }
 }
 
 fn validate_tenant(id: &str, tenant: &Tenant) -> Result<(), Error> {

@@ -151,6 +151,29 @@ pub struct ConfigChange {
     pub redacted: bool,
 }
 
+/// How a static configuration entry changed before redaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigChangeKind {
+    /// The entry is present only in the new configuration.
+    Added,
+    /// The entry is present only in the old configuration.
+    Removed,
+    /// The entry is present in both configurations and changed.
+    Modified,
+}
+
+impl ConfigChangeKind {
+    fn between(old: &Value, new: &Value) -> Self {
+        if old.is_null() {
+            Self::Added
+        } else if new.is_null() {
+            Self::Removed
+        } else {
+            Self::Modified
+        }
+    }
+}
+
 /// A request result difference across two configuration generations.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ReplayDifference {
@@ -495,6 +518,19 @@ pub fn diff_configurations(
     new: &Config,
     replay: &[ReplayCase],
 ) -> Result<ConfigDiffReport, Error> {
+    diff_configurations_observing_changes(old, new, replay, &mut |_, _| {})
+}
+
+/// Produce a config diff and classify static changes before the values are redacted.
+///
+/// The observer receives the same paths used in the report and a change kind, without values.
+/// Paths can contain configuration map keys and should be filtered before public display.
+pub fn diff_configurations_observing_changes(
+    old: &Config,
+    new: &Config,
+    replay: &[ReplayCase],
+    observe: &mut dyn FnMut(&str, ConfigChangeKind),
+) -> Result<ConfigDiffReport, Error> {
     let old_context = InspectionContext::new(old)?;
     let new_context = InspectionContext::new(new)?;
     let old_value = serde_json::to_value(old)
@@ -502,7 +538,7 @@ pub fn diff_configurations(
     let new_value = serde_json::to_value(new)
         .map_err(|err| Error::ConfigParse(format!("serializing new config for diff: {err}")))?;
     let mut changes = Vec::new();
-    collect_changes(&old_value, &new_value, "", &mut changes);
+    collect_changes(&old_value, &new_value, "", &mut changes, observe);
     let diagnostics = merge_diagnostics(
         old_context.diagnostics.clone(),
         new_context.diagnostics.clone(),
@@ -982,9 +1018,16 @@ fn append_dynamic_controls(route: &RouteConfig, dynamic: &mut Vec<String>) {
     }
 }
 
-fn collect_changes(old: &Value, new: &Value, path: &str, out: &mut Vec<ConfigChange>) {
+fn collect_changes(
+    old: &Value,
+    new: &Value,
+    path: &str,
+    out: &mut Vec<ConfigChange>,
+    observe: &mut dyn FnMut(&str, ConfigChangeKind),
+) {
     if path.ends_with(".auth_basic.users") {
         if old != new {
+            observe(path, ConfigChangeKind::between(old, new));
             out.push(ConfigChange {
                 path: path.to_owned(),
                 category: diff_category(path).into(),
@@ -1009,6 +1052,7 @@ fn collect_changes(old: &Value, new: &Value, path: &str, out: &mut Vec<ConfigCha
                     new.get(key).unwrap_or(&Value::Null),
                     &child_path,
                     out,
+                    observe,
                 );
             }
         }
@@ -1021,10 +1065,12 @@ fn collect_changes(old: &Value, new: &Value, path: &str, out: &mut Vec<ConfigCha
                     new.get(index).unwrap_or(&Value::Null),
                     &child_path,
                     out,
+                    observe,
                 );
             }
         }
         _ if old != new => {
+            observe(path, ConfigChangeKind::between(old, new));
             let (old, old_redacted) = redact_value(old, path);
             let (new, new_redacted) = redact_value(new, path);
             out.push(ConfigChange {

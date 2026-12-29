@@ -20,7 +20,7 @@ gateaegis preset show public-web
 gateaegis preset show public-web --spec public.toml --json
 ```
 
-公開サイト用の入力を `public.toml` として保存します。リスナーの DNS 名を指定し、上流には指定したサーバー名と一致する証明書を用意します。
+公開サイト用の入力を `public.toml` として保存します。リスナーと上流の名前には TLS SNI で使える単一の DNS 名を指定し、上流には指定した名前と一致する証明書を用意します。上流の接続先 IP とポートは名前と別に指定します。
 
 ```toml
 [scope]
@@ -42,7 +42,7 @@ trust_bundle = "/etc/gateaegis/origin-ca.pem"
 - `api-gateway` では `[jwt]` に `issuer`、`audience`、`algorithm`、`jwks_file` を指定します。既存の JWT 検証が対応する非対称アルゴリズムを一つ選びます。例えば `ES256` を使えます。公開 JWKS を用意し、発行元と鍵の更新方法を揃えます。受け入れるトークンには、有効期限と指定した発行者・対象が必要です。
 - `internal` では `[scope]` に `client_cidrs = ["192.0.2.0/24"]` を、`[server]` に `client_ca = "/etc/gateaegis/devices-ca.pem"` を追加します。リスナーから見える接続元ネットワークを指定します。TLS ハンドシェイクでクライアント CA に基づいて端末を認証し、ACL の末尾で残りの通信を拒否します。CIDR の上限を設定すると信頼済み転送プロキシも禁止するため、入口の構成を確認します。
 - `strict` では JWT、クライアント CA、許可 CIDR を組み合わせ、`[server]` に `audit_log` と `audit_key_file` を追加します。専用の監査ディレクトリと、所有者のみがアクセスできる 32 バイトのランダムな監査鍵ファイルを用意します。セキュリティログには別のパスを使います。
-- `inference` では[推論用入力例](../examples/aegis-preset.inference.toml)を使います。テナント表のキーは、検証済みトークンの主体 (`sub`) と一致させます。テナントごとにモデルの許可リストと、正のリクエスト数・トークン数・同時実行数の上限を指定します。日次費用の上限を有効にする場合は、入力・出力両方のトークン単価も指定します。エンジンや容量に合わせて、本文、トークン、キュー、同時実行の上限を調整します。生成される設定では 1 リクエストにつき 1 件の生成候補を許可します。
+- `inference` では[推論用入力例](../examples/aegis-preset.inference.toml)を使います。テナント表のキーは、検証済みトークンの主体 (`sub`) と一致させ、ASCII の英数字、ピリオド、アンダースコア、ハイフンを 1〜256 文字使います。テナントごとに重複しないモデル ID を 1〜256 件と、正のリクエスト数・トークン数・同時実行数の上限を指定します。同時実行数の上限は 4096 です。モデル ID にはテナントキーと同じ長さ・文字種に加え `/`、`:`、`@` を使えます。日次費用の上限を有効にする場合は、入力・出力両方のトークン単価も指定します。エンジンや容量に合わせて、本文、トークン、キュー、同時実行の上限を調整します。生成される設定では 1 リクエストにつき 1 件の生成候補を許可します。
 
 リスナー鍵を暗号化している場合は `server.private_key_password_file` を指定します。秘密鍵やパスワードはアクセスを制限したファイルに置きます。生成されるサーバー TOML にはファイルの参照パスが入ります。
 
@@ -58,7 +58,7 @@ gateaegis preset generate inference --spec inference.toml --output-dir staged-ch
 ## 既存設定から段階移行する
 
 1. `scope.listener` に実際のリスナー ID、`scope.host` に単一の DNS 名を指定します。サービスの一部に適用するときは `scope.path_prefix` を指定します。既定のプレフィックスは `/` で、推論は Chat Completions のパスに固定されています。別リスナー、別名ホスト、ルートの競合、転送プロキシ、バックエンドを洗い出します。
-2. 現行設定と生成候補を比較します。変更を手作業で取り込んだ場合は `--candidate` でその設定を指定します。現行と候補が満たさない要件、および項目ごとの追加・削除・変更が表示されます。候補の拒否時は終了コード 2 になります。
+2. 現行設定と生成候補を比較します。変更を手作業で取り込んだ場合は `--candidate` でその設定を指定します。現行と候補が満たさない要件、および項目ごとの追加・削除・変更が表示されます。値を伏せる項目も件数に含まれます。候補の拒否時は終了コード 2 になります。`inference` の `preset check` と `preset diff` では、テナントと上限を比較するために `[scope]` と `[inference]` が必要です。`generate --policy-only` には `[scope]` だけを指定できます。
    ```sh
    gateaegis preset diff api-gateway --spec api.toml --current current.toml --json
    gateaegis preset diff api-gateway --spec api.toml --current current.toml --candidate next.toml

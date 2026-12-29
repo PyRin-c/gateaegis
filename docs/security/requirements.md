@@ -15,7 +15,7 @@
 | SEC-007 | Release integrity and provenance | [Signed build and SBOM verification](release-verification.md) for a specific tag |
 | SEC-008 | Inference admission and stream lifetime | Model authorization, bounded generation, budget settlement, cancellation, first output deadlines, telemetry fallback, worker isolation through reloads and tenant-scoped KV estimates |
 | SEC-009 | Aegis Guard configuration gate | Effective route checks, ACL bounds, reload generation retention, Fleet rejection, and secret-free policy diagnostics |
-| SEC-011 | Aegis Guard deployment presets | Five generated pairs, independent policies, scoped findings and diffs, file preflight, no-clobber output, and loopback enforcement |
+| SEC-011 | Aegis Guard deployment presets | Five generated pairs, SNI and tenant validation, redacted change counts, encrypted-key preflight, no-clobber output, loopback ACLs, and audit verification |
 
 ## Reproduce the CI checks
 

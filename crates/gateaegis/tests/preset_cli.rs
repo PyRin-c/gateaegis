@@ -16,8 +16,9 @@ use gateaegis_core::aegis_guard::AegisPolicy;
 use gateaegis_core::config::Config;
 use gateaegis_core::server::{ServerBuilder, ServerHandle};
 use gateaegis_tls::{
-    LoadedCertificate, TlsPolicySpec, build_tcp_client_config, load_certificate_from_files,
-    load_client_identity_from_files, load_trust_roots_from_pem_file, parse_sni_server_name,
+    LoadedCertificate, TlsPolicySpec, build_tcp_client_config, encrypt_pkcs8_der_to_pem_pbes2,
+    fill_os_random, load_certificate_from_files, load_client_identity_from_files,
+    load_trust_roots_from_pem_file, parse_sni_server_name,
 };
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt as _, Full};
@@ -461,6 +462,218 @@ action = {{type = "fixed_response", status = 200, body = "{SECRET_MARKER}"}}
 }
 
 #[test]
+fn preset_diff_counts_array_fields_and_redacted_entries() {
+    let fixture = Fixture::new();
+    fixture.generate("strict", origin_address());
+    let raw = fs::read_to_string(fixture.path("strict").join(SERVER_FILE)).unwrap();
+    let mut before: toml::Value = toml::from_str(&raw).unwrap();
+    let mut after = before.clone();
+    before["server"].as_table_mut().unwrap().remove("audit_log");
+    before["listeners"][0]
+        .as_table_mut()
+        .unwrap()
+        .remove("client_auth_trust_bundle");
+    after["listeners"][0]["client_auth_trust_bundle"] =
+        toml::Value::String(fixture.path(SECRET_MARKER).to_str().unwrap().into());
+    after["routes"][0]["access_rules"][0]["cidr"] = toml::Value::String("127.0.0.2/32".into());
+    after["routes"][0].as_table_mut().unwrap().insert(
+        "allowed_methods".into(),
+        toml::Value::Array(vec![toml::Value::String("GET".into())]),
+    );
+    after["upstreams"][0]["endpoints"][0]["addr"] = toml::Value::String("127.0.0.1:8445".into());
+    after["server"].as_table_mut().unwrap().insert(
+        "trusted_proxies".into(),
+        toml::Value::Array(vec![toml::Value::String("127.0.0.2/32".into())]),
+    );
+    let mut spare_upstream = after["upstreams"][0].clone();
+    spare_upstream["id"] = toml::Value::String("spare".into());
+    after["upstreams"]
+        .as_array_mut()
+        .unwrap()
+        .push(spare_upstream);
+    let mut spare_cert = after["certificates"][0].clone();
+    spare_cert["id"] = toml::Value::String("spare".into());
+    spare_cert["server_names"] = toml::Value::Array(vec![toml::Value::String("spare.test".into())]);
+    after["certificates"]
+        .as_array_mut()
+        .unwrap()
+        .push(spare_cert);
+    let spare_route = toml::to_string(&json!({
+        "id": "spare", "listener": "edge", "host": "spare.test", "path_prefix": "/",
+        "action": {"type": "fixed_response", "status": 200, "body": SECRET_MARKER},
+    }))
+    .unwrap();
+    after["routes"]
+        .as_array_mut()
+        .unwrap()
+        .push(toml::from_str(&spare_route).unwrap());
+    fixture.write("before.toml", toml::to_string(&before).unwrap());
+    fixture.write("after.toml", toml::to_string(&after).unwrap());
+
+    let diff = |from, to| {
+        fixture.json(
+            &[
+                "preset",
+                "diff",
+                "strict",
+                "--spec",
+                "strict.toml",
+                "--mode",
+                "observe",
+                "--current",
+                from,
+                "--candidate",
+                to,
+            ],
+            0,
+        )
+    };
+    let forward = diff("before.toml", "after.toml");
+    let reverse = diff("after.toml", "before.toml");
+    for field in [
+        "routes[0].allowed_methods",
+        "server.trusted_proxies",
+        "server.audit_log",
+        "listeners[0].client_auth_trust_bundle",
+        "certificates[1]",
+        "upstreams[1]",
+        "routes[1]",
+    ] {
+        assert_eq!(
+            forward["changes"][field],
+            json!({"added": 1, "removed": 0, "modified": 0}),
+            "{field}"
+        );
+        assert_eq!(
+            reverse["changes"][field],
+            json!({"added": 0, "removed": 1, "modified": 0}),
+            "{field}"
+        );
+    }
+    for field in ["routes[0].access_rules", "upstreams[0].endpoints"] {
+        assert_eq!(
+            forward["changes"][field],
+            json!({"added": 0, "removed": 0, "modified": 1}),
+            "{field}"
+        );
+        assert_eq!(reverse["changes"][field], forward["changes"][field]);
+    }
+}
+
+#[test]
+fn preset_dns_inputs_match_tls_server_names() {
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec("public-web", origin_address());
+    let show = ["preset", "show", "public-web", "--spec", "public-web.toml"];
+    for (section, field, code) in [
+        ("scope", "host", "scope_host_invalid"),
+        ("upstream", "server_name", "upstream_server_name_invalid"),
+    ] {
+        let original = spec[section][field].clone();
+        for invalid in [
+            "-bad.test",
+            "bad-.test",
+            "gateway.123",
+            "0x7f000001",
+            "*",
+            "127.0.0.1",
+            "[::1]",
+        ] {
+            spec[section][field] = json!(invalid);
+            fixture.write_spec("public-web", &spec);
+            assert_eq!(
+                fixture.json(&show, 1)["error"],
+                json!({"phase": "spec", "code": code}),
+                "{invalid}"
+            );
+        }
+        spec[section][field] = original;
+    }
+    spec["scope"]["host"] = json!("GateWay.Test.");
+    spec["upstream"]["server_name"] = json!("Origin.Test.");
+    fixture.write_spec("public-web", &spec);
+    assert_eq!(fixture.json(&show, 0)["target"]["host"], "gateway.test");
+    fixture.json(
+        &[
+            "preset",
+            "generate",
+            "public-web",
+            "--spec",
+            "public-web.toml",
+            "--output-dir",
+            "normalized",
+            "--preflight",
+        ],
+        0,
+    );
+    let config = Config::load_file(&fixture.path("normalized/gateaegis.toml")).unwrap();
+    assert_eq!(
+        config.upstreams[0].sni_server_name.as_deref(),
+        Some("origin.test")
+    );
+}
+
+#[test]
+fn inference_preset_validates_tenants_using_core_constraints() {
+    let fixture = Fixture::new();
+    let spec = fixture.spec("inference", origin_address());
+    let mut invalid_id = spec.clone();
+    invalid_id["inference"]["tenants"] =
+        json!({"alice@example.test": spec["inference"]["tenants"]["test-team"]});
+    let mut invalid_models = spec.clone();
+    invalid_models["inference"]["tenants"]["test-team"]["models"] = json!(["toy", "toy"]);
+    let mut invalid_model_name = spec.clone();
+    invalid_model_name["inference"]["tenants"]["test-team"]["models"] = json!(["toy with spaces"]);
+    let mut too_many_models = spec.clone();
+    too_many_models["inference"]["tenants"]["test-team"]["models"] = json!(
+        (0..257)
+            .map(|index| format!("model-{index}"))
+            .collect::<Vec<_>>()
+    );
+    let mut invalid_concurrency = spec.clone();
+    invalid_concurrency["inference"]["tenants"]["test-team"]["budget"]["max_concurrent"] =
+        json!(4097);
+    let mut overflowing_price = spec.clone();
+    overflowing_price["inference"]["tenants"]["test-team"]["budget"]["input_cost_per_token"] =
+        json!(1_u64 << 42);
+    for invalid in [
+        invalid_id,
+        invalid_models,
+        invalid_model_name,
+        too_many_models,
+        invalid_concurrency,
+        overflowing_price,
+    ] {
+        fixture.write_spec("inference", &invalid);
+        let expected = json!({"phase": "spec", "code": "inference_tenant_invalid"});
+        assert_eq!(
+            fixture.json(
+                &["preset", "show", "inference", "--spec", "inference.toml"],
+                1
+            )["error"],
+            expected
+        );
+        assert_eq!(
+            fixture.json(
+                &[
+                    "preset",
+                    "generate",
+                    "inference",
+                    "--spec",
+                    "inference.toml",
+                    "--policy-only",
+                    "--output-dir",
+                    "invalid-policy",
+                ],
+                1
+            )["error"],
+            expected
+        );
+        assert!(!fixture.path("invalid-policy").exists());
+    }
+}
+
+#[test]
 fn preset_policy_only_and_no_clobber_are_safe_under_concurrency() {
     let fixture = Fixture::new();
     fixture.write(
@@ -643,6 +856,299 @@ fn inference_preset_detects_missing_admission_and_weaker_entitlements() {
             "inference_entitlement_or_budget_exceeded",
         ])
     );
+}
+
+#[test]
+fn inference_preset_reports_route_and_identity_findings_in_check_and_diff() {
+    let fixture = Fixture::new();
+    fixture.generate("inference", origin_address());
+    let raw = fs::read_to_string(fixture.path("inference").join(SERVER_FILE)).unwrap();
+    let baseline: toml::Value = toml::from_str(&raw).unwrap();
+    let check = [
+        "preset",
+        "check",
+        "inference",
+        "--spec",
+        "inference.toml",
+        "-c",
+        "candidate.toml",
+        "--syntax-only",
+    ];
+    let check_candidate = |candidate: &toml::Value, code: i32| {
+        fixture.write("candidate.toml", toml::to_string(candidate).unwrap());
+        fixture.json(&check, code)["preset_findings"].clone()
+    };
+
+    let mut missing = baseline.clone();
+    missing["routes"][0]["host"] = toml::Value::String("other.test".into());
+    assert_eq!(
+        check_candidate(&missing, 2),
+        json!(["inference_effective_route_missing"])
+    );
+
+    let mut shadowed = baseline.clone();
+    let mut ordinary = shadowed["routes"][0].clone();
+    ordinary["id"] = toml::Value::String("ordinary".into());
+    ordinary["action"] = toml::from_str("type = 'fixed_response'\nstatus = 200\n").unwrap();
+    shadowed["routes"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, ordinary);
+    assert_eq!(
+        check_candidate(&shadowed, 2),
+        json!(["inference_effective_route_unprotected"])
+    );
+
+    let mut different_case = baseline.clone();
+    let header = toml::Value::String("X-Verified-Tenant".into());
+    different_case["server"]["inference"]["routes"]["application"]["tenant_header"] =
+        header.clone();
+    different_case["routes"][0]["auth_jwt"]["forward_claims"]["sub"] = header;
+    assert_eq!(check_candidate(&different_case, 0), json!([]));
+
+    let mut different_issuer = different_case;
+    different_issuer["routes"][0]["auth_jwt"]["issuer"] =
+        toml::Value::String("https://other.test".into());
+    let findings = json!(["inference_verified_tenant_required"]);
+    assert_eq!(check_candidate(&different_issuer, 2), findings);
+    let observed = fixture.json(&[check.as_slice(), &["--mode", "observe"]].concat(), 0);
+    assert_eq!(observed["preset_findings"], findings);
+
+    let diff = [
+        "preset",
+        "diff",
+        "inference",
+        "--spec",
+        "inference.toml",
+        "--current",
+        "inference/gateaegis.toml",
+        "--candidate",
+        "candidate.toml",
+    ];
+    for (mode, code) in [("strict", 2), ("observe", 0)] {
+        let result = fixture.json(&[diff.as_slice(), &["--mode", mode]].concat(), code);
+        assert_eq!(result["aegis_guard"]["after"]["allowed"], true);
+        assert_eq!(
+            result["preset_findings"],
+            json!({"before": [], "after": findings})
+        );
+    }
+
+    fixture.write("scope-only.toml", "[scope]\nhost = 'gateway.test'\n");
+    fixture.json(
+        &[
+            "preset",
+            "generate",
+            "inference",
+            "--spec",
+            "scope-only.toml",
+            "--policy-only",
+            "--output-dir",
+            "scope-only",
+        ],
+        0,
+    );
+    let mut check = check;
+    check[4] = "scope-only.toml";
+    assert_eq!(
+        fixture.json(&check, 1)["error"]["code"],
+        "inference_inputs_required"
+    );
+    let mut diff = diff;
+    diff[4] = "scope-only.toml";
+    assert_eq!(
+        fixture.json(&diff, 1)["error"]["code"],
+        "inference_inputs_required"
+    );
+}
+
+#[test]
+fn preset_shipped_inference_example_preflights_encrypted_listener_key() {
+    let fixture = Fixture::new();
+    let example = include_str!("../../../examples/aegis-preset.inference.toml");
+    let mut spec: toml::Value = toml::from_str(example).unwrap();
+
+    let ca = Authority::create(Purpose::Server).unwrap();
+    let ca = Authority::open(Purpose::Server, &ca.certificate, ca.key).unwrap();
+    let name = spec["scope"]["host"].as_str().unwrap();
+    let leaf = ca.server(&[name.to_owned()]).unwrap();
+    let (mut salt, mut iv) = ([0; 16], [0; 16]);
+    fill_os_random(&mut salt).unwrap();
+    fill_os_random(&mut iv).unwrap();
+    let pem = encrypt_pkcs8_der_to_pem_pbes2(&leaf.key, SECRET_MARKER.as_bytes(), &salt, &iv, 2048)
+        .unwrap();
+    fixture.write("example.pem", Authority::trust_pem(&leaf.certificate));
+    fixture.write("example.key", pem);
+    fixture.write("example.pass", "wrong-password\n");
+
+    let path = |name| toml::Value::String(fixture.path(name).to_str().unwrap().into());
+    spec["server"]["certificate"] = path("example.pem");
+    spec["server"]["private_key"] = path("example.key");
+    spec["server"]
+        .as_table_mut()
+        .unwrap()
+        .insert("private_key_password_file".into(), path("example.pass"));
+    spec["server"]["security_log"] = path("security.jsonl");
+    spec["upstream"]["address"] = toml::Value::String(origin_address().to_string());
+    spec["upstream"]["trust_bundle"] = path("roots.pem");
+    spec["jwt"]["jwks_file"] = path("jwks.json");
+    fixture.write("example.toml", toml::to_string_pretty(&spec).unwrap());
+
+    let generate = [
+        "preset",
+        "generate",
+        "inference",
+        "--spec",
+        "example.toml",
+        "--output-dir",
+        "example",
+        "--preflight",
+    ];
+    assert_eq!(fixture.json(&generate, 1)["error"]["phase"], "preflight");
+    assert!(!fixture.path("example").exists());
+    fixture.write("example.pass", format!("{SECRET_MARKER}\n"));
+    fixture.json(&generate, 0);
+    let generated = fs::read_to_string(fixture.path("example/gateaegis.toml")).unwrap();
+    assert!(!generated.contains(SECRET_MARKER));
+    let check = [
+        "preset",
+        "check",
+        "inference",
+        "--spec",
+        "example.toml",
+        "-c",
+        "example/gateaegis.toml",
+    ];
+    fixture.json(&[check.as_slice(), &["--syntax-only"]].concat(), 0);
+    fixture.json(&check, 0);
+}
+
+#[test]
+fn preset_human_output_reports_status_without_sensitive_values() {
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec("public-web", origin_address());
+    spec["server"]["security_log"] = json!(fixture.path(SECRET_MARKER));
+    fixture.write_spec("public-web", &spec);
+    let shown = fixture.cli(&["preset", "list"], 0);
+    let stdout = String::from_utf8(shown.stdout).unwrap();
+    assert!(PRESETS.iter().all(|name| stdout.contains(name)));
+    let show = ["preset", "show", "public-web", "--spec", "public-web.toml"];
+    let shown = fixture.cli(&show, 0);
+    assert!(
+        String::from_utf8(shown.stdout)
+            .unwrap()
+            .contains("host=gateway.test")
+    );
+    let generated = fixture.cli(
+        &[
+            "preset",
+            "generate",
+            "public-web",
+            "--spec",
+            "public-web.toml",
+            "--output-dir",
+            "public",
+        ],
+        0,
+    );
+    assert!(
+        String::from_utf8(generated.stdout)
+            .unwrap()
+            .contains("Wrote aegis-policy.toml and gateaegis.toml")
+    );
+    let mut check = [
+        "preset",
+        "check",
+        "public-web",
+        "--spec",
+        "public-web.toml",
+        "-c",
+        "public/gateaegis.toml",
+    ];
+    let accepted = fixture.cli(&check, 0);
+    assert!(
+        String::from_utf8(accepted.stdout)
+            .unwrap()
+            .contains("Disk preflight OK")
+    );
+
+    fixture.write(
+        "weak.toml",
+        format!(
+            r#"
+[[listeners]]
+id = "edge"
+bind = "127.0.0.1:0"
+protocol = "http"
+[[routes]]
+listener = "edge"
+host = "gateway.test"
+path_prefix = "/"
+action = {{type = "fixed_response", status = 200, body = "{SECRET_MARKER}"}}
+"#
+        ),
+    );
+    check[6] = "weak.toml";
+    let rejected = fixture.cli(&check, 2);
+    assert!(
+        String::from_utf8(rejected.stdout)
+            .unwrap()
+            .contains("Preset check rejected")
+    );
+
+    spec["scope"]["host"] = json!(format!("-{SECRET_MARKER}.test"));
+    fixture.write_spec("public-web", &spec);
+    let error = fixture.cli(&show, 1);
+    assert_eq!(
+        String::from_utf8(error.stderr).unwrap().trim(),
+        "preset spec failed (scope_host_invalid)"
+    );
+}
+
+#[tokio::test]
+async fn preset_strict_denies_outside_cidr_and_verifies_startup_journal() {
+    let fixture = Fixture::new();
+    let origin = fixture.origin().await;
+    let mut spec = fixture.spec("strict", origin.bound_listeners()[0].local_addr);
+    spec["scope"]["client_cidrs"] = json!(["127.0.0.2/32"]);
+    fixture.write_spec("strict", &spec);
+    fixture.json(
+        &[
+            "preset",
+            "generate",
+            "strict",
+            "--spec",
+            "strict.toml",
+            "--output-dir",
+            "strict",
+            "--preflight",
+        ],
+        0,
+    );
+    let config = Config::load_file(&fixture.path("strict/gateaegis.toml")).unwrap();
+    let policy = AegisPolicy::load_file(&fixture.path("strict/aegis-policy.toml")).unwrap();
+    let gateway = start(config, Some(policy)).await;
+    let jwt = fixture.jwt("test-team", AUDIENCE);
+    assert_eq!(
+        fixture.request(&gateway, true, Some(&jwt), "/", "").await,
+        Some(StatusCode::FORBIDDEN),
+    );
+    gateway.shutdown_gracefully().await.unwrap();
+    origin.shutdown_gracefully().await.unwrap();
+
+    let output = fixture.cli(
+        &[
+            "verify-audit",
+            "--log",
+            "audit.jsonl",
+            "--key-file",
+            "audit.key",
+        ],
+        0,
+    );
+    let checkpoint = String::from_utf8(output.stdout).unwrap();
+    let (sequence, _) = checkpoint.trim().split_once(':').unwrap();
+    assert!(sequence.parse::<u64>().unwrap() > 0);
 }
 
 #[tokio::test]

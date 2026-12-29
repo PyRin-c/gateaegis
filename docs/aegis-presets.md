@@ -20,7 +20,7 @@ gateaegis preset show public-web
 gateaegis preset show public-web --spec public.toml --json
 ```
 
-For a public site, save a deployment specification as `public.toml`. Use the listener's DNS name and provision an HTTPS origin whose certificate matches the configured upstream name.
+For a public site, save a deployment specification as `public.toml`. Use exact DNS names accepted by TLS SNI for both the listener and the origin. Provision an HTTPS origin whose certificate matches the configured upstream name. The origin address is configured separately as an IP and port.
 
 ```toml
 [scope]
@@ -42,7 +42,7 @@ Set absolute local paths in the specification. On Windows, use paths such as `'C
 - To generate `api-gateway`, add a `[jwt]` table containing `issuer`, `audience`, `algorithm` and `jwks_file`. Use one asymmetric algorithm supported by the existing JWT verifier, such as `ES256`. Provision a compatible public JWKS and arrange its rotation with the issuer. Tokens need an expiration, the configured audience and issuer.
 - For `internal`, add `client_cidrs = ["192.0.2.0/24"]` under `[scope]` and `client_ca = "/etc/gateaegis/devices-ca.pem"` under `[server]`. Use precisely the networks facing the listener. The configured client CA authenticates devices during the TLS handshake. The access rules end with deny-all. A CIDR ceiling also disallows trusted forwarding proxies. Review such a change against the ingress topology.
 - For `strict`, combine the JWT, client CA and client CIDR inputs. Add `audit_log` and `audit_key_file` under `[server]`. Give the service a dedicated existing audit directory and an owner-only key file containing exactly 32 random bytes. Use a separate path for the security log.
-- For `inference`, start with the [inference specification](../examples/aegis-preset.inference.toml). Tenant table keys must match the subject (`sub`) of an accepted token. Each tenant needs an explicit model allowlist and positive request, token and concurrency budgets. Define both token prices if enabling the daily cost ceiling. Tune token, body, queue and concurrency limits to the engine and allocated capacity. The generated configuration permits one generation choice per request.
+- For `inference`, start with the [inference specification](../examples/aegis-preset.inference.toml). Tenant table keys must match the subject (`sub`) of an accepted token and use 1–256 ASCII letters, digits, dots, underscores or hyphens. Each tenant needs 1–256 unique model IDs, positive request, token and concurrency budgets, and a concurrency ceiling of at most 4096. Model IDs have the same length and character limits as tenant IDs and also allow `/`, `:` and `@`. Define both token prices if enabling the daily cost ceiling. Tune token, body, queue and concurrency limits to the engine and allocated capacity. The generated configuration permits one generation choice per request.
 
 For an encrypted listener key, set `server.private_key_password_file`. Put passwords and private keys in separately protected files. The generator copies path references into the server TOML.
 
@@ -58,7 +58,7 @@ Generation writes `gateaegis.toml` and an independent version 1 `aegis-policy.to
 ## Migrate an existing deployment
 
 1. Set `scope.listener` to the actual listener ID and `scope.host` to an exact DNS name. Optionally set `scope.path_prefix` for one part of a service. The default prefix is `/`. The inference selector is fixed to the Chat Completions path. Inventory alternate listeners, host aliases, overlapping routes, forwarding proxies and backends.
-2. Compare the active configuration with a generated candidate. If you have already merged the controls into a candidate, pass `--candidate` with its path. The report includes current and candidate findings, additions, removals and edits grouped by field. Exit 2 means the candidate was refused. The command reports current findings even when the candidate passes.
+2. Compare the active configuration with a generated candidate. If you have already merged the controls into a candidate, pass `--candidate` with its path. The report includes current and candidate findings, additions, removals and edits grouped by field, including entries with redacted values. Exit 2 means the candidate was refused. The command reports current findings even when the candidate passes. For `inference`, both `preset check` and `preset diff` require `[inference]` alongside `[scope]` to compare tenants and limits. `generate --policy-only` can use `[scope]` alone.
    ```sh
    gateaegis preset diff api-gateway --spec api.toml --current current.toml --json
    gateaegis preset diff api-gateway --spec api.toml --current current.toml --candidate next.toml

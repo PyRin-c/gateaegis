@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use clap::{Args, Subcommand, ValueEnum};
 use gateaegis_core::aegis_guard::{AegisPolicy, PolicyMode, PolicyReport};
 use gateaegis_core::config::Config;
-use gateaegis_core::config_inspect::diff_configurations;
+use gateaegis_core::config_inspect::{ConfigChangeKind, diff_configurations_observing_changes};
 use serde::Serialize;
 use serde_json::json;
 
@@ -295,6 +295,7 @@ fn show(name: Preset, path: Option<&Path>, json: bool) -> Result<ExitCode> {
         println!(
             "Inference controls: verified tenant identity, model allowlist, budgets and generation caps"
         );
+        println!("Inference check and diff require [inference] inputs in addition to [scope].");
     }
     println!(
         "Server generation requires: {}",
@@ -542,25 +543,20 @@ fn diff(selection: &Selection, current: &Path, candidate: Option<&Path>) -> Resu
         Some(path) => load_config(path, "candidate_config")?,
         None => deployment.generated_config(name)?.1,
     };
-    let report = diff_configurations(&before, &after, &[])
-        .map_err(|error| failure("diff", error.log_code()))?;
+    let mut changes = BTreeMap::<String, ChangeCount>::new();
+    let report = diff_configurations_observing_changes(&before, &after, &[], &mut |path, kind| {
+        let counts = changes.entry(change_group(path)).or_default();
+        match kind {
+            ConfigChangeKind::Added => counts.added += 1,
+            ConfigChangeKind::Removed => counts.removed += 1,
+            ConfigChangeKind::Modified => counts.modified += 1,
+        }
+    })
+    .map_err(|error| failure("diff", error.log_code()))?;
     let guard = deployment.policy.diff(&before, &after);
     let before_findings = deployment.spec.findings(name, &before)?;
     let after_findings = deployment.spec.findings(name, &after)?;
     let accepted = allowed(&guard.after, &after_findings);
-    let mut changes = BTreeMap::<String, ChangeCount>::new();
-    for change in &report.changes {
-        // The core diff can include arbitrary map keys and values. Report only known field
-        // names, array indexes, and counts in this preset-facing view.
-        let counts = changes.entry(change_group(&change.path)).or_default();
-        if !change.redacted && change.old.is_null() {
-            counts.added += 1;
-        } else if !change.redacted && change.new.is_null() {
-            counts.removed += 1;
-        } else {
-            counts.modified += 1;
-        }
-    }
     if selection.json {
         let result = print_json_report(
             &json!({
@@ -623,7 +619,10 @@ fn change_group(path: &str) -> String {
     let mut parts = path.split('.');
     let first = parts.next().unwrap_or_default();
     let root = first.split('[').next().unwrap_or_default();
-    let second = parts.next().unwrap_or_default();
+    let second = parts
+        .next()
+        .and_then(|part| part.split('[').next())
+        .unwrap_or_default();
     match root {
         "routes" | "listeners" | "upstreams" | "certificates" => {
             let index = first
