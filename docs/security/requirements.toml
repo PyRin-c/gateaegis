@@ -292,6 +292,7 @@ implementation = [
   "crates/gateaegis-core/src/audit_log/lifecycle.rs",
   "crates/gateaegis-core/src/audit_log/lifecycle/scan.rs",
   "crates/gateaegis-core/src/audit_log/lifecycle/storage.rs",
+  "crates/gateaegis-core/src/security_log.rs",
   "crates/gateaegis-core/src/server.rs",
   "crates/gateaegis-core/src/config_inspect.rs",
   "crates/gateaegis/src/audit.rs",
