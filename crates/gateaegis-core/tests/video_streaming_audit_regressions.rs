@@ -16708,46 +16708,12 @@ async fn cache_l2_merge_and_recovery_regressions() {
 ///   older `a`, and report `0 B` immediately on single truncated file.
 /// - `fast-hot-truncated`: Same-dir server hot reload shrinking `disk_max_bytes` (NO `.tmp-*`
 ///   file) after truncating newer `/x` to 0 B MUST keep valid older `/a` serving `HIT`.
-/// - `timed-hot-vary`: When Stage 1 full scan observes `en` of `/two.bin` and a concurrent `fr`
-///   request evicts & deletes `en` BEFORE Stage 2 commits (`max_vary_variants` 1 -> 2), Stage 2
-///   MUST NOT re-admit the retired `en` or evict valid `/obj.bin`!
+/// - `timed-hot-vary`: A concurrent `fr` request evicts `en` of `/two.bin` after Stage 1
+///   preflight and before Stage 2 commits (`max_vary_variants` 1 -> 2). Stage 2 full scan
+///   MUST preserve valid `/obj.bin` without re-admitting the retired `en`.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn cache_l2_fast_path_truncation_regressions() {
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::task::{Context, Poll, Waker};
-
-    // The HTTP response can finish before the L2 writer renames its temporary
-    // file. Wait for each generation in order before truncating or reloading.
-    async fn wait_for_l2_files(dir: &std::path::Path, count: usize) -> Vec<(u64, PathBuf, u64)> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let mut files: Vec<_> = std::fs::read_dir(dir)
-                .expect("read L2 directory")
-                .filter_map(|entry| {
-                    let entry = entry.expect("read L2 entry");
-                    let path = entry.path();
-                    let name = path.file_name()?.to_str()?.strip_suffix(".cache")?;
-                    let generation = name.rsplit_once("-g")?.1.parse::<u64>().ok()?;
-                    let len = entry.metadata().expect("read L2 metadata").len();
-                    Some((generation, path, len))
-                })
-                .collect();
-            if files.len() >= count || Instant::now() >= deadline {
-                assert_eq!(
-                    files.len(),
-                    count,
-                    "L2 files in {}: {files:?}",
-                    dir.display()
-                );
-                files.sort_by_key(|(generation, _, _)| *generation);
-                return files;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -16996,11 +16962,17 @@ fn cache_l2_fast_path_truncation_regressions() {
                     .expect("req")
             };
             let (_, body_a) = send_h1(addr, mk_get("/a", "en")).await;
-            wait_for_l2_files(&fdir, 1).await;
+            let first = wait_for_l2_files(&fdir, |files| files.len() == 1).await;
+            let cached_a = &first[0];
             let _ = send_h1(addr, mk_get("/x", "en")).await;
-            let files = wait_for_l2_files(&fdir, 2).await;
-            let a_len = files[0].2;
-            std::fs::write(&files[1].1, b"").expect("trunc x");
+            let files =
+                wait_for_l2_files(&fdir, |files| files.len() == 2 && files.contains(cached_a)).await;
+            let cached_x = files
+                .iter()
+                .find(|file| *file != cached_a)
+                .expect("cached x");
+            let a_len = cached_a.metadata().expect("cached a metadata").len();
+            std::fs::write(cached_x, b"").expect("trunc x");
 
             ver.store(7, Ordering::Release);
             h.reload_config(make_srv_cfg(sub, a_len + 100, 4), false)
@@ -17017,9 +16989,8 @@ fn cache_l2_fast_path_truncation_regressions() {
             h.shutdown_gracefully().await.expect("sd");
         }
 
-        // 3. `timed-hot-vary`: Stage 1 full scan sees `/obj.bin` (`en`) + `/two.bin` (`en`);
-        //    before Stage 2 commits (`max_vary_variants` 1 -> 2), `/two.bin` (`fr`) evicts &
-        //    deletes `/two.bin` (`en`). Stage 2 MUST NOT re-admit retired `en` or evict `/obj.bin`!
+        // 3. `timed-hot-vary`: Finish preflight with both `en` files present, retire the
+        //    `/two.bin` variant while the old generation is live, then run the commit scan.
         {
             ver.store(6, Ordering::Release);
             let sub = "timed_hot_vary";
@@ -17041,42 +17012,65 @@ fn cache_l2_fast_path_truncation_regressions() {
                     .expect("req")
             };
             let (_, body_obj) = send_h1(addr, mk_get("/obj.bin", "en")).await;
-            wait_for_l2_files(&vdir, 1).await;
+            let first = wait_for_l2_files(&vdir, |files| files.len() == 1).await;
+            let obj = &first[0];
             let _ = send_h1(addr, mk_get("/two.bin", "en")).await;
-            let files = wait_for_l2_files(&vdir, 2).await;
-            let two_file_budget = files[0].2 + files[1].2 + 100;
-            // Place an owned `.tmp-*` so Stage 1 takes FullScan.
-            std::fs::write(vdir.join(format!(".tmp-{}-1", "c".repeat(64))), b"").expect("tmp");
+            let seeds =
+                wait_for_l2_files(&vdir, |files| files.len() == 2 && files.contains(obj)).await;
+            let old_en = seeds.iter().find(|file| *file != obj).expect("cached en");
+            let two_file_budget = seeds
+                .iter()
+                .map(|file| file.metadata().expect("committed file metadata").len())
+                .sum::<u64>()
+                + 100;
+            // Place an owned orphan so Stage 2 takes FullScan.
+            let orphan = vdir.join(format!(".tmp-{}-1", "c".repeat(64)));
+            std::fs::write(&orphan, b"").expect("tmp");
 
             let mut reload_fut =
                 Box::pin(h.reload_config(make_srv_cfg(sub, two_file_budget, 2), false));
-            let waker = Waker::noop();
-            let mut cx = Context::from_waker(waker);
-            assert!(matches!(
-                Pin::as_mut(&mut reload_fut).poll(&mut cx),
-                Poll::Pending
-            ));
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            assert!(matches!(
-                Pin::as_mut(&mut reload_fut).poll(&mut cx),
-                Poll::Pending
-            ));
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            let original_generation = h.current_generation();
+            park_after_preflight(reload_fut.as_mut()).await;
+            assert_eq!(h.current_generation(), original_generation);
+            assert!(obj.is_file() && old_en.is_file() && orphan.is_file());
 
             // Fetch `/two.bin` (`fr`) under old `max_vary_variants = 1` -> evicts & deletes `en`!
-            let _ = send_h1(addr, mk_get("/two.bin", "fr")).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            let (p_fr, b_fr) = by_deadline(
+                "load the replacement Vary variant",
+                send_h1(addr, mk_get("/two.bin", "fr")),
+            )
+            .await;
+            assert_eq!(
+                p_fr.headers.get("x-cache").and_then(|v| v.to_str().ok()),
+                Some("MISS")
+            );
+            assert!(b_fr.starts_with(b"V6-/two.bin-fr-"));
+            let files = wait_for_l2_files(&vdir, |files| {
+                files.len() == 2 && files.contains(obj) && !files.contains(old_en)
+            })
+            .await;
+            let new_fr = files.iter().find(|file| *file != obj).expect("committed fr");
+            assert_eq!(h.current_generation(), original_generation);
+            assert!(
+                orphan.is_file(),
+                "commit scan ran before the variant write finished"
+            );
 
             ver.store(7, Ordering::Release);
-            reload_fut.await.expect("hot reload ok");
+            by_deadline("finish hot Vary reload", reload_fut)
+                .await
+                .expect("hot reload ok");
 
             let (p_obj, b_obj) = send_h1(addr, mk_get("/obj.bin", "en")).await;
             assert_eq!(
                 p_obj.headers.get("x-cache").and_then(|v| v.to_str().ok()),
                 Some("HIT"),
-                "A6-1 (`timed-hot-vary`): `/obj.bin` MUST NOT be evicted by a Vary variant already retired during Stage 1"
+                "A6-1 (`timed-hot-vary`): `/obj.bin` MUST NOT be evicted by a Vary variant retired before the commit scan"
             );
             assert_eq!(b_obj, body_obj);
+            assert_eq!(h.current_generation(), original_generation + 1);
+            assert!(obj.is_file() && new_fr.is_file());
+            assert!(!old_en.exists() && !orphan.exists());
             h.shutdown_gracefully().await.expect("sd");
         }
 
