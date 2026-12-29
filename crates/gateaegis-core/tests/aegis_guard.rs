@@ -476,8 +476,8 @@ fn guard_checks_the_migrated_default_server_for_an_unmatched_host() {
     migrated
         .routes
         .iter_mut()
-        .find(|route| route.id.as_deref() == Some(selected.id))
-        .expect("selected route in the migrated configuration")
+        .find(|route| route.host == "default.test")
+        .expect("migrated default server route")
         .auth_basic = auth;
     assert!(scope.evaluate(&migrated).allowed);
 }
