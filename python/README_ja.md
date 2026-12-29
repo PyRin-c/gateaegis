@@ -55,13 +55,16 @@ with Server(config, on_request=dispatch) as server:
 - `start()` は待ち受けを開始してから自身を返します。各インスタンスの Tokio ランタイムがバックグラウンドで動きます。Python のシグナルハンドラーは変更しません。
 - `server.running` は起動状態を返します。起動中は `server.addresses` で HTTP(S) リスナーごとのアドレスを確認できます。`bind="127.0.0.1:0"` なら OS がポートを割り当てます。
 - `server.reload()` は指定した TOML とその `include`、または渡した辞書の現在の内容を読み直し、適用後の世代番号を返します。辞書は JSON に変換できる値で構成し、`include` にはファイルを使ってください。検証エラー時は旧設定が維持されます。`server.generation` で現在の世代番号を確認できます。バインド先の変更には再起動が必要です。
-- `stop()` は新規受付を止め、設定した猶予時間内に処理中のリクエストが終わるのを待ちます。`with` は例外時も `stop()` を呼びます。制御操作はフック外で順番に実行してください。
-- asyncio のアプリでは、起動時に `await asyncio.to_thread(server.start)`、終了時に `await asyncio.to_thread(server.stop)` を使えます。複数ワーカーのアプリでは同じポートを各ワーカーで開かないようにしてください。
+- `stop()` は新規受付を止め、設定した猶予時間内に処理中のリクエストが終わるのを待ちます。Python フックが実行中の場合は、フックと呼び出し元が互いに待ち続けるのを防ぐため、停止処理をバックグラウンドで続けて呼び出し元に戻ります。
+- フック内から停止を要求するときは `stop(wait=False)` を使います。フック内で直接 `stop()` や `stop(wait=True)` を呼ぶと `RuntimeError` になります。停止完了を待つには、`with Server(...)` を使うか、フックが完了を待っていないスレッドから `stop(wait=True)` を呼びます。どちらも進行中の停止処理の完了まで待ちます。
+- 停止処理中は `running` が `False` になり、停止直前の `addresses` と `generation` を参照できます。この間は `start()` と `reload()` が `RuntimeError` になるので、再起動する場合は停止完了を待ってください。
+- asyncio のアプリでは、起動時に `await asyncio.to_thread(server.start)`、終了時に `await asyncio.to_thread(server.stop, wait=True)` を使えます。複数ワーカーのアプリでは同じポートを各ワーカーで開かないようにしてください。
 
 ### リクエストフック
 
 フックを省略すると、通常の転送処理は Python に入りません。`on_request` は最大 16 個が並行して動く同期関数です。短時間で完了するスレッドセーフな処理にしてください。実行中の Python コードはプロキシの終了期限を過ぎても強制終了できません。
 
+- 非同期関数、非同期ジェネレーター関数、非同期の `__call__` を持つオブジェクトは、`functools.partial` で包んだ場合も登録時に拒否します。同期フックがコルーチンを返した場合は、それを閉じて不正な戻り値として扱います。
 - `request.method`、`host`、正規化済みの `path`、`query`、`route_id` と `headers` を参照できます。ヘッダーは小文字の名前とバイト列のペアのリストです。本文は Rust 側で転送します。
 - `None` で通常処理を続行し、`Response(status, body)` で UTF-8 テキストを直接返します。プロキシルートでは `Upstream("id")` で設定済みの転送先を選択できます。
 - 例外や不正な戻り値は `sys.unraisablehook` に通知し、上流へ転送せずに汎用の HTTP 500 を返します。

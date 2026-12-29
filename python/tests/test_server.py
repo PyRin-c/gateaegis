@@ -1,6 +1,7 @@
 """Loopback tests using only the standard library and the installed wheel."""
 
 import asyncio
+import gc
 import os
 import re
 import socket
@@ -11,6 +12,10 @@ import tempfile
 import threading
 import time
 import unittest
+import warnings
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -227,6 +232,74 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(self.origin.requests, [])
             self.assertEqual(request(address), (200, b"app:"))
 
+    def test_async_hooks_are_rejected_at_registration(self):
+        async def function(req):
+            return None
+
+        async def generator(req):
+            yield None
+
+        class AsyncHook:
+            async def __call__(self, req):
+                return None
+
+        for hook in (function, generator, AsyncHook()):
+            for candidate in (hook, partial(hook)):
+                with (
+                    self.subTest(hook=candidate),
+                    self.assertRaisesRegex(TypeError, "synchronous"),
+                ):
+                    Server(self.config, on_request=candidate)
+
+    def test_coroutine_from_sync_hook_is_closed_and_reported(self):
+        async def function(req):
+            return None
+
+        class Hook:
+            __slots__ = ()  # The callback itself need not support weak references.
+
+            def __call__(self, req):
+                return function(req) if req.path == "/async" else None
+
+        with (
+            warnings.catch_warnings(record=True) as caught,
+            patch.object(sys, "unraisablehook") as errors,
+            Server(self.config, on_request=Hook()) as server,
+        ):
+            warnings.simplefilter("always", RuntimeWarning)
+            address = server.addresses["http"]
+            self.assertEqual(
+                request(address, "/async"), (500, b"request hook failed\n")
+            )
+            errors.assert_called_once()
+            self.assertIs(errors.call_args.args[0].exc_type, TypeError)
+            errors.reset_mock()
+            gc.collect()
+            self.assertFalse(any("never awaited" in str(w.message) for w in caught))
+            self.assertEqual(request(address), (200, b"app:"))
+            self.assertEqual(self.origin.requests, [("/", b"")])
+
+    def test_hook_capturing_server_does_not_retain_listener(self):
+        def start():
+            def dispatch(req):
+                return Response(200, str(server.generation))
+
+            server = Server(self.config, on_request=dispatch).start()
+            return weakref.ref(server), server.addresses["http"]
+
+        ref, address = start()
+        gc.collect()
+        self.assertIsNone(ref())
+        # The runtime releases its sockets in the background during GC.
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                socket.create_connection(address, timeout=0.2).close()
+            except OSError:
+                return
+            time.sleep(0.01)
+        self.fail("listener still accepting connections after collection")
+
     def test_no_deadlock_when_callback_attempts_shutdown(self):
         def dispatch(req):
             try:
@@ -237,6 +310,67 @@ class ServerTests(unittest.TestCase):
 
         with Server(self.config, on_request=dispatch) as server:
             self.assertEqual(request(server.addresses["http"]), (200, b"rejected"))
+            self.assertTrue(server.running)
+
+    def test_hook_can_request_stop_directly_or_via_another_thread(self):
+        def dispatch(req):
+            if req.path == "/direct":
+                server.stop(wait=False)
+            else:
+                pool.submit(server.stop).result(timeout=2)
+            return Response(200, "done")
+
+        self.config["server"] = {"graceful_shutdown_timeout_ms": 1000}
+        server = Server(self.config, on_request=dispatch)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for path in ("/delegated", "/direct"):
+                with self.subTest(path=path), server:
+                    self.assertEqual(
+                        request(server.addresses["http"], path), (200, b"done")
+                    )
+                    self.assertFalse(server.running)
+
+    def test_hook_can_read_state_during_blocking_shutdown(self):
+        entered = threading.Event()
+        release = threading.Event()
+        observed = []
+
+        def dispatch(req):
+            entered.set()
+            if not release.wait(5):
+                return Response(503, "timeout")
+            observed.append((server.running, server.addresses, server.generation))
+            return Response(200, "done")
+
+        with (
+            Server(self.config, on_request=dispatch) as server,
+            ThreadPoolExecutor(2) as pool,
+        ):
+            addresses = server.addresses
+            generation = server.reload()
+            response = pool.submit(request, addresses["http"])
+            try:
+                self.assertTrue(entered.wait(5))
+                stopping = pool.submit(server.stop, wait=True)
+                deadline = time.monotonic() + 3
+                while server.running and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertFalse(server.running)
+                self.assertFalse(stopping.done())
+                server.addresses.clear()  # Readers must receive independent snapshots.
+                for operation in (server.start, server.reload):
+                    with self.assertRaisesRegex(RuntimeError, "stopping"):
+                        operation()
+            finally:
+                release.set()
+            self.assertEqual(response.result(timeout=5), (200, b"done"))
+            stopping.result(timeout=5)
+            self.assertEqual(observed, [(False, addresses, generation)])
+            with self.assertRaises(RuntimeError):
+                _ = server.addresses
+            with self.assertRaises(RuntimeError):
+                _ = server.generation
+            server.start()
             self.assertTrue(server.running)
 
     def test_asyncio_can_drain_an_in_flight_request(self):
@@ -257,12 +391,15 @@ class ServerTests(unittest.TestCase):
                     asyncio.to_thread(request, server.addresses["http"])
                 )
                 self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                server.stop(wait=False)
+                self.assertFalse(server.running)
                 asyncio.get_running_loop().call_later(0.1, release.set)
-                await asyncio.to_thread(server.stop)
+                await asyncio.to_thread(server.stop, wait=True)
+                self.assertTrue(release.is_set())
                 self.assertEqual(await response, (200, b"done"))
             finally:
                 release.set()
-                await asyncio.to_thread(server.stop)
+                await asyncio.to_thread(server.stop, wait=True)
 
         asyncio.run(exercise())
 

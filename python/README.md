@@ -55,13 +55,16 @@ You can also use `Server("examples/gateaegis.python.toml", on_request=dispatch)`
 - `start()` returns the instance once the listeners are bound. Each instance owns a background Tokio runtime. Embedding leaves Python signal handlers alone.
 - `server.running` reports the lifecycle state. While running, `server.addresses` maps HTTP(S) listener IDs to address pairs. Use `bind="127.0.0.1:0"` to request an available port.
 - `server.reload()` re-reads the TOML file and its includes or snapshots the current contents of the original dict. Use JSON-compatible data in dicts and file mode for `include`. Reload returns the new generation. Validation errors preserve the previous configuration. Inspect `server.generation` for the active generation. Changing bind addresses requires a restart.
-- `stop()` closes listeners and drains requests within the configured grace period. Use `with` for cleanup even on exceptions. Serialize lifecycle calls outside request hooks.
-- In an asyncio app, use `await asyncio.to_thread(server.start)` at startup and `await asyncio.to_thread(server.stop)` at shutdown. Avoid binding the same port in multiple app workers.
+- `stop()` stops accepting new connections and gives in-flight requests the configured grace period to finish. By default the caller waits for shutdown, except when a Python hook is executing. In that case shutdown continues in the background so the hook can finish even if it is waiting for the caller.
+- Use `stop(wait=False)` to request shutdown from inside a hook. Calling `stop()` or `stop(wait=True)` directly in a hook raises `RuntimeError`. To wait for shutdown, use `with Server(...)` or call `stop(wait=True)` from a thread the hook does not depend on. Both also wait for a shutdown already in progress.
+- During shutdown, `running` is false. The last `addresses` and `generation` remain readable until shutdown finishes. Wait for completion before calling `start()` again. Both `start()` and `reload()` raise `RuntimeError` while the server is stopping.
+- In an asyncio app, use `await asyncio.to_thread(server.start)` at startup and `await asyncio.to_thread(server.stop, wait=True)` at shutdown. Avoid binding the same port in multiple app workers.
 
 ### Request hooks
 
 With no hook, the data path stays in Rust. Supply a short, thread-safe synchronous `on_request` callback. Up to 16 callbacks may run concurrently per instance. Already running Python code can outlive the shutdown deadline.
 
+- `Server` rejects async functions, async generators and objects with an async `__call__` at registration, including those wrapped in `functools.partial`. If a synchronous hook returns a coroutine, the server closes it and reports an invalid return.
 - Inspect `request.method`, `host`, normalized `path`, `query`, `route_id` and `headers`. Headers are a list of lowercase name and byte value pairs. Request bodies stay in Rust.
 - Return `None` to continue, `Response(status, body)` for a UTF-8 text reply or, on proxy routes, `Upstream("id")` to choose a configured upstream.
 - Exceptions and invalid returns are reported to `sys.unraisablehook`. The proxy sends a generic HTTP 500 and skips forwarding.
