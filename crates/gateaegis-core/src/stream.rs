@@ -734,6 +734,7 @@ pub(crate) struct CompiledStreamListener {
 
 /// Immutable per-generation L4 stream data-plane snapshot swapped atomically on reload.
 pub(crate) struct StreamDataPlane {
+    pub(crate) generation: u64,
     pub(crate) upstreams: HashMap<String, Arc<StreamUpstreamRuntime>>,
     pub(crate) listeners: HashMap<String, Arc<CompiledStreamListener>>,
     pub(crate) trusted_proxies: Vec<IpNet>,
@@ -747,6 +748,7 @@ impl StreamDataPlane {
         listener_tls: &HashMap<String, TlsAcceptor>,
         trusted_proxies: Vec<IpNet>,
         wasm_plugins: Arc<HashMap<String, Arc<WasmPluginRuntime>>>,
+        generation: u64,
         prev: Option<&Self>,
     ) -> Result<Self, Error> {
         let mut upstreams = HashMap::with_capacity(upstream_cfgs.len());
@@ -817,6 +819,7 @@ impl StreamDataPlane {
         }
 
         Ok(Self {
+            generation,
             upstreams,
             listeners,
             trusted_proxies,
@@ -910,18 +913,19 @@ pub(crate) async fn run_tcp_stream_listener(
                 };
                 let _ = stream.set_nodelay(true);
 
+                let plane = ctx.plane.load();
+                let security = ctx.metrics.security("stream_tcp", &ctx.id, plane.generation, Some(peer_addr.ip()));
                 let Ok(global_permit) = Arc::clone(&ctx.conn_permits).try_acquire_owned() else {
                     ctx.metrics.inc_connection_shed();
+                    security.limit("connection_limit");
                     continue;
                 };
-                let current_cap = ctx
-                    .plane
-                    .load()
-                    .listeners
+                let current_cap = plane.listeners
                     .get(&ctx.id)
                     .map_or(DEFAULT_STREAM_MAX_CONNECTIONS, |l| l.max_connections);
                 let Some(listener_guard) = try_acquire_dynamic_cap(&active_count, current_cap) else {
                     ctx.metrics.inc_connection_shed();
+                    security.limit("stream_listener_connection_limit");
                     continue;
                 };
                 ctx.metrics.inc_connection_accepted();
@@ -967,6 +971,9 @@ async fn handle_tcp_stream(
         return;
     };
 
+    let security =
+        ctx.metrics
+            .security("stream_tcp", &ctx.id, plane.generation, Some(raw_peer.ip()));
     let mut effective_peer = raw_peer;
     let mut effective_dst = client.local_addr().unwrap_or(ctx.local_addr);
 
@@ -978,6 +985,7 @@ async fn handle_tcp_stream(
             .any(|net| net.contains(raw_peer.ip()));
         if !peer_trusted {
             ctx.metrics.inc_stream_acl_denied();
+            security.deny("proxy_peer_untrusted");
             emit_stream_log(
                 listener.logger.as_deref(),
                 &listener.id,
@@ -1004,6 +1012,7 @@ async fn handle_tcp_stream(
                 effective_dst = dst;
             }
         } else {
+            security.deny("proxy_header_invalid_or_timeout");
             emit_stream_log(
                 listener.logger.as_deref(),
                 &listener.id,
@@ -1022,9 +1031,14 @@ async fn handle_tcp_stream(
         }
     }
 
+    let security = crate::security_log::SecurityContext {
+        source_ip: Some(effective_peer.ip()),
+        ..security
+    };
     // 2. L4 IP ACL check.
     if !listener.acl.is_allowed(effective_peer.ip()) {
         ctx.metrics.inc_stream_acl_denied();
+        security.deny("stream_acl");
         emit_stream_log(
             listener.logger.as_deref(),
             &listener.id,
@@ -1047,6 +1061,7 @@ async fn handle_tcp_stream(
         let headers = http::HeaderMap::new();
         let Some(permit) = limiter.try_acquire(effective_peer.ip(), &headers) else {
             ctx.metrics.inc_connection_shed();
+            security.limit("stream_per_ip_limit");
             emit_stream_log(
                 listener.logger.as_deref(),
                 &listener.id,
@@ -1072,6 +1087,7 @@ async fn handle_tcp_stream(
     if let Some(acceptor) = &listener.tls_acceptor {
         let Ok(hs_permit) = Arc::clone(&ctx.handshake_permits).try_acquire_owned() else {
             ctx.metrics.inc_handshake_shed();
+            security.limit("tls_handshake_concurrency_limit");
             emit_stream_log(
                 listener.logger.as_deref(),
                 &listener.id,
@@ -1099,8 +1115,9 @@ async fn handle_tcp_stream(
                 ctx.metrics.inc_handshake_succeeded();
                 s
             }
-            Ok(Err(_)) => {
+            Ok(Err(err)) => {
                 ctx.metrics.inc_handshake_failed();
+                security.deny(crate::security_log::tls_rejection(&err));
                 emit_stream_log(
                     listener.logger.as_deref(),
                     &listener.id,
@@ -1119,6 +1136,7 @@ async fn handle_tcp_stream(
             }
             Err(_) => {
                 ctx.metrics.inc_handshake_timed_out();
+                security.deny("tls_handshake_timeout");
                 emit_stream_log(
                     listener.logger.as_deref(),
                     &listener.id,
@@ -1171,6 +1189,7 @@ async fn handle_tcp_stream(
             {
                 Ok(parsed) => parsed,
                 Err(PrereadAbort::Timeout) => {
+                    security.deny("tls_preread_timeout");
                     emit_stream_log(
                         listener.logger.as_deref(),
                         &listener.id,
@@ -1197,6 +1216,7 @@ async fn handle_tcp_stream(
 
         let Some((up_id, matched_rule)) = StreamDataPlane::resolve_route(&listener, sni, alpns)
         else {
+            security.deny("tls_preread_route_missing");
             emit_stream_log(
                 listener.logger.as_deref(),
                 &listener.id,
@@ -1287,7 +1307,7 @@ async fn invoke_stream_open_hooks(
             }
             Err(err) => {
                 ctx.metrics.inc_wasm_trap();
-                tracing::warn!(plugin = %plugin.id(), listener = %listener.id, error = ?err, "WASM stream-open hook trapped or saturated");
+                tracing::warn!(plugin = %plugin.id(), listener = %listener.id, reason = err.log_code(), "WASM stream-open hook trapped or saturated");
                 if !plugin.fail_open() {
                     return false;
                 }
@@ -1320,7 +1340,7 @@ async fn invoke_stream_close_hooks(
             .await
         {
             ctx.metrics.inc_wasm_trap();
-            tracing::warn!(plugin = %plugin.id(), listener = %listener.id, error = ?err, "WASM stream-close hook trapped or saturated");
+            tracing::warn!(plugin = %plugin.id(), listener = %listener.id, reason = err.log_code(), "WASM stream-close hook trapped or saturated");
         }
     }
 }
@@ -1402,6 +1422,14 @@ async fn forward_tcp_to_upstream<S>(
     };
 
     if !invoke_stream_open_hooks(plane, listener, sni, alpn, client_addr, ctx).await {
+        ctx.metrics
+            .security(
+                "stream_tcp",
+                &ctx.id,
+                plane.generation,
+                Some(client_addr.ip()),
+            )
+            .deny("stream_plugin_denied");
         emit_stream_log(
             listener.logger.as_deref(),
             &listener.id,
@@ -1856,8 +1884,10 @@ pub(crate) async fn run_udp_stream_listener(
                 let Some(listener) = plane.listeners.get(&ctx.id).cloned() else {
                     continue;
                 };
+                let security = ctx.metrics.security("stream_udp", &ctx.id, plane.generation, Some(peer_addr.ip()));
                 if !listener.acl.is_allowed(peer_addr.ip()) {
                     ctx.metrics.inc_stream_acl_denied();
+                    security.deny("stream_acl");
                     emit_stream_log(
                         listener.logger.as_deref(),
                         &listener.id,
@@ -1876,6 +1906,7 @@ pub(crate) async fn run_udp_stream_listener(
                 }
                 if sessions.len() >= listener.max_connections {
                     ctx.metrics.inc_connection_shed();
+                    security.limit("stream_listener_connection_limit");
                     emit_stream_log(
                         listener.logger.as_deref(),
                         &listener.id,
@@ -1896,6 +1927,7 @@ pub(crate) async fn run_udp_stream_listener(
                     let headers = http::HeaderMap::new();
                     let Some(p) = limiter.try_acquire(peer_addr.ip(), &headers) else {
                         ctx.metrics.inc_connection_shed();
+                        security.limit("stream_per_ip_limit");
                         emit_stream_log(
                             listener.logger.as_deref(),
                             &listener.id,
@@ -2109,8 +2141,16 @@ fn emit_stream_log(
         client_ip: ip_str,
         upstream,
         endpoint,
-        sni,
-        alpn,
+        sni: sni.filter(|name| {
+            name.len() <= 253
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        }),
+        alpn: alpn.map(|value| match value {
+            "h2" | "h3" | "http/1.1" | "acme-tls/1" | "moq-00" => value,
+            _ => "[redacted]",
+        }),
         status,
         bytes_in,
         bytes_out,

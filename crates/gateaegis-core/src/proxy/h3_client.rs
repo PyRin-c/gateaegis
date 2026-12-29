@@ -420,8 +420,8 @@ async fn connect(
     let connection = match tokio::time::timeout_at(expires, connecting).await {
         Ok(Ok(connection)) => connection,
         Err(_) | Ok(Err(quinn::ConnectionError::TimedOut)) => return Ok(None),
-        Ok(Err(err)) => {
-            tracing::debug!(upstream = %up.id, %addr, error = %err, "upstream QUIC handshake failed");
+        Ok(Err(_)) => {
+            tracing::debug!(upstream = %up.id, %addr, "upstream QUIC handshake failed");
             return Err(unavailable("upstream QUIC handshake failed"));
         }
     };
@@ -558,11 +558,11 @@ impl RequestSlot {
         )
         .await
         .map_err(|_| timed_out())?
-        .map_err(|err| {
+        .map_err(|_| {
             // A peer GOAWAY can make the H3 sender unusable before QUIC closes.
             // Existing streams keep their leases and can still finish.
             session.draining.store(true, Ordering::Relaxed);
-            tracing::debug!(error = %err, "upstream HTTP/3 request stream failed");
+            tracing::debug!("upstream HTTP/3 request stream failed");
             unavailable("upstream HTTP/3 request stream failed")
         })?;
         Ok((session, stream))
@@ -785,8 +785,8 @@ async fn send_body(
             stream.finished = true;
             Ok(())
         }
-        Err(UploadError::Wire(err)) => {
-            tracing::debug!(error = %err, "upstream HTTP/3 request body failed");
+        Err(UploadError::Wire(_)) => {
+            tracing::debug!("upstream HTTP/3 request body failed");
             Err(unavailable("upstream HTTP/3 request body failed"))
         }
         Err(UploadError::Request(err)) => Err(err),

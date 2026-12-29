@@ -1,0 +1,746 @@
+//! Durable administrative audit records and offline chain verification.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use hmac::{Hmac, KeyInit, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::value::{RawValue, to_raw_value};
+use sha2::Sha256;
+use zeroize::Zeroizing;
+
+const DOMAIN: &[u8] = b"GateAegis audit log v1\0";
+const MAX_LINE: usize = 8 * 1024;
+const GENESIS: [u8; 32] = [0; 32];
+
+/// Startup-only durable audit destination and signing key.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditLogConfig {
+    /// Dedicated JSON Lines file in an existing, restricted directory.
+    pub path: PathBuf,
+    /// Restricted file containing exactly 32 random bytes.
+    pub key_file: PathBuf,
+}
+
+impl AuditLogConfig {
+    pub(crate) fn preflight(&self) -> io::Result<()> {
+        let key = read_key(&self.key_file)?;
+        crate::security_log::check_log_parent(&self.path, false)?;
+        match open_journal(&self.path, false) {
+            Ok(mut file) => scan(&mut file, &key, None).map(|_| ()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            // A running server verifies its own journal. Reading its changing tail
+            // during a live preflight would race a concurrent append.
+            #[cfg(unix)]
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                Ok(())
+            }
+            #[cfg(windows)]
+            Err(error) if error.raw_os_error() == Some(32) => Ok(()), // ERROR_SHARING_VIOLATION
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn open_journal(path: &Path, create: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).append(true).create(create);
+    // Windows sharing rules enforce a single writer and disallow deletion while open.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    let file = crate::security_log::open_protected_file(path, options)?;
+    #[cfg(not(windows))]
+    fs2::FileExt::try_lock_exclusive(&file)?;
+    Ok(file)
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct AuditActor {
+    pub(crate) transport: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) peer: Option<SocketAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) unix_uid: Option<u32>,
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct AuditEvent {
+    pub(crate) actor: AuditActor,
+    pub(crate) authentication: &'static str,
+    pub(crate) endpoint: &'static str,
+    pub(crate) operation: &'static str,
+    pub(crate) target: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) target_id: Option<String>,
+    pub(crate) result: &'static str,
+    pub(crate) reason: &'static str,
+    pub(crate) generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) intent_sequence: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) http_status: Option<u16>,
+}
+
+impl AuditEvent {
+    pub(crate) fn target_id(&mut self, configured_id: &str) {
+        // Only call with a matched, configured ID. Bound its size independently of input limits.
+        if configured_id.len() <= 256 {
+            self.target_id = Some(crate::access_log::sanitize_log_field(configured_id));
+        }
+    }
+
+    pub(crate) fn record_reload_failure(&mut self, failure: &crate::server::ReloadFailure) {
+        self.generation = failure.active_generation;
+        if failure.published {
+            self.result = "published_degraded";
+            self.reason = "reload_published_degraded";
+        } else {
+            self.result = "failed";
+            self.reason = match &failure.error {
+                crate::Error::ConfigParse(_) => "reload_config_parse_failed",
+                crate::Error::ConfigValidation(_) => "reload_config_or_precondition_rejected",
+                crate::Error::Tls(_) => "reload_tls_failed",
+                crate::Error::Io { .. } => "reload_io_failed",
+                _ => "reload_rejected",
+            };
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Line<'a> {
+    sequence: u64,
+    previous_tag: String,
+    tag: String,
+    #[serde(borrow)]
+    record: &'a RawValue,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Head {
+    sequence: u64,
+    tag: [u8; 32],
+}
+
+impl std::fmt::Display for Head {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.sequence, encode_tag(&self.tag))
+    }
+}
+
+impl std::str::FromStr for Head {
+    type Err = io::Error;
+
+    fn from_str(input: &str) -> io::Result<Self> {
+        let invalid = || invalid_data("invalid audit checkpoint");
+        let (sequence, tag) = input.split_once(':').ok_or_else(invalid)?;
+        Ok(Self {
+            sequence: sequence.parse().map_err(|_| invalid())?,
+            tag: decode_tag(tag).ok_or_else(invalid)?,
+        })
+    }
+}
+
+struct Journal {
+    file: File,
+    #[cfg(test)]
+    completion_file: Option<File>,
+    #[cfg(unix)]
+    path: PathBuf,
+    length: u64,
+    key: Zeroizing<[u8; 32]>,
+    session_id: String,
+    head: Head,
+    failed: bool,
+}
+
+pub(crate) struct AuditLog {
+    journal: Mutex<Journal>,
+    pending: Arc<tokio::sync::Semaphore>,
+    failures: AtomicU64,
+}
+
+impl std::fmt::Debug for AuditLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditLog")
+            .field("failures", &self.failures())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuditLog {
+    pub(crate) fn open(config: &AuditLogConfig) -> io::Result<Self> {
+        let key = read_key(&config.key_file)?;
+        let mut nonce = [0; 16];
+        gateaegis_tls::fill_os_random(&mut nonce)
+            .map_err(|_| io::Error::other("audit session ID unavailable"))?;
+        let session_id = format!("{:032x}", u128::from_be_bytes(nonce));
+        let mut file = open_journal(&config.path, true)?;
+        let head = scan(&mut file, &key, None)?;
+        let length = file.seek(io::SeekFrom::End(0))?;
+        // Persist a newly created file's directory entry before admitting operations.
+        file.sync_all()?;
+        #[cfg(unix)]
+        File::open(
+            config
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new(".")),
+        )?
+        .sync_all()?;
+        Ok(Self {
+            journal: Mutex::new(Journal {
+                file,
+                #[cfg(test)]
+                completion_file: None,
+                #[cfg(unix)]
+                path: config.path.clone(),
+                length,
+                key,
+                session_id,
+                head,
+                failed: false,
+            }),
+            pending: Arc::new(tokio::sync::Semaphore::new(32)),
+            failures: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn failures(&self) -> u64 {
+        self.failures.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn append(self: &Arc<Self>, event: AuditEvent) -> io::Result<u64> {
+        let Ok(permit) = Arc::clone(&self.pending).try_acquire_owned() else {
+            let error = io::Error::new(io::ErrorKind::WouldBlock, "audit writer saturated");
+            self.report_failure(&error);
+            return Err(error);
+        };
+        self.write_async(event, Some(permit)).await
+    }
+
+    // The caller holds a mutation permit for the whole operation, including its final write.
+    // Read-only requests and authentication failures cannot consume that capacity.
+    pub(crate) async fn append_mutation(self: &Arc<Self>, event: AuditEvent) -> io::Result<u64> {
+        self.write_async(event, None).await
+    }
+
+    pub(crate) async fn begin_mutation(self: &Arc<Self>, event: &mut AuditEvent) -> io::Result<()> {
+        let mut intent = event.clone();
+        intent.result = "started";
+        intent.reason = "authorized";
+        match self.append_mutation(intent).await {
+            Ok(sequence) => {
+                event.intent_sequence = Some(sequence);
+                Ok(())
+            }
+            Err(error) => {
+                event.reason = "audit_unavailable";
+                Err(error)
+            }
+        }
+    }
+
+    async fn write_async(
+        self: &Arc<Self>,
+        event: AuditEvent,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> io::Result<u64> {
+        let timestamp_ms = crate::telemetry::now_unix_nanos() / 1_000_000;
+        let logger = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let result = logger.write(event, timestamp_ms);
+            if let Err(err) = &result {
+                logger.report_failure(err);
+            }
+            result
+        })
+        .await
+        .map_err(|_| {
+            let error = io::Error::other("audit writer task failed");
+            self.report_failure(&error);
+            error
+        })?
+    }
+
+    fn write(&self, event: AuditEvent, timestamp_ms: u64) -> io::Result<u64> {
+        let mut journal = self
+            .journal
+            .lock()
+            .map_err(|_| io::Error::other("audit journal poisoned"))?;
+        if journal.failed {
+            return Err(io::Error::other("audit journal unavailable"));
+        }
+        let result = journal.append(event, timestamp_ms);
+        if result.is_err() {
+            // After a short write or failed sync the tail is indeterminate.
+            journal.failed = true;
+        }
+        result
+    }
+
+    fn report_failure(&self, err: &io::Error) {
+        let failures = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if failures.is_power_of_two() {
+            tracing::error!(target: "gateaegis::audit", failures, kind = ?err.kind(), "audit record could not be persisted");
+        }
+    }
+}
+
+impl Journal {
+    fn check_file(&self, length: u64) -> io::Result<()> {
+        let open = self.file.metadata()?;
+        if open.len() != length {
+            return Err(invalid_data("audit journal size changed externally"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let named = std::fs::symlink_metadata(&self.path)?;
+            if named.dev() != open.dev() || named.ino() != open.ino() {
+                return Err(invalid_data("audit journal was replaced"));
+            }
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, event: AuditEvent, timestamp_ms: u64) -> io::Result<u64> {
+        #[derive(Serialize)]
+        struct Record<'a> {
+            version: u8,
+            timestamp_ms: u64,
+            session_id: &'a str,
+            #[serde(flatten)]
+            event: AuditEvent,
+        }
+        #[cfg(test)]
+        let is_completion = event.intent_sequence.is_some();
+        let record = to_raw_value(&Record {
+            version: 1,
+            timestamp_ms,
+            session_id: &self.session_id,
+            event,
+        })?;
+        let sequence = self
+            .head
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| invalid_data("audit sequence exhausted"))?;
+        let tag = mac(&self.key, &self.head.tag, sequence, &record)?
+            .finalize()
+            .into_bytes()
+            .into();
+        let mut bytes = serde_json::to_vec(&Line {
+            sequence,
+            previous_tag: encode_tag(&self.head.tag),
+            tag: encode_tag(&tag),
+            record: &record,
+        })?;
+        bytes.push(b'\n');
+        self.check_file(self.length)?;
+        #[cfg(test)]
+        if is_completion && let Some(file) = self.completion_file.take() {
+            self.file = file;
+        }
+        self.file.write_all(&bytes)?;
+        self.file.sync_all()?;
+        let length = self.length + bytes.len() as u64;
+        self.check_file(length)?;
+        self.length = length;
+        self.head = Head { sequence, tag };
+        Ok(sequence)
+    }
+}
+
+/// Verifies a JSON Lines audit journal and returns its current checkpoint (`sequence:tag`).
+/// Supply a previously saved checkpoint to detect rollback or deletion of that prefix.
+pub fn verify(path: &Path, key_file: &Path, checkpoint: Option<&str>) -> io::Result<String> {
+    let key = read_key(key_file)?;
+    let mut file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid_data("audit journal must be a regular file"));
+    }
+    scan(&mut file, &key, checkpoint.map(str::parse).transpose()?).map(|head| head.to_string())
+}
+
+fn scan(file: &mut File, key: &[u8; 32], checkpoint: Option<Head>) -> io::Result<Head> {
+    let mut reader = BufReader::new(file);
+    let mut buffer = Vec::new();
+    let mut head = Head::default();
+    let mut seen_checkpoint = checkpoint.is_none() || checkpoint == Some(head);
+    loop {
+        buffer.clear();
+        if reader
+            .by_ref()
+            .take(MAX_LINE as u64 + 1)
+            .read_until(b'\n', &mut buffer)?
+            == 0
+        {
+            break;
+        }
+        let sequence = head
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| invalid_data("audit sequence exhausted"))?;
+        let invalid = || {
+            invalid_data(format!(
+                "audit integrity check failed at sequence {sequence}"
+            ))
+        };
+        if buffer.len() > MAX_LINE || buffer.last() != Some(&b'\n') {
+            return Err(invalid());
+        }
+        let line: Line<'_> = serde_json::from_slice(&buffer).map_err(|_| invalid())?;
+        let tag = decode_tag(&line.tag).ok_or_else(invalid)?;
+        if line.sequence != sequence || decode_tag(&line.previous_tag) != Some(head.tag) {
+            return Err(invalid());
+        }
+        mac(key, &head.tag, sequence, line.record)?
+            .verify_slice(&tag)
+            .map_err(|_| invalid())?;
+        head = Head { sequence, tag };
+        seen_checkpoint |= checkpoint == Some(head);
+    }
+    if !seen_checkpoint {
+        return Err(invalid_data(
+            "saved audit checkpoint is not in this journal",
+        ));
+    }
+    Ok(head)
+}
+
+fn mac(
+    key: &[u8; 32],
+    previous: &[u8; 32],
+    seq: u64,
+    record: &RawValue,
+) -> io::Result<Hmac<Sha256>> {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(key).map_err(|_| invalid_data("invalid audit key"))?;
+    mac.update(DOMAIN);
+    mac.update(previous);
+    mac.update(&seq.to_be_bytes());
+    mac.update(record.get().as_bytes());
+    Ok(mac)
+}
+
+fn read_key(path: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    let mut file = crate::security_log::open_protected_file(path, options)?;
+    if file.metadata()?.len() != 32 {
+        return Err(invalid_data("audit key file must contain exactly 32 bytes"));
+    }
+    let mut key = Zeroizing::new(GENESIS);
+    file.read_exact(key.as_mut())?;
+    Ok(key)
+}
+
+fn encode_tag(tag: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in tag {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn decode_tag(hex: &str) -> Option<[u8; 32]> {
+    let mut tag = [0; 32];
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    for (i, byte) in tag.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(tag)
+}
+
+fn invalid_data(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, ListenerConfig, UpstreamConfig, UpstreamEndpointConfig};
+    use crate::{AdminClient, ServerBuilder, ServerHandle, UpstreamMutationOp};
+    use gateaegis_platform::AdminEndpoint;
+
+    fn test_config(dir: &Path) -> AuditLogConfig {
+        let config = AuditLogConfig {
+            path: dir.join("audit.log"),
+            key_file: dir.join("audit.key"),
+        };
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        options
+            .open(&config.key_file)
+            .expect("key")
+            .write_all(&[42; 32])
+            .expect("write");
+        config
+    }
+
+    #[tokio::test]
+    async fn write_failure_disables_journal_and_counts_lost_records() {
+        let dir = tempfile::tempdir().expect("dir");
+        let config = test_config(dir.path());
+        let log = Arc::new(AuditLog::open(&config).expect("journal"));
+        assert!(AuditLog::open(&config).is_err(), "exclusive writer");
+        let event = AuditEvent {
+            actor: AuditActor {
+                transport: "loopback_token",
+                peer: None,
+                unix_uid: None,
+            },
+            authentication: "shared_bearer",
+            endpoint: "/reload",
+            operation: "reload",
+            target: "configuration",
+            target_id: None,
+            result: "started",
+            reason: "authorized",
+            generation: 1,
+            expected_generation: None,
+            intent_sequence: None,
+            http_status: None,
+        };
+        let all_reads = log
+            .pending
+            .try_acquire_many(
+                log.pending
+                    .available_permits()
+                    .try_into()
+                    .expect("capacity"),
+            )
+            .expect("saturate reads");
+        assert!(log.append(event.clone()).await.is_err(), "read queue full");
+        log.append_mutation(event.clone())
+            .await
+            .expect("intent persisted despite saturation");
+        log.append_mutation(event.clone())
+            .await
+            .expect("completion capacity survives saturation");
+        drop(all_reads);
+        {
+            let mut journal = log.journal.lock().expect("journal lock");
+            journal.file = File::open(&config.path).expect("read-only file");
+        }
+        assert!(log.append_mutation(event.clone()).await.is_err());
+        assert!(log.journal.lock().expect("journal").failed);
+        assert!(log.append_mutation(event).await.is_err());
+        assert_eq!(log.failures(), 3);
+        let head = verify(&config.path, &config.key_file, None).expect("intact prefix");
+        assert!(head.starts_with("2:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_rejects_insecure_modes_and_file_aliases() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().expect("directory");
+        let cfg = test_config(dir.path());
+        std::fs::set_permissions(&cfg.key_file, std::fs::Permissions::from_mode(0o644))
+            .expect("insecure mode");
+        assert!(AuditLog::open(&cfg).is_err());
+        std::fs::set_permissions(&cfg.key_file, std::fs::Permissions::from_mode(0o600))
+            .expect("secure mode");
+        let alias = dir.path().join("link");
+        symlink(&cfg.key_file, &alias).expect("key symlink");
+        assert!(
+            AuditLog::open(&AuditLogConfig {
+                key_file: alias,
+                ..cfg.clone()
+            })
+            .is_err()
+        );
+        symlink(&cfg.key_file, &cfg.path).expect("journal symlink");
+        assert!(AuditLog::open(&cfg).is_err());
+        assert_eq!(std::fs::metadata(&cfg.key_file).expect("key").len(), 32);
+    }
+
+    async fn start_audited_admin(
+        dir: &Path,
+    ) -> (ServerHandle, AuditLogConfig, SocketAddr, PathBuf) {
+        let audit = test_config(dir);
+        let token_file = dir.join("admin.token");
+        let mut config = Config {
+            admin: Some(AdminEndpoint::LoopbackToken {
+                bind: "127.0.0.1:0".parse().expect("bind"),
+                token_file: token_file.clone(),
+            }),
+            listeners: vec![ListenerConfig {
+                id: "public".into(),
+                bind: "127.0.0.1:0".parse().expect("bind"),
+                ..Default::default()
+            }],
+            upstreams: vec![UpstreamConfig {
+                id: "origin".into(),
+                allow_private_ips: true,
+                endpoints: vec![UpstreamEndpointConfig {
+                    addr: "127.0.0.1:3001".into(),
+                    weight: 1,
+                    backup: false,
+                    down: false,
+                    slow_start_ms: 0,
+                }],
+                ..Default::default()
+            }],
+            ..Config::default()
+        };
+        config.server.audit_log = Some(audit.clone());
+        let handle = ServerBuilder::new(config)
+            .build()
+            .expect("build")
+            .start()
+            .await
+            .expect("server");
+        let bind = handle
+            .bound_admin()
+            .and_then(|admin| admin.local_addr)
+            .expect("bound admin address");
+        (handle, audit, bind, token_file)
+    }
+
+    #[tokio::test]
+    async fn admin_change_requires_durable_intent() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (handle, audit, bind, token_file) = start_audited_admin(dir.path()).await;
+        {
+            let metrics = handle.metrics();
+            let mut journal = metrics
+                .audit_log
+                .as_ref()
+                .expect("audit")
+                .journal
+                .lock()
+                .expect("lock");
+            journal.file = File::open(&audit.path).expect("read-only file");
+        }
+        let client =
+            AdminClient::new(AdminEndpoint::LoopbackToken { bind, token_file }).expect("client");
+        let result = client
+            .mutate_upstream(
+                "origin",
+                UpstreamMutationOp::Add {
+                    address: "127.0.0.1:3002".into(),
+                    weight: 1,
+                    backup: false,
+                    down: false,
+                    slow_start_ms: 0,
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(crate::Error::Admin(message)) if message.ends_with(" 503")));
+        assert_eq!(handle.list_upstreams()[0].endpoints.len(), 1);
+        assert!(
+            handle
+                .metrics()
+                .render_prometheus()
+                .contains("gateaegis_audit_log_failures_total 1")
+        );
+        handle.shutdown_gracefully().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn admin_change_returns_503_if_only_completion_write_fails() {
+        use bytes::Bytes;
+        use http::{Request, StatusCode};
+        use http_body_util::{BodyExt as _, Full};
+        use hyper_util::rt::TokioIo;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let (handle, audit, bind, token_file) = start_audited_admin(dir.path()).await;
+        let metrics = handle.metrics();
+        let log = metrics.audit_log.as_ref().expect("audit");
+        // The intent uses the original writer. Only its linked completion attempts a
+        // real write through a read-only handle, leaving the signed intent intact.
+        log.journal.lock().expect("journal lock").completion_file =
+            Some(File::open(&audit.path).expect("read-only file"));
+
+        let token = std::fs::read_to_string(token_file).expect("token");
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let tcp = tokio::net::TcpStream::connect(bind).await.expect("connect");
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+                .await
+                .expect("handshake");
+            tokio::spawn(conn);
+            let response = sender
+                .send_request(
+                    Request::post("/upstreams/mutate")
+                        .header("host", bind.to_string())
+                        .header("authorization", format!("Bearer {}", token.trim()))
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from_static(
+                            br#"{"upstream":"origin","operation":{"op":"add","address":"127.0.0.1:3002"}}"#,
+                        )))
+                        .expect("request"),
+                )
+                .await
+                .expect("HTTP response");
+            let status = response.status();
+            let body = response.into_body().collect().await.expect("response body");
+            (status, body.to_bytes())
+        })
+        .await
+        .expect("admin response deadline");
+
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("error response");
+        assert_eq!(
+            body["error"],
+            "audit journal unavailable; verify operation state before retrying"
+        );
+        let upstreams = handle.list_upstreams();
+        assert_eq!(upstreams[0].endpoints.len(), 2);
+        assert!(
+            upstreams[0]
+                .endpoints
+                .iter()
+                .any(|e| e.address == "127.0.0.1:3002")
+        );
+        assert_eq!(log.failures(), 1);
+        assert!(log.journal.lock().expect("journal lock").failed);
+        handle.shutdown_gracefully().await.expect("shutdown");
+
+        let text = std::fs::read_to_string(&audit.path).expect("journal");
+        let mut lines = text.lines();
+        let intent: serde_json::Value =
+            serde_json::from_str(lines.next().expect("durable intent")).expect("JSON record");
+        assert_eq!(intent["sequence"], 1);
+        let record = &intent["record"];
+        assert_eq!(record["operation"], "upstream_add");
+        assert_eq!(record["target_id"], "origin");
+        assert_eq!(record["result"], "started");
+        assert_eq!(record["reason"], "authorized");
+        assert!(lines.next().is_none(), "no completion record was persisted");
+        let head = verify(&audit.path, &audit.key_file, None).expect("verified intent");
+        assert!(head.starts_with("1:"));
+    }
+}

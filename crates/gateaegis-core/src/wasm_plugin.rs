@@ -139,6 +139,15 @@ pub enum WasmPluginError {
     Trap(String),
 }
 
+impl WasmPluginError {
+    pub(crate) const fn log_code(&self) -> &'static str {
+        match self {
+            Self::Saturated => "saturated",
+            Self::Trap(_) => "trap",
+        }
+    }
+}
+
 /// Outcome of executing a plugin's `on_request` hook.
 #[derive(Debug)]
 pub enum WasmPluginOutcome {

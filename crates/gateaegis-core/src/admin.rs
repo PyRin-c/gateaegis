@@ -37,6 +37,7 @@ use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
 use crate::Error;
+use crate::audit_log::{AuditActor, AuditEvent};
 use crate::cache::PurgeMode;
 use crate::http_sec::mark_sensitive_headers;
 use crate::lb::{UpstreamMutationOp, UpstreamSummary};
@@ -45,6 +46,7 @@ use crate::receipts::{NUMBER_LEN, Receipt, parse_number};
 use crate::server::{ReloadController, ReloadOutcome};
 
 const ADMIN_MAX_CONCURRENT_CONNS: usize = 16;
+const ADMIN_MAX_MUTATIONS: u16 = 16;
 const ADMIN_MAX_BODY_BYTES: usize = 64 * 1024;
 const RECEIPT_LOOKUP_PATH: &str = "/receipts/lookup";
 const RECEIPT_LOOKUP_MAX_BODY_BYTES: usize = NUMBER_LEN + 64;
@@ -133,6 +135,7 @@ struct AdminContext {
     default_config_path: Option<PathBuf>,
     expected_bearer: Option<Zeroizing<String>>,
     permits: Arc<Semaphore>,
+    mutations: Arc<Semaphore>,
 }
 
 /// Starts the isolated administrative control-plane listener according to `endpoint` and spawns
@@ -168,6 +171,7 @@ pub async fn start_admin_server(
                 default_config_path,
                 expected_bearer: Some(token),
                 permits: Arc::new(Semaphore::new(ADMIN_MAX_CONCURRENT_CONNS)),
+                mutations: Arc::new(Semaphore::new(usize::from(ADMIN_MAX_MUTATIONS))),
             });
             tasks.spawn(run_tcp_admin_loop(tcp, ctx, shutdown));
             Ok(BoundAdmin {
@@ -211,10 +215,12 @@ async fn run_tcp_admin_loop(
             () = wait_shutdown(&mut shutdown) => break,
             Some(_) = conns.join_next(), if !conns.is_empty() => {}
             accept_res = tcp.accept() => {
-                let Ok((stream, _)) = accept_res else {
+                let Ok((stream, peer)) = accept_res else {
                     continue;
                 };
+                let actor = AuditActor { transport: "loopback_token", peer: Some(peer), unix_uid: None };
                 let Ok(permit) = Arc::clone(&ctx.permits).try_acquire_owned() else {
+                    log_admin_limit(&ctx, actor, "admin_connection_limit");
                     drop(stream);
                     continue;
                 };
@@ -222,12 +228,31 @@ async fn run_tcp_admin_loop(
                 let conn_shutdown = shutdown.clone();
                 conns.spawn(async move {
                     let _permit = permit;
-                    serve_admin_io(stream, ctx, conn_shutdown).await;
+                    serve_admin_io(stream, ctx, actor, conn_shutdown).await;
                 });
             }
         }
     }
     while conns.join_next().await.is_some() {}
+    wait_for_admin_mutations(&ctx).await;
+}
+
+async fn wait_for_admin_mutations(ctx: &AdminContext) {
+    let _drained = ctx
+        .mutations
+        .acquire_many(u32::from(ADMIN_MAX_MUTATIONS))
+        .await;
+}
+
+fn log_admin_limit(ctx: &AdminContext, actor: AuditActor, reason: &'static str) {
+    ctx.metrics
+        .security(
+            "admin",
+            actor.transport,
+            ctx.controller.current_generation(),
+            actor.peer.map(|p| p.ip()),
+        )
+        .limit(reason);
 }
 
 #[cfg(unix)]
@@ -322,6 +347,7 @@ fn start_unix_admin(
         default_config_path,
         expected_bearer: None,
         permits: Arc::new(Semaphore::new(ADMIN_MAX_CONCURRENT_CONNS)),
+        mutations: Arc::new(Semaphore::new(usize::from(ADMIN_MAX_MUTATIONS))),
     });
     let cleanup_path = path.to_path_buf();
     tasks.spawn(async move {
@@ -335,7 +361,13 @@ fn start_unix_admin(
                     let Ok((stream, _)) = accept_res else {
                         continue;
                     };
+                    let actor = AuditActor {
+                        transport: "unix_socket",
+                        peer: None,
+                        unix_uid: stream.peer_cred().ok().map(|cred| cred.uid()),
+                    };
                     let Ok(permit) = Arc::clone(&ctx.permits).try_acquire_owned() else {
+                        log_admin_limit(&ctx, actor, "admin_connection_limit");
                         drop(stream);
                         continue;
                     };
@@ -343,12 +375,13 @@ fn start_unix_admin(
                     let conn_shutdown = shutdown.clone();
                     conns.spawn(async move {
                         let _permit = permit;
-                        serve_admin_io(stream, ctx, conn_shutdown).await;
+                        serve_admin_io(stream, ctx, actor, conn_shutdown).await;
                     });
                 }
             }
         }
         while conns.join_next().await.is_some() {}
+        wait_for_admin_mutations(&ctx).await;
         if std::fs::symlink_metadata(&cleanup_path).is_ok_and(|m| m.file_type().is_socket()) {
             let _ = std::fs::remove_file(cleanup_path);
         }
@@ -402,6 +435,7 @@ fn start_named_pipe_admin(
         default_config_path,
         expected_bearer: None,
         permits: Arc::new(Semaphore::new(ADMIN_MAX_CONCURRENT_CONNS)),
+        mutations: Arc::new(Semaphore::new(usize::from(ADMIN_MAX_MUTATIONS))),
     });
 
     tasks.spawn(async move {
@@ -462,7 +496,9 @@ fn start_named_pipe_admin(
                             break;
                         }
                     }
+                    let actor = AuditActor { transport: "windows_named_pipe", peer: None, unix_uid: None };
                     let Ok(permit) = Arc::clone(&ctx.permits).try_acquire_owned() else {
+                        log_admin_limit(&ctx, actor, "admin_connection_limit");
                         drop(connected);
                         continue;
                     };
@@ -470,12 +506,13 @@ fn start_named_pipe_admin(
                     let conn_shutdown = shutdown.clone();
                     conns.spawn(async move {
                         let _permit = permit;
-                        serve_admin_io(connected, ctx, conn_shutdown).await;
+                        serve_admin_io(connected, ctx, actor, conn_shutdown).await;
                     });
                 }
             }
         }
         while conns.join_next().await.is_some() {}
+        wait_for_admin_mutations(&ctx).await;
     });
 
     Ok(BoundAdmin {
@@ -499,13 +536,17 @@ fn start_named_pipe_admin(
     )))
 }
 
-async fn serve_admin_io<S>(stream: S, ctx: Arc<AdminContext>, mut shutdown: watch::Receiver<bool>)
-where
+async fn serve_admin_io<S>(
+    stream: S,
+    ctx: Arc<AdminContext>,
+    actor: AuditActor,
+    mut shutdown: watch::Receiver<bool>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
         let ctx = Arc::clone(&ctx);
-        async move { Ok::<_, core::convert::Infallible>(handle_admin_request(&ctx, req).await) }
+        async move { Ok::<_, core::convert::Infallible>(handle_admin_request(ctx, actor, req).await) }
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
@@ -528,10 +569,39 @@ where
 }
 
 async fn handle_admin_request(
-    ctx: &AdminContext,
+    ctx: Arc<AdminContext>,
+    actor: AuditActor,
     mut req: Request<hyper::body::Incoming>,
 ) -> Response<Full<Bytes>> {
     mark_sensitive_headers(req.headers_mut());
+    let (endpoint, operation, target, mutation) = match (req.method(), req.uri().path()) {
+        (&Method::GET, "/healthz") => ("/healthz", "read_health", "server", false),
+        (&Method::GET, "/metrics") => ("/metrics", "read_metrics", "server", false),
+        (&Method::GET, "/upstreams") => ("/upstreams", "list_upstreams", "upstreams", false),
+        (&Method::POST, "/upstreams/mutate") => {
+            ("/upstreams/mutate", "mutate_upstream", "upstream", true)
+        }
+        (&Method::POST, "/reload") => ("/reload", "reload", "configuration", true),
+        (&Method::POST, "/cache/purge") => ("/cache/purge", "purge_cache", "cache", true),
+        (&Method::POST, RECEIPT_LOOKUP_PATH) => {
+            (RECEIPT_LOOKUP_PATH, "lookup_receipt", "receipt", false)
+        }
+        _ => ("unknown", "unknown", "unknown", false),
+    };
+    let mut event = AuditEvent {
+        actor,
+        authentication: "os_endpoint",
+        endpoint,
+        operation,
+        target,
+        target_id: None,
+        result: "failed",
+        reason: "request_failed",
+        generation: ctx.controller.current_generation(),
+        expected_generation: None,
+        intent_sequence: None,
+        http_status: None,
+    };
     // 1. Constant-time Bearer token verification for `LoopbackToken`.
     if let Some(expected) = &ctx.expected_bearer {
         let provided = req
@@ -542,6 +612,25 @@ async fn handle_admin_request(
         let authorized =
             provided.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
         if !authorized {
+            event.authentication = "bearer_rejected";
+            event.result = "denied";
+            event.reason = if provided.is_some() {
+                "admin_bearer_invalid"
+            } else {
+                "admin_bearer_missing_or_malformed"
+            };
+            event.http_status = Some(401);
+            ctx.metrics
+                .security(
+                    "admin",
+                    actor.transport,
+                    event.generation,
+                    actor.peer.map(|p| p.ip()),
+                )
+                .http(event.reason, None, StatusCode::UNAUTHORIZED);
+            if let Some(log) = &ctx.metrics.audit_log {
+                let _ = log.append(event).await;
+            }
             let mut response = admin_json_response(
                 StatusCode::UNAUTHORIZED,
                 r#"{"error":"missing or invalid admin bearer token"}"#,
@@ -551,18 +640,58 @@ async fn handle_admin_request(
             }
             return response;
         }
+        event.authentication = "shared_bearer";
     }
 
-    match (req.method(), req.uri().path()) {
-        (&Method::GET, "/healthz") => {
+    if mutation && ctx.metrics.audit_log.is_some() {
+        let Ok(permit) = Arc::clone(&ctx.mutations).try_acquire_owned() else {
+            log_admin_limit(&ctx, actor, "admin_mutation_limit");
+            event.result = "denied";
+            event.reason = "admin_mutation_limit";
+            event.http_status = Some(503);
+            if let Some(log) = &ctx.metrics.audit_log {
+                let _ = log.append(event).await;
+            }
+            return admin_json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"error":"admin mutation limit reached"}"#,
+            );
+        };
+        // HTTP disconnects do not cancel an admitted audited operation or its completion record.
+        return tokio::spawn(async move {
+            let _permit = permit;
+            dispatch_and_audit(&ctx, req, event, true).await
+        })
+        .await
+        .unwrap_or_else(|_| audit_unavailable());
+    }
+    dispatch_and_audit(&ctx, req, event, false).await
+}
+
+fn audit_unavailable() -> Response<Full<Bytes>> {
+    admin_json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        r#"{"error":"audit journal unavailable; verify operation state before retrying"}"#,
+    )
+}
+
+async fn dispatch_and_audit(
+    ctx: &AdminContext,
+    req: Request<hyper::body::Incoming>,
+    mut event: AuditEvent,
+    mutation: bool,
+) -> Response<Full<Bytes>> {
+    let response = match event.endpoint {
+        "/healthz" => {
+            event.generation = ctx.controller.current_generation();
             let body = serde_json::to_string(&HealthzResponse {
                 status: "ok",
-                generation: ctx.controller.current_generation(),
+                generation: event.generation,
             })
             .unwrap_or_else(|_| r#"{"status":"ok"}"#.to_string());
             admin_json_response(StatusCode::OK, body)
         }
-        (&Method::GET, "/metrics") => {
+        "/metrics" => {
             let upstreams = ctx.controller.list_upstreams();
             let prom = ctx.metrics.render_prometheus_with_upstreams(&upstreams);
             let mut resp = Response::new(Full::new(Bytes::from(prom)));
@@ -573,11 +702,11 @@ async fn handle_admin_request(
             );
             resp
         }
-        (&Method::GET, "/upstreams") => handle_admin_list_upstreams(ctx),
-        (&Method::POST, "/upstreams/mutate") => handle_admin_mutate_upstream(ctx, req).await,
-        (&Method::POST, "/reload") => handle_admin_reload(ctx, req).await,
-        (&Method::POST, "/cache/purge") => handle_admin_purge(ctx, req).await,
-        (&Method::POST, RECEIPT_LOOKUP_PATH) => {
+        "/upstreams" => handle_admin_list_upstreams(ctx),
+        "/upstreams/mutate" => handle_admin_mutate_upstream(ctx, req, &mut event).await,
+        "/reload" => handle_admin_reload(ctx, req, &mut event).await,
+        "/cache/purge" => handle_admin_purge(ctx, req, &mut event).await,
+        RECEIPT_LOOKUP_PATH => {
             let mut response = handle_receipt_lookup(ctx, req).await;
             receipt_no_store(&mut response);
             response
@@ -586,7 +715,42 @@ async fn handle_admin_request(
             StatusCode::NOT_FOUND,
             r#"{"error":"unknown admin endpoint"}"#,
         ),
+    };
+    if let Some(log) = &ctx.metrics.audit_log {
+        if event.reason == "audit_unavailable" {
+            return response;
+        }
+        let status = response.status();
+        event.http_status = Some(status.as_u16());
+        if status.is_success() {
+            event.result = "succeeded";
+            event.reason = "completed";
+        } else if event.reason == "request_failed" {
+            event.reason = match status {
+                StatusCode::NOT_FOUND if event.endpoint == "unknown" => "unknown_admin_endpoint",
+                StatusCode::NOT_FOUND => "target_not_found",
+                StatusCode::PAYLOAD_TOO_LARGE => "body_unreadable_or_too_large",
+                StatusCode::BAD_REQUEST => "invalid_request",
+                _ => "operation_failed",
+            };
+        }
+        let written = if mutation {
+            log.append_mutation(event).await
+        } else {
+            log.append(event).await
+        };
+        if written.is_err() && mutation {
+            return audit_unavailable();
+        }
     }
+    response
+}
+
+async fn audit_intent(ctx: &AdminContext, event: &mut AuditEvent) -> bool {
+    let Some(log) = &ctx.metrics.audit_log else {
+        return true;
+    };
+    log.begin_mutation(event).await.is_ok()
 }
 
 fn receipt_no_store(response: &mut Response<Full<Bytes>>) {
@@ -638,6 +802,7 @@ async fn handle_receipt_lookup(
 async fn handle_admin_reload(
     ctx: &AdminContext,
     req: Request<hyper::body::Incoming>,
+    event: &mut AuditEvent,
 ) -> Response<Full<Bytes>> {
     let query_force = req
         .uri()
@@ -675,6 +840,7 @@ async fn handle_admin_reload(
     // Only reload the server's configured startup config file path; never allow HTTP clients to
     // supply an arbitrary filesystem or UNC path (C-3).
     let Some(cfg_path) = ctx.default_config_path.as_deref() else {
+        event.reason = "startup_config_unavailable";
         return admin_json_response(
             StatusCode::BAD_REQUEST,
             r#"{"error":"server has no startup config file path configured for reload"}"#,
@@ -683,27 +849,39 @@ async fn handle_admin_reload(
 
     drop(bytes);
     let force = parsed.force_ticket_rotation || query_force;
+    if parsed.expected_generation.is_some() != parsed.expected_config_sha256.is_some() {
+        event.reason = "incomplete_reload_preconditions";
+        return admin_json_response(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"both reload preconditions are required"}"#,
+        );
+    }
+    if parsed.expected_generation.is_some() {
+        event.operation = "conditional_reload";
+    }
+    event.expected_generation = parsed.expected_generation;
     let result = match (parsed.expected_generation, parsed.expected_config_sha256) {
-        (None, None) => ctx.controller.reload_from_file(cfg_path, force).await,
         (Some(generation), Some(hash)) => {
             ctx.controller
-                .reload_if_current(cfg_path, generation, hash, force)
+                .reload_if_current(cfg_path, generation, hash, force, event)
                 .await
         }
         _ => {
-            return admin_json_response(
-                StatusCode::BAD_REQUEST,
-                r#"{"error":"both reload preconditions are required"}"#,
-            );
+            ctx.controller
+                .reload_from_file_detailed(cfg_path, force, Some(event))
+                .await
         }
     };
     match result {
         Ok(outcome) => {
+            event.generation = outcome.generation;
             let body = serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".to_string());
             admin_json_response(StatusCode::OK, body)
         }
-        Err(err) => {
-            let body = serde_json::json!({ "error": err.to_string() }).to_string();
+        Err(_) if event.reason == "audit_unavailable" => audit_unavailable(),
+        Err(failure) => {
+            event.record_reload_failure(&failure);
+            let body = serde_json::json!({ "error": failure.error.to_string() }).to_string();
             admin_json_response(StatusCode::UNPROCESSABLE_ENTITY, body)
         }
     }
@@ -718,6 +896,7 @@ fn handle_admin_list_upstreams(ctx: &AdminContext) -> Response<Full<Bytes>> {
 async fn handle_admin_mutate_upstream(
     ctx: &AdminContext,
     req: Request<hyper::body::Incoming>,
+    event: &mut AuditEvent,
 ) -> Response<Full<Bytes>> {
     let Ok(collected) = Limited::new(req.into_body(), ADMIN_MAX_BODY_BYTES)
         .collect()
@@ -737,6 +916,26 @@ async fn handle_admin_mutate_upstream(
             );
         }
     };
+    event.operation = match &parsed.operation {
+        UpstreamMutationOp::Add { .. } => "upstream_add",
+        UpstreamMutationOp::Remove { .. } => "upstream_remove",
+        UpstreamMutationOp::Update { .. } => "upstream_update",
+    };
+    let _generation_lock = if ctx.metrics.audit_log.is_some() {
+        let lock = ctx.controller.lock_management_generation().await;
+        event.generation = ctx.controller.current_generation();
+        if ctx.controller.has_upstream(&parsed.upstream) {
+            event.target_id(&parsed.upstream);
+        } else {
+            event.reason = "upstream_not_found";
+        }
+        Some(lock)
+    } else {
+        None
+    };
+    if !audit_intent(ctx, event).await {
+        return audit_unavailable();
+    }
     match ctx
         .controller
         .mutate_upstream(&parsed.upstream, parsed.operation)
@@ -746,6 +945,9 @@ async fn handle_admin_mutate_upstream(
             admin_json_response(StatusCode::OK, body)
         }
         Err(err) => {
+            if event.reason == "request_failed" {
+                event.reason = "upstream_mutation_rejected";
+            }
             let body = serde_json::json!({ "error": err.to_string() }).to_string();
             admin_json_response(StatusCode::UNPROCESSABLE_ENTITY, body)
         }
@@ -755,6 +957,7 @@ async fn handle_admin_mutate_upstream(
 async fn handle_admin_purge(
     ctx: &AdminContext,
     req: Request<hyper::body::Incoming>,
+    event: &mut AuditEvent,
 ) -> Response<Full<Bytes>> {
     let Ok(collected) = Limited::new(req.into_body(), ADMIN_MAX_BODY_BYTES)
         .collect()
@@ -774,6 +977,26 @@ async fn handle_admin_purge(
             );
         }
     };
+    event.operation = match parsed.mode {
+        PurgeMode::Exact => "cache_purge_exact",
+        PurgeMode::Prefix => "cache_purge_prefix",
+        PurgeMode::Tag => "cache_purge_tag",
+    };
+    let _generation_lock = if ctx.metrics.audit_log.is_some() {
+        let lock = ctx.controller.lock_management_generation().await;
+        event.generation = ctx.controller.current_generation();
+        if ctx.controller.has_cache(&parsed.cache) {
+            event.target_id(&parsed.cache);
+        } else {
+            event.reason = "cache_not_found";
+        }
+        Some(lock)
+    } else {
+        None
+    };
+    if !audit_intent(ctx, event).await {
+        return audit_unavailable();
+    }
 
     match ctx
         .controller
@@ -786,6 +1009,9 @@ async fn handle_admin_purge(
             admin_json_response(StatusCode::OK, body)
         }
         Err(err) => {
+            if event.reason == "request_failed" {
+                event.reason = "cache_purge_failed";
+            }
             let body = serde_json::json!({ "error": err.to_string() }).to_string();
             admin_json_response(
                 if matches!(&err, Error::ConfigValidation(msg) if msg.starts_with("unknown cache"))
@@ -1102,11 +1328,9 @@ impl AdminClient {
     ) -> Result<Bytes, Error> {
         let (status, body) = self.send_request_raw(method, path, body).await?;
         if !status.is_success() {
-            let msg = String::from_utf8_lossy(&body);
             return Err(Error::Admin(format!(
-                "admin API returned HTTP {}: {}",
-                status.as_u16(),
-                msg.trim()
+                "admin API returned HTTP {}",
+                status.as_u16()
             )));
         }
         Ok(body)

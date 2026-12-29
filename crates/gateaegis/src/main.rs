@@ -96,6 +96,18 @@ enum Commands {
         #[arg(long)]
         force_ticket_rotation: bool,
     },
+    /// Verify an audit journal and print its current signed checkpoint.
+    VerifyAudit {
+        /// JSON Lines audit journal, preferably a consistent snapshot.
+        #[arg(long)]
+        log: PathBuf,
+        /// Audit key file.
+        #[arg(long)]
+        key_file: PathBuf,
+        /// Previously saved sequence:tag checkpoint to require in the verified journal.
+        #[arg(long)]
+        checkpoint: Option<String>,
+    },
     /// Query live generation, listener health, and PQC/HTTP metrics from the Admin API.
     Status {
         /// Path to `gateaegis.toml` containing the `[admin]` endpoint configuration.
@@ -443,8 +455,8 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Fleet { action } => fleet::execute(action).await,
-        Commands::Site(command) => report("site", site::run(*command).await),
+        Commands::Fleet { action } => Box::pin(fleet::execute(action)).await,
+        Commands::Site(command) => report("site", Box::pin(site::run(*command)).await),
         Commands::Version => {
             println!("gateaegis {}", env!("CARGO_PKG_VERSION"));
             println!(
@@ -460,6 +472,20 @@ async fn main() -> ExitCode {
             config,
             force_ticket_rotation,
         } => run_reload(&config, force_ticket_rotation).await,
+        Commands::VerifyAudit {
+            log,
+            key_file,
+            checkpoint,
+        } => match gateaegis_core::audit_log::verify(&log, &key_file, checkpoint.as_deref()) {
+            Ok(head) => {
+                println!("{head}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("audit verification failed: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Commands::Status {
             config,
             raw_metrics,
@@ -616,7 +642,7 @@ async fn main() -> ExitCode {
                 }
             },
         },
-        Commands::Run { config } => run_server(&config).await,
+        Commands::Run { config } => Box::pin(run_server(&config)).await,
     }
 }
 
@@ -690,7 +716,11 @@ fn report(label: &str, result: Result<(), Box<dyn std::error::Error>>) -> ExitCo
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{label}: {error}");
+            if let Some(core_error) = error.downcast_ref::<gateaegis_core::Error>() {
+                eprintln!("{label} failed ({})", core_error.log_code());
+            } else {
+                eprintln!("{label}: {error}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -699,12 +729,8 @@ fn report(label: &str, result: Result<(), Box<dyn std::error::Error>>) -> ExitCo
 fn build_admin_client_from_config(path: &Path) -> Result<AdminClient, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|err| format!("failed to read '{}': {err}", path.display()))?;
-    let parsed: AdminOnlyConfig = toml::from_str(&raw).map_err(|err| {
-        format!(
-            "failed to parse [admin] section in '{}': {err}",
-            path.display()
-        )
-    })?;
+    let parsed: AdminOnlyConfig = toml::from_str(&raw)
+        .map_err(|_| format!("failed to parse [admin] section in '{}'", path.display()))?;
     let admin_ep = parsed.admin.ok_or_else(|| {
         format!(
             "configuration '{}' does not define an [admin] control-plane endpoint",
@@ -1454,7 +1480,7 @@ async fn run_server(path: &Path) -> ExitCode {
     let cfg = match Config::load_file(path) {
         Ok(cfg) => cfg,
         Err(err) => {
-            tracing::error!(error = %err, "failed to load configuration");
+            tracing::error!(reason = err.log_code(), "failed to load configuration");
             return ExitCode::FAILURE;
         }
     };
@@ -1475,7 +1501,7 @@ async fn run_server(path: &Path) -> ExitCode {
             }
         }
         Err(err) => {
-            tracing::error!(error = %err, "startup preflight check failed");
+            tracing::error!(reason = err.log_code(), "startup preflight check failed");
             return ExitCode::FAILURE;
         }
     }
@@ -1483,7 +1509,7 @@ async fn run_server(path: &Path) -> ExitCode {
     let server = match ServerBuilder::new(cfg).with_config_path(path).build() {
         Ok(server) => server,
         Err(err) => {
-            tracing::error!(error = %err, "failed to build GateAegis server");
+            tracing::error!(reason = err.log_code(), "failed to build GateAegis server");
             return ExitCode::FAILURE;
         }
     };
@@ -1491,7 +1517,10 @@ async fn run_server(path: &Path) -> ExitCode {
     let handle = match server.start().await {
         Ok(handle) => handle,
         Err(err) => {
-            tracing::error!(error = %err, "failed to start GateAegis listeners");
+            tracing::error!(
+                reason = err.log_code(),
+                "failed to start GateAegis listeners"
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -1545,8 +1574,8 @@ async fn serve_until_shutdown(handle: &gateaegis_core::ServerHandle, path: &Path
                 }
             }
         }
-        tracing::info!(config = %path.display(), "SIGHUP reload signal received");
-        let reload = handle.reload_from_file(path, false);
+        tracing::info!("SIGHUP reload signal received");
+        let reload = handle.reload_from_signal(path);
         tokio::pin!(reload);
         // Keep the same signal future registered when a reload finishes. Queue
         // at most one follow-up for edits made during a read.
@@ -1564,14 +1593,15 @@ async fn serve_until_shutdown(handle: &gateaegis_core::ServerHandle, path: &Path
                     }
                 },
                 result = &mut reload => {
-                    match result {
-                        Ok(outcome) => tracing::info!(
+                    if let Ok(outcome) = result {
+                        tracing::info!(
                             generation = outcome.generation,
                             tls_preserved = ?outcome.tls_preserved,
                             tls_rebuilt = ?outcome.tls_rebuilt,
                             "SIGHUP zero-downtime reload succeeded"
-                        ),
-                        Err(err) => tracing::error!(error = %err, "SIGHUP reload rejected; keeping active generation"),
+                        );
+                    } else {
+                        tracing::error!(generation = handle.current_generation(), "SIGHUP reload did not complete successfully");
                     }
                     break;
                 }

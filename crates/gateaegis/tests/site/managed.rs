@@ -24,12 +24,17 @@ impl Drop for Running {
 }
 
 fn serve(dir: &Path, args: &[&str]) -> (Running, SocketAddr) {
+    serve_with_stderr(dir, args, Stdio::inherit())
+}
+
+fn serve_with_stderr(dir: &Path, args: &[&str], stderr: Stdio) -> (Running, SocketAddr) {
     let mut child = Running(
         site(dir)
             .args(["serve", "--dir", "site"])
             .args(args)
             .env("RUST_LOG", "warn")
             .stdout(Stdio::piped())
+            .stderr(stderr)
             .spawn()
             .unwrap(),
     );
@@ -106,7 +111,9 @@ async fn serve_survives_failed_updates_applies_revocation_and_retires() {
     let key = dir.join("site/ca/issuer.key");
     let away = dir.join("detached.key");
     fs::rename(&key, &away).unwrap();
-    let (mut server, addr) = serve(dir, &[]);
+    let diagnostics = dir.join("site-stderr.log");
+    let stderr = Stdio::from(fs::File::create(&diagnostics).unwrap());
+    let (mut server, addr) = serve_with_stderr(dir, &[], stderr);
     fs::rename(away, key).unwrap();
     assert!(accepts(addr, &one).await);
     let old = peer(dir, addr, "two.p12").await;
@@ -116,7 +123,7 @@ async fn serve_survives_failed_updates_applies_revocation_and_retires() {
     let previous = fs::read(&pem).unwrap();
     cli(dir, &["renew", "--dir", "site"], true);
     let updated = fs::read(&pem).unwrap();
-    fs::write(&path, b"[incomplete").unwrap();
+    fs::write(&path, b"[incomplete-SYNTHETIC_SITE_TOKEN").unwrap();
     fs::write(&pem, b"").unwrap();
     sleep(Duration::from_millis(2350)).await;
     assert_eq!(old, peer(dir, addr, "two.p12").await);
@@ -178,6 +185,9 @@ async fn serve_survives_failed_updates_applies_revocation_and_retires() {
     })
     .await
     .unwrap();
+    let stderr = fs::read_to_string(diagnostics).unwrap();
+    assert!(stderr.contains("Site refresh failed (config_parse)"));
+    assert!(!stderr.contains("SYNTHETIC_SITE_TOKEN"));
 }
 
 #[tokio::test]

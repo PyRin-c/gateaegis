@@ -24,6 +24,7 @@ gateaegis-platform.workspace = true
 gateaegis-tls.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true
+hmac = "0.13"
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
@@ -50,6 +51,9 @@ toml.workspace = true
 tracing.workspace = true
 wasmi.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 memmap2.workspace = true

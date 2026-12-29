@@ -56,13 +56,24 @@ fn revision(dir: &Path, mtls: bool) -> Result<Revision> {
     })
 }
 
+fn monitor_error_code(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    if let Some(error) = error.downcast_ref::<gateaegis_core::Error>() {
+        error.log_code()
+    } else if error.is::<std::io::Error>() {
+        "io"
+    } else {
+        "site_runtime"
+    }
+}
+
 fn next_renewal(dir: &Path, ca: Option<&Path>, pass: &Password) -> Instant {
     let fresh = pass.file_retry();
     let result = ServerIssuer::load(dir, ca, fresh.as_ref().unwrap_or(pass))
         .and_then(|issuer| renew(dir, &issuer, true));
     let delay = if let Err(err) = result {
         eprintln!(
-            "Certificate renewal failed: {err}. Retrying in 60 seconds while the current certificate remains valid."
+            "Certificate renewal failed ({}). Retrying in 60 seconds while the current certificate remains valid.",
+            monitor_error_code(err.as_ref())
         );
         60
     } else {
@@ -110,7 +121,7 @@ impl Monitor {
         server: &ServerHandle,
         mut next: Instant,
     ) -> Result<()> {
-        let mut last_error = String::new();
+        let mut last_error = None;
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
             if matches!(dir.join("retired.toml").try_exists(), Ok(true)) {
@@ -131,14 +142,15 @@ impl Monitor {
                 Err(err) => Err(err),
             };
             if let Err(error) = result {
-                if last_error != error.to_string() {
-                    last_error = error.to_string();
+                let code = monitor_error_code(error.as_ref());
+                if last_error != Some(code) {
+                    last_error = Some(code);
                     eprintln!(
-                        "Site refresh failed: {last_error}. Keeping the active configuration and retrying."
+                        "Site refresh failed ({code}). Keeping the active configuration and retrying."
                     );
                 }
             } else {
-                last_error.clear();
+                last_error = None;
             }
             if self.active.expires <= OffsetDateTime::now_utc().unix_timestamp() {
                 return Err(
