@@ -8,7 +8,7 @@ use gateaegis_core::aegis_guard::{AegisPolicy, PolicyInputError};
 use gateaegis_core::server::ServerBuilder;
 use gateaegis_core::signed_policy::{
     RevisionState, SignedPolicyError, TrustStore, VerifiedPolicy, export_public_key,
-    generate_keypair, sign_file,
+    generate_keypair, migration_output_conflicts, sign_file,
 };
 use serde_json::json;
 
@@ -65,32 +65,29 @@ impl PolicyArgs {
         self.aegis_policy.is_some() || self.require_signed_policy
     }
 
-    pub(super) fn is_output_conflict(&self, path: &Path) -> bool {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let resolved_parent = parent.canonicalize().ok();
-        let destination = path.canonicalize().ok();
-        [&self.aegis_policy, &self.aegis_policy_signature]
+    pub(super) fn is_output_conflict(
+        &self,
+        output: &Path,
+        source: &Path,
+        baseline: Option<&Path>,
+    ) -> bool {
+        migration_output_conflicts(
+            output,
+            [
+                Some(source),
+                baseline,
+                self.aegis_policy.as_deref(),
+                self.aegis_policy_signature.as_deref(),
+            ]
             .into_iter()
-            .flatten()
-            .any(|source| {
-                source
-                    .canonicalize()
-                    .is_ok_and(|source| destination.as_ref() == Some(&source))
-            })
-            || [&self.aegis_policy_trust, &self.aegis_policy_state]
-                .into_iter()
-                .flatten()
-                .any(|dir| {
-                    dir.canonicalize().is_ok_and(|dir| {
-                        resolved_parent
-                            .as_ref()
-                            .is_some_and(|p| p.starts_with(&dir))
-                            || destination.as_ref().is_some_and(|p| p.starts_with(&dir))
-                    })
-                })
+            .flatten(),
+            [
+                self.aegis_policy_trust.as_deref(),
+                self.aegis_policy_state.as_deref(),
+            ]
+            .into_iter()
+            .flatten(),
+        )
     }
 
     pub(super) fn load(&self, json: bool) -> Result<Option<LoadedPolicy>, ExitCode> {

@@ -46,7 +46,9 @@ Each server evaluates a conditional reload with its locally configured Aegis Gua
 
 For signed policies, specify a node's `expected_policy` to require the approved identity during conditional reload. The node verifies the precondition on the server and publishes its observed signed identity and generation in the Fleet receipt. The signed-policy guide covers rollout, restart, and recovery. [Signed policy operations](signed-aegis-policy.md)
 
-A completed signed deployment keeps its acknowledgment after restart when the file matches the journal. The receipt reports the observed policy and generation separately from acceptance of that deployment. An interrupted switch still requires the original startup instance for automatic compensation.
+To re-observe a completed signed deployment, Fleet checks the on-disk configuration digest against its journal, checks signed policy continuity (the same identity or a higher verified revision in the same stream), and verifies live health. The receipt reports the observed policy and generation. An out-of-band reload can change the live configuration while the on-disk digest still matches, so the receipt does not prove the running configuration has those bytes.
+
+A later observed generation leaves the journal's rollback binding intact. After a restart, Fleet can rebind a completed deployment to a fresh startup instance only at generation 1 with the exact same signed policy identity. That same startup condition allows automatic rollback of a settled deployment after restart. An interrupted switch still requires the original startup instance for automatic compensation.
 
 Use a private shared directory with coherent reads, working cross-host
 exclusive file locks and atomic same-directory rename. Set restrictive ACLs,

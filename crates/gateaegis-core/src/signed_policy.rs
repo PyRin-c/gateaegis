@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 use crate::admin::config_digest;
 use crate::aegis_guard::{AegisPolicy, MAX_POLICY_BYTES};
 
+pub use paths::migration_output_conflicts;
 pub(crate) use store::StateLease;
 pub use store::{RevisionState, TrustKey, TrustStore};
 

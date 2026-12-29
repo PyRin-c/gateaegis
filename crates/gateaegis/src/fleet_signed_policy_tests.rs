@@ -329,6 +329,7 @@ async fn settled_signed_release_survives_restart_and_planned_rotation() -> io::R
     let target = fixture.target(1, fixture.identity.clone())?;
     save(&wanted, &target)?;
     fixture.agent.sync(true).await?;
+    let deployed: Journal = load(&fixture.agent.journal)?;
     server
         .shutdown_gracefully()
         .await
@@ -341,6 +342,11 @@ async fn settled_signed_release_survives_restart_and_planned_rotation() -> io::R
     let receipt: Receipt = load(&ack_path)?;
     assert!(receipt.ok);
     assert_eq!(receipt.observed_generation, Some(1));
+    let rebound: Journal = load(&fixture.agent.journal)?;
+    let client = Agent::client(fixture.config.as_bytes())?;
+    assert_eq!(rebound.policy, active(&client).await?.policy);
+    assert_ne!(rebound.policy, deployed.policy);
+    assert_eq!(rebound.generation, 1);
     let rollback = Target {
         rollback: true,
         ..target
@@ -351,12 +357,17 @@ async fn settled_signed_release_survives_restart_and_planned_rotation() -> io::R
     let prior = fixture.target(2, fixture.identity.clone())?;
     save(&wanted, &prior)?;
     fixture.agent.sync(true).await?;
+    let previous_key = fixture.identity.key_id.clone();
+    let prior_journal = read(&fixture.agent.journal)?;
     server
         .shutdown_gracefully()
         .await
         .map_err(io::Error::other)?;
 
-    let private = fixture.agent.store.join("private");
+    let private = fixture.agent.store.join("rotated-private");
+    let public = fixture.agent.store.join("rotated-public");
+    generate_keypair(&private, &public).map_err(io::Error::other)?;
+    fixture.trust.add(&public).map_err(io::Error::other)?;
     fixture.signature = fixture.agent.store.join("rotated.sig");
     fixture.identity = sign_file(
         &fixture.policy,
@@ -366,12 +377,14 @@ async fn settled_signed_release_survives_restart_and_planned_rotation() -> io::R
         9,
     )
     .map_err(io::Error::other)?;
+    assert_ne!(fixture.identity.key_id, previous_key);
     let server = fixture.start().await?;
     fixture.agent.sync(true).await?;
     let receipt: Receipt = load(&ack_path)?;
     assert!(receipt.ok);
     assert_eq!(receipt.target, prior);
     assert_eq!(receipt.verified_policy, Some(fixture.identity.clone()));
+    assert_eq!(read(&fixture.agent.journal)?, prior_journal);
     let next = fixture.target(3, fixture.identity.clone())?;
     save(&wanted, &next)?;
     fixture.agent.sync(true).await?;
@@ -379,6 +392,88 @@ async fn settled_signed_release_survives_restart_and_planned_rotation() -> io::R
     assert!(receipt.ok);
     assert_eq!(receipt.target, next);
     server.shutdown_gracefully().await.map_err(io::Error::other)
+}
+
+#[tokio::test]
+async fn settled_signed_reobservation_does_not_authorize_rollback() -> io::Result<()> {
+    for restart in [false, true] {
+        let fixture = NodeFixture::new("edge", None)?;
+        let mut server = fixture.start().await?;
+        let client = Agent::client(fixture.config.as_bytes())?;
+        let wanted = desired(&fixture.agent.store, &fixture.agent.node);
+        let ack_path = ack(&fixture.agent.store, &fixture.agent.node);
+        let target = fixture.target(1, fixture.identity.clone())?;
+        save(&wanted, &target)?;
+        fixture.agent.sync(true).await?;
+        let deployed = active(&client).await?;
+        let journal = read(&fixture.agent.journal)?;
+        let config = read(&fixture.agent.cfg)?;
+        let backup = read(&fixture.agent.backup)?;
+        if restart {
+            server
+                .shutdown_gracefully()
+                .await
+                .map_err(io::Error::other)?;
+            server = fixture.start().await?;
+            assert_eq!(server.current_generation(), 1);
+        }
+
+        // An out-of-band reload can change the live config while the operator
+        // restores the acknowledged bytes on disk without another reload.
+        let unmanaged = fixture.config.replace("original", "out-of-band");
+        atomic(&fixture.agent.cfg, unmanaged.as_bytes())?;
+        let reloaded = client.reload(false).await.map_err(io::Error::other)?;
+        atomic(&fixture.agent.cfg, &config)?;
+        let live = active(&client).await?;
+        assert_eq!(live.generation, reloaded.generation);
+        assert_eq!(live.policy != deployed.policy, restart);
+        assert_eq!(
+            live.generation,
+            if restart { 2 } else { deployed.generation + 1 }
+        );
+
+        fixture.agent.sync(true).await?;
+        let receipt: Receipt = load(&ack_path)?;
+        assert!(receipt.ok);
+        assert_eq!(receipt.target, target);
+        assert_eq!(receipt.generation, Some(live.generation));
+        assert_eq!(receipt.observed_generation, Some(live.generation));
+        assert_eq!(receipt.verified_policy, Some(fixture.identity.clone()));
+        assert_eq!(read(&fixture.agent.journal)?, journal);
+
+        let rollback = Target {
+            rollback: true,
+            ..target
+        };
+        save(&wanted, &rollback)?;
+        let error = fixture
+            .agent
+            .sync(true)
+            .await
+            .expect_err("ambiguous rollback");
+        assert_eq!(
+            error.to_string(),
+            if restart {
+                "refusing to roll back under a different signed policy or instance"
+            } else {
+                "refusing to roll back an unexpected generation"
+            }
+        );
+        let receipt: Receipt = load(&ack_path)?;
+        assert_eq!(receipt.target, rollback);
+        assert!(!receipt.ok);
+        assert_eq!(receipt.observed_generation, Some(live.generation));
+        assert_eq!(receipt.verified_policy, Some(fixture.identity.clone()));
+        assert_eq!(active(&client).await?, live);
+        assert_eq!(read(&fixture.agent.journal)?, journal);
+        assert_eq!(read(&fixture.agent.cfg)?, config);
+        assert_eq!(read(&fixture.agent.backup)?, backup);
+        server
+            .shutdown_gracefully()
+            .await
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

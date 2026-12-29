@@ -220,17 +220,9 @@ fn prepare(
         return Ok(ExitCode::from(super::POLICY_REJECTED));
     }
     if let Some(path) = output {
-        if options.policy.is_output_conflict(path)
-            || (path.canonicalize().is_ok_and(|destination| {
-                [Some(input), options.baseline.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .any(|source| {
-                        source
-                            .canonicalize()
-                            .is_ok_and(|source| destination == source)
-                    })
-            }))
+        if options
+            .policy
+            .is_output_conflict(path, input, options.baseline.as_deref())
         {
             return Err("migration_output_conflicts_with_input");
         }

@@ -118,3 +118,41 @@ fn path_forms(path: &Path) -> std::io::Result<[PathBuf; 2]> {
         comparison_path(resolved_path(path)?),
     ])
 }
+
+/// Checks whether a migration output would replace a protected input file or
+/// land in a protected directory, including paths with missing ancestors.
+/// Both symlink targets and the names an atomic write would replace are checked.
+pub fn migration_output_conflicts<'a>(
+    output: &Path,
+    files: impl IntoIterator<Item = &'a Path>,
+    directories: impl IntoIterator<Item = &'a Path>,
+) -> bool {
+    let destination: Vec<_> = migration_path_forms(output).collect();
+    files
+        .into_iter()
+        .flat_map(migration_path_forms)
+        .any(|file| destination.contains(&file))
+        || directories
+            .into_iter()
+            .flat_map(migration_path_forms)
+            .any(|dir| destination.iter().any(|path| path.starts_with(&dir)))
+}
+
+fn migration_path_forms(path: &Path) -> impl Iterator<Item = PathBuf> {
+    // Resolve the parent separately so a symlinked parent does not hide the
+    // final name being replaced, even if that name is also a symlink.
+    let entry = path
+        .parent()
+        .zip(path.file_name())
+        .and_then(|(parent, name)| {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            resolved_path(parent)
+                .ok()
+                .map(|parent| comparison_path(parent.join(name)))
+        });
+    path_forms(path).into_iter().flatten().chain(entry)
+}

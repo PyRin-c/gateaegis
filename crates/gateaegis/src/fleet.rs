@@ -564,7 +564,7 @@ struct Live {
     policy: Option<PolicyPrecondition>,
 }
 
-fn continues_policy(journal: &Journal, observed: &Live) -> bool {
+fn continues_policy_stream(journal: &Journal, observed: &Live) -> bool {
     journal
         .policy
         .as_ref()
@@ -576,9 +576,9 @@ fn continues_policy(journal: &Journal, observed: &Live) -> bool {
         })
 }
 
-fn same_policy_restart(journal: &Journal, observed: &Live) -> bool {
-    // Generation 1 and a fresh instance denote a startup from the verified
-    // on-disk configuration. A later live generation is an ambiguous change.
+fn is_same_policy_startup(journal: &Journal, observed: &Live) -> bool {
+    // Rebinding and rollback after a restart require a fresh instance at
+    // generation 1 with the exact same signed policy identity.
     observed.generation == 1
         && journal
             .policy
@@ -771,7 +771,7 @@ impl Agent {
         }
         let observed = active(client).await?;
         let generation = observed.generation;
-        let settled_restart = j.result.is_some() && same_policy_restart(j, &observed);
+        let settled_restart = j.result.is_some() && is_same_policy_startup(j, &observed);
         if !settled_restart && observed.policy != j.policy {
             return Err(invalid(
                 "refusing to roll back under a different signed policy or instance",
@@ -882,6 +882,32 @@ impl Agent {
         result
     }
 
+    async fn verify_settled_observation(
+        &self,
+        client: &AdminClient,
+        observed: &Live,
+        existing: &[u8],
+        journal: &Journal,
+    ) -> io::Result<()> {
+        let hash = if journal.target.rollback {
+            journal.previous_sha256.as_str()
+        } else {
+            journal.target.config_digest()?
+        };
+        if digest(existing) != hash {
+            return Err(invalid("configuration drift"));
+        }
+        if observed.policy != journal.policy && !continues_policy_stream(journal, observed) {
+            return Err(invalid(
+                "signed policy changed outside the acknowledged policy stream",
+            ));
+        }
+        // This checks the disk digest, policy continuity and live health. An
+        // out-of-band reload can leave a healthy generation with different live
+        // configuration bytes. Observation alone grants no rollback authority.
+        self.verify(client, observed).await
+    }
+
     async fn recover_journal(
         &self,
         client: &AdminClient,
@@ -900,21 +926,9 @@ impl Agent {
         }
         if j.target.revision == t.revision || j.result.is_none() {
             if j.target == *t && j.result == Some(true) {
-                let hash = if t.rollback {
-                    j.previous_sha256.as_str()
-                } else {
-                    t.config_digest()?
-                };
-                if digest(existing) != hash {
-                    return Err(invalid("configuration drift"));
-                }
-                if observed.policy != j.policy && !continues_policy(&j, observed) {
-                    return Err(invalid(
-                        "signed policy changed outside the acknowledged policy stream",
-                    ));
-                }
-                self.verify(client, observed).await?;
-                if same_policy_restart(&j, observed) {
+                self.verify_settled_observation(client, observed, existing, &j)
+                    .await?;
+                if is_same_policy_startup(&j, observed) {
                     j.generation = observed.generation;
                     j.policy.clone_from(&observed.policy);
                     save(&self.journal, &j)?;

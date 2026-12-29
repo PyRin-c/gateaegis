@@ -267,9 +267,7 @@ fn signed_nginx_migration_gates_output_without_advancing_revision() {
     let cli = nginx_fixture();
     let identity = cli.sign("policy.sig", "42");
     let state = cli.read("state/revisions.jsonl");
-    let args = ["migrate", "nginx", "nginx.conf", "--json"];
-    let migrate = |destination| [args.as_slice(), SIGNED, &["--output", destination]].concat();
-    let generated = cli.ok(&migrate("candidate.toml"));
+    let generated = cli.ok(&signed_migration_args("candidate.toml"));
     assert_eq!(generated["aegis_guard"]["verified"], identity);
     let checked = cli.ok(&[
         &[
@@ -290,7 +288,7 @@ fn signed_nginx_migration_gates_output_without_advancing_revision() {
         "state/unexpected.toml",
         "trust/unexpected.toml",
     ] {
-        let conflict = cli.run(&migrate(destination));
+        let conflict = cli.run(&signed_migration_args(destination));
         assert_eq!(conflict.status.code(), Some(1));
         let report: Value = serde_json::from_slice(&conflict.stdout).expect("conflict JSON");
         assert_eq!(report["error"], "migration_output_conflicts_with_input");
@@ -304,7 +302,7 @@ fn signed_nginx_migration_gates_output_without_advancing_revision() {
         "policy.toml",
         &[&policy[..], b"# changed after signing\n"].concat(),
     );
-    let invalid = cli.run(&migrate("candidate.toml"));
+    let invalid = cli.run(&signed_migration_args("candidate.toml"));
     assert_eq!(invalid.status.code(), Some(1));
     let report: Value = serde_json::from_slice(&invalid.stdout).expect("signature JSON");
     assert_eq!(report["status"], "error");
@@ -326,7 +324,7 @@ fn signed_nginx_migration_gates_output_without_advancing_revision() {
         )
         .as_bytes(),
     );
-    let overlap = cli.run(&migrate("candidate.toml"));
+    let overlap = cli.run(&signed_migration_args("candidate.toml"));
     assert_eq!(overlap.status.code(), Some(1));
     let report: Value = serde_json::from_slice(&overlap.stdout).expect("overlap JSON");
     assert_eq!(report["error"], "config_validation");
@@ -337,7 +335,7 @@ fn signed_nginx_migration_gates_output_without_advancing_revision() {
         raw.replace("auth_basic fixture; auth_basic_user_file users; ", "")
             .as_bytes(),
     );
-    let rejected = cli.run(&migrate("candidate.toml"));
+    let rejected = cli.run(&signed_migration_args("candidate.toml"));
     assert_eq!(rejected.status.code(), Some(2));
     let report: Value = serde_json::from_slice(&rejected.stdout).expect("refusal JSON");
     assert_eq!(report["aegis_guard"]["verified"], identity);
@@ -350,23 +348,16 @@ fn signed_nginx_migration_gates_output_without_advancing_revision() {
 fn signed_nginx_migration_preserves_signature_trust_and_revision_inputs() {
     let cli = nginx_fixture();
     cli.sign("policy.sig", "42");
-    let inputs = ["policy.sig", "trust/keys.jsonl", "state/revisions.jsonl"];
+    let inputs = [
+        "nginx.conf",
+        "policy.toml",
+        "policy.sig",
+        "trust/keys.jsonl",
+        "state/revisions.jsonl",
+    ];
     let original = inputs.map(|path| cli.read(path));
     for destination in inputs {
-        let output = cli.run(
-            &[
-                &["migrate", "nginx", "nginx.conf", "--json"][..],
-                SIGNED,
-                &["--output", destination],
-            ]
-            .concat(),
-        );
-        assert_eq!(output.status.code(), Some(1), "{destination}");
-        let report: Value = serde_json::from_slice(&output.stdout).expect("conflict JSON");
-        assert_eq!(
-            report["error"], "migration_output_conflicts_with_input",
-            "{destination}"
-        );
+        assert_migration_error(&cli, destination, "migration_output_conflicts_with_input");
         for (path, bytes) in inputs.iter().zip(&original) {
             assert_eq!(
                 &cli.read(path),
@@ -374,6 +365,123 @@ fn signed_nginx_migration_preserves_signature_trust_and_revision_inputs() {
                 "{path} changed targeting {destination}"
             );
         }
+    }
+}
+
+fn signed_migration_args(destination: &str) -> Vec<&str> {
+    [
+        &["migrate", "nginx", "nginx.conf", "--json"][..],
+        SIGNED,
+        &["--output", destination],
+    ]
+    .concat()
+}
+
+fn assert_migration_error(cli: &Cli, destination: &str, code: &str) {
+    let output = cli.run(&signed_migration_args(destination));
+    assert_eq!(output.status.code(), Some(1), "{destination}");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("migration error JSON");
+    assert_eq!(report["error"], code, "{destination}");
+    assert_eq!(report["status"], "error");
+}
+
+#[test]
+fn signed_nginx_migration_checks_missing_ancestors_without_creating_them() {
+    let cli = nginx_fixture();
+    let identity = cli.sign("policy.sig", "42");
+    let inputs = [
+        "nginx.conf",
+        "policy.sig",
+        "trust/keys.jsonl",
+        "state/revisions.jsonl",
+    ];
+    let original = inputs.map(|path| cli.read(path));
+    for dir in ["trust/existing", "state/existing/deep", "state-sibling"] {
+        fs::create_dir_all(cli.0.path().join(dir)).expect("fixture directory");
+    }
+    let existing = "state/existing/deep/candidate.toml";
+    cli.write(existing, b"secret-fixture-marker");
+    for path in [
+        existing,
+        "trust/missing/deeper/candidate.toml",
+        "trust/existing/missing/deeper/candidate.toml",
+        "state/missing/deeper/candidate.toml",
+        #[cfg(windows)]
+        "StAtE/missing/deeper/candidate.toml",
+    ] {
+        assert_migration_error(&cli, path, "migration_output_conflicts_with_input");
+    }
+    assert_migration_error(
+        &cli,
+        "state-sibling/missing/deeper/candidate.toml",
+        "migration_output_write_failed",
+    );
+    let sibling = "state-sibling/candidate.toml";
+    assert_eq!(
+        cli.ok(&signed_migration_args(sibling))["aegis_guard"]["verified"],
+        identity
+    );
+    assert_ne!(cli.read(sibling), b"");
+    assert_eq!(cli.read(existing), b"secret-fixture-marker");
+    for dir in [
+        "trust/missing",
+        "trust/existing/missing",
+        "state/missing",
+        "state-sibling/missing",
+    ] {
+        assert!(
+            !cli.0.path().join(dir).exists(),
+            "unexpected directory {dir}"
+        );
+    }
+    for (path, bytes) in inputs.iter().zip(&original) {
+        assert_eq!(&cli.read(path), bytes, "{path} changed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn signed_nginx_migration_checks_link_targets_and_replaced_names() {
+    use std::os::unix::fs::symlink;
+
+    let cli = nginx_fixture();
+    cli.sign("policy.sig", "42");
+    cli.write("outside.toml", b"secret-fixture-marker");
+    let inputs = [
+        "nginx.conf",
+        "policy.sig",
+        "state/revisions.jsonl",
+        "outside.toml",
+    ];
+    let original = inputs.map(|path| cli.read(path));
+    let links = [
+        ("nginx.conf", "source-link"),
+        ("policy.sig", "signature-link"),
+        ("state/revisions.jsonl", "revision-link"),
+        ("state", "state-link"),
+        ("../outside.toml", "state/entry.toml"),
+    ];
+    for (target, name) in links {
+        symlink(target, cli.0.path().join(name)).expect("fixture symlink");
+    }
+    for path in [
+        "source-link",
+        "signature-link",
+        "revision-link",
+        "state-link/uncreated/deep/candidate.toml",
+        "state-link/entry.toml",
+    ] {
+        assert_migration_error(&cli, path, "migration_output_conflicts_with_input");
+    }
+    assert!(!cli.0.path().join("state/uncreated").exists());
+    for (target, name) in links {
+        assert_eq!(
+            fs::read_link(cli.0.path().join(name)).expect("preserved symlink"),
+            std::path::Path::new(target)
+        );
+    }
+    for (path, bytes) in inputs.iter().zip(&original) {
+        assert_eq!(&cli.read(path), bytes, "{path} changed");
     }
 }
 
