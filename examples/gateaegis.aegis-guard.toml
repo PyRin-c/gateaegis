@@ -3,6 +3,11 @@
 # Set local paths and provision the referenced files before full preflight or startup.
 # 完全な事前検証や起動前に、運用環境のパスと参照ファイルを用意してください。
 
+[admin]
+type = "loopback_token"
+bind = "127.0.0.1:9440"
+token_file = "/var/lib/gateaegis/admin.token"
+
 [server.audit_log]
 path = "/var/lib/gateaegis/audit/management.jsonl"
 key_file = "/etc/gateaegis/audit.key"

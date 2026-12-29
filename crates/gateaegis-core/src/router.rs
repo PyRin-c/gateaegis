@@ -25,7 +25,7 @@ use crate::acl::{
 use crate::auth::{AuthRequestConfig, SecureLinkConfig, SignedCookieConfig};
 use crate::cache::RouteCacheRules;
 use crate::compression::{CompressionConfig, SubFilterConfig};
-use crate::config::{RouteAction, RouteConfig};
+use crate::config::{RouteAction, RouteConfig, normalize_route_host};
 use crate::media::MediaStreamingConfig;
 use crate::traffic::{CorsConfig, MirrorConfig, ValidReferersConfig};
 
@@ -56,11 +56,77 @@ struct ListenerRouteIndex {
     exact_hosts: HashMap<String, HostRouteBucket>,
     wildcard_hosts: HashMap<String, HostRouteBucket>,
     any_host: HostRouteBucket,
+    nginx: Option<NginxListenerIndex>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct NginxListenerIndex {
+    exact_hosts: HashMap<String, String>,
+    wildcard_hosts: HashMap<String, String>,
+    servers: HashMap<String, HashMap<String, HostRouteBucket>>,
+    default_host: Option<(String, String, bool)>,
+}
+
+impl NginxListenerIndex {
+    fn push(
+        &mut self,
+        host: String,
+        route: CompiledRoute,
+        nginx: &crate::config::NginxRouteConfig,
+    ) {
+        let server = &nginx.server;
+        if self
+            .default_host
+            .as_ref()
+            .is_none_or(|(_, _, explicit)| !explicit && nginx.default_server)
+        {
+            self.default_host = Some((server.clone(), host.clone(), nginx.default_server));
+        }
+        if let Some(parent) = host.strip_prefix("*.") {
+            self.wildcard_hosts
+                .entry(parent.to_string())
+                .or_insert_with(|| server.clone());
+        } else {
+            self.exact_hosts
+                .entry(if host == "*" {
+                    String::new()
+                } else {
+                    host.clone()
+                })
+                .or_insert_with(|| server.clone());
+        }
+        self.servers
+            .entry(server.clone())
+            .or_default()
+            .entry(host)
+            .or_default()
+            .push(route);
+    }
+
+    fn select(&self, host: &str) -> Option<&HostRouteBucket> {
+        if let Some(server) = self.exact_hosts.get(host) {
+            return self
+                .servers
+                .get(server)?
+                .get(if host.is_empty() { "*" } else { host });
+        }
+        for (dot, _) in host.match_indices('.') {
+            if dot != 0
+                && let Some((parent, server)) = self.wildcard_hosts.get_key_value(&host[dot + 1..])
+            {
+                let pattern = format!("*.{parent}");
+                return self.servers.get(server)?.get(&pattern);
+            }
+        }
+        let (server, pattern, _) = self.default_host.as_ref()?;
+        self.servers.get(server)?.get(pattern)
+    }
 }
 
 /// Partitioned per-host route bucket implementing exact Nginx location precedence.
 #[derive(Clone, Debug, Default)]
 struct HostRouteBucket {
+    server_context: Option<CompiledRoute>,
     exact: Vec<CompiledRoute>,
     /// Combined ordinary `path_prefix` and priority `path_prefix_priority` (`^~`), sorted by
     /// prefix length descending (with `^~` winning ties).
@@ -77,6 +143,14 @@ impl HostRouteBucket {
     const SORT_EXACT_AT: usize = 32;
 
     fn push(&mut self, route: CompiledRoute) {
+        if route
+            .nginx
+            .as_ref()
+            .is_some_and(|nginx| nginx.fallback || nginx.server_return)
+        {
+            self.server_context = Some(route);
+            return;
+        }
         match &route.path_matcher {
             PathMatcher::Exact(_) => self.exact.push(route),
             PathMatcher::Prefix(_) | PathMatcher::PrefixPriority(_) => self.prefixes.push(route),
@@ -108,7 +182,34 @@ impl HostRouteBucket {
         });
     }
 
+    fn server_return(&self) -> Option<&CompiledRoute> {
+        self.server_context.as_ref().filter(|route| {
+            route
+                .nginx
+                .as_ref()
+                .is_some_and(|nginx| nginx.server_return)
+        })
+    }
+
+    fn routes(&self) -> impl Iterator<Item = &CompiledRoute> {
+        let count = if self.server_return().is_some() {
+            1
+        } else {
+            usize::MAX
+        };
+        self.server_context
+            .iter()
+            .chain(&self.exact)
+            .chain(&self.prefixes)
+            .chain(&self.regexes)
+            .chain(&self.suffixes)
+            .take(count)
+    }
+
     fn match_path(&self, normalized_path: &str) -> Option<&CompiledRoute> {
+        if let Some(route) = self.server_return() {
+            return Some(route);
+        }
         // 1. Exact (`=`) always wins immediately.
         if self.exact.len() >= Self::SORT_EXACT_AT {
             let first = &self.exact[0];
@@ -131,12 +232,12 @@ impl HostRouteBucket {
         }
 
         // 2. Find longest matching prefix (ordinary or `^~`).
-        let longest_prefix = self
-            .prefixes
-            .iter()
-            .find(|r| r.path_matcher.matches(normalized_path));
+        let longest_prefix = self.prefixes.iter().find(|r| {
+            r.path_matcher.matches(normalized_path) || r.nginx_slash_redirect(normalized_path)
+        });
         if let Some(pref) = longest_prefix
-            && matches!(pref.path_matcher, PathMatcher::PrefixPriority(_))
+            && (matches!(pref.path_matcher, PathMatcher::PrefixPriority(_))
+                || pref.nginx_slash_redirect(normalized_path))
         {
             // Nginx `^~`: longest matching prefix halts regex/suffix search immediately!
             return Some(pref);
@@ -161,7 +262,7 @@ impl HostRouteBucket {
         }
 
         // 5. Fallback to longest ordinary prefix match.
-        longest_prefix
+        longest_prefix.or(self.server_context.as_ref())
     }
 }
 
@@ -169,6 +270,7 @@ impl HostRouteBucket {
 pub(crate) struct CompiledRoute {
     pub(crate) id: String,
     pub(crate) config_index: usize,
+    pub(crate) nginx: Option<crate::config::NginxRouteConfig>,
     path_matcher: PathMatcher,
     strip_prefix: Option<String>,
     alias: bool,
@@ -213,6 +315,30 @@ pub(crate) struct CompiledRoute {
 }
 
 impl CompiledRoute {
+    pub(crate) fn nginx_slash_redirect(&self, path: &str) -> bool {
+        self.nginx_slash_redirect_path() == Some(path)
+    }
+
+    pub(crate) fn nginx_slash_redirect_path(&self) -> Option<&str> {
+        if self.nginx.is_some()
+            && matches!(
+                self.action,
+                RouteAction::Proxy { .. }
+                    | RouteAction::FastCgi { .. }
+                    | RouteAction::Uwsgi { .. }
+                    | RouteAction::Scgi { .. }
+                    | RouteAction::Memcached { .. }
+            )
+        {
+            return self
+                .path_matcher
+                .prefix_str()?
+                .strip_suffix('/')
+                .filter(|path| !path.is_empty());
+        }
+        None
+    }
+
     fn exact_path(&self) -> &str {
         match &self.path_matcher {
             PathMatcher::Exact(path) => path,
@@ -385,6 +511,7 @@ impl RouteTable {
                 body,
                 content_type,
             } = &cfg.action
+                && !(cfg.nginx.is_some() && body.contains('$'))
             {
                 Some(PrecompiledFixedResponse {
                     status: StatusCode::from_u16(*status).unwrap_or(StatusCode::OK),
@@ -411,6 +538,7 @@ impl RouteTable {
             let compiled = CompiledRoute {
                 id: cfg.id.clone().unwrap_or_else(|| format!("route_{idx}")),
                 config_index: idx,
+                nginx: cfg.nginx.clone(),
                 path_matcher,
                 strip_prefix: cfg.strip_prefix.clone(),
                 alias: cfg.alias,
@@ -458,8 +586,13 @@ impl RouteTable {
             };
 
             let entry = by_listener.entry(cfg.listener.clone()).or_default();
-            let norm_host = cfg.host.trim().trim_end_matches('.').to_ascii_lowercase();
-            if norm_host == "*" {
+            let norm_host = normalize_route_host(&cfg.host);
+            if let Some(nginx) = &cfg.nginx {
+                entry
+                    .nginx
+                    .get_or_insert_with(NginxListenerIndex::default)
+                    .push(norm_host, compiled, nginx);
+            } else if norm_host == "*" {
                 entry.any_host.push(compiled);
             } else if let Some(parent) = norm_host.strip_prefix("*.") {
                 entry
@@ -484,6 +617,11 @@ impl RouteTable {
                 bucket.finalize();
             }
             index.any_host.finalize();
+            if let Some(nginx) = &mut index.nginx {
+                for bucket in nginx.servers.values_mut().flat_map(HashMap::values_mut) {
+                    bucket.finalize();
+                }
+            }
         }
 
         Self {
@@ -495,6 +633,22 @@ impl RouteTable {
     /// Returns `true` if no declarative routes are configured.
     pub fn is_empty(&self) -> bool {
         self.total_routes == 0
+    }
+
+    pub(crate) fn is_nginx_listener(&self, listener: &str) -> bool {
+        self.by_listener
+            .get(listener)
+            .is_some_and(|index| index.nginx.is_some())
+    }
+
+    /// Routes in the virtual host chosen by nginx host selection.
+    pub(crate) fn nginx_host_routes(
+        &self,
+        listener_id: &str,
+        normalized_host: &str,
+    ) -> Option<impl Iterator<Item = &CompiledRoute>> {
+        let nginx = self.by_listener.get(listener_id)?.nginx.as_ref()?;
+        Some(nginx.select(normalized_host)?.routes())
     }
 
     /// Resolves the highest-priority route matching `(listener_id, normalized_host, normalized_path)`
@@ -524,6 +678,9 @@ impl RouteTable {
             Cow::Borrowed(host_trimmed)
         };
         let host = host_cow.as_ref();
+        if let Some(nginx) = &index.nginx {
+            return nginx.select(host)?.match_path(normalized_path);
+        }
 
         // 1. Exact host match (highest host specificity).
         if let Some(bucket) = index.exact_hosts.get(host)
@@ -560,9 +717,21 @@ pub(crate) fn build_matched_route<'a>(
             .then(|| route.path_matcher.prefix_str())
             .flatten()
     });
+    let forwarded_path = if route
+        .nginx
+        .as_ref()
+        .is_some_and(|nginx| nginx.proxy_host.is_some())
+        && route.strip_prefix.is_some()
+        && let Some(prefix) = route.path_matcher.prefix_str()
+        && let Some(tail) = normalized_path.strip_prefix(prefix)
+    {
+        Cow::Owned(format!("/{tail}"))
+    } else {
+        apply_strip_prefix(normalized_path, effective_strip)
+    };
     MatchedRoute {
         id: &route.id,
-        forwarded_path: apply_strip_prefix(normalized_path, effective_strip),
+        forwarded_path,
         alias: route.alias,
         try_files: &route.try_files,
         rewrites: &route.rewrites,

@@ -1,0 +1,46 @@
+   Compiling gateaegis-core v0.1.0-alpha.1 ($HOME/gateaegis-p0-weakfish/p1-final/crates/gateaegis-core)
+    Finished `test` profile [unoptimized] target(s) in 4.49s
+     Running tests/p1_http_policy.rs (../target-p1-final/debug/build/gateaegis-core/6cc6564861b22cc0/out/p1_http_policy-6cc6564861b22cc0)
+
+running 4 tests
+test migrated_static_tables_and_gzip_follow_the_effective_location ... ok
+test migrated_limits_apply_to_chunked_and_declared_bodies_across_route_hops ... ok
+test existing_nginx_toml_keeps_static_representations_and_body_limits ... ok
+test native_buffering_handles_caps_deadlines_disconnects_and_sse ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.21s
+
+   Compiling gateaegis-core v0.1.0-alpha.1 ($HOME/gateaegis-p0-weakfish/p1-final/crates/gateaegis-core)
+    Finished `test` profile [unoptimized] target(s) in 5.82s
+     Running tests/conformance_harness.rs (../target-p1-final/debug/build/gateaegis-core/5c6fccc70e186304/out/conformance_harness-5c6fccc70e186304)
+
+running 5 tests
+test migrated_nginx_error_page_uses_target_headers_and_final_status ... ok
+test migrated_nginx_index_redirect_headers_and_error_pages_follow_the_selected_vhost ... ok
+test migrated_nginx_conf_runs_live_and_survives_concurrent_hot_reloads ... ok
+test migrated_nginx_error_page_keeps_target_redirect_status_and_location ... ok
+test migrated_nginx_slash_redirect_obeys_route_security_and_local_hooks ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.05s
+
+    Finished `test` profile [unoptimized] target(s) in 0.05s
+     Running tests/conformance_harness.rs (../target-p1-final/debug/build/gateaegis-core/5c6fccc70e186304/out/conformance_harness-5c6fccc70e186304)
+
+running 1 test
+test native_routes_keep_query_template_and_internal_error_page_contracts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s
+
+   Compiling gateaegis v0.1.0-alpha.1 ($HOME/gateaegis-p0-weakfish/p1-final/crates/gateaegis)
+    Finished `test` profile [unoptimized] target(s) in 0.40s
+     Running tests/inspection_cli.rs (../target-p1-final/debug/build/gateaegis/77f73c12d02e3b18/out/inspection_cli-77f73c12d02e3b18)
+
+running 6 tests
+test strict_nginx_requires_an_explicit_document_root_before_writing ... ok
+test tls_commands_report_missing_material_without_disclosing_paths ... ok
+test replay_gates_exit_status_and_omits_query_and_body ... ok
+test verify_nginx_reports_source_diagnostics_when_generated_config_cannot_replay ... ok
+test strict_nginx_preserves_destinations_and_validates_serialized_routes ... ok
+test strict_nginx_reports_untranslatable_http_policies_without_writing ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s

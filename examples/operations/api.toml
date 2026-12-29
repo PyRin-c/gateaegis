@@ -1,0 +1,55 @@
+# The same fixture provides application and authorization endpoints.
+[[upstreams]]
+id = "app_origin"
+allowed_cidrs = ["127.0.0.1/32"]
+http_version = "h1"
+connect_timeout_ms = 1000
+response_header_timeout_ms = 2000
+stream_idle_timeout_ms = 5000
+retry = { max_retries = 0, total_timeout_ms = 2000 }
+endpoints = [{ addr = "127.0.0.1:38100" }]
+
+[[upstreams]]
+id = "authorization"
+allowed_cidrs = ["127.0.0.1/32"]
+http_version = "h1"
+connect_timeout_ms = 1000
+response_header_timeout_ms = 1000
+retry = { max_retries = 0, total_timeout_ms = 1000 }
+endpoints = [{ addr = "127.0.0.1:38100" }]
+
+[caches.public_feed]
+memory_max_bytes = 1048576
+max_object_bytes = 65536
+
+[[routes]]
+id = "api_public"
+listener = "edge"
+host = "api.test"
+path_exact = "/feed"
+cache_rules = { bypass_headers = ["Authorization", "Cookie"], no_cache_headers = ["Authorization", "Cookie"] }
+action = { type = "proxy", upstream = "app_origin", cache = "public_feed" }
+
+[[routes]]
+id = "api_private"
+listener = "edge"
+host = "api.test"
+path_prefix = "/v1/"
+strip_prefix = "/v1"
+auth_request = { upstream = "authorization", uri = "/verify", copy_headers = ["X-Fixture-User"] }
+action = { type = "proxy", upstream = "app_origin" }
+
+[[routes]]
+id = "api_events"
+listener = "edge"
+host = "api.test"
+path_exact = "/events"
+compression = { enabled = false }
+action = { type = "proxy", upstream = "app_origin" }
+
+[[routes]]
+id = "api_missing"
+listener = "edge"
+host = "api.test"
+path_prefix = "/"
+action = { type = "fixed_response", status = 404, body = "unknown API route" }

@@ -12,8 +12,8 @@ use http::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::acl::{CompiledAccessList, RequestVars, RewriteOutcome, evaluate_rewrites};
-use crate::config::{Config, ListenerProtocol, RouteAction, RouteConfig};
+use crate::acl::{CompiledAccessList, RequestVars, RewriteOutcome, evaluate_route_rewrites};
+use crate::config::{Config, ListenerProtocol, RouteAction, RouteConfig, normalize_route_host};
 use crate::error::Error;
 use crate::http_sec::validate_and_normalize_path;
 use crate::router::RouteTable;
@@ -149,6 +149,29 @@ pub struct ConfigChange {
     pub new: Value,
     /// Whether the underlying field was redacted.
     pub redacted: bool,
+}
+
+/// How a static configuration entry changed before redaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigChangeKind {
+    /// The entry is present only in the new configuration.
+    Added,
+    /// The entry is present only in the old configuration.
+    Removed,
+    /// The entry is present in both configurations and changed.
+    Modified,
+}
+
+impl ConfigChangeKind {
+    fn between(old: &Value, new: &Value) -> Self {
+        if old.is_null() {
+            Self::Added
+        } else if new.is_null() {
+            Self::Removed
+        } else {
+            Self::Modified
+        }
+    }
 }
 
 /// A request result difference across two configuration generations.
@@ -345,8 +368,8 @@ fn explain_request_with_context(
         .find(|listener| listener.id == listener_id)
         .ok_or_else(|| Error::ConfigValidation(format!("unknown listener '{listener_id}'")))?;
     let listener_tls = tls_summary(config, listener);
-    let matched = table.match_request(&listener_id, &normalized_host, &normalized_path);
-    let Some(matched) = matched else {
+    let matched = table.match_compiled(&listener_id, &normalized_host, &normalized_path);
+    let Some(compiled) = matched else {
         warnings
             .push("no declarative route matched; runtime ProxyHandler behavior is unknown".into());
         return Ok(RequestExplanation {
@@ -360,6 +383,7 @@ fn explain_request_with_context(
             warnings,
         });
     };
+    let matched = crate::router::build_matched_route(compiled, &normalized_path);
     let route = *context.routes.get(matched.id).ok_or_else(|| {
         Error::ConfigValidation("matched route is absent from configuration".into())
     })?;
@@ -372,7 +396,7 @@ fn explain_request_with_context(
     }
     let (rewrite, rewrite_dynamic) = explain_rewrite(
         &matched,
-        &route.rewrites,
+        route,
         if listener.protocol == ListenerProtocol::Https {
             "https"
         } else {
@@ -384,8 +408,12 @@ fn explain_request_with_context(
         request,
     );
     let mut dynamic = rewrite_dynamic;
-    let action = action_summary(&route.action);
-    append_dynamic_controls(route, &mut dynamic);
+    let action = if compiled.nginx_slash_redirect(&normalized_path) {
+        "redirect status=301 (nginx trailing slash)".into()
+    } else {
+        append_dynamic_controls(route, &mut dynamic);
+        action_summary(&route.action)
+    };
     let inference_limits = config.server.inference.as_ref().and_then(|inference| {
         let profile = inference.routes.get(matched.id)?;
         dynamic.push(
@@ -495,6 +523,19 @@ pub fn diff_configurations(
     new: &Config,
     replay: &[ReplayCase],
 ) -> Result<ConfigDiffReport, Error> {
+    diff_configurations_observing_changes(old, new, replay, &mut |_, _| {})
+}
+
+/// Produce a config diff and classify static changes before the values are redacted.
+///
+/// The observer receives the same paths used in the report and a change kind, without values.
+/// Paths can contain configuration map keys and should be filtered before public display.
+pub fn diff_configurations_observing_changes(
+    old: &Config,
+    new: &Config,
+    replay: &[ReplayCase],
+    observe: &mut dyn FnMut(&str, ConfigChangeKind),
+) -> Result<ConfigDiffReport, Error> {
     let old_context = InspectionContext::new(old)?;
     let new_context = InspectionContext::new(new)?;
     let old_value = serde_json::to_value(old)
@@ -502,7 +543,7 @@ pub fn diff_configurations(
     let new_value = serde_json::to_value(new)
         .map_err(|err| Error::ConfigParse(format!("serializing new config for diff: {err}")))?;
     let mut changes = Vec::new();
-    collect_changes(&old_value, &new_value, "", &mut changes);
+    collect_changes(&old_value, &new_value, "", &mut changes, observe);
     let diagnostics = merge_diagnostics(
         old_context.diagnostics.clone(),
         new_context.diagnostics.clone(),
@@ -559,11 +600,19 @@ fn inspect_config_validated(config: &Config) -> Vec<ConfigInspectionDiagnostic> 
     let host_key = |r: &RouteConfig| {
         (
             r.listener.clone(),
-            r.host.trim().trim_end_matches('.').to_ascii_lowercase(),
+            normalize_route_host(&r.host),
+            r.nginx.as_ref().map(|nginx| nginx.server.clone()),
         )
     };
     for (index, route) in config.routes.iter().enumerate() {
         let id = effective_route_id(route, index);
+        if route
+            .nginx
+            .as_ref()
+            .is_some_and(|nginx| nginx.fallback || nginx.server_return)
+        {
+            continue;
+        }
         let key = (host_key(route), route_matcher_key(route));
         if let Some(previous) = first.get(&key) {
             diagnostics.push(ConfigInspectionDiagnostic {
@@ -871,7 +920,7 @@ fn rate_summary(config: &Config, route: &RouteConfig, inference_limits: Option<S
 
 fn explain_rewrite(
     matched: &crate::router::MatchedRoute<'_>,
-    rewrite_configs: &[crate::acl::RewriteRuleConfig],
+    route: &RouteConfig,
     scheme: &str,
     path: &str,
     query: Option<&str>,
@@ -894,17 +943,17 @@ fn explain_rewrite(
         request_uri: &request.path,
         ..RequestVars::default()
     };
-    match evaluate_rewrites(matched.rewrites, path, query, &vars) {
+    match evaluate_route_rewrites(matched.rewrites, path, query, &vars, route.nginx.is_some()) {
         RewriteOutcome::NoMatch => ("configured, no match".into(), Vec::new()),
         RewriteOutcome::Break { path, .. } => {
-            let (path, dynamic) = sanitize_rewrite_path(&path, rewrite_configs);
+            let (path, dynamic) = sanitize_rewrite_path(&path, &route.rewrites);
             (
                 format!("break -> {path}"),
                 [vec!["rewrite result is declarative only".into()], dynamic].concat(),
             )
         }
         RewriteOutcome::Last { path, .. } => {
-            let (path, dynamic) = sanitize_rewrite_path(&path, rewrite_configs);
+            let (path, dynamic) = sanitize_rewrite_path(&path, &route.rewrites);
             (
                 format!("last -> {path} (re-route not executed)"),
                 [
@@ -946,6 +995,15 @@ fn append_dynamic_controls(route: &RouteConfig, dynamic: &mut Vec<String>) {
         }
         RouteAction::StaticFiles { .. } => {
             dynamic.push("filesystem contents and existence are unknown".into());
+            if route.nginx.is_some() {
+                dynamic.push(
+                    "directory redirects and index location selection require filesystem access"
+                        .into(),
+                );
+            }
+        }
+        RouteAction::FixedResponse { body, .. } if route.nginx.is_some() && body.contains('$') => {
+            dynamic.push("fixed response variable expansion is unknown".into());
         }
         RouteAction::Redirect { location, .. } if location.contains('$') => {
             dynamic.push("redirect variable expansion is unknown".into());
@@ -982,9 +1040,16 @@ fn append_dynamic_controls(route: &RouteConfig, dynamic: &mut Vec<String>) {
     }
 }
 
-fn collect_changes(old: &Value, new: &Value, path: &str, out: &mut Vec<ConfigChange>) {
+fn collect_changes(
+    old: &Value,
+    new: &Value,
+    path: &str,
+    out: &mut Vec<ConfigChange>,
+    observe: &mut dyn FnMut(&str, ConfigChangeKind),
+) {
     if path.ends_with(".auth_basic.users") {
         if old != new {
+            observe(path, ConfigChangeKind::between(old, new));
             out.push(ConfigChange {
                 path: path.to_owned(),
                 category: diff_category(path).into(),
@@ -1009,6 +1074,7 @@ fn collect_changes(old: &Value, new: &Value, path: &str, out: &mut Vec<ConfigCha
                     new.get(key).unwrap_or(&Value::Null),
                     &child_path,
                     out,
+                    observe,
                 );
             }
         }
@@ -1021,10 +1087,12 @@ fn collect_changes(old: &Value, new: &Value, path: &str, out: &mut Vec<ConfigCha
                     new.get(index).unwrap_or(&Value::Null),
                     &child_path,
                     out,
+                    observe,
                 );
             }
         }
         _ if old != new => {
+            observe(path, ConfigChangeKind::between(old, new));
             let (old, old_redacted) = redact_value(old, path);
             let (new, new_redacted) = redact_value(new, path);
             out.push(ConfigChange {
@@ -1133,6 +1201,7 @@ fn is_sensitive_segment(segment: &str) -> bool {
         || segment.contains("cookie")
         || segment.contains("location")
         || segment.contains("key_file")
+        || segment == "key_history"
         || segment.contains("cache_key")
         || segment.contains("replacement")
         || segment.contains("certificate")
@@ -1484,6 +1553,61 @@ endpoints = [{ addr = "192.0.2.10:8080" }]
         assert_eq!(report.summary.total, 1);
         assert_eq!(report.summary.changed, 1);
         assert_eq!(report.summary.newly_rejected, 1);
+    }
+
+    #[test]
+    fn diff_redacts_audit_key_history_changes_and_additions() {
+        let empty = config();
+        let mut old = empty.clone();
+        let audit = crate::audit_log::AuditLogConfig {
+            path: "journal/audit.jsonl".into(),
+            key_file: "keys/current.key".into(),
+            lifecycle: Some(Box::new(crate::audit_log::AuditLifecycleConfig {
+                max_segment_bytes: 16384,
+                max_age_seconds: 3600,
+                checkpoint_file: "checkpoints/head".into(),
+                archive_directory: None,
+                retain_seconds: None,
+                key_history: vec!["synthetic-old-audit-key.key".into()],
+            })),
+        };
+        old.server.audit_log = Some(audit);
+        let mut new = old.clone();
+        new.server
+            .audit_log
+            .as_mut()
+            .expect("audit config")
+            .lifecycle
+            .as_mut()
+            .expect("lifecycle config")
+            .key_history = vec![
+            "synthetic-new-audit-key.key".into(),
+            "synthetic-staged-audit-key.key".into(),
+        ];
+        let changed = diff_configurations(&old, &new, &[]).expect("diff");
+        let key_changes: Vec<_> = changed
+            .changes
+            .iter()
+            .filter(|change| {
+                change
+                    .path
+                    .starts_with("server.audit_log.lifecycle.key_history")
+            })
+            .collect();
+        assert_eq!(key_changes.len(), 2);
+        for change in key_changes {
+            assert!(change.redacted);
+            assert_eq!(change.old, "[REDACTED]");
+            assert_eq!(change.new, "[REDACTED]");
+        }
+        let added = diff_configurations(&empty, &new, &[]).expect("added audit config");
+        for report in [changed, added] {
+            assert!(
+                !serde_json::to_string(&report)
+                    .expect("JSON")
+                    .contains("-audit-key.key")
+            );
+        }
     }
 
     #[test]

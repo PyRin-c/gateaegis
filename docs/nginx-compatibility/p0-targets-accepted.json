@@ -1,0 +1,468 @@
+{
+  "cases": {
+    "implicit-root-location": {
+      "source": "events {}\nhttp {\nserver {\n        listen 127.0.0.1:PORT; server_name app.test;\n        location = /health { return 200 healthy; }\n        location / { }\n    }\n}\n",
+      "nginx_t": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <CASE_DIR>/nginx.conf syntax is ok\nnginx: configuration file <CASE_DIR>/nginx.conf test is successful\n"
+      },
+      "strict": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\n  [MANUAL] line 6: `location` — nginx's implicit document root depends on its installation prefix; set an explicit root to the original document directory before migrating\nmigration aborted due to manual-action items (--strict enabled)\n"
+      },
+      "destination_created": false,
+      "nginx_live": {
+        "existing-file": {
+          "status": 200,
+          "body": "exact root",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/html",
+          "location": null,
+          "x-query": null
+        },
+        "missing-file": {
+          "status": 404,
+          "body": "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/html",
+          "location": null,
+          "x-query": null
+        },
+        "explicit-health": {
+          "status": 200,
+          "body": "healthy",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": null
+        }
+      },
+      "gateaegis_live": null,
+      "checks": null,
+      "rejection": {
+        "second_exit": 1,
+        "destination_retained": true,
+        "targeted_diagnostics": []
+      },
+      "compared": null,
+      "verdict": "targeted-rejection",
+      "root_diagnostic": {
+        "source_line": 6,
+        "matching_manual": [
+          "  [MANUAL] line 6: `location` — nginx's implicit document root depends on its installation prefix; set an explicit root to the original document directory before migrating"
+        ]
+      }
+    },
+    "implicit-root-server": {
+      "source": "events {}\nhttp {\nserver {\n        listen 127.0.0.1:PORT; server_name app.test;\n        location = /health { return 200 healthy; }\n    }\n}\n",
+      "nginx_t": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <CASE_DIR>/nginx.conf syntax is ok\nnginx: configuration file <CASE_DIR>/nginx.conf test is successful\n"
+      },
+      "strict": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\n  [MANUAL] line 3: `server` — nginx's implicit document root depends on its installation prefix; set an explicit root to the original document directory before migrating\nmigration aborted due to manual-action items (--strict enabled)\n"
+      },
+      "destination_created": false,
+      "nginx_live": {
+        "existing-file": {
+          "status": 200,
+          "body": "exact root",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/html",
+          "location": null,
+          "x-query": null
+        },
+        "missing-file": {
+          "status": 404,
+          "body": "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/html",
+          "location": null,
+          "x-query": null
+        },
+        "explicit-health": {
+          "status": 200,
+          "body": "healthy",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": null
+        }
+      },
+      "gateaegis_live": null,
+      "checks": null,
+      "rejection": {
+        "second_exit": 1,
+        "destination_retained": true,
+        "targeted_diagnostics": []
+      },
+      "compared": null,
+      "verdict": "targeted-rejection",
+      "root_diagnostic": {
+        "source_line": 3,
+        "matching_manual": [
+          "  [MANUAL] line 3: `server` — nginx's implicit document root depends on its installation prefix; set an explicit root to the original document directory before migrating"
+        ]
+      }
+    },
+    "explicit-root-same-site": {
+      "source": "events {}\nhttp {\nserver {\n        listen 127.0.0.1:PORT; server_name app.test; root html;\n        location = /health { return 200 healthy; }\n        location / { }\n    }\n}\n",
+      "nginx_t": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <CASE_DIR>/nginx.conf syntax is ok\nnginx: configuration file <CASE_DIR>/nginx.conf test is successful\n"
+      },
+      "strict": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "destination_created": true,
+      "nginx_live": {
+        "existing-file": {
+          "status": 200,
+          "body": "exact root",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/html",
+          "location": null,
+          "x-query": null
+        },
+        "missing-file": {
+          "status": 404,
+          "body": "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/html",
+          "location": null,
+          "x-query": null
+        },
+        "explicit-health": {
+          "status": 200,
+          "body": "healthy",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": null
+        }
+      },
+      "gateaegis_live": {
+        "existing-file": {
+          "status": 200,
+          "body": "exact root",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/html",
+          "location": null,
+          "x-query": null
+        },
+        "missing-file": {
+          "status": 404,
+          "body": "not found",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain; charset=utf-8",
+          "location": null,
+          "x-query": null
+        },
+        "explicit-health": {
+          "status": 200,
+          "body": "healthy",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": null
+        }
+      },
+      "checks": {
+        "syntax": {
+          "exit": 0,
+          "stdout": "configuration syntax & semantics OK (skipped disk preflight): 1 listener(s), 0 tls profile(s), 0 certificate(s), 2 route(s)\n",
+          "stderr": ""
+        },
+        "normal": {
+          "exit": 0,
+          "stdout": "configuration OK: 1 listener(s), 0 tls profile(s), 0 certificate(s), 2 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+          "stderr": ""
+        }
+      },
+      "rejection": null,
+      "compared": {
+        "existing-file": {
+          "status": true,
+          "content-type": true,
+          "body": true
+        },
+        "missing-file": {
+          "status": true
+        },
+        "explicit-health": {
+          "status": true,
+          "body": true
+        }
+      },
+      "generated_toml": "# Generated by `gateaegis migrate nginx` — review all migration diagnostics before production cutover.\n\ninclude = []\ncertificates = []\nupstreams = []\nfastcgi_upstreams = []\nuwsgi_upstreams = []\nscgi_upstreams = []\nmemcached_upstreams = []\nstream_upstreams = []\nstream_listeners = []\n\n[server]\ngraceful_shutdown_timeout_ms = 30000\ntrusted_proxies = []\naccess_rules = []\nadd_headers = []\n\n[server.error_pages]\n\n[server.compression]\nenabled = false\nmin_length = 256\nmax_length = 4194304\nalgorithms = [\n    \"zstd\",\n    \"br\",\n    \"gzip\",\n]\nmime_types = []\n\n[server.mime_types]\n\n[telemetry]\nenabled = false\nservice_name = \"gateaegis\"\nallow_private_ips = false\nsample_permille = 1000\nmax_queue_size = 4096\n\n[limits]\nmax_connections = 10000\nmax_handshakes = 256\nhandshake_pool_threads = 0\ntls_handshake_timeout_ms = 5000\nheader_read_timeout_ms = 10000\nidle_timeout_ms = 60000\nmax_header_bytes = 16384\nmax_body_bytes = 10485760\nh2_max_concurrent_streams = 128\n\n[tls_profiles]\n\n[acme]\n\n[[listeners]]\nid = \"http_PORT\"\nbind = \"127.0.0.1:PORT\"\nprotocol = \"http\"\nstrict_sni = true\ncertificates = []\nclient_auth_crl_files = []\nenable_http3 = false\nquic_require_retry = false\nproxy_protocol = false\nenable_ja4 = false\n\n[listeners.socket_options]\nreuseport = false\ntcp_nodelay = true\n\n[listeners.http2]\nadaptive_window = false\n\n[listeners.quic]\ncongestion_control = \"cubic\"\nenable_mtu_discovery = true\nmoq_alpn = false\nmoq_publish_namespaces = []\nmoq_subscribe_namespaces = []\nmoq_require_mtls_for_publish = false\nmoq_publish_spiffe_ids = []\n\n[caches]\n\n[rate_limits]\n\n[conn_limits]\n\n[maps]\n\n[geos]\n\n[split_clients]\n\n[wasm_plugins]\n\n[[routes]]\nlistener = \"http_PORT\"\nhost = \"app.test\"\npath_exact = \"/health\"\nalias = false\ntry_files = []\nrewrites = []\npropagate_pqc_headers = false\naccess_rules = []\nallowed_methods = []\nlimit_rate_after_bytes = 0\nadd_headers = []\nadd_trailers = []\nproxy_hide_headers = []\nproxy_redirect = []\nproxy_cookie_domain = []\nproxy_cookie_path = []\nproxy_cookie_flags = []\nallowed_spiffe_trust_domains = []\nallowed_spiffe_ids = []\nearly_hints = []\nwasm_plugins = []\n\n[routes.nginx]\nserver = \"nginx_server_1\"\nserver_name = \"app.test\"\ndefault_server = false\nfallback = false\nserver_return = false\nproxy_intercept_errors = false\nrelative_redirects = false\nomit_redirect_port = false\nserver_name_in_redirect = false\n\n[routes.proxy_set_headers]\n\n[routes.error_pages]\n\n[routes.cache_rules]\nstreaming_fill = false\nbypass_headers = []\nno_cache_headers = []\nignore_query_params = []\nkeep_query_params = []\n\n[routes.cache_rules.valid_statuses]\n\n[routes.media]\ncmcd_enabled = false\ncmcd_allow_starvation_bypass_limit_rate = false\ncmcd_min_pacing_bytes_per_sec = 0\ncmcd_prefetch_next_object = false\ncmsd_enabled = false\nrfc9218_priority = false\nmp4_pseudo_streaming = false\n\n[routes.sub_filter]\nrules = []\ntypes = []\nmax_body_bytes = 4194304\n\n[routes.action]\ntype = \"fixed_response\"\nstatus = 200\nbody = \"healthy\"\ncontent_type = \"text/plain\"\n\n[[routes]]\nlistener = \"http_PORT\"\nhost = \"app.test\"\npath_prefix = \"/\"\nalias = false\ntry_files = []\nrewrites = []\npropagate_pqc_headers = false\naccess_rules = []\nallowed_methods = []\nlimit_rate_after_bytes = 0\nadd_headers = []\nadd_trailers = []\nproxy_hide_headers = []\nproxy_redirect = []\nproxy_cookie_domain = []\nproxy_cookie_path = []\nproxy_cookie_flags = []\nallowed_spiffe_trust_domains = []\nallowed_spiffe_ids = []\nearly_hints = []\nwasm_plugins = []\n\n[routes.nginx]\nserver = \"nginx_server_1\"\nserver_name = \"app.test\"\ndefault_server = false\nfallback = false\nserver_return = false\nproxy_intercept_errors = false\nrelative_redirects = false\nomit_redirect_port = false\nserver_name_in_redirect = false\n\n[routes.proxy_set_headers]\n\n[routes.error_pages]\n\n[routes.cache_rules]\nstreaming_fill = false\nbypass_headers = []\nno_cache_headers = []\nignore_query_params = []\nkeep_query_params = []\n\n[routes.cache_rules.valid_statuses]\n\n[routes.media]\ncmcd_enabled = false\ncmcd_allow_starvation_bypass_limit_rate = false\ncmcd_min_pacing_bytes_per_sec = 0\ncmcd_prefetch_next_object = false\ncmsd_enabled = false\nrfc9218_priority = false\nmp4_pseudo_streaming = false\n\n[routes.sub_filter]\nrules = []\ntypes = []\nmax_body_bytes = 4194304\n\n[routes.action]\ntype = \"static_files\"\nroot = \"html\"\nindex = \"index.html\"\nprecompressed = true\ndynamic_compression = true\nautoindex = \"off\"\n\n[routes.action.mime_types]\nhtm = \"text/html\"\nhtml = \"text/html\"\n",
+      "verdict": "live-agreement"
+    },
+    "error-page-constant-direct-and-internal": {
+      "source": "events {}\nhttp {\nserver {\n        listen 127.0.0.1:PORT; server_name app.test; root html;\n        error_page 404 /custom;\n        location = /custom {\n            add_header X-Query marker always;\n            return 200 custom;\n        }\n    }\n}\n",
+      "nginx_t": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <CASE_DIR>/nginx.conf syntax is ok\nnginx: configuration file <CASE_DIR>/nginx.conf test is successful\n"
+      },
+      "strict": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "destination_created": true,
+      "nginx_live": {
+        "direct": {
+          "status": 200,
+          "body": "custom",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": "marker"
+        },
+        "internal": {
+          "status": 404,
+          "body": "custom",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": "marker"
+        }
+      },
+      "gateaegis_live": {
+        "direct": {
+          "status": 200,
+          "body": "custom",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": "marker"
+        },
+        "internal": {
+          "status": 404,
+          "body": "custom",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": "marker"
+        }
+      },
+      "checks": {
+        "syntax": {
+          "exit": 0,
+          "stdout": "configuration syntax & semantics OK (skipped disk preflight): 1 listener(s), 0 tls profile(s), 0 certificate(s), 2 route(s)\n",
+          "stderr": ""
+        },
+        "normal": {
+          "exit": 0,
+          "stdout": "configuration OK: 1 listener(s), 0 tls profile(s), 0 certificate(s), 2 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+          "stderr": ""
+        }
+      },
+      "rejection": null,
+      "compared": {
+        "direct": {
+          "status": true,
+          "content-type": true,
+          "x-query": true,
+          "body": true
+        },
+        "internal": {
+          "status": true,
+          "content-type": true,
+          "x-query": true,
+          "body": true
+        }
+      },
+      "generated_toml": "# Generated by `gateaegis migrate nginx` — review all migration diagnostics before production cutover.\n\ninclude = []\ncertificates = []\nupstreams = []\nfastcgi_upstreams = []\nuwsgi_upstreams = []\nscgi_upstreams = []\nmemcached_upstreams = []\nstream_upstreams = []\nstream_listeners = []\n\n[server]\ngraceful_shutdown_timeout_ms = 30000\ntrusted_proxies = []\naccess_rules = []\nadd_headers = []\n\n[server.error_pages]\n\n[server.compression]\nenabled = false\nmin_length = 256\nmax_length = 4194304\nalgorithms = [\n    \"zstd\",\n    \"br\",\n    \"gzip\",\n]\nmime_types = []\n\n[server.mime_types]\n\n[telemetry]\nenabled = false\nservice_name = \"gateaegis\"\nallow_private_ips = false\nsample_permille = 1000\nmax_queue_size = 4096\n\n[limits]\nmax_connections = 10000\nmax_handshakes = 256\nhandshake_pool_threads = 0\ntls_handshake_timeout_ms = 5000\nheader_read_timeout_ms = 10000\nidle_timeout_ms = 60000\nmax_header_bytes = 16384\nmax_body_bytes = 10485760\nh2_max_concurrent_streams = 128\n\n[tls_profiles]\n\n[acme]\n\n[[listeners]]\nid = \"http_PORT\"\nbind = \"127.0.0.1:PORT\"\nprotocol = \"http\"\nstrict_sni = true\ncertificates = []\nclient_auth_crl_files = []\nenable_http3 = false\nquic_require_retry = false\nproxy_protocol = false\nenable_ja4 = false\n\n[listeners.socket_options]\nreuseport = false\ntcp_nodelay = true\n\n[listeners.http2]\nadaptive_window = false\n\n[listeners.quic]\ncongestion_control = \"cubic\"\nenable_mtu_discovery = true\nmoq_alpn = false\nmoq_publish_namespaces = []\nmoq_subscribe_namespaces = []\nmoq_require_mtls_for_publish = false\nmoq_publish_spiffe_ids = []\n\n[caches]\n\n[rate_limits]\n\n[conn_limits]\n\n[maps]\n\n[geos]\n\n[split_clients]\n\n[wasm_plugins]\n\n[[routes]]\nlistener = \"http_PORT\"\nhost = \"app.test\"\npath_exact = \"/custom\"\nalias = false\ntry_files = []\nrewrites = []\npropagate_pqc_headers = false\naccess_rules = []\nallowed_methods = []\nlimit_rate_after_bytes = 0\nadd_trailers = []\nproxy_hide_headers = []\nproxy_redirect = []\nproxy_cookie_domain = []\nproxy_cookie_path = []\nproxy_cookie_flags = []\nallowed_spiffe_trust_domains = []\nallowed_spiffe_ids = []\nearly_hints = []\nwasm_plugins = []\n\n[routes.nginx]\nserver = \"nginx_server_1\"\nserver_name = \"app.test\"\ndefault_server = false\nfallback = false\nserver_return = false\nproxy_intercept_errors = false\nrelative_redirects = false\nomit_redirect_port = false\nserver_name_in_redirect = false\n\n[[routes.add_headers]]\nname = \"X-Query\"\nvalue = \"marker\"\nalways = true\noverwrite = false\n\n[routes.proxy_set_headers]\n\n[routes.error_pages.404]\ntype = \"internal_uri\"\nuri = \"/custom\"\n\n[routes.cache_rules]\nstreaming_fill = false\nbypass_headers = []\nno_cache_headers = []\nignore_query_params = []\nkeep_query_params = []\n\n[routes.cache_rules.valid_statuses]\n\n[routes.media]\ncmcd_enabled = false\ncmcd_allow_starvation_bypass_limit_rate = false\ncmcd_min_pacing_bytes_per_sec = 0\ncmcd_prefetch_next_object = false\ncmsd_enabled = false\nrfc9218_priority = false\nmp4_pseudo_streaming = false\n\n[routes.sub_filter]\nrules = []\ntypes = []\nmax_body_bytes = 4194304\n\n[routes.action]\ntype = \"fixed_response\"\nstatus = 200\nbody = \"custom\"\ncontent_type = \"text/plain\"\n\n[[routes]]\nlistener = \"http_PORT\"\nhost = \"app.test\"\npath_prefix = \"/\"\nalias = false\ntry_files = []\nrewrites = []\npropagate_pqc_headers = false\naccess_rules = []\nallowed_methods = []\nlimit_rate_after_bytes = 0\nadd_headers = []\nadd_trailers = []\nproxy_hide_headers = []\nproxy_redirect = []\nproxy_cookie_domain = []\nproxy_cookie_path = []\nproxy_cookie_flags = []\nallowed_spiffe_trust_domains = []\nallowed_spiffe_ids = []\nearly_hints = []\nwasm_plugins = []\n\n[routes.nginx]\nserver = \"nginx_server_1\"\nserver_name = \"app.test\"\ndefault_server = false\nfallback = true\nserver_return = false\nproxy_intercept_errors = false\nrelative_redirects = false\nomit_redirect_port = false\nserver_name_in_redirect = false\n\n[routes.proxy_set_headers]\n\n[routes.error_pages.404]\ntype = \"internal_uri\"\nuri = \"/custom\"\n\n[routes.cache_rules]\nstreaming_fill = false\nbypass_headers = []\nno_cache_headers = []\nignore_query_params = []\nkeep_query_params = []\n\n[routes.cache_rules.valid_statuses]\n\n[routes.media]\ncmcd_enabled = false\ncmcd_allow_starvation_bypass_limit_rate = false\ncmcd_min_pacing_bytes_per_sec = 0\ncmcd_prefetch_next_object = false\ncmsd_enabled = false\nrfc9218_priority = false\nmp4_pseudo_streaming = false\n\n[routes.sub_filter]\nrules = []\ntypes = []\nmax_body_bytes = 0\n\n[routes.action]\ntype = \"static_files\"\nroot = \"html\"\nindex = \"index.html\"\nprecompressed = true\ndynamic_compression = true\nautoindex = \"off\"\n\n[routes.action.mime_types]\nhtm = \"text/html\"\nhtml = \"text/html\"\n",
+      "verdict": "live-agreement"
+    },
+    "error-page-query-direct-and-internal": {
+      "source": "events {}\nhttp {\nserver {\n        listen 127.0.0.1:PORT; server_name app.test; root html;\n        error_page 404 /custom?from=error;\n        location = /custom {\n            add_header X-Query $arg_from always;\n            return 200 \"$uri|$args|$request_uri\";\n        }\n    }\n}\n",
+      "nginx_t": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <CASE_DIR>/nginx.conf syntax is ok\nnginx: configuration file <CASE_DIR>/nginx.conf test is successful\n"
+      },
+      "strict": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "destination_created": true,
+      "nginx_live": {
+        "direct": {
+          "status": 200,
+          "body": "/custom|from=direct|/custom?from=direct",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": "direct"
+        },
+        "internal": {
+          "status": 404,
+          "body": "/custom|from=error|/gone?from=client",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": "error"
+        }
+      },
+      "gateaegis_live": {
+        "direct": {
+          "status": 200,
+          "body": "/custom|from=direct|/custom?from=direct",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": "direct"
+        },
+        "internal": {
+          "status": 404,
+          "body": "/custom|from=error|/gone?from=client",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": "error"
+        }
+      },
+      "checks": {
+        "syntax": {
+          "exit": 0,
+          "stdout": "configuration syntax & semantics OK (skipped disk preflight): 1 listener(s), 0 tls profile(s), 0 certificate(s), 2 route(s)\n",
+          "stderr": ""
+        },
+        "normal": {
+          "exit": 0,
+          "stdout": "configuration OK: 1 listener(s), 0 tls profile(s), 0 certificate(s), 2 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+          "stderr": ""
+        }
+      },
+      "rejection": null,
+      "compared": {
+        "direct": {
+          "status": true,
+          "content-type": true,
+          "x-query": true,
+          "body": true
+        },
+        "internal": {
+          "status": true,
+          "content-type": true,
+          "x-query": true,
+          "body": true
+        }
+      },
+      "generated_toml": "# Generated by `gateaegis migrate nginx` — review all migration diagnostics before production cutover.\n\ninclude = []\ncertificates = []\nupstreams = []\nfastcgi_upstreams = []\nuwsgi_upstreams = []\nscgi_upstreams = []\nmemcached_upstreams = []\nstream_upstreams = []\nstream_listeners = []\n\n[server]\ngraceful_shutdown_timeout_ms = 30000\ntrusted_proxies = []\naccess_rules = []\nadd_headers = []\n\n[server.error_pages]\n\n[server.compression]\nenabled = false\nmin_length = 256\nmax_length = 4194304\nalgorithms = [\n    \"zstd\",\n    \"br\",\n    \"gzip\",\n]\nmime_types = []\n\n[server.mime_types]\n\n[telemetry]\nenabled = false\nservice_name = \"gateaegis\"\nallow_private_ips = false\nsample_permille = 1000\nmax_queue_size = 4096\n\n[limits]\nmax_connections = 10000\nmax_handshakes = 256\nhandshake_pool_threads = 0\ntls_handshake_timeout_ms = 5000\nheader_read_timeout_ms = 10000\nidle_timeout_ms = 60000\nmax_header_bytes = 16384\nmax_body_bytes = 10485760\nh2_max_concurrent_streams = 128\n\n[tls_profiles]\n\n[acme]\n\n[[listeners]]\nid = \"http_PORT\"\nbind = \"127.0.0.1:PORT\"\nprotocol = \"http\"\nstrict_sni = true\ncertificates = []\nclient_auth_crl_files = []\nenable_http3 = false\nquic_require_retry = false\nproxy_protocol = false\nenable_ja4 = false\n\n[listeners.socket_options]\nreuseport = false\ntcp_nodelay = true\n\n[listeners.http2]\nadaptive_window = false\n\n[listeners.quic]\ncongestion_control = \"cubic\"\nenable_mtu_discovery = true\nmoq_alpn = false\nmoq_publish_namespaces = []\nmoq_subscribe_namespaces = []\nmoq_require_mtls_for_publish = false\nmoq_publish_spiffe_ids = []\n\n[caches]\n\n[rate_limits]\n\n[conn_limits]\n\n[maps]\n\n[geos]\n\n[split_clients]\n\n[wasm_plugins]\n\n[[routes]]\nlistener = \"http_PORT\"\nhost = \"app.test\"\npath_exact = \"/custom\"\nalias = false\ntry_files = []\nrewrites = []\npropagate_pqc_headers = false\naccess_rules = []\nallowed_methods = []\nlimit_rate_after_bytes = 0\nadd_trailers = []\nproxy_hide_headers = []\nproxy_redirect = []\nproxy_cookie_domain = []\nproxy_cookie_path = []\nproxy_cookie_flags = []\nallowed_spiffe_trust_domains = []\nallowed_spiffe_ids = []\nearly_hints = []\nwasm_plugins = []\n\n[routes.nginx]\nserver = \"nginx_server_1\"\nserver_name = \"app.test\"\ndefault_server = false\nfallback = false\nserver_return = false\nproxy_intercept_errors = false\nrelative_redirects = false\nomit_redirect_port = false\nserver_name_in_redirect = false\n\n[[routes.add_headers]]\nname = \"X-Query\"\nvalue = \"$arg_from\"\nalways = true\noverwrite = false\n\n[routes.proxy_set_headers]\n\n[routes.error_pages.404]\ntype = \"internal_uri\"\nuri = \"/custom?from=error\"\n\n[routes.cache_rules]\nstreaming_fill = false\nbypass_headers = []\nno_cache_headers = []\nignore_query_params = []\nkeep_query_params = []\n\n[routes.cache_rules.valid_statuses]\n\n[routes.media]\ncmcd_enabled = false\ncmcd_allow_starvation_bypass_limit_rate = false\ncmcd_min_pacing_bytes_per_sec = 0\ncmcd_prefetch_next_object = false\ncmsd_enabled = false\nrfc9218_priority = false\nmp4_pseudo_streaming = false\n\n[routes.sub_filter]\nrules = []\ntypes = []\nmax_body_bytes = 4194304\n\n[routes.action]\ntype = \"fixed_response\"\nstatus = 200\nbody = \"$uri|$args|$request_uri\"\ncontent_type = \"text/plain\"\n\n[[routes]]\nlistener = \"http_PORT\"\nhost = \"app.test\"\npath_prefix = \"/\"\nalias = false\ntry_files = []\nrewrites = []\npropagate_pqc_headers = false\naccess_rules = []\nallowed_methods = []\nlimit_rate_after_bytes = 0\nadd_headers = []\nadd_trailers = []\nproxy_hide_headers = []\nproxy_redirect = []\nproxy_cookie_domain = []\nproxy_cookie_path = []\nproxy_cookie_flags = []\nallowed_spiffe_trust_domains = []\nallowed_spiffe_ids = []\nearly_hints = []\nwasm_plugins = []\n\n[routes.nginx]\nserver = \"nginx_server_1\"\nserver_name = \"app.test\"\ndefault_server = false\nfallback = true\nserver_return = false\nproxy_intercept_errors = false\nrelative_redirects = false\nomit_redirect_port = false\nserver_name_in_redirect = false\n\n[routes.proxy_set_headers]\n\n[routes.error_pages.404]\ntype = \"internal_uri\"\nuri = \"/custom?from=error\"\n\n[routes.cache_rules]\nstreaming_fill = false\nbypass_headers = []\nno_cache_headers = []\nignore_query_params = []\nkeep_query_params = []\n\n[routes.cache_rules.valid_statuses]\n\n[routes.media]\ncmcd_enabled = false\ncmcd_allow_starvation_bypass_limit_rate = false\ncmcd_min_pacing_bytes_per_sec = 0\ncmcd_prefetch_next_object = false\ncmsd_enabled = false\nrfc9218_priority = false\nmp4_pseudo_streaming = false\n\n[routes.sub_filter]\nrules = []\ntypes = []\nmax_body_bytes = 0\n\n[routes.action]\ntype = \"static_files\"\nroot = \"html\"\nindex = \"index.html\"\nprecompressed = true\ndynamic_compression = true\nautoindex = \"off\"\n\n[routes.action.mime_types]\nhtm = \"text/html\"\nhtml = \"text/html\"\n",
+      "verdict": "live-agreement"
+    },
+    "error-page-target-return-302": {
+      "source": "events {}\nhttp {\nserver {\n        listen 127.0.0.1:PORT; server_name app.test; root html;\n        error_page 404 /help-redirect;\n        location = /help-redirect {\n            add_header X-Query routed always;\n            return 302 /help?from=404;\n        }\n    }\n}\n",
+      "nginx_t": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <CASE_DIR>/nginx.conf syntax is ok\nnginx: configuration file <CASE_DIR>/nginx.conf test is successful\n"
+      },
+      "strict": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "destination_created": true,
+      "nginx_live": {
+        "direct": {
+          "status": 302,
+          "body": "<html>\r\n<head><title>302 Found</title></head>\r\n<body>\r\n<center><h1>302 Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/html",
+          "location": "http://app.test:PORT/help?from=404",
+          "x-query": "routed"
+        },
+        "internal": {
+          "status": 302,
+          "body": "<html>\r\n<head><title>302 Found</title></head>\r\n<body>\r\n<center><h1>302 Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/html",
+          "location": "http://app.test:PORT/help?from=404",
+          "x-query": "routed"
+        }
+      },
+      "gateaegis_live": {
+        "direct": {
+          "status": 302,
+          "body": "",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": null,
+          "location": "http://app.test:PORT/help?from=404",
+          "x-query": "routed"
+        },
+        "internal": {
+          "status": 302,
+          "body": "",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": null,
+          "location": "http://app.test:PORT/help?from=404",
+          "x-query": "routed"
+        }
+      },
+      "checks": {
+        "syntax": {
+          "exit": 0,
+          "stdout": "configuration syntax & semantics OK (skipped disk preflight): 1 listener(s), 0 tls profile(s), 0 certificate(s), 2 route(s)\n",
+          "stderr": ""
+        },
+        "normal": {
+          "exit": 0,
+          "stdout": "configuration OK: 1 listener(s), 0 tls profile(s), 0 certificate(s), 2 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+          "stderr": ""
+        }
+      },
+      "rejection": null,
+      "compared": {
+        "direct": {
+          "status": true,
+          "location": true,
+          "x-query": true
+        },
+        "internal": {
+          "status": true,
+          "location": true,
+          "x-query": true
+        }
+      },
+      "generated_toml": "# Generated by `gateaegis migrate nginx` — review all migration diagnostics before production cutover.\n\ninclude = []\ncertificates = []\nupstreams = []\nfastcgi_upstreams = []\nuwsgi_upstreams = []\nscgi_upstreams = []\nmemcached_upstreams = []\nstream_upstreams = []\nstream_listeners = []\n\n[server]\ngraceful_shutdown_timeout_ms = 30000\ntrusted_proxies = []\naccess_rules = []\nadd_headers = []\n\n[server.error_pages]\n\n[server.compression]\nenabled = false\nmin_length = 256\nmax_length = 4194304\nalgorithms = [\n    \"zstd\",\n    \"br\",\n    \"gzip\",\n]\nmime_types = []\n\n[server.mime_types]\n\n[telemetry]\nenabled = false\nservice_name = \"gateaegis\"\nallow_private_ips = false\nsample_permille = 1000\nmax_queue_size = 4096\n\n[limits]\nmax_connections = 10000\nmax_handshakes = 256\nhandshake_pool_threads = 0\ntls_handshake_timeout_ms = 5000\nheader_read_timeout_ms = 10000\nidle_timeout_ms = 60000\nmax_header_bytes = 16384\nmax_body_bytes = 10485760\nh2_max_concurrent_streams = 128\n\n[tls_profiles]\n\n[acme]\n\n[[listeners]]\nid = \"http_PORT\"\nbind = \"127.0.0.1:PORT\"\nprotocol = \"http\"\nstrict_sni = true\ncertificates = []\nclient_auth_crl_files = []\nenable_http3 = false\nquic_require_retry = false\nproxy_protocol = false\nenable_ja4 = false\n\n[listeners.socket_options]\nreuseport = false\ntcp_nodelay = true\n\n[listeners.http2]\nadaptive_window = false\n\n[listeners.quic]\ncongestion_control = \"cubic\"\nenable_mtu_discovery = true\nmoq_alpn = false\nmoq_publish_namespaces = []\nmoq_subscribe_namespaces = []\nmoq_require_mtls_for_publish = false\nmoq_publish_spiffe_ids = []\n\n[caches]\n\n[rate_limits]\n\n[conn_limits]\n\n[maps]\n\n[geos]\n\n[split_clients]\n\n[wasm_plugins]\n\n[[routes]]\nlistener = \"http_PORT\"\nhost = \"app.test\"\npath_exact = \"/help-redirect\"\nalias = false\ntry_files = []\nrewrites = []\npropagate_pqc_headers = false\naccess_rules = []\nallowed_methods = []\nlimit_rate_after_bytes = 0\nadd_trailers = []\nproxy_hide_headers = []\nproxy_redirect = []\nproxy_cookie_domain = []\nproxy_cookie_path = []\nproxy_cookie_flags = []\nallowed_spiffe_trust_domains = []\nallowed_spiffe_ids = []\nearly_hints = []\nwasm_plugins = []\n\n[routes.nginx]\nserver = \"nginx_server_1\"\nserver_name = \"app.test\"\ndefault_server = false\nfallback = false\nserver_return = false\nproxy_intercept_errors = false\nrelative_redirects = false\nomit_redirect_port = false\nserver_name_in_redirect = false\n\n[[routes.add_headers]]\nname = \"X-Query\"\nvalue = \"routed\"\nalways = true\noverwrite = false\n\n[routes.proxy_set_headers]\n\n[routes.error_pages.404]\ntype = \"internal_uri\"\nuri = \"/help-redirect\"\n\n[routes.cache_rules]\nstreaming_fill = false\nbypass_headers = []\nno_cache_headers = []\nignore_query_params = []\nkeep_query_params = []\n\n[routes.cache_rules.valid_statuses]\n\n[routes.media]\ncmcd_enabled = false\ncmcd_allow_starvation_bypass_limit_rate = false\ncmcd_min_pacing_bytes_per_sec = 0\ncmcd_prefetch_next_object = false\ncmsd_enabled = false\nrfc9218_priority = false\nmp4_pseudo_streaming = false\n\n[routes.sub_filter]\nrules = []\ntypes = []\nmax_body_bytes = 4194304\n\n[routes.action]\ntype = \"redirect\"\nstatus = 302\nlocation = \"/help?from=404\"\n\n[[routes]]\nlistener = \"http_PORT\"\nhost = \"app.test\"\npath_prefix = \"/\"\nalias = false\ntry_files = []\nrewrites = []\npropagate_pqc_headers = false\naccess_rules = []\nallowed_methods = []\nlimit_rate_after_bytes = 0\nadd_headers = []\nadd_trailers = []\nproxy_hide_headers = []\nproxy_redirect = []\nproxy_cookie_domain = []\nproxy_cookie_path = []\nproxy_cookie_flags = []\nallowed_spiffe_trust_domains = []\nallowed_spiffe_ids = []\nearly_hints = []\nwasm_plugins = []\n\n[routes.nginx]\nserver = \"nginx_server_1\"\nserver_name = \"app.test\"\ndefault_server = false\nfallback = true\nserver_return = false\nproxy_intercept_errors = false\nrelative_redirects = false\nomit_redirect_port = false\nserver_name_in_redirect = false\n\n[routes.proxy_set_headers]\n\n[routes.error_pages.404]\ntype = \"internal_uri\"\nuri = \"/help-redirect\"\n\n[routes.cache_rules]\nstreaming_fill = false\nbypass_headers = []\nno_cache_headers = []\nignore_query_params = []\nkeep_query_params = []\n\n[routes.cache_rules.valid_statuses]\n\n[routes.media]\ncmcd_enabled = false\ncmcd_allow_starvation_bypass_limit_rate = false\ncmcd_min_pacing_bytes_per_sec = 0\ncmcd_prefetch_next_object = false\ncmsd_enabled = false\nrfc9218_priority = false\nmp4_pseudo_streaming = false\n\n[routes.sub_filter]\nrules = []\ntypes = []\nmax_body_bytes = 0\n\n[routes.action]\ntype = \"static_files\"\nroot = \"html\"\nindex = \"index.html\"\nprecompressed = true\ndynamic_compression = true\nautoindex = \"off\"\n\n[routes.action.mime_types]\nhtm = \"text/html\"\nhtml = \"text/html\"\n",
+      "verdict": "live-agreement"
+    }
+  }
+}

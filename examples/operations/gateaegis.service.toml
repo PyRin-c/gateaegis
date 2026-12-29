@@ -1,0 +1,38 @@
+# Starting point for gateaegis.service. Attach application routes after checking
+# paths and permissions in the service environment.
+[server]
+graceful_shutdown_timeout_ms = 30000
+
+[server.access_log.format]
+type = "custom"
+template = "$route_id $request_method $uri $status $body_bytes_sent $request_time"
+
+[server.access_log.sink]
+type = "stdout"
+
+[admin]
+type = "unix_socket"
+path = "/run/gateaegis/admin.sock"
+
+[limits]
+max_connections = 1024
+max_body_bytes = 1048576
+
+[[listeners]]
+id = "edge"
+bind = "127.0.0.1:8080"
+protocol = "http"
+
+[[routes]]
+id = "health"
+listener = "edge"
+host = "health.test"
+path_exact = "/healthz"
+action = { type = "fixed_response", status = 200, body = "ready\n" }
+
+[[routes]]
+id = "unknown"
+listener = "edge"
+host = "*"
+path_prefix = "/"
+action = { type = "fixed_response", status = 404, body = "unknown route" }

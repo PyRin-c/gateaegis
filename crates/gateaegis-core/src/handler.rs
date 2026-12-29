@@ -274,6 +274,10 @@ pub(crate) trait ErasedProxyHandler: Send + Sync + 'static {
 
 pub(crate) struct HandlerAdapter<H: ProxyHandler>(pub Arc<H>);
 
+/// A response settled by the handler's early request hook.
+#[derive(Clone, Copy)]
+pub(crate) struct EarlyRequestResponse;
+
 impl<H: ProxyHandler> HandlerAdapter<H> {
     pub(crate) fn new(handler: H) -> Self {
         Self(Arc::new(handler))
@@ -289,11 +293,12 @@ impl<H: ProxyHandler> ErasedProxyHandler for HandlerAdapter<H> {
     ) -> BoxFuture<'a, Response<GateBody>> {
         Box::pin(async move {
             let mut ctx = self.0.new_ctx();
-            let mut resp = if let Some(early) = self
+            let early = self
                 .0
                 .early_request_filter(conn, meta, &mut ctx, &mut req)
-                .await
-            {
+                .await;
+            let short_circuited = early.is_some();
+            let mut resp = if let Some(early) = early {
                 early
             } else {
                 self.0.handle_request(conn, meta, &mut ctx, req).await
@@ -302,6 +307,9 @@ impl<H: ProxyHandler> ErasedProxyHandler for HandlerAdapter<H> {
             self.0
                 .response_filter(conn, meta, &mut ctx, &mut resp)
                 .await;
+            if short_circuited {
+                resp.extensions_mut().insert(EarlyRequestResponse);
+            }
             let status = resp.status();
             let elapsed = meta.started_at.elapsed();
             self.0.logging(conn, meta, &ctx, status, elapsed).await;
@@ -320,11 +328,12 @@ impl<H: ProxyHandler> ErasedProxyHandler for HandlerAdapter<H> {
     ) -> BoxFuture<'a, Response<GateBody>> {
         Box::pin(async move {
             let mut ctx = self.0.new_ctx();
-            let mut resp = if let Some(early) = self
+            let early = self
                 .0
                 .early_request_filter(conn, meta, &mut ctx, &mut req)
-                .await
-            {
+                .await;
+            let short_circuited = early.is_some();
+            let mut resp = if let Some(early) = early {
                 early
             } else {
                 delegate(req).await
@@ -333,6 +342,9 @@ impl<H: ProxyHandler> ErasedProxyHandler for HandlerAdapter<H> {
             self.0
                 .response_filter(conn, meta, &mut ctx, &mut resp)
                 .await;
+            if short_circuited {
+                resp.extensions_mut().insert(EarlyRequestResponse);
+            }
             let status = resp.status();
             let elapsed = meta.started_at.elapsed();
             self.0.logging(conn, meta, &ctx, status, elapsed).await;
@@ -363,6 +375,7 @@ impl<H: ProxyHandler> ErasedProxyHandler for HandlerAdapter<H> {
                     .early_request_filter(conn, meta, &mut *guard, &mut req)
                     .await
             };
+            let short_circuited = early.is_some();
             let mut resp = if let Some(early_resp) = early {
                 early_resp
             } else {
@@ -416,6 +429,9 @@ impl<H: ProxyHandler> ErasedProxyHandler for HandlerAdapter<H> {
                 self.0
                     .response_filter(conn, meta, &mut *guard, &mut resp)
                     .await;
+            }
+            if short_circuited {
+                resp.extensions_mut().insert(EarlyRequestResponse);
             }
             let status = resp.status();
             let elapsed = meta.started_at.elapsed();

@@ -116,12 +116,15 @@ QuantAegis (Pure-Rust PQC primitives: ML-KEM / ML-DSA / SLH-DSA)
 
 ### Operations guides
 
+- [Staged nginx migration, configuration reference, and local rehearsal (Japanese)](docs/operations/README_ja.md)
 - [Inference admission, streaming deadlines, quotas and benchmarks](docs/inference.md) · [Loopback configuration](examples/gateaegis.inference.toml)
 - [vLLM worker routing, comparison and rollout](docs/inference-routing.md) · [Two-worker configuration](examples/gateaegis.inference-routing.toml)
 - [Estimated completion time and KV reuse](examples/gateaegis.inference-estimated.toml) · [Tokenizer adapter example](examples/inference_kv_adapter.py)
 - [Connection capacity and tail latency](docs/benchmarks/connection-capacity.md)
 - [Request explanations and migration replay](docs/config-inspection.md)
 - [Aegis Guard configuration policy and operations](docs/aegis-guard.md)
+- [Aegis Guard deployment presets](docs/aegis-presets.md)
+- [Deploying Aegis Guard with signed policy and managed audit](docs/guard-deployment.md)
 - [Adaptive traffic control](docs/adaptive-traffic.md)
 - [TLS inventory and PQC readiness](docs/pqc-operations.md)
 - [Fleet rollout and rollback](docs/fleet-rollout.md)

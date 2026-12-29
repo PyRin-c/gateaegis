@@ -1,0 +1,27 @@
+[[listeners]]
+id = "local"
+bind = "127.0.0.1:8080"
+protocol = "http"
+
+[[routes]]
+listener = "local"
+host = "*"
+path_prefix = "/"
+action = { type = "fixed_response", status = 200, body = "ready" }
+
+[admin]
+type = "loopback_token"
+bind = "127.0.0.1:9909"
+token_file = "/var/lib/gateaegis-admin/admin.token"
+
+[server.audit_log]
+path = "/var/lib/gateaegis-audit/live/audit.jsonl"
+key_file = "/var/lib/gateaegis-keys/audit-001.key"
+
+[server.audit_log.lifecycle]
+max_segment_bytes = 67108864
+max_age_seconds = 86400
+checkpoint_file = "/mnt/security-audit-checkpoints/gateway-01.head"
+archive_directory = "/mnt/security-audit-archive/gateway-01"
+retain_seconds = 604800
+key_history = []

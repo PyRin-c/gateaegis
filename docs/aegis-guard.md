@@ -18,6 +18,8 @@ Put the policy in a directory owned by the policy administrator. Protect the fil
 
 Configure `--aegis-policy` in the service definition. The policy file is a single TOML document, limited to 64 KiB. A specified file must load and validate in every mode. The server fixes the loaded policy for its process lifetime. Changing it requires an authorized restart. Deployments that omit the option retain their existing behavior. Library callers can pass the validated policy through `ServerBuilder::with_aegis_policy`.
 
+Set `--require-signed-policy` and configure separate verification trust and revision state to require a signed policy at startup. [Signed policy operations](signed-aegis-policy.md)
+
 | Mode | Effect |
 | --- | --- |
 | `observe` | Reports violations and unknowns. Ordinary validation still applies. |
@@ -42,7 +44,9 @@ The document specifies `version = 1` and a mode. Set `require_audit_log` or `req
 
 Scopes follow normalized hosts and paths and use the same exact, wildcard, prefix, priority, regex, and suffix precedence as request routing. Adding a more specific route, changing declaration order, or removing a route can change the result. A protected address that falls through to the built-in diagnostic response is a violation.
 
-The check exercises known route boundaries and tests reachable, case-insensitive suffixes within each prefix cell using canonical paths. It reports an unknown when a regex or an incomplete path partition prevents a static decision. An exact path can be resolved directly. Internal rewrites, `try_files`, and internal error-page routes can make authentication, ACL, masking, or upstream effects unknown. Dynamic upstream selection, custom handlers, and WASM can limit upstream or masking checks. Workers selected within one inference upstream share the configured TLS verification. Exceeding the route or ACL analysis budget is a violation.
+For migrated nginx virtual hosts, request routing can match `server_name *.example.com` across multiple labels, such as `a.b.example.com`. The Guard selector `host = "*.example.com"` covers one label. Use `host = "*"` for all hosts on the selected listener or add explicit scopes for the hosts and parent domains you need to cover.
+
+The check exercises known route boundaries and tests reachable, case-insensitive suffixes within each prefix cell using canonical paths. It reports an unknown when a regex or an incomplete path partition prevents a static decision. An exact path identifies the initial route. Internal rewrites, `try_files`, and internal error-page routes can make authentication, ACL, masking, or upstream effects unknown. An nginx static directory can select another location through an `index` file found on disk. When one of those controls is required and index selection is possible, Guard reports `internal_route_transition` as unknown, and `strict` refuses publication. Dynamic upstream selection, custom handlers, and WASM can limit upstream or masking checks. Workers selected within one inference upstream share the configured TLS verification. Exceeding the route or ACL analysis budget is a violation.
 
 The requirements cover ingress selectors. Keep separate selectors for aliases or other listener and host combinations that can reach the same backend. The gate checks the presence of declared controls. Review authentication users and JWT claim policies, certificate trust roots and external identity providers separately. Full preflight and the runtime still perform their established file, certificate, and handshake checks. Stream listeners and dedicated control protocols such as ACME challenges are outside the HTTP route scope.
 

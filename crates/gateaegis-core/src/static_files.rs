@@ -18,16 +18,17 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use http::header::{
     ACCEPT_RANGES, ALLOW, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
-    IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, RANGE, VARY,
+    IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, LAST_MODIFIED,
+    RANGE, VARY, VIA,
 };
-use http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, Version};
 use http_body::{Body as HttpBody, Frame};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -147,11 +148,26 @@ pub struct StaticFileMount {
     autoindex: AutoIndexFormat,
     mime_types: BTreeMap<String, String>,
     default_type: String,
+    nginx_representations: bool,
+}
+
+pub(crate) enum DirectoryResolution {
+    Serve,
+    Redirect,
+    Index(String),
+    Forbidden,
 }
 
 impl StaticFileMount {
     /// Opens `spec.root` as a `cap-std` directory handle.
     pub fn open(spec: &StaticMountSpec) -> Result<Self, Error> {
+        Self::open_for_route(spec, false)
+    }
+
+    pub(crate) fn open_for_route(
+        spec: &StaticMountSpec,
+        nginx_representations: bool,
+    ) -> Result<Self, Error> {
         validate_safe_fs_segment(&spec.index)?;
         let dir =
             Dir::open_ambient_dir(&spec.root, ambient_authority()).map_err(|source| Error::Io {
@@ -182,7 +198,50 @@ impl StaticFileMount {
             autoindex: spec.autoindex,
             mime_types,
             default_type,
+            nginx_representations,
         })
+    }
+
+    pub(crate) async fn resolve_nginx_directory(
+        &self,
+        forwarded_path: &str,
+        has_slash: bool,
+        fallback_indexes: &[String],
+    ) -> DirectoryResolution {
+        let Ok(relative) = safe_static_relative_path(forwarded_path) else {
+            return DirectoryResolution::Forbidden;
+        };
+        let dir = Arc::clone(&self.dir);
+        let mut indexes = Vec::with_capacity(1 + fallback_indexes.len());
+        indexes.push(self.index.clone());
+        indexes.extend_from_slice(fallback_indexes);
+        let autoindex = self.autoindex;
+        tokio::task::spawn_blocking(move || {
+            if !relative.as_os_str().is_empty()
+                && !dir.metadata(&relative).is_ok_and(|meta| meta.is_dir())
+            {
+                return DirectoryResolution::Serve;
+            }
+            if !has_slash {
+                return DirectoryResolution::Redirect;
+            }
+            for index in indexes {
+                match dir.metadata(relative.join(&index)) {
+                    Ok(meta) if meta.is_file() => return DirectoryResolution::Index(index),
+                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                        return DirectoryResolution::Forbidden;
+                    }
+                    _ => {}
+                }
+            }
+            if autoindex == AutoIndexFormat::Off {
+                DirectoryResolution::Forbidden
+            } else {
+                DirectoryResolution::Serve
+            }
+        })
+        .await
+        .unwrap_or(DirectoryResolution::Forbidden)
     }
 
     /// Synchronous counterpart of [`Self::resolve_try_files`] for callers already running on a
@@ -196,7 +255,14 @@ impl StaticFileMount {
         if entries.is_empty() {
             return TryFilesResolution::ServeStatic(forwarded_path.to_string());
         }
-        resolve_try_files_blocking(&self.dir, &self.index, forwarded_path, query, entries)
+        resolve_try_files_blocking(
+            &self.dir,
+            &self.index,
+            forwarded_path,
+            query,
+            entries,
+            false,
+        )
     }
 
     /// Computes the fallback internal redirect `(path, query)` of a `try_files` list without
@@ -240,6 +306,17 @@ impl StaticFileMount {
         query: Option<&str>,
         entries: &[String],
     ) -> TryFilesResolution {
+        self.resolve_try_files_for_route(forwarded_path, query, entries, false)
+            .await
+    }
+
+    pub(crate) async fn resolve_try_files_for_route(
+        &self,
+        forwarded_path: &str,
+        query: Option<&str>,
+        entries: &[String],
+        nginx: bool,
+    ) -> TryFilesResolution {
         if entries.is_empty() {
             return TryFilesResolution::ServeStatic(forwarded_path.to_string());
         }
@@ -256,6 +333,7 @@ impl StaticFileMount {
                 &path_owned,
                 query_owned.as_deref(),
                 &entries_owned,
+                nginx,
             )
         })
         .await;
@@ -278,13 +356,33 @@ impl StaticFileMount {
 
     /// Serves a `GET` or `HEAD` static file request with optional query string and Pure Safe Rust
     /// MP4 pseudo-streaming (`?start=` / `?end=`) support.
-    #[allow(clippy::too_many_lines)]
     pub async fn serve_with_query(
         &self,
         forwarded_path: &str,
         query: Option<&str>,
         method: &Method,
         req_headers: &HeaderMap,
+        mp4_pseudo_streaming: bool,
+    ) -> Response<GateBody> {
+        self.serve_request(
+            forwarded_path,
+            query,
+            method,
+            req_headers,
+            Version::HTTP_11,
+            mp4_pseudo_streaming,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn serve_request(
+        &self,
+        forwarded_path: &str,
+        query: Option<&str>,
+        method: &Method,
+        req_headers: &HeaderMap,
+        version: Version,
         mp4_pseudo_streaming: bool,
     ) -> Response<GateBody> {
         if *method != Method::GET && *method != Method::HEAD {
@@ -318,14 +416,22 @@ impl StaticFileMount {
             None
         };
         let has_mp4_seek = parsed_mp4_seek.is_some_and(|(s, e)| s.is_some() || e.is_some());
-        let accepted = parse_accepted_encodings(req_headers);
+        let mut accepted = parse_accepted_encodings(req_headers);
+        if self.nginx_representations
+            && (matches!(version, Version::HTTP_09 | Version::HTTP_10)
+                || req_headers.contains_key(VIA))
+        {
+            // nginx's default gzip_http_version and gzip_proxied policies.
+            accepted.gzip = false;
+        }
         let dir = Arc::clone(&self.dir);
         // Never open a precompressed `.br`/`.gz`/`.zst` sibling when serving `Range` or MP4 seek
         // requests so byte ranges and MP4 box parsing operate on uncompressed identity bytes (H-5, M19).
         let allow_precompressed = self.precompressed && !is_range_request && !has_mp4_seek;
+        let nginx = self.nginx_representations;
 
         let open_res = tokio::task::spawn_blocking(move || {
-            open_file_or_precompressed(&dir, &rel_path, allow_precompressed, accepted)
+            open_file_or_precompressed(&dir, &rel_path, allow_precompressed, accepted, nginx)
         })
         .await;
 
@@ -376,10 +482,13 @@ impl StaticFileMount {
                     seek_end.map_or(0u64, f64::to_bits),
                 );
                 let client_inm = req_headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+                let precondition_failed =
+                    failed_precondition(req_headers, &mp4_etag, opened.mtime_secs);
                 // L1: Only short-circuit to `304 Not Modified` before trimming on an exact
                 // non-wildcard ETag match; wildcard `If-None-Match: *` MUST validate the seek
                 // range first so out-of-range seeks still return `416 Range Not Satisfiable`!
-                if let Some(inm) = client_inm
+                if !precondition_failed
+                    && let Some(inm) = client_inm
                     && inm.trim() != "*"
                     && etag_matches_list(inm, &mp4_etag)
                 {
@@ -518,6 +627,9 @@ impl StaticFileMount {
                 .await;
                 return match trim_res {
                     Ok(Mp4TrimOutcome::Trimmed(trimmed, mut work_permit)) => {
+                        if precondition_failed {
+                            return precondition_failure();
+                        }
                         if let Some(inm) = client_inm
                             && etag_matches_list(inm, &mp4_etag)
                         {
@@ -606,13 +718,13 @@ impl StaticFileMount {
                 };
             }
         }
-        let dynamic_algo = if !is_range_request
+        let can_compress_dynamically = !is_range_request
             && opened.encoding.is_none()
             && self.dynamic_compression
             && is_compressible_mime(mime)
             && opened.len >= MIN_DYNAMIC_COMPRESS_BYTES
-            && opened.len <= MAX_DYNAMIC_COMPRESS_BYTES
-        {
+            && opened.len <= MAX_DYNAMIC_COMPRESS_BYTES;
+        let dynamic_algo = if can_compress_dynamically {
             if accepted.zstd {
                 Some(CompressionAlgo::Zstd)
             } else if accepted.br {
@@ -652,11 +764,23 @@ impl StaticFileMount {
         if let Ok(val) = HeaderValue::from_str(&last_modified_str) {
             base_headers.insert(LAST_MODIFIED, val);
         }
-        if self.precompressed || (self.dynamic_compression && is_compressible_mime(mime)) {
+        if opened.negotiates_gzip
+            || can_compress_dynamically
+            || (!self.nginx_representations
+                && (self.precompressed || (self.dynamic_compression && is_compressible_mime(mime))))
+        {
             base_headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
         }
         if effective_enc != "identity" {
             base_headers.insert(CONTENT_ENCODING, HeaderValue::from_static(effective_enc));
+        }
+
+        if failed_precondition(req_headers, &etag, opened.mtime_secs) {
+            let mut resp = precondition_failure();
+            if let Some(vary) = base_headers.remove(VARY) {
+                resp.headers_mut().insert(VARY, vary);
+            }
+            return resp;
         }
 
         // Conditional `If-None-Match` or `If-Modified-Since` -> `304 Not Modified`.
@@ -670,7 +794,8 @@ impl StaticFileMount {
         } else if let Some(ims) = req_headers
             .get(IF_MODIFIED_SINCE)
             .and_then(|v| v.to_str().ok())
-            && ims.trim() == last_modified_str
+            && httpdate::parse_http_date(ims.trim())
+                .is_ok_and(|date| UNIX_EPOCH + Duration::from_secs(opened.mtime_secs) <= date)
         {
             let mut resp = Response::new(GateBody::empty());
             *resp.status_mut() = StatusCode::NOT_MODIFIED;
@@ -685,7 +810,12 @@ impl StaticFileMount {
         {
             let if_range_ok = match req_headers.get(IF_RANGE).and_then(|v| v.to_str().ok()) {
                 None => true,
-                Some(ir) => strong_etag_eq(&etag, ir) || ir.trim() == last_modified_str,
+                Some(ir) => {
+                    strong_etag_eq(&etag, ir)
+                        || httpdate::parse_http_date(ir.trim()).is_ok_and(|date| {
+                            UNIX_EPOCH + Duration::from_secs(opened.mtime_secs) == date
+                        })
+                }
             };
             if if_range_ok && let Ok(total) = usize::try_from(opened.len) {
                 match parse_byte_ranges(range_hdr, total) {
@@ -801,7 +931,11 @@ impl StaticFileMount {
         if let Some(custom) = self.mime_types.get(ext) {
             return custom;
         }
-        guess_mime_type(ext).unwrap_or(&self.default_type)
+        if self.nginx_representations {
+            &self.default_type
+        } else {
+            guess_mime_type(ext).unwrap_or(&self.default_type)
+        }
     }
 
     async fn try_serve_autoindex(
@@ -1110,6 +1244,73 @@ struct OpenedStaticFile {
     mtime_secs: u64,
     mtime_nanos: u32,
     encoding: Option<&'static str>,
+    negotiates_gzip: bool,
+}
+
+// If-Match combines repeated fields. Opaque entity-tags can contain commas, so
+// separators are only recognized outside the quotes.
+fn strong_if_match(headers: &HeaderMap, etag: &str) -> bool {
+    let fields = headers.get_all(IF_MATCH);
+    if fields.iter().count() == 1
+        && headers
+            .get(IF_MATCH)
+            .is_some_and(|v| v.as_bytes().trim_ascii() == b"*")
+    {
+        return true;
+    }
+    let mut matched = false;
+    for field in &fields {
+        let mut value = field.as_bytes().trim_ascii();
+        while !value.is_empty() {
+            if let Some(rest) = value.strip_prefix(b",") {
+                value = rest.trim_ascii_start();
+                continue;
+            }
+            let weak = value.starts_with(b"W/");
+            let quoted = value.strip_prefix(b"W/").unwrap_or(value);
+            let Some(opaque) = quoted.strip_prefix(b"\"") else {
+                return false;
+            };
+            let Some(end) = opaque.iter().position(|&byte| byte == b'"') else {
+                return false;
+            };
+            if !opaque[..end]
+                .iter()
+                .all(|&byte| byte == 0x21 || (0x23..=0x7e).contains(&byte) || byte >= 0x80)
+            {
+                return false;
+            }
+            matched |= !weak && &quoted[..end + 2] == etag.as_bytes();
+            let tail = quoted[end + 2..].trim_ascii_start();
+            if tail.is_empty() {
+                break;
+            }
+            let Some(rest) = tail.strip_prefix(b",") else {
+                return false;
+            };
+            value = rest.trim_ascii_start();
+        }
+    }
+    matched
+}
+
+fn failed_precondition(headers: &HeaderMap, etag: &str, mtime_secs: u64) -> bool {
+    if headers.contains_key(IF_MATCH) {
+        return !strong_if_match(headers, etag);
+    }
+    let mut values = headers.get_all(IF_UNMODIFIED_SINCE).iter();
+    let Some(date) = values.next().and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    values.next().is_none()
+        && httpdate::parse_http_date(date.trim())
+            .is_ok_and(|date| UNIX_EPOCH + Duration::from_secs(mtime_secs) > date)
+}
+
+fn precondition_failure() -> Response<GateBody> {
+    let mut response = Response::new(GateBody::empty());
+    *response.status_mut() = StatusCode::PRECONDITION_FAILED;
+    response
 }
 
 fn extract_mtime(meta: &cap_std::fs::Metadata) -> (u64, u32) {
@@ -1124,11 +1325,19 @@ fn open_file_or_precompressed(
     rel_path: &Path,
     precompressed: bool,
     accepted: AcceptedEncodings,
+    nginx: bool,
 ) -> std::io::Result<Option<OpenedStaticFile>> {
+    let negotiates_gzip = if precompressed && nginx {
+        let mut sibling = rel_path.as_os_str().to_os_string();
+        sibling.push(".gz");
+        dir.metadata(sibling).is_ok_and(|meta| meta.is_file())
+    } else {
+        false
+    };
     if precompressed {
         let candidates: [(bool, &str, &'static str); 3] = [
-            (accepted.zstd, "zst", "zstd"),
-            (accepted.br, "br", "br"),
+            (!nginx && accepted.zstd, "zst", "zstd"),
+            (!nginx && accepted.br, "br", "br"),
             (accepted.gzip, "gz", "gzip"),
         ];
         for (wanted, ext, enc_hdr) in candidates {
@@ -1152,6 +1361,7 @@ fn open_file_or_precompressed(
                     mtime_secs,
                     mtime_nanos,
                     encoding: Some(enc_hdr),
+                    negotiates_gzip: negotiates_gzip || nginx,
                 }));
             }
         }
@@ -1184,6 +1394,7 @@ fn open_file_or_precompressed(
         mtime_secs,
         mtime_nanos,
         encoding: None,
+        negotiates_gzip,
     }))
 }
 
@@ -1305,6 +1516,7 @@ fn resolve_try_files_blocking(
     forwarded_path: &str,
     query: Option<&str>,
     entries: &[String],
+    nginx: bool,
 ) -> TryFilesResolution {
     let last_idx = entries.len().saturating_sub(1);
     for (idx, raw) in entries.iter().enumerate() {
@@ -1328,7 +1540,14 @@ fn resolve_try_files_blocking(
             // or trigger internal redirect (e.g. `/index.php?$args` or `/index.html`).
             let (target_path, target_query) = match expanded.split_once('?') {
                 Some((p, q)) => (p, (!q.is_empty()).then(|| q.to_string())),
-                None => (expanded.as_str(), query.map(str::to_string)),
+                None => (
+                    expanded.as_str(),
+                    if nginx {
+                        None
+                    } else {
+                        query.map(str::to_string)
+                    },
+                ),
             };
             let clean_path = if target_path.starts_with('/') {
                 target_path.to_string()
@@ -1352,10 +1571,20 @@ fn resolve_try_files_blocking(
         } else {
             candidate_path.to_string()
         };
-        if let Ok(rel) = build_safe_relative_path(&check_path, index)
-            && dir.metadata(&rel).is_ok_and(|m| m.is_file())
-        {
-            return TryFilesResolution::ServeStatic(check_path);
+        let relative = if nginx {
+            safe_static_relative_path(&check_path)
+        } else {
+            build_safe_relative_path(&check_path, index)
+        };
+        if let Ok(rel) = relative {
+            let found = if nginx && is_dir_check {
+                rel.as_os_str().is_empty() || dir.metadata(&rel).is_ok_and(|meta| meta.is_dir())
+            } else {
+                dir.metadata(&rel).is_ok_and(|meta| meta.is_file())
+            };
+            if found {
+                return TryFilesResolution::ServeStatic(check_path);
+            }
         }
     }
     TryFilesResolution::Status(StatusCode::NOT_FOUND)
@@ -1364,6 +1593,15 @@ fn resolve_try_files_blocking(
 /// Builds a validated relative [`PathBuf`] under the static root (rejecting traversal, reserved
 /// Windows device names, NTFS ADS, backslashes, and NUL bytes).
 pub fn build_safe_relative_path(forwarded_path: &str, index: &str) -> Result<PathBuf, Error> {
+    let mut rel = safe_static_relative_path(forwarded_path)?;
+    if forwarded_path.ends_with('/') || rel.as_os_str().is_empty() {
+        validate_safe_fs_segment(index)?;
+        rel.push(index);
+    }
+    Ok(rel)
+}
+
+fn safe_static_relative_path(forwarded_path: &str) -> Result<PathBuf, Error> {
     if !forwarded_path.starts_with('/')
         || forwarded_path.contains('\\')
         || forwarded_path.contains('\0')
@@ -1374,14 +1612,6 @@ pub fn build_safe_relative_path(forwarded_path: &str, index: &str) -> Result<Pat
     for seg in forwarded_path.split('/').filter(|s| !s.is_empty()) {
         validate_safe_fs_segment(seg)?;
         rel.push(seg);
-    }
-    if forwarded_path.ends_with('/') {
-        validate_safe_fs_segment(index)?;
-        rel.push(index);
-    }
-    if rel.as_os_str().is_empty() {
-        validate_safe_fs_segment(index)?;
-        rel.push(index);
     }
     Ok(rel)
 }
@@ -1448,6 +1678,128 @@ fn static_error_response(status: StatusCode, msg: &'static str) -> Response<Gate
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn static_preconditions_precede_validators_and_ranges_on_the_selected_representation() {
+        let root = tempfile::tempdir().expect("root");
+        let file = root.path().join("asset.txt");
+        std::fs::write(&file, "0123456789").expect("identity file");
+        let encoded = compress_bytes_pure_rust(b"0123456789", CompressionAlgo::Gzip).expect("gzip");
+        std::fs::write(root.path().join("asset.txt.gz"), encoded).expect("gzip file");
+        let timestamp = UNIX_EPOCH + Duration::new(784_111_777, 900_000_000);
+        for path in [&file, &root.path().join("asset.txt.gz")] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .expect("asset")
+                .set_modified(timestamp)
+                .expect("mtime");
+        }
+        let mount = StaticFileMount::open(&StaticMountSpec {
+            root: root.path().to_owned(),
+            index: "index.html".into(),
+            precompressed: true,
+            dynamic_compression: false,
+            autoindex: AutoIndexFormat::Off,
+            mime_types: BTreeMap::new(),
+            default_type: None,
+        })
+        .expect("mount");
+        let mut headers = HeaderMap::new();
+        let identity = mount.serve("/asset.txt", &Method::GET, &headers).await;
+        let etag = identity.headers()[ETAG].clone();
+        assert_eq!(
+            identity.headers()[LAST_MODIFIED],
+            "Sun, 06 Nov 1994 08:49:37 GMT"
+        );
+        headers.insert(
+            IF_UNMODIFIED_SINCE,
+            HeaderValue::from_static("Sun, 06 Nov 1994 08:49:36 GMT"),
+        );
+        headers.insert(IF_NONE_MATCH, etag.clone());
+        headers.insert(RANGE, HeaderValue::from_static("bytes=1-3"));
+        for method in [Method::GET, Method::HEAD] {
+            assert_eq!(
+                mount.serve("/asset.txt", &method, &headers).await.status(),
+                StatusCode::PRECONDITION_FAILED
+            );
+        }
+        headers.append(IF_MATCH, HeaderValue::from_static("\"a,b\", W/\"weak\""));
+        headers.append(IF_MATCH, etag.clone());
+        assert_eq!(
+            mount
+                .serve("/asset.txt", &Method::GET, &headers)
+                .await
+                .status(),
+            StatusCode::NOT_MODIFIED
+        );
+        headers.remove(IF_NONE_MATCH);
+        headers.insert(IF_RANGE, etag.clone());
+        assert_eq!(
+            mount
+                .serve("/asset.txt", &Method::GET, &headers)
+                .await
+                .status(),
+            StatusCode::PARTIAL_CONTENT
+        );
+        assert_eq!(
+            mount
+                .serve("/asset.txt", &Method::HEAD, &headers)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        headers.insert(
+            IF_MATCH,
+            HeaderValue::from_str(&format!("W/{}", etag.to_str().expect("ascii tag")))
+                .expect("weak tag"),
+        );
+        assert_eq!(
+            mount
+                .serve("/asset.txt", &Method::GET, &headers)
+                .await
+                .status(),
+            StatusCode::PRECONDITION_FAILED
+        );
+        headers.remove(IF_MATCH);
+        headers.remove(RANGE);
+        for date in [
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+            "Thu, 31 Feb 1994 08:49:00 GMT",
+        ] {
+            headers.insert(IF_UNMODIFIED_SINCE, HeaderValue::from_static(date));
+            assert_eq!(
+                mount
+                    .serve("/asset.txt", &Method::GET, &headers)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        headers.insert("accept-encoding", HeaderValue::from_static("gzip"));
+        headers.insert(IF_MATCH, etag);
+        assert_eq!(
+            mount
+                .serve("/asset.txt", &Method::GET, &headers)
+                .await
+                .status(),
+            StatusCode::PRECONDITION_FAILED
+        );
+        headers.insert(IF_MATCH, HeaderValue::from_static("*"));
+        let selected = mount.serve("/asset.txt", &Method::GET, &headers).await;
+        assert_eq!(selected.status(), StatusCode::OK);
+        assert_eq!(selected.headers()[CONTENT_ENCODING], "gzip");
+        headers.insert(IF_MATCH, selected.headers()[ETAG].clone());
+        assert_eq!(
+            mount
+                .serve("/asset.txt", &Method::HEAD, &headers)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
 
     #[tokio::test]
     async fn bounded_file_stream_slices_exactly_and_reports_premature_eof() {

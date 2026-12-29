@@ -744,6 +744,7 @@ impl ServerMetrics {
                 "# TYPE gateaegis_audit_log_failures_total counter\ngateaegis_audit_log_failures_total {}",
                 log.failures()
             );
+            log.render_lifecycle_metrics(&mut out);
         }
         if let Some(log) = &self.security_log {
             let (dropped, failures) = log.loss_counts();

@@ -1,0 +1,22 @@
+# Included by gateaegis.toml. Start in examples/operations or replace roots with absolute paths.
+[[routes]]
+id = "docs_static"
+listener = "edge"
+host = "docs.test"
+path_prefix = "/"
+action = { type = "static_files", root = "www/docs", precompressed = false, dynamic_compression = false }
+
+[[routes]]
+id = "spa_assets"
+listener = "edge"
+host = "app.test"
+path_prefix_priority = "/assets/"
+action = { type = "static_files", root = "www/spa", precompressed = false, dynamic_compression = false }
+
+[[routes]]
+id = "spa"
+listener = "edge"
+host = "app.test"
+path_prefix = "/"
+try_files = ["$uri", "/index.html"]
+action = { type = "static_files", root = "www/spa", precompressed = false, dynamic_compression = false }

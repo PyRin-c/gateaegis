@@ -1,0 +1,8 @@
+version = 1
+mode = "enforce"
+
+[[scopes]]
+host = "api.example.test"
+path_exact = "/private"
+required_auth = "basic"
+allowed_client_cidrs = ["127.0.0.1/32"]
