@@ -268,7 +268,11 @@ struct IntervalDelta {
 
 impl IntervalDelta {
     fn ratio(self) -> Option<f64> {
-        (self.count > 0.0).then(|| self.sum / self.count)
+        if self.count > 0.0 {
+            Some(self.sum / self.count)
+        } else {
+            None
+        }
     }
 
     fn positive_ratio(self) -> Option<f64> {
