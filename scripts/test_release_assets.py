@@ -8,7 +8,7 @@ from pathlib import Path
 
 from release_assets import manifest
 from release_sbom import build_bom
-from test_release_sbom import LOCK, TREE
+from test_release_sbom import LOCK, TREE, write_archive
 
 
 class ReleaseAssetsTests(unittest.TestCase):
@@ -28,7 +28,7 @@ class ReleaseAssetsTests(unittest.TestCase):
         for row in self.targets:
             name = f"gateaegis-v{self.version}-{row['target']}.{row['archive']}"
             archive = self.directory / name
-            archive.write_bytes(name.encode())
+            write_archive(archive)
             bom = build_bom(target=row["target"], archive=archive, lock_path=lock, tree_output=TREE)
             (self.directory / (name + ".cdx.json")).write_text(json.dumps(bom), encoding="utf-8")
         self.archive = archive

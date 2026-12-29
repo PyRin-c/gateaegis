@@ -295,6 +295,15 @@ impl ProxyHandler for Origin {
                     == Some(&HeaderValue::from_static("configured")),
             };
             let response = match seen.path.as_str() {
+                "/metrics" => GateBody::full(concat!(
+                    "vllm:num_requests_running{model_name=\"mock\",engine=\"0\"} 0\n",
+                    "vllm:num_requests_waiting{model_name=\"mock\",engine=\"0\"} 0\n",
+                    "vllm:kv_cache_usage_perc{model_name=\"mock\",engine=\"0\"} 0.1\n",
+                    "process_start_time_seconds 100\n"
+                )),
+                "/chat" => GateBody::full(
+                    r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":5,"completion_tokens":1}}"#,
+                ),
                 "/hold" => GateBody::from_body(OriginStream {
                     delay: Box::pin(sleep(Duration::ZERO)),
                     reset: false,
@@ -311,7 +320,11 @@ impl ProxyHandler for Origin {
                     GateBody::full("origin-response").with_trailers(trailers)
                 }
             };
+            let delay_chat = seen.path == "/chat" && !self.header_delay.is_zero();
             self.seen.lock().unwrap().push(seen);
+            if delay_chat {
+                sleep(self.header_delay).await;
+            }
             Response::new(response)
         })
     }
@@ -627,6 +640,244 @@ async fn h3_streams_requests_and_trailers_reuses_connections_and_retires_on_relo
         assert_eq!(origin.metrics().snapshot().handshakes_succeeded, 2);
     }
     drop(client);
+    proxy.shutdown_gracefully().await.unwrap();
+    origin.shutdown_gracefully().await.unwrap();
+}
+
+const TEST_KEY: &[u8] = b"local test JWT signing key for inference only";
+
+fn inference_config(mut config: Config) -> Config {
+    let route = &mut config.routes[0];
+    route.allowed_methods = vec!["POST".into()];
+    route.path_prefix = None;
+    route.path_exact = Some("/chat".into());
+    route.proxy_set_headers.clear();
+    let jwks = serde_json::json!({"keys":[{"kty":"oct","alg":"HS256","kid":"test","k":gateaegis_core::auth::base64url_encode(TEST_KEY)}]});
+    route.auth_jwt = Some(
+        toml::from_str(&format!(
+            r#"
+        allowed_algorithms = ["HS256"]
+        jwks_json = '{jwks}'
+        forward_claims = {{ tenant = "x-tenant" }}
+    "#
+        ))
+        .unwrap(),
+    );
+    config.upstreams[0].lb_policy = gateaegis_core::lb::LbPolicyKind::P2cLeastRequests;
+    config.upstreams[0].retry.max_retries = 0;
+    config.server.inference = Some(
+        toml::from_str(
+            r#"
+        [routes.site]
+        api = "chat"
+        tenant_header = "X-Tenant"
+        [routes.site.routing]
+        model = "mock"
+        poll_interval_ms = 1500
+        scrape_timeout_ms = 1200
+        stale_after_ms = 5000
+        [tenants.123]
+        models = ["mock"]
+        budget = { requests_per_minute = 1 }
+        [tenants.true]
+        models = ["mock"]
+        budget = { requests_per_minute = 1 }
+    "#,
+        )
+        .unwrap(),
+    );
+    config
+}
+
+fn chat_request(tenant: &str) -> Request<GateBody> {
+    use gateaegis_core::auth::{base64url_encode, hmac_sha256};
+    let header = base64url_encode(br#"{"alg":"HS256","kid":"test"}"#);
+    let claims = format!(r#"{{"exp":4102444800,"tenant":{tenant}}}"#);
+    let input = format!("{header}.{}", base64url_encode(claims.as_bytes()));
+    let signature = base64url_encode(&hmac_sha256(TEST_KEY, input.as_bytes()));
+    let mut req = request(
+        Method::POST,
+        "/chat",
+        GateBody::full(
+            r#"{"model":"mock","messages":[{"role":"user","content":"test"}],"max_tokens":8}"#,
+        ),
+    );
+    req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {input}.{signature}").parse().unwrap(),
+    );
+    req.headers_mut()
+        .insert("content-type", HeaderValue::from_static("application/json"));
+    req.headers_mut()
+        .insert("x-tenant", HeaderValue::from_static("123"));
+    req
+}
+
+async fn await_inference_scrape(proxy: &ServerHandle) {
+    timeout(BUDGET, async {
+        loop {
+            if proxy.metrics().render_prometheus().lines().any(|line| {
+                line.strip_prefix("gateaegis_inference_routing_scrapes_total{result=\"success\"} ")
+                    .is_some_and(|count| count != "0")
+            }) {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h3_inference_scrapes_and_charges_only_verified_string_tenants() {
+    let files = OriginFiles::new();
+    let handler = Origin::default();
+    let origin = files.start(&handler, None).await;
+    let addr = origin.bound_listeners()[0].local_addr;
+    let proxy = start_proxy(inference_config(files.proxy_config(addr, "h3"))).await;
+    await_inference_scrape(&proxy).await;
+    let mut client = front_client(&proxy, &files).await;
+    for (tenant, expected) in [
+        (r#""true","tenant":"123""#, StatusCode::UNAUTHORIZED),
+        ("123", StatusCode::FORBIDDEN),
+        ("true", StatusCode::FORBIDDEN),
+        (r#""123""#, StatusCode::OK),
+        (r#""123""#, StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        let response = timeout(BUDGET, client.send_request(chat_request(tenant)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), expected, "{tenant}");
+        response.into_body().collect().await.unwrap();
+    }
+    {
+        let seen = handler.seen.lock().unwrap();
+        assert!(seen.iter().all(|s| s.version == Version::HTTP_3));
+        assert_eq!(seen.iter().filter(|s| s.path == "/chat").count(), 1);
+    }
+    proxy.shutdown_gracefully().await.unwrap();
+    origin.shutdown_gracefully().await.unwrap();
+}
+
+#[tokio::test]
+async fn h3_inference_timeout_cancels_the_dispatched_request() {
+    let files = OriginFiles::new();
+    let handler = Origin {
+        header_delay: Duration::from_secs(5),
+        ..Origin::default()
+    };
+    let origin = files.start(&handler, None).await;
+    let addr = origin.bound_listeners()[0].local_addr;
+    let mut config = inference_config(files.proxy_config(addr, "h3"));
+    let mut control = config.upstreams[0].clone();
+    control.id = "control".into();
+    config.upstreams.push(control);
+    let route = config
+        .server
+        .inference
+        .as_mut()
+        .unwrap()
+        .routes
+        .get_mut("site")
+        .unwrap();
+    route.first_output_timeout_ms = 1200;
+    route.cancel = Some(gateaegis_core::inference::Service {
+        upstream: "control".into(),
+        path: "/stop".into(),
+        timeout_ms: 2000,
+    });
+    let proxy = start_proxy(config).await;
+    let mut client = front_client(&proxy, &files).await;
+    let response = timeout(BUDGET, client.send_request(chat_request(r#""123""#)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    response.into_body().collect().await.unwrap();
+    timeout(BUDGET, async {
+        loop {
+            if handler
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.path == "/stop" && s.method == Method::POST)
+            {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        handler
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.path == "/chat" && s.version == Version::HTTP_3)
+    );
+    proxy.shutdown_gracefully().await.unwrap();
+    origin.shutdown_gracefully().await.unwrap();
+}
+
+#[tokio::test]
+async fn prefer_h3_inference_scrape_and_publication_dispatch_use_h2_after_a_quic_timeout() {
+    let files = OriginFiles::new();
+    let handler = Origin::default();
+    let (origin, silent_udp) = files.start_with_silent_udp(&handler).await;
+    let addr = silent_udp.local_addr().unwrap();
+    let mut config = inference_config(files.proxy_config(addr, "prefer_h3"));
+    config.server.publication =
+        toml::from_str("[site.POST]\nends_at = '2099-01-01T00:00:00Z'").unwrap();
+    let routing = config
+        .server
+        .inference
+        .as_mut()
+        .unwrap()
+        .routes
+        .get_mut("site")
+        .unwrap()
+        .routing
+        .as_mut()
+        .unwrap();
+    routing.mode = gateaegis_core::inference::RoutingMode::Enforce;
+    routing.estimated_time = Some(
+        toml::from_str("prefill_us_per_token = 60\ndecode_us_per_token = 300\nparallelism = 4")
+            .unwrap(),
+    );
+    let proxy = start_proxy(config).await;
+    await_inference_scrape(&proxy).await;
+    assert!(
+        handler
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.path == "/metrics" && s.version == Version::HTTP_2)
+    );
+
+    // A publication deadline routes the POST through the dedicated HTTP/2 sender.
+    let mut client = front_client(&proxy, &files).await;
+    let response = timeout(BUDGET, client.send_request(chat_request(r#""123""#)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await.unwrap();
+    assert!(
+        handler
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.path == "/chat" && s.version == Version::HTTP_2)
+    );
+    assert!(proxy.metrics().render_prometheus().lines().any(|line|
+        line == r#"gateaegis_inference_routing_estimates_total{mode="enforce",stage="dispatch",kind="estimated_time"} 1"#));
     proxy.shutdown_gracefully().await.unwrap();
     origin.shutdown_gracefully().await.unwrap();
 }

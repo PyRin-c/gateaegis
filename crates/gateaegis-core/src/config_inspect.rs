@@ -383,6 +383,37 @@ fn explain_request_with_context(
     let mut dynamic = rewrite_dynamic;
     let action = action_summary(&route.action);
     append_dynamic_controls(route, &mut dynamic);
+    let inference_limits = config.server.inference.as_ref().and_then(|inference| {
+        let profile = inference.routes.get(matched.id)?;
+        dynamic.push(
+            "inference authentication, model authorization, quota admission, and usage are determined at runtime"
+                .into(),
+        );
+        let api = match profile.api {
+            crate::inference::Api::Chat => "chat",
+            crate::inference::Api::Responses => "responses",
+            crate::inference::Api::Messages => "messages",
+            crate::inference::Api::Embeddings => "embeddings",
+        };
+        Some(format!(
+            concat!(
+                "inference api={} max_body_bytes={} max_input_tokens={} max_output_tokens={} ",
+                "max_choices={} max_in_flight={} max_pending={} queue_timeout_ms={} ",
+                "first_output_timeout_ms={} progress_timeout_ms={} total_timeout_ms={}",
+            ),
+            api,
+            profile.max_body_bytes.min(config.limits.max_body_bytes),
+            profile.max_input_tokens,
+            profile.max_output_tokens,
+            profile.max_choices,
+            inference.max_in_flight,
+            inference.max_pending,
+            profile.queue_timeout_ms,
+            profile.first_output_timeout_ms,
+            profile.progress_timeout_ms,
+            profile.total_timeout_ms,
+        ))
+    });
     if let Some(methods) = config.server.publication.get(matched.id) {
         if let Some(window) = methods.get(method.as_str()) {
             if window.starts_at.is_some() || window.ends_at.is_some() || window.retire_at.is_some()
@@ -439,7 +470,7 @@ fn explain_request_with_context(
         authentication: auth_summary(route),
         cache: cache_summary(config, route),
         tls: listener_tls.clone(),
-        rate_limit: rate_summary(config, route),
+        rate_limit: rate_summary(config, route, inference_limits),
         rewrite,
         dynamic,
     };
@@ -806,7 +837,7 @@ fn tls_summary(config: &Config, listener: &crate::config::ListenerConfig) -> Str
     )
 }
 
-fn rate_summary(config: &Config, route: &RouteConfig) -> String {
+fn rate_summary(config: &Config, route: &RouteConfig, inference_limits: Option<String>) -> String {
     let mut values = Vec::new();
     if let Some(id) = &route.rate_limit {
         values.push(format!("rate_limit={id}"));
@@ -826,6 +857,7 @@ fn rate_summary(config: &Config, route: &RouteConfig) -> String {
             route.limit_rate_after_bytes
         ));
     }
+    values.extend(inference_limits);
     if values.is_empty() {
         "none".into()
     } else {
@@ -1362,6 +1394,37 @@ endpoints = [{ addr = "192.0.2.10:8080" }]
         assert_eq!(route.forwarded_path, "/v1");
         assert!(route.action.starts_with("proxy upstream=backend"));
         assert!(route.dynamic.iter().any(|entry| entry.contains("upstream")));
+    }
+
+    #[test]
+    fn explains_inference_ceilings_without_model_or_tenant_membership() {
+        let config = toml::from_str(include_str!("../../../examples/gateaegis.inference.toml"))
+            .expect("parse inference example");
+        let explanation = explain_request(
+            &config,
+            ExplainRequest {
+                listener: Some("local".into()),
+                host: "localhost".into(),
+                path: "/v1/chat/completions".into(),
+                method: "POST".into(),
+                client_ip: None,
+            },
+        )
+        .expect("explain inference");
+        let text = serde_json::to_string(&explanation).expect("serialize explanation");
+        assert!(text.contains("inference api=chat max_body_bytes=262144 max_input_tokens=8192"));
+        assert!(text.contains("max_output_tokens=2048"));
+        assert!(text.contains("max_output_tokens=2048 max_choices=1 max_in_flight=32"));
+        assert!(text.contains("quota admission, and usage are determined at runtime"));
+        for value in [
+            "team_a",
+            "team_b",
+            "chat-small",
+            "chat-large",
+            "x-verified-tenant",
+        ] {
+            assert!(!text.contains(value));
+        }
     }
 
     #[test]

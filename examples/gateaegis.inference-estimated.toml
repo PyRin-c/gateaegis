@@ -1,0 +1,99 @@
+# Estimated completion time and per-request KV locality in observation mode.
+# Two local workers serve exactly the same tokenizer, template and model revision.
+# /count must return the exact input count and may add verified prefix locations.
+# See docs/inference-routing.md before enabling these estimates.
+# /verify returns X-Verified-Tenant: team_a only for authorized callers.
+# Change mode only after a matched comparison. Metrics stay on the private ports.
+[limits]
+max_body_bytes = 1048576
+
+[server.inference]
+max_in_flight = 32
+max_pending = 16
+
+[server.inference.routes.chat]
+api = "chat"
+tenant_header = "x-verified-tenant"
+models = ["chat-small"]
+max_body_bytes = 262144
+max_input_tokens = 8192
+max_output_tokens = 2048
+max_choices = 1
+queue_timeout_ms = 100
+first_output_timeout_ms = 15000
+progress_timeout_ms = 20000
+total_timeout_ms = 120000
+tokenizer = { upstream = "counter", path = "/count", timeout_ms = 1000 }
+
+[server.inference.routes.chat.routing]
+model = "chat-small"
+mode = "observe"
+metrics_path = "/metrics"
+poll_interval_ms = 1000
+scrape_timeout_ms = 500
+stale_after_ms = 3000
+
+[server.inference.routes.chat.routing.estimated_time]
+# Illustrative calibration. Measure prefill and decode separately on your engines.
+prefill_us_per_token = 500
+decode_us_per_token = 4000
+parallelism = 2
+# Remove kv_revision for time-based selection without locality hints.
+kv_revision = "chat-small-r1"
+kv_block_tokens = 16
+kv_max_age_ms = 500
+
+[server.inference.tenants.team_a]
+models = ["chat-small"]
+[server.inference.tenants.team_a.budget]
+requests_per_minute = 120
+tokens_per_minute = 120000
+max_concurrent = 12
+daily_cost_limit = 2000000
+input_cost_per_token = 1
+output_cost_per_token = 3
+
+[[listeners]]
+id = "local"
+bind = "127.0.0.1:8181"
+protocol = "http"
+
+[[upstreams]]
+id = "identity"
+allowed_cidrs = ["127.0.0.1/32"]
+endpoints = [{ addr = "127.0.0.1:9001" }]
+retry = { max_retries = 0, total_timeout_ms = 1000 }
+
+[[upstreams]]
+id = "counter"
+allowed_cidrs = ["127.0.0.1/32"]
+endpoints = [{ addr = "127.0.0.1:9002" }]
+retry = { max_retries = 0, total_timeout_ms = 1000 }
+
+[[upstreams]]
+id = "engine"
+lb_policy = "p2c_least_requests"
+allowed_cidrs = ["127.0.0.1/32"]
+endpoints = [
+  { addr = "127.0.0.1:8000" },
+  { addr = "127.0.0.1:8001" },
+]
+response_header_timeout_ms = 15000
+stream_idle_timeout_ms = 30000
+retry = { max_retries = 0, total_timeout_ms = 15000 }
+
+[[routes]]
+id = "chat"
+listener = "local"
+host = "*"
+path_exact = "/v1/chat/completions"
+allowed_methods = ["POST"]
+auth_request = { upstream = "identity", uri = "/verify", copy_headers = ["x-verified-tenant"] }
+action = { type = "proxy", upstream = "engine" }
+
+[[routes]]
+id = "deny"
+listener = "local"
+host = "*"
+path_prefix = "/"
+action = { type = "fixed_response", status = 404, body = "" }

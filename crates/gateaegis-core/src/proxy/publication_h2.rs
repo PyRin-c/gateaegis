@@ -79,7 +79,7 @@ impl Attempt<'_> {
             .get::<super::ProxyTimeoutOverride>()
             .map_or(upstream.response_header_timeout, |o| o.0)
             .min(remaining(self.deadline)?);
-        let request = build_upstream_request(
+        let mut request = build_upstream_request(
             self.orig_parts,
             body,
             self.conn_info,
@@ -91,6 +91,9 @@ impl Attempt<'_> {
             selected.address(),
             self.is_grpc.then_some(header_timeout),
         )?;
+        upstream.check_inference_target(self.orig_parts, &selected)?;
+        // PublicationIo marks the shared progress only when HEADERS pass the deadline gate.
+        request.extensions_mut().remove::<SendProgress>();
         let response = match upstream
             .execute_h2_request(
                 &mut sender,

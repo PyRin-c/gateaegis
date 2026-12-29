@@ -657,7 +657,7 @@ pub async fn evaluate_auth_request(
     metrics: &ServerMetrics,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), Response<GateBody>> {
-    evaluate_auth_request_with_role(
+    evaluate_auth_request_with_output(
         cfg,
         upstream,
         conn_info,
@@ -669,12 +669,13 @@ pub async fn evaluate_auth_request(
         from_trusted_proxy,
         metrics,
         shutdown,
+        None,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn evaluate_auth_request_with_role(
+pub(crate) async fn evaluate_auth_request_with_output(
     cfg: &AuthRequestConfig,
     upstream: &Arc<UpstreamRuntime>,
     conn_info: &ConnectionInfo,
@@ -686,6 +687,7 @@ pub(crate) async fn evaluate_auth_request_with_role(
     from_trusted_proxy: bool,
     metrics: &ServerMetrics,
     shutdown: watch::Receiver<bool>,
+    strict_output: Option<&str>,
 ) -> Result<(), Response<GateBody>> {
     // Strip any client-spoofed target headers BEFORE calling the auth subrequest.
     let copy_names: Vec<HeaderName> = cfg
@@ -766,18 +768,19 @@ pub(crate) async fn evaluate_auth_request_with_role(
     };
     let status = auth_resp.status();
     if status.is_success() {
-        for name in &copy_names {
-            // A role is usable only if the auth service returned one field value.
-            if role_header.is_some_and(|role| name.as_str().eq_ignore_ascii_case(role))
-                && auth_resp.headers().get_all(name).iter().nth(1).is_some()
-            {
-                continue;
-            }
-            if let Some(val) = auth_resp.headers().get(name) {
-                client_headers.insert(name.clone(), val.clone());
-            }
+        if copy_auth_response_headers(
+            auth_resp.headers(),
+            client_headers,
+            &copy_names,
+            role_header,
+            strict_output,
+        ) {
+            return Ok(());
         }
-        return Ok(());
+        return Err(auth_error_response(
+            StatusCode::BAD_GATEWAY,
+            "invalid authentication service response",
+        ));
     }
     if status == StatusCode::UNAUTHORIZED {
         let mut resp = auth_error_response(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -793,6 +796,35 @@ pub(crate) async fn evaluate_auth_request_with_role(
         StatusCode::INTERNAL_SERVER_ERROR,
         "auth_request upstream returned unexpected status",
     ))
+}
+
+fn copy_auth_response_headers(
+    auth_headers: &HeaderMap,
+    client_headers: &mut HeaderMap,
+    copy_names: &[HeaderName],
+    role_header: Option<&str>,
+    strict_output: Option<&str>,
+) -> bool {
+    if let Some(name) = strict_output
+        && copy_names
+            .iter()
+            .any(|target| target.as_str().eq_ignore_ascii_case(name))
+        && auth_headers.get_all(name).iter().count() != 1
+    {
+        return false;
+    }
+    for name in copy_names {
+        // A role is usable only if the auth service returned one field value.
+        if role_header.is_some_and(|role| name.as_str().eq_ignore_ascii_case(role))
+            && auth_headers.get_all(name).iter().nth(1).is_some()
+        {
+            continue;
+        }
+        if let Some(value) = auth_headers.get(name) {
+            client_headers.insert(name.clone(), value.clone());
+        }
+    }
+    true
 }
 
 // ================================================================================================
@@ -933,19 +965,26 @@ impl CompiledJwtAuth {
         metrics: &ServerMetrics,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(), Response<GateBody>> {
-        self.verify_request_with_role(headers, remote_upstream, conn_info, metrics, shutdown, None)
-            .await
+        self.verify_request_with_identity(
+            headers,
+            remote_upstream,
+            conn_info,
+            metrics,
+            shutdown,
+            [None, None],
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn verify_request_with_role(
+    pub(crate) async fn verify_request_with_identity(
         &self,
         headers: &mut HeaderMap,
         remote_upstream: Option<&Arc<UpstreamRuntime>>,
         conn_info: &ConnectionInfo,
         metrics: &ServerMetrics,
         shutdown: watch::Receiver<bool>,
-        role_header: Option<&str>,
+        identity_headers: [Option<&str>; 2],
     ) -> Result<(), Response<GateBody>> {
         // Always strip client-spoofed forwarded claim headers before verification.
         for (_, hname) in &self.forward_claims {
@@ -977,7 +1016,8 @@ impl CompiledJwtAuth {
             return Err(self.unauthorized_response("invalid_token"));
         };
 
-        let Ok(hdr_val) = parse_jwt_object(&header_bytes, role_header.is_some()) else {
+        let strict_identity = identity_headers.iter().any(Option::is_some);
+        let Ok(hdr_val) = parse_jwt_object(&header_bytes, strict_identity) else {
             return Err(self.unauthorized_response("invalid_token"));
         };
         drop(header_bytes);
@@ -1028,7 +1068,7 @@ impl CompiledJwtAuth {
             return Err(self.unauthorized_response("invalid_token"));
         }
 
-        let Ok(claims) = parse_jwt_object(&payload_bytes, role_header.is_some()) else {
+        let Ok(claims) = parse_jwt_object(&payload_bytes, strict_identity) else {
             return Err(self.unauthorized_response("invalid_token"));
         };
         drop(payload_bytes);
@@ -1036,7 +1076,7 @@ impl CompiledJwtAuth {
             return Err(self.unauthorized_response("invalid_token"));
         }
 
-        self.forward_verified_claims(&claims, headers, role_header);
+        self.forward_verified_claims(&claims, headers, identity_headers);
         Ok(())
     }
 
@@ -1044,13 +1084,16 @@ impl CompiledJwtAuth {
         &self,
         claims: &serde_json::Value,
         headers: &mut HeaderMap,
-        role_header: Option<&str>,
+        identity_headers: [Option<&str>; 2],
     ) {
         for (claim_key, hname) in &self.forward_claims {
             if let Some(val) = claims.get(claim_key) {
-                // Authorization roles must be single strings. Keep ordinary header forwarding
+                // Roles and tenant identifiers must be single strings. Keep ordinary header forwarding
                 // compatible with numeric and boolean claims.
-                if role_header.is_some_and(|role| hname.as_str().eq_ignore_ascii_case(role))
+                if identity_headers
+                    .iter()
+                    .flatten()
+                    .any(|name| hname.as_str().eq_ignore_ascii_case(name))
                     && !val.is_string()
                 {
                     continue;

@@ -1088,6 +1088,14 @@ async fn http2_stream_capacity_granted_after_close_cannot_send_headers() {
     let gateway = start(Config::from_toml_str(&source).unwrap()).await;
     let deadline = arm(&gateway, &source).await;
     let response = tokio::spawn(request(plain_addr(&gateway), "GET", "/release", &[]));
+    hold_h2_until_closed(origin, deadline).await;
+    let (status, headers, _) = response.await.unwrap();
+    assert_eq!(status, StatusCode::GONE);
+    assert_private(&headers);
+    gateway.shutdown_gracefully().await.unwrap();
+}
+
+async fn hold_h2_until_closed(origin: TcpListener, deadline: OffsetDateTime) {
     let (mut peer, _) = timeout(Duration::from_secs(3), origin.accept())
         .await
         .unwrap()
@@ -1115,9 +1123,6 @@ async fn http2_stream_capacity_granted_after_close_cannot_send_headers() {
     peer.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1])
         .await
         .unwrap();
-    let (status, headers, _) = response.await.unwrap();
-    assert_eq!(status, StatusCode::GONE);
-    assert_private(&headers);
     timeout(Duration::from_secs(3), async {
         while let Ok((kind, _)) = read_h2_frame(&mut peer).await {
             assert_ne!(kind, 1, "the upstream received a request");
@@ -1125,6 +1130,62 @@ async fn http2_stream_capacity_granted_after_close_cannot_send_headers() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn unpublished_inference_h2_request_keeps_decision_and_refunds_quota() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = timed_proxy_config(
+        &format!(r#"{{ addr = "{}" }}"#, origin.local_addr().unwrap()),
+        "h2",
+        "retry = { max_retries = 0 }",
+    )
+    .replace(
+        "[server.publication.release.GET]",
+        &format!(
+            r#"
+allowed_methods = ["POST"]
+{JWT}
+[server.inference.routes.release]
+api = "chat"
+fixed_tenant = "team"
+[server.inference.tenants.team]
+models = ["mock"]
+budget = {{ requests_per_minute = 1 }}
+[server.publication.release.POST]"#
+        ),
+    );
+    let gateway = start(Config::from_toml_str(&source).unwrap()).await;
+    let deadline = arm(&gateway, &source).await;
+    let tcp = TcpStream::connect(plain_addr(&gateway)).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let req = Request::post("/release")
+        .header("host", "site.test")
+        .header("content-type", "application/json")
+        .header("authorization", token(&serde_json::json!("staff")))
+        .body(http_body_util::Full::new(Bytes::from_static(
+            br#"{"model":"mock","messages":[{"role":"user","content":"test"}],"max_tokens":8}"#,
+        )))
+        .unwrap();
+    let response = tokio::spawn(async move { sender.send_request(req).await.unwrap() });
+    hold_h2_until_closed(origin, deadline).await;
+    let response = timeout(Duration::from_secs(3), response)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::GONE);
+    assert_private(response.headers());
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body, "publication closed");
+    assert!(
+        gateway
+            .metrics()
+            .render_prometheus()
+            .contains("gateaegis_inference_quota_unconfirmed_total 0")
+    );
     gateway.shutdown_gracefully().await.unwrap();
 }
 

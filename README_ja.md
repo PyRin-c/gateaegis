@@ -104,6 +104,9 @@ QuantAegis (Pure-Rust PQC プリミティブ: ML-KEM / ML-DSA / SLH-DSA)
 
 ### 運用ガイド
 
+- [推論 API の認可・ストリーミング・予算管理・性能検証](docs/inference_ja.md) ・ [ローカル設定例](examples/gateaegis.inference.toml)
+- [vLLM のワーカー選択・比較試験・段階導入](docs/inference-routing_ja.md) ・ [2 台の設定例](examples/gateaegis.inference-routing.toml)
+- [推定完了時間と KV 再利用の設定例](examples/gateaegis.inference-estimated.toml) ・ [計数サービスの実装例](examples/inference_kv_adapter.py)
 - [接続容量と末尾遅延の計測](docs/benchmarks/connection-capacity.md)
 - [リクエストの説明と移行検証](docs/config-inspection_ja.md)
 - [適応型トラフィック制御](docs/adaptive-traffic.md)

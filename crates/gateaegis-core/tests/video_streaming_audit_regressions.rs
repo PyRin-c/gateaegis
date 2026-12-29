@@ -16020,6 +16020,31 @@ fn server_reload_same_dir_refill_regressions() {
     use std::sync::atomic::AtomicBool;
     use std::task::{Context, Poll, Waker};
 
+    // The runtime below has one blocking worker. Hold it while each poll queues its
+    // preparation job, then wait for a job queued behind it. This prevents a fast
+    // poll from crossing both stages and a slow disk from leaving preflight pending.
+    async fn park_after_preflight(mut reload: Pin<&mut impl Future>) {
+        for stage in ["configuration", "L2 preflight"] {
+            let (release, hold) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || hold.blocking_recv());
+            assert!(
+                reload
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending(),
+                "reload finished during {stage}"
+            );
+            release.send(()).expect("release blocking worker");
+            blocker
+                .await
+                .expect("join blocking worker")
+                .expect("released");
+            tokio::task::spawn_blocking(|| ())
+                .await
+                .expect("finish preparation");
+        }
+    }
+
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -16134,17 +16159,7 @@ fn server_reload_same_dir_refill_regressions() {
 
             // Park same-dir reload after Stage 1 completes.
             let mut reload_fut = Box::pin(h.reload_config_detailed(make_cfg(&sub, 8192), false));
-            let waker = Waker::noop();
-            let mut cx = Context::from_waker(waker);
-            assert!(matches!(
-                Pin::as_mut(&mut reload_fut).poll(&mut cx),
-                Poll::Pending
-            ));
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            assert!(matches!(
-                Pin::as_mut(&mut reload_fut).poll(&mut cx),
-                Poll::Pending
-            ));
+            park_after_preflight(reload_fut.as_mut()).await;
 
             match case {
                 "refill-same" => {
@@ -16262,21 +16277,11 @@ fn server_reload_same_dir_refill_regressions() {
 
             let mut reload1 =
                 Box::pin(h.reload_config_detailed(make_cfg("a4_jf_prior", 4096), false));
+            park_after_preflight(reload1.as_mut()).await;
+            // Block the sentinel after preflight, immediately before spawning commit_task.
+            std::fs::create_dir_all(prior_dir.join(".l2-active")).expect("block sentinel");
             let waker = Waker::noop();
             let mut cx = Context::from_waker(waker);
-            // Poll 1: TLS/config prep `spawn_blocking` -> sleep -> Poll 2: Stage 1 L2 prep
-            // `spawn_blocking` -> sleep -> block `.l2-active` -> Poll 3: spawn `commit_task`!
-            assert!(matches!(
-                Pin::as_mut(&mut reload1).poll(&mut cx),
-                Poll::Pending
-            ));
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            assert!(matches!(
-                Pin::as_mut(&mut reload1).poll(&mut cx),
-                Poll::Pending
-            ));
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            std::fs::create_dir_all(prior_dir.join(".l2-active")).expect("block sentinel");
             assert!(matches!(
                 Pin::as_mut(&mut reload1).poll(&mut cx),
                 Poll::Pending

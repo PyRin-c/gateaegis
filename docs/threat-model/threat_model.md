@@ -153,6 +153,48 @@ reload authority. Only mount artifacts from a trusted namespace. Restrict egress
 when enabling private upstreams. Cluster status and projected volumes can lag
 the data plane. Verify serving behavior after a deployment or withdrawal.
 
+### Inference routes
+
+The [inference profile](../../examples/gateaegis.inference.toml) trusts the
+configured identity service or JWT issuer to bind callers to tenant names.
+Only use a fixed tenant for a single authenticated group. Keep the model
+server private and avoid unprotected alternate routes to the same pool.
+Model names are exact allowlist entries. The engine must enforce the same
+request interpretation and generation limits. Operators must independently
+authorize tool execution, isolate model memory across trust domains, and
+restrict the engine's network and filesystem access.
+
+The optional tokenizer receives the full validated prompt. Treat it as a
+processor of the same sensitive data as the inference server. Pin the model,
+tokenizer and chat template together. A local token estimate cannot guarantee
+an arbitrary engine's token count. The cancellation service must correlate
+the gateway's request ID with the right worker and scope. A transport close
+or cancellation acknowledgement alone cannot prove GPU work has stopped.
+Measure the release at the engine.
+
+Budget reservations rely on trusted upstream usage and operator-defined
+prices. Restrict write access to the persistent ledger and its directory.
+Use a consistent clock and configuration across processes. Keep the ledger
+on a local filesystem with reliable locking. For independent hosts, allocate
+disjoint shares of the total budget or use an external authority. Disable
+prompt capture in the gateway, identity, tokenizer and engine logs.
+
+The [optional selector](../inference-routing.md) relies on trusted pool membership.
+An engine can bias load reports or serve a different model under the same name.
+Verify model placement and pin the deployment inventory independently before admitting traffic.
+Keep engine metrics private and use an authenticated transport between hosts. Missing data
+allows ordinary P2C within the eligible pool. A reported model mismatch excludes the worker
+until a matching sample arrives. Drain before reusing a socket. Restrict benchmark output
+to operators since timings and queue depths reveal capacity.
+
+When KV estimates are enabled, the trusted tokenizer sees the verified tenant and the
+deployment revision. Limit access to resident token sequences as strictly as to prompts.
+Apply tenant isolation at the engine and the inventory source. Purge entries on eviction,
+restart or loss of synchronization. The gateway checks request scope, endpoint, freshness
+and process identity before applying a discount to predicted prefill time. It cannot attest
+residency, prevent eviction during dispatch or isolate a shared engine's cache. A false
+positive may increase latency. The full count still applies to admission and quota.
+
 ## 4. Security Verification & Conformance Coverage
 
 - **HTTP/1.1 Smuggling & Desync Corpus**: 15+ raw-wire desync, duplicate `CL`, `CL+TE`, path traversal, and spoofed-header tests (`crates/gateaegis-core/tests/conformance_harness.rs`).

@@ -7,11 +7,14 @@
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
+use arc_swap::ArcSwapOption;
 use gateaegis_tls::{KxClass, NegotiatedTlsInfo, ProtocolVersion};
 use http::StatusCode;
 
+use crate::inference::telemetry::{ScrapeMetrics, Telemetry as InferenceTelemetry};
 use crate::lb::UpstreamSummary;
 
 /// Upper-bound latency histogram buckets in microseconds (`0.1ms` through `10s`).
@@ -173,6 +176,10 @@ pub struct ServerMetrics {
     http_ttfb: LatencyHistogram,
     upstream_request_duration: LatencyHistogram,
     tls_handshake_duration: LatencyHistogram,
+    pub(crate) inference: crate::inference::stream::InferenceMetrics,
+    pub(crate) inference_gateway: Option<Arc<crate::inference::gateway::Gateway>>,
+    inference_routing: ArcSwapOption<InferenceTelemetry>,
+    pub(crate) inference_routing_scrapes: ScrapeMetrics,
 }
 
 /// Point-in-time snapshot of [`ServerMetrics`].
@@ -302,6 +309,22 @@ pub struct MetricsSnapshot {
 }
 
 impl ServerMetrics {
+    pub(crate) fn with_inference(config: Option<&crate::inference::InferenceConfig>) -> Self {
+        let metrics = Self {
+            inference_gateway: config
+                .map(|config| Arc::new(crate::inference::gateway::Gateway::new(config))),
+            ..Self::default()
+        };
+        if config.is_some() {
+            metrics.inference.activate();
+        }
+        metrics
+    }
+
+    pub(crate) fn publish_inference_routing(&self, telemetry: Option<Arc<InferenceTelemetry>>) {
+        self.inference_routing.store(telemetry);
+    }
+
     /// Records an accepted TCP/QUIC/UDS connection.
     pub fn inc_connection_accepted(&self) {
         self.connections_accepted.fetch_add(1, Ordering::Relaxed);
@@ -1083,6 +1106,13 @@ impl ServerMetrics {
                     );
                 }
             }
+        }
+        self.inference.render(&mut out);
+        if let Some(gateway) = &self.inference_gateway {
+            gateway.render_metrics(&mut out);
+        }
+        if let Some(telemetry) = self.inference_routing.load().as_ref() {
+            telemetry.render(&mut out, &self.inference_routing_scrapes);
         }
         out
     }

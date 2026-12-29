@@ -136,6 +136,9 @@ pub struct ServerConfigSection {
     /// Publication windows by explicit route ID and exact HTTP method.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub publication: crate::publication::Publication,
+    /// Optional admission and resource policy for protected inference routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference: Option<crate::inference::InferenceConfig>,
     /// Maximum graceful drain timeout in milliseconds during shutdown.
     #[serde(default = "default_graceful_shutdown_timeout_ms")]
     pub graceful_shutdown_timeout_ms: u64,
@@ -179,6 +182,7 @@ impl Default for ServerConfigSection {
     fn default() -> Self {
         Self {
             publication: BTreeMap::new(),
+            inference: None,
             graceful_shutdown_timeout_ms: default_graceful_shutdown_timeout_ms(),
             trusted_proxies: Vec::new(),
             access_log: None,
@@ -1632,6 +1636,9 @@ impl Config {
             &scgi_ids,
             &memcached_ids,
         )?;
+        if let Some(inference) = &self.server.inference {
+            inference.validate(self)?;
+        }
         let tls_profile_names: HashSet<&str> =
             self.tls_profiles.keys().map(String::as_str).collect();
         let wasm_plugin_ids: HashSet<&str> = self.wasm_plugins.keys().map(String::as_str).collect();

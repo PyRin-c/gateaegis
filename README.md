@@ -104,6 +104,9 @@ QuantAegis (Pure-Rust PQC primitives: ML-KEM / ML-DSA / SLH-DSA)
 
 ### Operations guides
 
+- [Inference admission, streaming deadlines, quotas and benchmarks](docs/inference.md) · [Loopback configuration](examples/gateaegis.inference.toml)
+- [vLLM worker routing, comparison and rollout](docs/inference-routing.md) · [Two-worker configuration](examples/gateaegis.inference-routing.toml)
+- [Estimated completion time and KV reuse](examples/gateaegis.inference-estimated.toml) · [Tokenizer adapter example](examples/inference_kv_adapter.py)
 - [Connection capacity and tail latency](docs/benchmarks/connection-capacity.md)
 - [Request explanations and migration replay](docs/config-inspection.md)
 - [Adaptive traffic control](docs/adaptive-traffic.md)

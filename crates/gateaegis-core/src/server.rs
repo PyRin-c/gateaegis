@@ -60,7 +60,7 @@ use crate::acme::{
 };
 use crate::admin::{BoundAdmin, start_admin_server};
 use crate::auth::{
-    CompiledBasicAuth, CompiledJwtAuth, evaluate_auth_request_with_role as evaluate_auth_request,
+    CompiledBasicAuth, CompiledJwtAuth, evaluate_auth_request, evaluate_auth_request_with_output,
     verify_secure_link, verify_signed_cookie,
 };
 use crate::body::{GateBody, RequestBody};
@@ -88,6 +88,7 @@ use crate::http_sec::{
     mark_sensitive_headers, rewrite_uri_path, sanitize_incoming_headers,
     validate_and_normalize_path, validate_content_length,
 };
+use crate::inference::telemetry::Telemetry as InferenceTelemetry;
 use crate::lb::{
     CircuitBreaker, EndpointSpec, LoadBalancer, PassiveHealthPolicy, UpstreamMutationOp,
     UpstreamPool, UpstreamSummary,
@@ -319,6 +320,11 @@ impl ServerBuilder {
     /// upstreams, caches, static mounts, and rate limiters without opening sockets yet.
     #[allow(clippy::too_many_lines)]
     pub fn build(self) -> Result<Server, Error> {
+        if self.config.server.inference.is_some() && self.handler.is_some() {
+            return Err(Error::ConfigValidation(
+                "inference routes cannot be combined with a custom ProxyHandler".into(),
+            ));
+        }
         let extra_cert_ids: HashSet<&str> = self
             .in_memory
             .certs
@@ -1026,6 +1032,8 @@ pub(crate) struct DataPlaneSnapshot {
     pub(crate) cmcd_prefetch: Arc<CmcdPrefetchGuard>,
     pub(crate) route_table: Arc<RouteTable>,
     pub(crate) upstreams: Arc<HashMap<String, Arc<UpstreamRuntime>>>,
+    inference_engines: Arc<HashSet<String>>,
+    inference_routing: Option<Arc<InferenceTelemetry>>,
     pub(crate) fastcgi_upstreams: Arc<HashMap<String, Arc<FastCgiRuntime>>>,
     pub(crate) uwsgi_upstreams: Arc<HashMap<String, Arc<UwsgiRuntime>>>,
     pub(crate) scgi_upstreams: Arc<HashMap<String, Arc<ScgiRuntime>>>,
@@ -1041,6 +1049,16 @@ pub(crate) struct DataPlaneSnapshot {
 }
 
 impl DataPlaneSnapshot {
+    fn handler_upstream(&self, id: &str) -> Result<Arc<UpstreamRuntime>, StatusCode> {
+        if self.inference_engines.contains(id) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        self.upstreams
+            .get(id)
+            .cloned()
+            .ok_or(StatusCode::BAD_GATEWAY)
+    }
+
     /// Registers this snapshot's routing & `try_files` metadata on every cache in the snapshot.
     /// Must be invoked ONLY when publishing the snapshot (startup or atomic reload commit),
     /// never during candidate snapshot preparation.
@@ -1152,6 +1170,7 @@ fn compute_route_routing_fingerprint(route: &crate::config::RouteConfig) -> Stri
 type PrevUpstreams<'a> = (
     &'a [UpstreamConfig],
     &'a HashMap<String, Arc<UpstreamRuntime>>,
+    Option<&'a InferenceTelemetry>,
 );
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -1391,6 +1410,27 @@ fn build_data_plane_snapshot(
     }
     let routing_snapshot = Arc::new(routing_snapshot);
     let cache_scopes = Arc::new(CacheScopes::compile(&config));
+    let inference_engines =
+        config
+            .server
+            .inference
+            .as_ref()
+            .map_or_else(HashSet::new, |inference| {
+                config
+                    .routes
+                    .iter()
+                    .filter_map(|route| {
+                        let id = route.id.as_ref()?;
+                        if let RouteAction::Proxy { upstream, .. } = &route.action
+                            && inference.routes.contains_key(id)
+                        {
+                            return Some(upstream.clone());
+                        }
+                        None
+                    })
+                    .collect()
+            });
+    let inference_routing = InferenceTelemetry::new(&config, &upstreams);
     Ok(DataPlaneSnapshot {
         cache_scopes,
         generation,
@@ -1409,6 +1449,8 @@ fn build_data_plane_snapshot(
             .map_or_else(|| Arc::new(CmcdPrefetchGuard::new()), Arc::clone),
         route_table,
         upstreams,
+        inference_engines: Arc::new(inference_engines),
+        inference_routing,
         fastcgi_upstreams,
         uwsgi_upstreams,
         scgi_upstreams,
@@ -2036,6 +2078,9 @@ fn build_upstream_runtimes(
 ) -> Result<HashMap<String, Arc<UpstreamRuntime>>, Error> {
     let mut map = HashMap::with_capacity(config.upstreams.len());
     let route_header_timeouts = quic_route_header_timeouts(config, has_proxy_handler);
+    let inference_routing: HashSet<_> = InferenceTelemetry::profiles(config)
+        .map(|(upstream, _)| upstream)
+        .collect();
     // Ordered reloads need no secondary index. Build it at most once
     // if a cluster moved, so reversing the list cannot cause N² scans.
     let mut old_by_id = None;
@@ -2164,7 +2209,7 @@ fn build_upstream_runtimes(
         // Reload continuity (H7): when an upstream's static endpoint/SRV config is unchanged,
         // carry forward any live dynamic mutations or already-resolved SRV endpoints so hot
         // reloads never wipe runtime pool state or expose a 0-endpoint `503` window.
-        let prev_entry = prev_upstreams.and_then(|(prev_cfgs, prev_map)| {
+        let prev_entry = prev_upstreams.and_then(|(prev_cfgs, prev_map, _)| {
             let prev_rt = prev_map.get(&up.id)?;
             let prev_cfg = if let Some(prev) = prev_cfgs.get(position).filter(|p| p.id == up.id) {
                 prev
@@ -2180,25 +2225,27 @@ fn build_upstream_runtimes(
             Some((prev_cfg, prev_rt))
         });
 
+        let configured_routing = inference_routing.contains(up.id.as_str());
+        let prior_routing = prev_upstreams
+            .and_then(|(_, _, telemetry)| telemetry)
+            .and_then(|telemetry| telemetry.pool(&up.id));
         let specs: Vec<EndpointSpec> = if let Some((prev_cfg, prev_rt)) = prev_entry
             && prev_cfg.endpoints == up.endpoints
             && prev_cfg.srv_service == up.srv_service
             && prev_cfg.dns_server == up.dns_server
+            && (!configured_routing || prior_routing.is_some())
         {
             let live = prev_rt.list_endpoint_statuses();
-            if live.is_empty() {
-                up.endpoints
-                    .iter()
-                    .map(|e| EndpointSpec {
-                        address: e.addr.clone(),
-                        weight: e.weight,
-                        backup: e.backup,
-                        down: e.down,
-                        slow_start_ms: e.slow_start_ms,
-                    })
-                    .collect()
+            if live.is_empty() && !configured_routing {
+                declared_endpoint_specs(up)
             } else {
                 live.into_iter()
+                    .filter(|e| {
+                        !configured_routing
+                            || prior_routing.is_some_and(|pool| {
+                                pool.contains_worker_identity(&e.address, prev_rt)
+                            })
+                    })
                     .map(|e| EndpointSpec {
                         address: e.address,
                         weight: e.weight,
@@ -2209,16 +2256,7 @@ fn build_upstream_runtimes(
                     .collect()
             }
         } else {
-            up.endpoints
-                .iter()
-                .map(|e| EndpointSpec {
-                    address: e.addr.clone(),
-                    weight: e.weight,
-                    backup: e.backup,
-                    down: e.down,
-                    slow_start_ms: e.slow_start_ms,
-                })
-                .collect()
+            declared_endpoint_specs(up)
         };
         let pool = Arc::new(UpstreamPool::new(
             up.lb_policy,
@@ -2290,6 +2328,20 @@ fn build_upstream_runtimes(
         map.insert(up.id.clone(), runtime);
     }
     Ok(map)
+}
+
+fn declared_endpoint_specs(upstream: &UpstreamConfig) -> Vec<EndpointSpec> {
+    upstream
+        .endpoints
+        .iter()
+        .map(|endpoint| EndpointSpec {
+            address: endpoint.addr.clone(),
+            weight: endpoint.weight,
+            backup: endpoint.backup,
+            down: endpoint.down,
+            slow_start_ms: endpoint.slow_start_ms,
+        })
+        .collect()
 }
 
 fn build_fastcgi_runtimes(config: &Config) -> Result<HashMap<String, Arc<FastCgiRuntime>>, Error> {
@@ -2662,6 +2714,24 @@ impl ReloadController {
                 "hot reload cannot change [admin] endpoint configuration (restart required)".into(),
             )));
         }
+        let inference_changed = match (
+            prev_snap.config.server.inference.as_ref(),
+            next_config.server.inference.as_ref(),
+        ) {
+            (Some(prev), Some(next)) => {
+                prev.max_in_flight != next.max_in_flight
+                    || prev.max_pending != next.max_pending
+                    || prev.ledger_path != next.ledger_path
+                    || prev.quota_service != next.quota_service
+            }
+            (None, None) => false,
+            _ => true,
+        };
+        if inference_changed {
+            return Err(reject(Error::ConfigValidation(
+                "hot reload cannot change inference startup settings (restart required)".into(),
+            )));
+        }
         if next_config.limits.max_connections != prev_snap.config.limits.max_connections
             || next_config.limits.max_handshakes != prev_snap.config.limits.max_handshakes
             || next_config.limits.handshake_pool_threads
@@ -2853,6 +2923,7 @@ impl ReloadController {
                     Some((
                         prev_snap_bg.config.upstreams.as_slice(),
                         prev_snap_bg.upstreams.as_ref(),
+                        prev_snap_bg.inference_routing.as_deref(),
                     )),
                     Some(prev_snap_bg.caches.as_ref()),
                     Some(prev_snap_bg.rate_limiters.as_ref()),
@@ -2875,11 +2946,9 @@ impl ReloadController {
                 })
             })?
             .map_err(reject)?;
-        let next_upstreams = Arc::clone(&next_snap.upstreams);
-
         // Pre-populate any newly introduced SRV-only upstreams BEFORE publishing the snapshot so
         // reload never exposes a 0-endpoint `503` window (H7).
-        for up in next_upstreams.values() {
+        for up in next_snap.upstreams.values() {
             if up.srv_discovery.is_some()
                 && up.pool.endpoints().is_empty()
                 && let Err(err) = up.refresh_srv_once().await
@@ -3054,6 +3123,7 @@ impl ReloadController {
         let telemetry_ref = Arc::clone(&self.telemetry);
         let telemetry_tx_ref = Arc::clone(&self.telemetry_shutdown_tx);
         let hc_tx_ref = Arc::clone(&self.hc_shutdown_tx);
+        let prev_inference_routing = prev_snap.inference_routing.clone();
         let server_shutdown_rx = self.server_shutdown_rx.clone();
         let quic_updates: Vec<(quinn::Endpoint, quinn::ServerConfig)> = pending_quic_updates
             .into_iter()
@@ -3232,8 +3302,13 @@ impl ReloadController {
             if let Some(receipts) = &snapshot_ref.load().receipts {
                 receipts.retire();
             }
-            snapshot_ref.store(Arc::new(next_snap));
+            let next_snap = Arc::new(next_snap);
+            if let Some(previous) = prev_inference_routing {
+                previous.retire(next_snap.inference_routing.as_deref());
+            }
+            snapshot_ref.store(Arc::clone(&next_snap));
             published_gen_for_task.store(next_gen, Ordering::Release);
+            metrics_ref.publish_inference_routing(next_snap.inference_routing.clone());
             for (ep, qcfg) in quic_updates {
                 ep.set_server_config(Some(qcfg));
             }
@@ -3253,8 +3328,8 @@ impl ReloadController {
                 let _ = tx_guard.send(true);
                 *tx_guard = new_hc_tx;
             }
-            spawn_generation_health_checkers(
-                &next_upstreams,
+            spawn_generation_upstream_tasks(
+                &next_snap,
                 &metrics_ref,
                 new_hc_rx,
                 server_shutdown_rx,
@@ -3473,22 +3548,26 @@ impl ReloadController {
     }
 }
 
-fn spawn_generation_health_checkers(
-    upstreams: &HashMap<String, Arc<UpstreamRuntime>>,
+fn spawn_generation_upstream_tasks(
+    snapshot: &DataPlaneSnapshot,
     metrics: &Arc<ServerMetrics>,
     gen_shutdown: watch::Receiver<bool>,
     srv_shutdown: watch::Receiver<bool>,
 ) {
     // Each observer needs its own cursor, not its own task and channel.
     // An entirely passive generation does not need a relay at all.
-    let mut active = upstreams
+    let mut active = snapshot
+        .upstreams
         .values()
         .filter(|up| up.health_check.is_some() || up.srv_discovery.is_some())
         .peekable();
-    if active.peek().is_none() {
+    if active.peek().is_none() && snapshot.inference_routing.is_none() {
         return;
     }
     let shutdown = combine_shutdown_receivers(gen_shutdown, srv_shutdown);
+    if let Some(telemetry) = &snapshot.inference_routing {
+        telemetry.start(metrics, &shutdown);
+    }
     for upstream in active {
         if let Some(hc) = upstream.health_check.clone() {
             tokio::spawn(Arc::clone(upstream).run_active_health_loop(
@@ -3844,7 +3923,10 @@ impl Server {
         let initial_snap = self.snapshot.load_full();
         let conn_permits = Arc::new(Semaphore::new(initial_snap.config.limits.max_connections));
         let handshake_permits = Arc::new(Semaphore::new(initial_snap.config.limits.max_handshakes));
-        let metrics = Arc::new(ServerMetrics::default());
+        let metrics = Arc::new(ServerMetrics::with_inference(
+            initial_snap.config.server.inference.as_ref(),
+        ));
+        metrics.publish_inference_routing(initial_snap.inference_routing.clone());
         let moq_relay = MoqRelay::new(MoqRelayConfig::default());
         let next_request_id = Arc::new(AtomicU64::new(1));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4098,13 +4180,6 @@ impl Server {
             }
         }
 
-        spawn_generation_health_checkers(
-            &initial_snap.upstreams,
-            &metrics,
-            hc_rx,
-            shutdown_rx.clone(),
-        );
-
         let controller = Arc::new(ReloadController {
             snapshot: Arc::clone(&self.snapshot),
             stream_plane: Arc::clone(&self.stream_plane),
@@ -4163,6 +4238,8 @@ impl Server {
         } else {
             None
         };
+
+        spawn_generation_upstream_tasks(&initial_snap, &metrics, hc_rx, shutdown_rx);
 
         Ok(ServerHandle {
             conn_permits,
@@ -5000,6 +5077,7 @@ pub(crate) async fn dispatch_http_request(
     // Load the latest atomically published data-plane snapshot per request so hot reloads take
     // effect immediately even on long-lived HTTP/2, HTTP/3, and HTTP/1.1 keep-alive connections!
     let snap = runtime.snapshot.load_full();
+    let inference_config = snap.config.server.inference.as_ref();
     let max_body_bytes = snap.config.limits.max_body_bytes;
     let logging_active = snap
         .global_access_logger
@@ -5018,6 +5096,7 @@ pub(crate) async fn dispatch_http_request(
             &raw_req,
             req_protocol,
             req_started,
+            inference_config.is_some(),
         );
     }
 
@@ -5034,6 +5113,7 @@ pub(crate) async fn dispatch_http_request(
                 &raw_req,
                 req_protocol,
                 req_started,
+                inference_config.is_some(),
             );
         }
     };
@@ -5053,6 +5133,7 @@ pub(crate) async fn dispatch_http_request(
                 &raw_req,
                 req_protocol,
                 req_started,
+                inference_config.is_some(),
             );
         }
         if let Some(current_tls) = snap.listener_tls.get(&conn_info.listener_id) {
@@ -5074,6 +5155,7 @@ pub(crate) async fn dispatch_http_request(
                     &raw_req,
                     req_protocol,
                     req_started,
+                    inference_config.is_some(),
                 );
             }
             if let Err(rej) = check_sni_host_coalescing(
@@ -5091,6 +5173,7 @@ pub(crate) async fn dispatch_http_request(
                     &raw_req,
                     req_protocol,
                     req_started,
+                    inference_config.is_some(),
                 );
             }
         }
@@ -5109,6 +5192,7 @@ pub(crate) async fn dispatch_http_request(
                 &raw_req,
                 req_protocol,
                 req_started,
+                inference_config.is_some(),
             );
         }
     };
@@ -5123,6 +5207,13 @@ pub(crate) async fn dispatch_http_request(
         return http01_challenge_response(key_auth);
     }
 
+    let initial_route = inference_config.and_then(|_| {
+        snap.route_table
+            .match_compiled(&conn_info.listener_id, &host, &initial_normalized_path)
+    });
+    let inference_target = inference_config
+        .zip(initial_route)
+        .is_some_and(|(config, route)| config.routes.contains_key(&route.id));
     let (req_ua, req_referer) = if logging_active {
         (
             raw_req
@@ -5131,9 +5222,9 @@ pub(crate) async fn dispatch_http_request(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string(),
-            raw_req
-                .headers()
-                .get(http::header::REFERER)
+            (!inference_target)
+                .then(|| raw_req.headers().get(http::header::REFERER))
+                .flatten()
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string(),
@@ -5141,14 +5232,15 @@ pub(crate) async fn dispatch_http_request(
     } else {
         (String::new(), String::new())
     };
-    let orig_request_uri = if logging_active || raw_req.uri().query().is_some() {
-        raw_req.uri().path_and_query().map_or_else(
-            || initial_normalized_path.clone(),
-            |pq| pq.as_str().to_string(),
-        )
-    } else {
-        initial_normalized_path.clone()
-    };
+    let orig_request_uri =
+        if !inference_target && (logging_active || raw_req.uri().query().is_some()) {
+            raw_req.uri().path_and_query().map_or_else(
+                || initial_normalized_path.clone(),
+                |pq| pq.as_str().to_string(),
+            )
+        } else {
+            initial_normalized_path.clone()
+        };
     let orig_http_host = raw_req
         .headers()
         .get(http::header::HOST)
@@ -5299,28 +5391,32 @@ pub(crate) async fn dispatch_http_request(
             custom_vars: None,
             req_headers: Some(&parts.headers),
         };
-        resp = maybe_apply_error_page(
-            resp,
-            None,
-            &snap,
-            conn_info,
-            runtime,
-            &host,
-            &req_method,
-            &parts.headers,
-            client_ip,
-            &vars,
-            from_trusted_proxy,
-            shutdown.clone(),
-        )
-        .await;
-        apply_global_acl_response_headers(
-            &mut resp,
-            &snap.config.server.add_headers,
-            protected_api_route.is_some(),
-            api_cors_preflight,
-            &vars,
-        );
+        if inference_target {
+            preserve_inference_response_headers(resp.headers_mut());
+        } else {
+            resp = maybe_apply_error_page(
+                resp,
+                None,
+                &snap,
+                conn_info,
+                runtime,
+                &host,
+                &req_method,
+                &parts.headers,
+                client_ip,
+                &vars,
+                from_trusted_proxy,
+                shutdown.clone(),
+            )
+            .await;
+            apply_global_acl_response_headers(
+                &mut resp,
+                &snap.config.server.add_headers,
+                protected_api_route.is_some(),
+                api_cors_preflight,
+                &vars,
+            );
+        }
         resp.headers_mut().remove(receipts::HEADER);
         return attach_access_log_only(
             {
@@ -5416,9 +5512,12 @@ pub(crate) async fn dispatch_http_request(
             final_custom_vars.clear();
             route_limit_rate_override = None;
             let path_snapshot = current_path.clone();
-            let matched =
+            let matched = if hop == 0 && inference_config.is_some() {
+                initial_route
+            } else {
                 snap.route_table
-                    .match_compiled(&conn_info.listener_id, &host, &path_snapshot);
+                    .match_compiled(&conn_info.listener_id, &host, &path_snapshot)
+            };
 
             final_args.clear();
             final_args.push_str(parts.uri.query().unwrap_or(""));
@@ -5433,11 +5532,17 @@ pub(crate) async fn dispatch_http_request(
                 {
                     role_header = Some(name);
                 }
-                if req_accepted_enc.is_none() && m.compression.as_ref().is_some_and(|c| c.enabled) {
+                let inference = inference_config
+                    .and_then(|config| config.routes.get(m.id).map(|profile| (config, profile)));
+                if inference.is_none()
+                    && req_accepted_enc.is_none()
+                    && m.compression.as_ref().is_some_and(|c| c.enabled)
+                {
                     req_accepted_enc = Some(parse_accepted_encodings(&parts.headers));
                 }
                 route_cors = m.cors.cloned().map(Box::new);
-                route_media = (!m.media.is_empty()).then(|| Box::new(m.media.clone()));
+                route_media =
+                    (inference.is_none() && !m.media.is_empty()).then(|| Box::new(m.media.clone()));
                 route_cmcd = None;
                 route_priority = None;
 
@@ -5609,13 +5714,16 @@ pub(crate) async fn dispatch_http_request(
                         .jwks_upstream_id()
                         .and_then(|id| snap.upstreams.get(id));
                     if let Err(unauth) = jwt_auth
-                        .verify_request_with_role(
+                        .verify_request_with_identity(
                             &mut parts.headers,
                             remote_jwks_up,
                             conn_info,
                             &runtime.metrics,
                             shutdown.clone(),
-                            role_header,
+                            [
+                                role_header,
+                                inference.and_then(|(_, profile)| profile.tenant_header.as_deref()),
+                            ],
                         )
                         .await
                     {
@@ -5628,8 +5736,14 @@ pub(crate) async fn dispatch_http_request(
 
                 // 5b-3. Route-level External Subrequest Auth (`auth_request`).
                 if let Some(ar_cfg) = m.auth_request {
+                    let auth_uri = if inference.is_some() {
+                        parts.headers.remove(http::header::REFERER);
+                        current_path.as_str()
+                    } else {
+                        orig_request_uri.as_str()
+                    };
                     let ar_res = if let Some(auth_up) = snap.upstreams.get(&ar_cfg.upstream) {
-                        evaluate_auth_request(
+                        evaluate_auth_request_with_output(
                             ar_cfg,
                             auth_up,
                             conn_info,
@@ -5637,10 +5751,11 @@ pub(crate) async fn dispatch_http_request(
                             role_header,
                             &parts.method,
                             &host,
-                            &orig_request_uri,
+                            auth_uri,
                             from_trusted_proxy,
                             &runtime.metrics,
                             shutdown.clone(),
+                            inference.and_then(|(_, profile)| profile.tenant_header.as_deref()),
                         )
                         .await
                     } else {
@@ -5661,7 +5776,7 @@ pub(crate) async fn dispatch_http_request(
                 // `traffic_engine` (`map`/`split_clients`) so `$cmcd_*` and `$priority_*`
                 // variables are available to declarative traffic classification rules.
                 let mut media_vars = std::collections::BTreeMap::new();
-                if !m.media.is_empty() {
+                if route_media.is_some() {
                     if (m.media.cmcd_enabled
                         || m.media.cmcd_dynamic_pacing_multiplier.is_some()
                         || m.media.cmcd_prefetch_next_object
@@ -6297,6 +6412,18 @@ pub(crate) async fn dispatch_http_request(
                             .map(String::as_str)
                             .filter(|s| !s.is_empty())
                             .unwrap_or(upstream.as_str());
+                        if inference.is_none()
+                            && m.upstream_var.is_some()
+                            && snap.inference_engines.contains(effective_upstream)
+                        {
+                            break 'dispatch (
+                                simple_text_response(
+                                    StatusCode::FORBIDDEN,
+                                    "inference upstream requires a protected route",
+                                ),
+                                Some(route),
+                            );
+                        }
                         let Some(up) = snap.upstreams.get(effective_upstream).cloned() else {
                             break 'dispatch (
                                 simple_text_response(
@@ -6381,7 +6508,9 @@ pub(crate) async fn dispatch_http_request(
                         }
                         // P0-3: Opt into upstream `103 Early Hints` callback capture ONLY when
                         // the route declares `early_hints` or the client speaks HTTP/3.
-                        if !m.early_hints.is_empty() || parts.version == http::Version::HTTP_3 {
+                        if inference.is_none()
+                            && (!m.early_hints.is_empty() || parts.version == http::Version::HTTP_3)
+                        {
                             parts.extensions.insert(CaptureEarlyHints);
                         }
                         // Attach expanded `proxy_set_headers` via request extensions so
@@ -6483,7 +6612,31 @@ pub(crate) async fn dispatch_http_request(
                             )
                         });
 
-                        let mut r = if let Some(rule) = continuity_rule {
+                        let mut r = if let Some((config, profile)) = inference {
+                            let resp = Box::pin(crate::inference::gateway::run(
+                                config,
+                                profile,
+                                &snap.upstreams,
+                                &up,
+                                conn_info,
+                                &meta,
+                                req,
+                                &runtime.metrics,
+                                shutdown.clone(),
+                                snap.inference_routing
+                                    .as_ref()
+                                    .and_then(|telemetry| telemetry.pool(effective_upstream)),
+                            ))
+                            .await;
+                            if resp.status().is_success()
+                                && let Some(inv) = inv_ctx
+                            {
+                                inv.on_upstream_response(resp.status(), resp.headers())
+                                    .await;
+                                inv.on_final_response(resp.status(), resp.headers()).await;
+                            }
+                            resp
+                        } else if let Some(rule) = continuity_rule {
                             let mut req = req;
                             let public = original_public
                                 && !route_authenticated
@@ -6593,23 +6746,29 @@ pub(crate) async fn dispatch_http_request(
                                                 .filter(|s| !s.is_empty())
                                                 .unwrap_or(default_up_id.as_str())
                                                 .to_owned();
-                                            let Some(chosen_up) =
-                                                snap_for_hook.upstreams.get(&chosen_up_id).cloned()
-                                            else {
-                                                if let Some(inv) = &inv_delegate {
-                                                    inv.mark_upstream_failed();
+                                            let chosen_up = match snap_for_hook
+                                                .handler_upstream(&chosen_up_id)
+                                            {
+                                                Ok(upstream) => upstream,
+                                                Err(status) => {
+                                                    if let Some(inv) = &inv_delegate {
+                                                        inv.mark_upstream_failed();
+                                                    }
+                                                    let message = if status == StatusCode::FORBIDDEN {
+                                                        "inference upstream requires a protected route"
+                                                    } else {
+                                                        "configured upstream not found"
+                                                    };
+                                                    let fallback =
+                                                        simple_text_response(status, message);
+                                                    return ProxyPipelineResult::Failed {
+                                                        info: ProxyFailureInfo {
+                                                            upstream: chosen_up_id,
+                                                            status,
+                                                        },
+                                                        fallback,
+                                                    };
                                                 }
-                                                let fallback = simple_text_response(
-                                                    StatusCode::BAD_GATEWAY,
-                                                    "configured upstream not found",
-                                                );
-                                                return ProxyPipelineResult::Failed {
-                                                    info: ProxyFailureInfo {
-                                                        upstream: chosen_up_id,
-                                                        status: StatusCode::BAD_GATEWAY,
-                                                    },
-                                                    fallback,
-                                                };
                                             };
                                             if let Some(pref_ep) = decisions
                                                 .peer_override
@@ -6918,6 +7077,7 @@ pub(crate) async fn dispatch_http_request(
                         }
 
                         if !crate::continuity::is_generated(&r)
+                            && inference.is_none()
                             && (!m.proxy_hide_headers.is_empty()
                                 || !m.proxy_redirect.is_empty()
                                 || !m.proxy_cookie_domain.is_empty()
@@ -7797,6 +7957,12 @@ pub(crate) async fn dispatch_http_request(
     if api_protected && resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         resp = simple_text_response(StatusCode::BAD_GATEWAY, "upstream upgrade on protected API");
     }
+    let inference_response = snap
+        .config
+        .server
+        .inference
+        .as_ref()
+        .is_some_and(|config| final_route_id.is_some_and(|id| config.routes.contains_key(id)));
     let route_add_headers = response_route.map_or(&[][..], |r| r.add_headers.as_slice());
     let receipt = snap.receipts.as_deref().and_then(|book| {
         Some((
@@ -7815,6 +7981,13 @@ pub(crate) async fn dispatch_http_request(
     let route_expires = response_route
         .filter(|_| !continuity_generated)
         .and_then(|r| r.expires.as_ref());
+    let effective_compression = response_route
+        .and_then(|r| r.compression.as_ref())
+        .unwrap_or(&snap.config.server.compression);
+    let may_transform = !inference_response
+        && !continuity_generated
+        && (route_sub_filter.is_some() || effective_compression.enabled);
+    let event_stream = may_transform && crate::inference::stream::is_event_stream(resp.headers());
     let final_vars = RequestVars {
         scheme: scheme_str,
         host: &host,
@@ -7877,7 +8050,8 @@ pub(crate) async fn dispatch_http_request(
     }
 
     // 6. Custom `error_page` substitution (route overrides server.error_pages).
-    if resp.status().as_u16() >= 400
+    if !inference_response
+        && resp.status().as_u16() >= 400
         && (response_route.is_some_and(|r| !r.error_pages.is_empty())
             || !snap.config.server.error_pages.is_empty())
     {
@@ -7918,7 +8092,9 @@ pub(crate) async fn dispatch_http_request(
     } else {
         route_add_headers
     };
-    if !effective_add_headers.is_empty() || route_expires.is_some() {
+    if inference_response {
+        preserve_inference_response_headers(resp.headers_mut());
+    } else if !effective_add_headers.is_empty() || route_expires.is_some() {
         let policy_allow = if api_protected
             && resp.extensions().get::<crate::DecisionTag>()
                 == Some(&crate::DecisionTag("method_denied"))
@@ -7968,7 +8144,11 @@ pub(crate) async fn dispatch_http_request(
 
     // 7a. RFC 8297 `103 Early Hints` Link propagation (wire-level 103 emitted by HTTP/3 + Link
     //     preload headers attached on 2xx responses across H1/H2/H3).
-    if !continuity_generated && resp.status().is_success() && !route_early_hints.is_empty() {
+    if !inference_response
+        && !continuity_generated
+        && resp.status().is_success()
+        && !route_early_hints.is_empty()
+    {
         let mut combined = resp
             .extensions()
             .get::<EarlyHintsLinks>()
@@ -7998,10 +8178,10 @@ pub(crate) async fn dispatch_http_request(
     // 7b/c. Reserve space before either transformation collects DATA. Static
     // mounts perform their own compression directly in a bounded worker.
     let mut body_transformed = false;
-    let effective_compression = response_route
-        .and_then(|r| r.compression.as_ref())
-        .unwrap_or(&snap.config.server.compression);
-    if !continuity_generated && effective_compression.enabled && !served_by_static_mount {
+    let transform = may_transform
+        && !event_stream
+        && !crate::inference::stream::is_event_stream(resp.headers());
+    if transform && effective_compression.enabled && !served_by_static_mount {
         let pre_cl = resp.headers().get(http::header::CONTENT_LENGTH).cloned();
         let had_ce = resp.headers().contains_key(http::header::CONTENT_ENCODING);
         resp = transform_with_shutdown(
@@ -8021,7 +8201,7 @@ pub(crate) async fn dispatch_http_request(
         {
             body_transformed = true;
         }
-    } else if let Some(filter) = route_sub_filter.filter(|_| !continuity_generated) {
+    } else if transform && let Some(filter) = route_sub_filter {
         let pre_cl = resp.headers().get(http::header::CONTENT_LENGTH).cloned();
         resp = maybe_apply_sub_filter(resp, &req_method, filter, &final_vars).await;
         if req_method != Method::HEAD
@@ -8038,7 +8218,7 @@ pub(crate) async fn dispatch_http_request(
     }
 
     // 8. Declarative HTTP trailers (`add_trailer`).
-    if !continuity_generated && !route_add_trailers.is_empty() {
+    if !inference_response && !continuity_generated && !route_add_trailers.is_empty() {
         let mut trailer_map = http::HeaderMap::new();
         let mut trailer_names = Vec::new();
         let default_ok = is_add_header_default_status(resp.status());
@@ -8076,7 +8256,8 @@ pub(crate) async fn dispatch_http_request(
         None => response_route.and_then(|r| r.limit_rate_bytes_per_sec),
     };
     let effective_limit_after = response_route.map_or(0, |r| r.limit_rate_after_bytes);
-    if let Some(rate) = effective_limit_rate
+    if !inference_response
+        && let Some(rate) = effective_limit_rate
         && rate > 0
     {
         let (rp, rb) = resp.into_parts();
@@ -8158,10 +8339,14 @@ pub(crate) async fn dispatch_http_request(
         &host,
         &req_method,
         &current_path,
-        &orig_request_uri,
+        if inference_response {
+            &current_path
+        } else {
+            &orig_request_uri
+        },
         req_protocol,
         &req_ua,
-        &req_referer,
+        if inference_response { "" } else { &req_referer },
         &remote_addr_str,
         trace_id_for_log,
         req_started,
@@ -9370,8 +9555,18 @@ fn preserve_mandatory_error_headers(
     }
 }
 
+fn preserve_inference_response_headers(headers: &mut http::HeaderMap) {
+    headers.insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    headers.remove(http::header::SET_COOKIE);
+    headers.remove(http::header::EXPIRES);
+}
+
 /// Zero-allocation early error logger: extracts `User-Agent`, `Referer`, and `remote_addr` ONLY
 /// when `global_access_logger` is actually enabled.
+#[allow(clippy::too_many_arguments)]
 fn attach_early_error_log(
     resp: Response<GateBody>,
     logger: Option<&Arc<AccessLogger>>,
@@ -9380,22 +9575,26 @@ fn attach_early_error_log(
     raw_req: &Request<RequestBody>,
     protocol: &str,
     started_at: Instant,
+    redact_metadata: bool,
 ) -> Response<GateBody> {
     if !logger.is_some_and(|l| l.is_enabled()) {
         return resp;
     }
-    let req_uri = raw_req.uri().path_and_query().map_or_else(
-        || raw_req.uri().path().to_string(),
-        |pq| pq.as_str().to_string(),
-    );
+    let uri = raw_req.uri();
+    let req_uri = if redact_metadata {
+        uri.path()
+    } else {
+        uri.path_and_query()
+            .map_or(uri.path(), http::uri::PathAndQuery::as_str)
+    };
     let ua = raw_req
         .headers()
         .get(http::header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let referer = raw_req
-        .headers()
-        .get(http::header::REFERER)
+    let referer = (!redact_metadata)
+        .then(|| raw_req.headers().get(http::header::REFERER))
+        .flatten()
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let remote = conn_info.peer_addr.ip().to_string();
@@ -9407,7 +9606,7 @@ fn attach_early_error_log(
         host,
         raw_req.method(),
         raw_req.uri().path(),
-        &req_uri,
+        req_uri,
         protocol,
         ua,
         referer,
@@ -9518,6 +9717,15 @@ async fn maybe_apply_error_page(
                     StatusCode::FORBIDDEN,
                     "publication does not support internal error-page targets",
                 );
+            }
+            if snap
+                .config
+                .server
+                .inference
+                .as_ref()
+                .is_some_and(|config| config.routes.contains_key(m.id))
+            {
+                return orig_resp;
             }
 
             // Security boundary (H1): enforce ALL target route security policies on internal
@@ -9635,7 +9843,6 @@ async fn maybe_apply_error_page(
                         auth_up,
                         conn_info,
                         &mut clean_headers,
-                        None,
                         &effective_method,
                         host,
                         &norm,
@@ -11000,6 +11207,32 @@ mod access_observer_tests {
                 assert!(acquire().is_some());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod inference_exposure_tests {
+    use super::{Config, ServerBuilder, StatusCode};
+
+    #[test]
+    fn handler_upstream_preserves_the_inference_boundary() -> Result<(), crate::Error> {
+        for source in [
+            include_str!("../../../examples/gateaegis.inference.toml"),
+            include_str!("../../../examples/gateaegis.inference-routing.toml"),
+        ] {
+            let server = ServerBuilder::new(Config::from_toml_str(source)?).build()?;
+            let snapshot = server.snapshot.load();
+            assert!(matches!(
+                snapshot.handler_upstream("engine"),
+                Err(StatusCode::FORBIDDEN)
+            ));
+            assert!(snapshot.handler_upstream("identity").is_ok());
+            assert!(matches!(
+                snapshot.handler_upstream("unknown"),
+                Err(StatusCode::BAD_GATEWAY)
+            ));
+        }
+        Ok(())
     }
 }
 
