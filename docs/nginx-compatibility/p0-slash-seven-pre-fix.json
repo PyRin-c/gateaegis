@@ -1,0 +1,169 @@
+{
+  "source": "events {}\nhttp {\nserver {\n        listen 127.0.0.1:PORT; root html; server_name app.test;\n        location /public/ {\n            proxy_pass http://127.0.0.1:ORIGIN/;\n            add_header X-Vars \"$uri|$args|$request_uri\" always;\n            add_header X-Status ordinary;\n        }\n        location /relative/ { proxy_pass http://127.0.0.1:ORIGIN/; absolute_redirect off; }\n        location = /missing { error_page 404 /public; }\n        location = /query { error_page 404 /public?picked=a%2Fb&x=two; }\n        location = /override { error_page 404 =200 /public?picked=chosen; }\n        location = /override-error { error_page 404 =418 /public?picked=chosen; }\n        location = /relative-error { error_page 404 /relative?picked=chosen; }\n        location = /empty { error_page 404 /public?; }\n    }\n}\n",
+  "matches": 1,
+  "total": 7,
+  "both_origins_untouched": true,
+  "cases": {
+    "/missing?original=one": {
+      "nginx": {
+        "status": 301,
+        "location": "http://app.test:PORT/public/",
+        "x-vars": "/public||/missing?original=one",
+        "x-status": "ordinary",
+        "origin_connections": 0,
+        "origin_requests": []
+      },
+      "gateaegis": {
+        "status": 404,
+        "location": null,
+        "x-vars": null,
+        "x-status": null,
+        "origin_connections": 0,
+        "origin_requests": []
+      },
+      "differences": [
+        "status",
+        "location",
+        "x-vars",
+        "x-status"
+      ]
+    },
+    "/query?original=one": {
+      "nginx": {
+        "status": 301,
+        "location": "http://app.test:PORT/public/?picked=a%2Fb&x=two",
+        "x-vars": "/public|picked=a%2Fb&x=two|/query?original=one",
+        "x-status": "ordinary",
+        "origin_connections": 0,
+        "origin_requests": []
+      },
+      "gateaegis": {
+        "status": 404,
+        "location": null,
+        "x-vars": null,
+        "x-status": null,
+        "origin_connections": 0,
+        "origin_requests": []
+      },
+      "differences": [
+        "status",
+        "location",
+        "x-vars",
+        "x-status"
+      ]
+    },
+    "/override?original=one": {
+      "nginx": {
+        "status": 301,
+        "location": "http://app.test:PORT/public/?picked=chosen",
+        "x-vars": "/public|picked=chosen|/override?original=one",
+        "x-status": "ordinary",
+        "origin_connections": 0,
+        "origin_requests": []
+      },
+      "gateaegis": {
+        "status": 404,
+        "location": null,
+        "x-vars": null,
+        "x-status": null,
+        "origin_connections": 0,
+        "origin_requests": []
+      },
+      "differences": [
+        "status",
+        "location",
+        "x-vars",
+        "x-status"
+      ]
+    },
+    "/override-error?original=one": {
+      "nginx": {
+        "status": 301,
+        "location": "http://app.test:PORT/public/?picked=chosen",
+        "x-vars": "/public|picked=chosen|/override-error?original=one",
+        "x-status": "ordinary",
+        "origin_connections": 0,
+        "origin_requests": []
+      },
+      "gateaegis": {
+        "status": 404,
+        "location": null,
+        "x-vars": null,
+        "x-status": null,
+        "origin_connections": 0,
+        "origin_requests": []
+      },
+      "differences": [
+        "status",
+        "location",
+        "x-vars",
+        "x-status"
+      ]
+    },
+    "/relative-error?original=one": {
+      "nginx": {
+        "status": 301,
+        "location": "/relative/?picked=chosen",
+        "x-vars": null,
+        "x-status": null,
+        "origin_connections": 0,
+        "origin_requests": []
+      },
+      "gateaegis": {
+        "status": 404,
+        "location": null,
+        "x-vars": null,
+        "x-status": null,
+        "origin_connections": 0,
+        "origin_requests": []
+      },
+      "differences": [
+        "status",
+        "location"
+      ]
+    },
+    "/empty?original=one": {
+      "nginx": {
+        "status": 301,
+        "location": "http://app.test:PORT/public/",
+        "x-vars": "/public||/empty?original=one",
+        "x-status": "ordinary",
+        "origin_connections": 0,
+        "origin_requests": []
+      },
+      "gateaegis": {
+        "status": 404,
+        "location": null,
+        "x-vars": null,
+        "x-status": null,
+        "origin_connections": 0,
+        "origin_requests": []
+      },
+      "differences": [
+        "status",
+        "location",
+        "x-vars",
+        "x-status"
+      ]
+    },
+    "/public?original=one": {
+      "nginx": {
+        "status": 301,
+        "location": "http://app.test:PORT/public/?original=one",
+        "x-vars": "/public|original=one|/public?original=one",
+        "x-status": "ordinary",
+        "origin_connections": 0,
+        "origin_requests": []
+      },
+      "gateaegis": {
+        "status": 301,
+        "location": "http://app.test:PORT/public/?original=one",
+        "x-vars": "/public|original=one|/public?original=one",
+        "x-status": "ordinary",
+        "origin_connections": 0,
+        "origin_requests": []
+      },
+      "differences": []
+    }
+  }
+}

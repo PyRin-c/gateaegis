@@ -1,0 +1,755 @@
+﻿nginx_command_table,directive,nginx_contexts,GateAegis判定,照合先,対応内容と注意点,migrate_nginx.rsの分岐,nginx_1.30.9
+conf,include,any,部分,config.rs:60,TOML断片を読み込む。nginxのinclude展開は別作業,手動 main L442 / 手動 http L526 / 手動 http.location L2145,src/core/ngx_conf_file.c:21
+core,daemon,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/core/nginx.c:44
+core,debug_points,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/core/nginx.c:86
+core,env,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/core/nginx.c:142
+core,load_module,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/core/nginx.c:149
+core,lock_file,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/core/nginx.c:72
+core,master_process,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/core/nginx.c:51
+core,pid,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,案内 main L431,src/core/nginx.c:65
+core,timer_resolution,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/core/nginx.c:58
+core,user,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,案内 main L431,src/core/nginx.c:93
+core,worker_cpu_affinity,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/core/nginx.c:107
+core,worker_priority,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/core/nginx.c:100
+core,worker_processes,main,別方式,gateaegis/src/main.rs,Tokioのスレッドとプロセス監督を分けて設計,案内 main L431,src/core/nginx.c:79
+core,worker_rlimit_core,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/core/nginx.c:121
+core,worker_rlimit_nofile,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/core/nginx.c:114
+core,worker_shutdown_timeout,main,部分,config.rs:144,server.graceful_shutdown_timeout_ms。プロセス世代の管理方式は別,専用変換なし,src/core/nginx.c:128
+core,working_directory,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/core/nginx.c:135
+devpoll,devpoll_changes,events,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/modules/ngx_devpoll_module.c:63
+devpoll,devpoll_events,events,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/modules/ngx_devpoll_module.c:70
+epoll,epoll_events,events,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/modules/ngx_epoll_module.c:161
+epoll,worker_aio_requests,events,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/modules/ngx_epoll_module.c:168
+errlog,error_log,main,別方式,gateaegis/src/main.rs,tracing。nginxの出力先・レベル構文とは異なる,案内 main L431,src/core/ngx_log.c:36
+event_core,accept_mutex,events,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/ngx_event.c:144
+event_core,accept_mutex_delay,events,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/ngx_event.c:151
+event_core,debug_connection,events,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/ngx_event.c:158
+event_core,multi_accept,events,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/ngx_event.c:137
+event_core,use,events,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/ngx_event.c:130
+event_core,worker_connections,events,別方式,config.rs:205,limits.max_connections。ワーカーごとの全接続数とは別,専用変換なし,src/event/ngx_event.c:123
+eventport,eventport_events,events,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/modules/ngx_eventport_module.c:163
+events,events,main,別方式,server.rs,Tokioランタイムがイベント処理を担当,案内 main L423,src/event/ngx_event.c:84
+google_perftools,google_perftools_profiles,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/misc/ngx_google_perftools_module.c:32
+http,http,main,部分,config.rs:56,listenersとroutesに分解。継承の見直しが必要,変換 main L408,src/http/ngx_http.c:88
+http_access,allow,http / http.server / http.location / http.limit_except,部分,acl.rs:78,access_rules。IPルールの順序と継承を確認,変換 http.server L1074 / 変換 http.location L2054,src/http/modules/ngx_http_access_module.c:70
+http_access,deny,http / http.server / http.location / http.limit_except,部分,acl.rs:78,access_rules。IPルールの順序と継承を確認,変換 http.server L1082 / 変換 http.location L2062,src/http/modules/ngx_http_access_module.c:78
+http_addition,add_after_body,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_addition_filter_module.c:42
+http_addition,add_before_body,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_addition_filter_module.c:35
+http_addition,addition_types,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_addition_filter_module.c:49
+http_auth_basic,auth_basic,http / http.server / http.location / http.limit_except,部分,auth.rs:44,auth_basic。既存ファイルの保存形式を照合,変換 http.server L1110 / 変換 http.location L1936,src/http/modules/ngx_http_auth_basic_module.c:38
+http_auth_basic,auth_basic_user_file,http / http.server / http.location / http.limit_except,部分,auth.rs:44,auth_basic。既存ファイルの保存形式を照合,変換 http.server L1119 / 変換 http.location L1946,src/http/modules/ngx_http_auth_basic_module.c:46
+http_auth_request,auth_request,http / http.server / http.location,別方式,auth.rs:75,別途upstreamとURIを指定。結果は選択したヘッダーを転記,専用変換なし,src/http/modules/ngx_http_auth_request_module.c:52
+http_auth_request,auth_request_set,http / http.server / http.location,別方式,auth.rs:75,別途upstreamとURIを指定。結果は選択したヘッダーを転記,専用変換なし,src/http/modules/ngx_http_auth_request_module.c:59
+http_autoindex,autoindex,http / http.server / http.location,部分,static_files.rs:63,HTML/JSON。表示形式とディレクトリ末尾を確認,変換 http.location L1915,src/http/modules/ngx_http_autoindex_module.c:89
+http_autoindex,autoindex_exact_size,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_autoindex_module.c:110
+http_autoindex,autoindex_format,http / http.server / http.location,部分,static_files.rs:63,HTML/JSON。表示形式とディレクトリ末尾を確認,変換 http.location L1924,src/http/modules/ngx_http_autoindex_module.c:96
+http_autoindex,autoindex_localtime,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_autoindex_module.c:103
+http_browser,ancient_browser,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_browser_module.c:84
+http_browser,ancient_browser_value,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_browser_module.c:98
+http_browser,modern_browser,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_browser_module.c:77
+http_browser,modern_browser_value,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_browser_module.c:91
+http_charset_filter,charset,http / http.server / http.location / http.location.if,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_charset_filter_module.c:139
+http_charset_filter,charset_map,http,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_charset_filter_module.c:170
+http_charset_filter,charset_types,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_charset_filter_module.c:163
+http_charset_filter,override_charset,http / http.server / http.location / http.location.if,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_charset_filter_module.c:155
+http_charset_filter,source_charset,http / http.server / http.location / http.location.if,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_charset_filter_module.c:147
+http_copy_filter,output_buffers,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_copy_filter_module.c:37
+http_core,absolute_redirect,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:589
+http_core,aio,http / http.server / http.location,基盤差,static_files.rs:1213,IO・メモリ・索引の構造が異なる。負荷条件で評価,専用変換なし,src/http/ngx_http_core_module.c:419
+http_core,aio_write,http / http.server / http.location,基盤差,static_files.rs:1213,IO・メモリ・索引の構造が異なる。負荷条件で評価,専用変換なし,src/http/ngx_http_core_module.c:426
+http_core,alias,http.location,部分,config.rs:579,static_files.rootとalias。ディレクトリ・フォールバックの差を確認,変換 http.location L2013,src/http/ngx_http_core_module.c:341
+http_core,auth_delay,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:547
+http_core,chunked_transfer_encoding,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:666
+http_core,client_body_buffer_size,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:362
+http_core,client_body_in_file_only,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:383
+http_core,client_body_in_single_buffer,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:390
+http_core,client_body_temp_path,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:376
+http_core,client_body_timeout,http / http.server / http.location,別方式,server.rs:10554,idle_timeout_ms。フェーズごとの独立設定とは異なる,専用変換なし,src/http/ngx_http_core_module.c:369
+http_core,client_header_buffer_size,http / http.server,別方式,config.rs:221,header_read_timeout_msとmax_header_bytes。個別バッファ設定とは異なる,専用変換なし,src/http/ngx_http_core_module.c:241
+http_core,client_header_timeout,http / http.server,別方式,config.rs:221,header_read_timeout_msとmax_header_bytes。個別バッファ設定とは異なる,専用変換なし,src/http/ngx_http_core_module.c:234
+http_core,client_max_body_size,http / http.server / http.location,部分,config.rs:230,基本は全体のlimits.max_body_bytes。locationごとの上限とは別,専用変換なし,src/http/ngx_http_core_module.c:355
+http_core,connection_pool_size,http / http.server,基盤差,static_files.rs:1213,IO・メモリ・索引の構造が異なる。負荷条件で評価,専用変換なし,src/http/ngx_http_core_module.c:220
+http_core,default_type,http / http.server / http.location,部分,config.rs:172,serverと静的actionごとのmime_types/default_type,手動 http L512,src/http/ngx_http_core_module.c:326
+http_core,directio,http / http.server / http.location,基盤差,static_files.rs:1213,IO・メモリ・索引の構造が異なる。負荷条件で評価,専用変換なし,src/http/ngx_http_core_module.c:440
+http_core,directio_alignment,http / http.server / http.location,基盤差,static_files.rs:1213,IO・メモリ・索引の構造が異なる。負荷条件で評価,専用変換なし,src/http/ngx_http_core_module.c:447
+http_core,disable_symlinks,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:793
+http_core,early_hints,http / http.server / http.location,部分,config.rs:1082,ルートのearly_hints。条件式や通信経路を要検証,専用変換なし,src/http/ngx_http_core_module.c:680
+http_core,error_log,http / http.server / http.location,別方式,gateaegis/src/main.rs,tracing。階層ごとの出力先・レベルは移植が必要,案内 http.server L1124,src/http/ngx_http_core_module.c:703
+http_core,error_page,http / http.server / http.location / http.location.if,部分,server.rs:8052,error_pages。上流応答置換の適用条件に差,変換 http.server L1102 / 変換 http.location L2130,src/http/ngx_http_core_module.c:687
+http_core,etag,http / http.server / http.location,別方式,static_files.rs:648,静的配信に組込。動作の個別切替ではない,専用変換なし,src/http/ngx_http_core_module.c:673
+http_core,gzip_disable,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:782
+http_core,gzip_http_version,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:768
+http_core,gzip_proxied,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:775
+http_core,gzip_vary,http / http.server / http.location,別方式,static_files.rs:655,静的配信でVaryを自動付加する条件あり,専用変換なし,src/http/ngx_http_core_module.c:761
+http_core,if_modified_since,http / http.server / http.location,別方式,static_files.rs:648,静的配信に組込。動作の個別切替ではない,専用変換なし,src/http/ngx_http_core_module.c:652
+http_core,ignore_invalid_headers,http / http.server,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:262
+http_core,internal,http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:554
+http_core,keepalive_disable,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:533
+http_core,keepalive_min_timeout,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:519
+http_core,keepalive_requests,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:526
+http_core,keepalive_time,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:505
+http_core,keepalive_timeout,http / http.server / http.location,別方式,server.rs:10554,idle_timeout_ms。フェーズごとの独立設定とは異なる,手動 http L512,src/http/ngx_http_core_module.c:512
+http_core,large_client_header_buffers,http / http.server,別方式,config.rs:221,header_read_timeout_msとmax_header_bytes。個別バッファ設定とは異なる,専用変換なし,src/http/ngx_http_core_module.c:248
+http_core,limit_except,http.location,部分,config.rs:996,allowed_methods。複雑な内部ブロックは別設計,変換 http.location L2070,src/http/ngx_http_core_module.c:348
+http_core,limit_rate,http / http.server / http.location / http.location.if,部分,config.rs:1005,ルート単位の帯域制御,変換 http.location L2120,src/http/ngx_http_core_module.c:489
+http_core,limit_rate_after,http / http.server / http.location / http.location.if,部分,config.rs:1005,ルート単位の帯域制御,変換 http.location L2125,src/http/ngx_http_core_module.c:497
+http_core,lingering_close,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:561
+http_core,lingering_time,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:568
+http_core,lingering_timeout,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:575
+http_core,listen,http.server,部分,config.rs:419,listenersとroutes。bind・ソケット・既定ホストを別々に確認,変換 http.server L933,src/http/ngx_http_core_module.c:290
+http_core,location,http.server / http.location,部分,router.rs:509,ホストとパスの組で照合。default_server、ワイルドカード、ネストに差,変換 http.server L1056,src/http/ngx_http_core_module.c:283
+http_core,log_not_found,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:624
+http_core,log_subrequest,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:631
+http_core,max_headers,http / http.server,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:255
+http_core,max_ranges,http / http.server / http.location,別方式,static_files.rs:648,静的配信に組込。動作の個別切替ではない,専用変換なし,src/http/ngx_http_core_module.c:659
+http_core,merge_slashes,http / http.server,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:269
+http_core,msie_padding,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:610
+http_core,msie_refresh,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:617
+http_core,open_file_cache,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:710
+http_core,open_file_cache_errors,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:731
+http_core,open_file_cache_events,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:738
+http_core,open_file_cache_min_uses,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:724
+http_core,open_file_cache_valid,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:717
+http_core,port_in_redirect,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:603
+http_core,post_action,http / http.server / http.location / http.location.if,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:695
+http_core,postpone_output,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:482
+http_core,read_ahead,http / http.server / http.location,基盤差,static_files.rs:1213,IO・メモリ・索引の構造が異なる。負荷条件で評価,専用変換なし,src/http/ngx_http_core_module.c:433
+http_core,recursive_error_pages,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:638
+http_core,request_pool_size,http / http.server,基盤差,static_files.rs:1213,IO・メモリ・索引の構造が異なる。負荷条件で評価,専用変換なし,src/http/ngx_http_core_module.c:227
+http_core,reset_timedout_connection,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:582
+http_core,resolver,http / http.server / http.location,別方式,config.rs:837,上流単位のDNS TTL/SRV・dns_server。全体resolverとは別,専用変換なし,src/http/ngx_http_core_module.c:745
+http_core,resolver_timeout,http / http.server / http.location,別方式,config.rs:837,上流単位のDNS TTL/SRV・dns_server。全体resolverとは別,専用変換なし,src/http/ngx_http_core_module.c:752
+http_core,root,http / http.server / http.location / http.location.if,部分,config.rs:579,static_files.rootとalias。ディレクトリ・フォールバックの差を確認,変換 http.server L1035 / 変換 http.location L2007,src/http/ngx_http_core_module.c:333
+http_core,satisfy,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:540
+http_core,send_lowat,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:475
+http_core,send_timeout,http / http.server / http.location,別方式,server.rs:10554,idle_timeout_ms。フェーズごとの独立設定とは異なる,専用変換なし,src/http/ngx_http_core_module.c:468
+http_core,sendfile,http / http.server / http.location / http.location.if,基盤差,static_files.rs:1213,IO・メモリ・索引の構造が異なる。負荷条件で評価,案内 http L501,src/http/ngx_http_core_module.c:397
+http_core,sendfile_max_chunk,http / http.server / http.location,基盤差,static_files.rs:1213,IO・メモリ・索引の構造が異なる。負荷条件で評価,専用変換なし,src/http/ngx_http_core_module.c:405
+http_core,server,http,部分,config.rs:419,listenersとroutes。bind・ソケット・既定ホストを別々に確認,変換 http L491,src/http/ngx_http_core_module.c:213
+http_core,server_name,http.server,部分,router.rs:509,ホストとパスの組で照合。default_server、ワイルドカード、ネストに差,変換 http.server L945,src/http/ngx_http_core_module.c:297
+http_core,server_name_in_redirect,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:596
+http_core,server_names_hash_bucket_size,http,基盤差,static_files.rs:1213,IO・メモリ・索引の構造が異なる。負荷条件で評価,専用変換なし,src/http/ngx_http_core_module.c:206
+http_core,server_names_hash_max_size,http,基盤差,static_files.rs:1213,IO・メモリ・索引の構造が異なる。負荷条件で評価,専用変換なし,src/http/ngx_http_core_module.c:199
+http_core,server_tokens,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,案内 http L501,src/http/ngx_http_core_module.c:645
+http_core,subrequest_output_buffer_size,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:412
+http_core,tcp_nodelay,http / http.server / http.location,部分,gateaegis-platform/src/lib.rs:91,socket_options.tcp_nodelay,案内 http L501,src/http/ngx_http_core_module.c:461
+http_core,tcp_nopush,http / http.server / http.location,基盤差,static_files.rs:1213,IO・メモリ・索引の構造が異なる。負荷条件で評価,案内 http L501,src/http/ngx_http_core_module.c:454
+http_core,types,http / http.server / http.location,部分,config.rs:172,serverと静的actionごとのmime_types/default_type,手動 http L512,src/http/ngx_http_core_module.c:318
+http_core,types_hash_bucket_size,http / http.server / http.location,基盤差,static_files.rs:1213,IO・メモリ・索引の構造が異なる。負荷条件で評価,専用変換なし,src/http/ngx_http_core_module.c:311
+http_core,types_hash_max_size,http / http.server / http.location,基盤差,static_files.rs:1213,IO・メモリ・索引の構造が異なる。負荷条件で評価,専用変換なし,src/http/ngx_http_core_module.c:304
+http_core,underscores_in_headers,http / http.server,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/ngx_http_core_module.c:276
+http_core,variables_hash_bucket_size,http,基盤差,static_files.rs:1213,IO・メモリ・索引の構造が異なる。負荷条件で評価,専用変換なし,src/http/ngx_http_core_module.c:192
+http_core,variables_hash_max_size,http,基盤差,static_files.rs:1213,IO・メモリ・索引の構造が異なる。負荷条件で評価,専用変換なし,src/http/ngx_http_core_module.c:185
+http_dav,create_full_put_path,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_dav_module.c:86
+http_dav,dav_access,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_dav_module.c:100
+http_dav,dav_methods,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_dav_module.c:79
+http_dav,min_delete_depth,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_dav_module.c:93
+http_degradation,degradation,http,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_degradation_module.c:41
+http_degradation,degrade,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_degradation_module.c:48
+http_empty_gif,empty_gif,http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_empty_gif_module.c:17
+http_fastcgi,fastcgi_bind,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:285
+http_fastcgi,fastcgi_buffer_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:320
+http_fastcgi,fastcgi_buffering,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:264
+http_fastcgi,fastcgi_buffers,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:355
+http_fastcgi,fastcgi_busy_buffers_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:362
+http_fastcgi,fastcgi_cache,http / http.server / http.location,部分,config.rs:683,cachesのL1/L2とaction.cache。パス・容量・温存方法が異なる,変換 http.location L1753,src/http/modules/ngx_http_fastcgi_module.c:385
+http_fastcgi,fastcgi_cache_background_update,http / http.server / http.location,別方式,cache.rs:1483,再検証・stale制御はレスポンス指示とキャッシュ規則を確認,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:483
+http_fastcgi,fastcgi_cache_bypass,http / http.server / http.location,部分,cache.rs:1724,cache_rules。ステータス、キー、ヘッダー条件の範囲で再定義,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:406
+http_fastcgi,fastcgi_cache_key,http / http.server / http.location,部分,cache.rs:1724,cache_rules。ステータス、キー、ヘッダー条件の範囲で再定義,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:392
+http_fastcgi,fastcgi_cache_lock,http / http.server / http.location,別方式,config.rs:683,collapsed_forwardingとL2書込みポリシー。同じ制御単位ではない,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:455
+http_fastcgi,fastcgi_cache_lock_age,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:469
+http_fastcgi,fastcgi_cache_lock_timeout,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:462
+http_fastcgi,fastcgi_cache_max_range_offset,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:434
+http_fastcgi,fastcgi_cache_methods,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:448
+http_fastcgi,fastcgi_cache_min_uses,http / http.server / http.location,別方式,config.rs:683,collapsed_forwardingとL2書込みポリシー。同じ制御単位ではない,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:427
+http_fastcgi,fastcgi_cache_path,http,部分,config.rs:683,cachesのL1/L2とaction.cache。パス・容量・温存方法が異なる,変換 http L475,src/http/modules/ngx_http_fastcgi_module.c:399
+http_fastcgi,fastcgi_cache_revalidate,http / http.server / http.location,別方式,cache.rs:1483,再検証・stale制御はレスポンス指示とキャッシュ規則を確認,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:476
+http_fastcgi,fastcgi_cache_use_stale,http / http.server / http.location,別方式,cache.rs:1483,再検証・stale制御はレスポンス指示とキャッシュ規則を確認,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:441
+http_fastcgi,fastcgi_cache_valid,http / http.server / http.location,部分,cache.rs:1724,cache_rules。ステータス、キー、ヘッダー条件の範囲で再定義,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:420
+http_fastcgi,fastcgi_catch_stderr,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:562
+http_fastcgi,fastcgi_connect_timeout,http / http.server / http.location,別方式,config.rs:914,connect_timeout_msとresponse_timeout_ms。読み取り間隔とは別,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:299
+http_fastcgi,fastcgi_force_ranges,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:369
+http_fastcgi,fastcgi_hide_header,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:548
+http_fastcgi,fastcgi_ignore_client_abort,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:278
+http_fastcgi,fastcgi_ignore_headers,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:555
+http_fastcgi,fastcgi_index,http / http.server / http.location,部分,config.rs:602,indexとsplit_path_info。任意の正規表現とは異なる,変換 http.location L1748,src/http/modules/ngx_http_fastcgi_module.c:236
+http_fastcgi,fastcgi_intercept_errors,http / http.server / http.location,別方式,server.rs:8052,error_pages。nginxと同じ切替設定は未確認,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:341
+http_fastcgi,fastcgi_keep_conn,http / http.server / http.location,部分,config.rs:936,keep_conn。プールの上限も確認,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:569
+http_fastcgi,fastcgi_limit_rate,http / http.server / http.location,別方式,config.rs:1005,クライアント側送信レートは設定可能。上流の受信速度とは異なる,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:376
+http_fastcgi,fastcgi_max_temp_file_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:499
+http_fastcgi,fastcgi_next_upstream,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:513
+http_fastcgi,fastcgi_next_upstream_timeout,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:527
+http_fastcgi,fastcgi_next_upstream_tries,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:520
+http_fastcgi,fastcgi_no_cache,http / http.server / http.location,部分,cache.rs:1724,cache_rules。ステータス、キー、ヘッダー条件の範囲で再定義,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:413
+http_fastcgi,fastcgi_param,http / http.server / http.location,部分,config.rs:602,標準パラメーター合成。任意の追加値に制限,案内 http.location L1973,src/http/modules/ngx_http_fastcgi_module.c:534
+http_fastcgi,fastcgi_pass,http.location / http.location.if,部分,config.rs:914,専用のupstream・endpointを定義,変換 http.location L1743,src/http/modules/ngx_http_fastcgi_module.c:229
+http_fastcgi,fastcgi_pass_header,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:541
+http_fastcgi,fastcgi_pass_request_body,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:334
+http_fastcgi,fastcgi_pass_request_headers,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:327
+http_fastcgi,fastcgi_read_timeout,http / http.server / http.location,別方式,config.rs:914,connect_timeout_msとresponse_timeout_ms。読み取り間隔とは別,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:348
+http_fastcgi,fastcgi_request_buffering,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:271
+http_fastcgi,fastcgi_send_lowat,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:313
+http_fastcgi,fastcgi_send_timeout,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:306
+http_fastcgi,fastcgi_socket_keepalive,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:292
+http_fastcgi,fastcgi_split_path_info,http / http.server / http.location,部分,config.rs:602,indexとsplit_path_info。任意の正規表現とは異なる,案内 http.location L1996,src/http/modules/ngx_http_fastcgi_module.c:243
+http_fastcgi,fastcgi_store,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:250
+http_fastcgi,fastcgi_store_access,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:257
+http_fastcgi,fastcgi_temp_file_write_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:506
+http_fastcgi,fastcgi_temp_path,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_fastcgi_module.c:492
+http_flv,flv,http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_flv_module.c:16
+http_geo,geo,http,部分,traffic.rs:72,geos。IP範囲・優先順位・既定値を再確認,変換 http L480,src/http/modules/ngx_http_geo_module.c:116
+http_geoip,geoip_city,http,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_geoip_module.c:113
+http_geoip,geoip_country,http,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_geoip_module.c:99
+http_geoip,geoip_org,http,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_geoip_module.c:106
+http_geoip,geoip_proxy,http,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_geoip_module.c:120
+http_geoip,geoip_proxy_recursive,http,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_geoip_module.c:127
+http_grpc,grpc_bind,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_grpc_module.c:265
+http_grpc,grpc_buffer_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_grpc_module.c:300
+http_grpc,grpc_connect_timeout,http / http.server / http.location,別方式,config.rs:793,接続・応答ヘッダー・ストリーム無通信の期限を分けて指定,専用変換なし,src/http/modules/ngx_http_grpc_module.c:279
+http_grpc,grpc_hide_header,http / http.server / http.location,部分,config.rs:1020,proxy_set_headers/proxy_hide_headers。ヘッダーの扱い・変数に差,専用変換なし,src/http/modules/ngx_http_grpc_module.c:349
+http_grpc,grpc_ignore_headers,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_grpc_module.c:356
+http_grpc,grpc_intercept_errors,http / http.server / http.location,別方式,server.rs:8052,error_pages。nginxと同じ切替設定は未確認,専用変換なし,src/http/modules/ngx_http_grpc_module.c:293
+http_grpc,grpc_next_upstream,http / http.server / http.location,別方式,proxy.rs:130,retry。対象メソッド・再試行予算・全体期限に差,専用変換なし,src/http/modules/ngx_http_grpc_module.c:314
+http_grpc,grpc_next_upstream_timeout,http / http.server / http.location,別方式,proxy.rs:130,retry。対象メソッド・再試行予算・全体期限に差,専用変換なし,src/http/modules/ngx_http_grpc_module.c:328
+http_grpc,grpc_next_upstream_tries,http / http.server / http.location,別方式,proxy.rs:130,retry。対象メソッド・再試行予算・全体期限に差,専用変換なし,src/http/modules/ngx_http_grpc_module.c:321
+http_grpc,grpc_pass,http.location / http.location.if,別方式,config.rs:571,HTTP/2上流とgRPC trailers。grpc_passの構文は手動,専用変換なし,src/http/modules/ngx_http_grpc_module.c:258
+http_grpc,grpc_pass_header,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_grpc_module.c:342
+http_grpc,grpc_read_timeout,http / http.server / http.location,別方式,config.rs:793,接続・応答ヘッダー・ストリーム無通信の期限を分けて指定,専用変換なし,src/http/modules/ngx_http_grpc_module.c:307
+http_grpc,grpc_send_timeout,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_grpc_module.c:286
+http_grpc,grpc_set_header,http / http.server / http.location,部分,config.rs:1020,proxy_set_headers/proxy_hide_headers。ヘッダーの扱い・変数に差,専用変換なし,src/http/modules/ngx_http_grpc_module.c:335
+http_grpc,grpc_socket_keepalive,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_grpc_module.c:272
+http_grpc,grpc_ssl_certificate,http / http.server / http.location,別方式,config.rs:760,sni_server_name、trust_bundle、tls_profile、クライアント証明書。明示設定,専用変換なし,src/http/modules/ngx_http_grpc_module.c:428
+http_grpc,grpc_ssl_certificate_cache,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_grpc_module.c:442
+http_grpc,grpc_ssl_certificate_key,http / http.server / http.location,別方式,config.rs:760,sni_server_name、trust_bundle、tls_profile、クライアント証明書。明示設定,専用変換なし,src/http/modules/ngx_http_grpc_module.c:435
+http_grpc,grpc_ssl_ciphers,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_grpc_module.c:379
+http_grpc,grpc_ssl_conf_command,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_grpc_module.c:456
+http_grpc,grpc_ssl_crl,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_grpc_module.c:421
+http_grpc,grpc_ssl_name,http / http.server / http.location,別方式,config.rs:760,sni_server_name、trust_bundle、tls_profile、クライアント証明書。明示設定,専用変換なし,src/http/modules/ngx_http_grpc_module.c:386
+http_grpc,grpc_ssl_password_file,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_grpc_module.c:449
+http_grpc,grpc_ssl_protocols,http / http.server / http.location,別方式,config.rs:760,sni_server_name、trust_bundle、tls_profile、クライアント証明書。明示設定,専用変換なし,src/http/modules/ngx_http_grpc_module.c:372
+http_grpc,grpc_ssl_server_name,http / http.server / http.location,別方式,config.rs:760,sni_server_name、trust_bundle、tls_profile、クライアント証明書。明示設定,専用変換なし,src/http/modules/ngx_http_grpc_module.c:393
+http_grpc,grpc_ssl_session_reuse,http / http.server / http.location,別方式,proxy.rs:224,接続プールとTLSクライアントの再利用方針を確認,専用変換なし,src/http/modules/ngx_http_grpc_module.c:365
+http_grpc,grpc_ssl_trusted_certificate,http / http.server / http.location,別方式,config.rs:760,sni_server_name、trust_bundle、tls_profile、クライアント証明書。明示設定,専用変換なし,src/http/modules/ngx_http_grpc_module.c:414
+http_grpc,grpc_ssl_verify,http / http.server / http.location,別方式,config.rs:760,sni_server_name、trust_bundle、tls_profile、クライアント証明書。明示設定,専用変換なし,src/http/modules/ngx_http_grpc_module.c:400
+http_grpc,grpc_ssl_verify_depth,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_grpc_module.c:407
+http_gunzip_filter,gunzip,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_gunzip_filter_module.c:67
+http_gunzip_filter,gunzip_buffers,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_gunzip_filter_module.c:74
+http_gzip_filter,gzip,http / http.server / http.location / http.location.if,部分,compression.rs:60,compression。静的ファイルのdynamic_compressionと区別,手動 http L512 / 変換 http.server L1045,src/http/modules/ngx_http_gzip_filter_module.c:113
+http_gzip_filter,gzip_buffers,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_gzip_filter_module.c:121
+http_gzip_filter,gzip_comp_level,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,手動 http L513,src/http/modules/ngx_http_gzip_filter_module.c:135
+http_gzip_filter,gzip_hash,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_gzip_filter_module.c:149
+http_gzip_filter,gzip_min_length,http / http.server / http.location,部分,compression.rs:60,compression。静的ファイルのdynamic_compressionと区別,専用変換なし,src/http/modules/ngx_http_gzip_filter_module.c:170
+http_gzip_filter,gzip_no_buffer,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_gzip_filter_module.c:163
+http_gzip_filter,gzip_types,http / http.server / http.location,部分,compression.rs:60,compression。静的ファイルのdynamic_compressionと区別,手動 http L513,src/http/modules/ngx_http_gzip_filter_module.c:128
+http_gzip_filter,gzip_window,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_gzip_filter_module.c:142
+http_gzip_filter,postpone_gzipping,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_gzip_filter_module.c:156
+http_gzip_static,gzip_static,http / http.server / http.location,部分,static_files.rs:1122,precompressed。br/zstの兄弟ファイルも候補,専用変換なし,src/http/modules/ngx_http_gzip_static_module.c:40
+http_headers_filter,add_header,http / http.server / http.location / http.location.if,部分,acl.rs:653,expires/add_headers/add_trailers。変数・ステータス・継承を確認,変換 http.server L1059 / 変換 http.location L2039,src/http/modules/ngx_http_headers_filter_module.c:125
+http_headers_filter,add_header_inherit,http / http.server / http.location / http.location.if,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_headers_filter_module.c:141
+http_headers_filter,add_trailer,http / http.server / http.location / http.location.if,部分,acl.rs:653,expires/add_headers/add_trailers。変数・ステータス・継承を確認,変換 http.server L1064 / 変換 http.location L2044,src/http/modules/ngx_http_headers_filter_module.c:133
+http_headers_filter,add_trailer_inherit,http / http.server / http.location / http.location.if,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_headers_filter_module.c:149
+http_headers_filter,expires,http / http.server / http.location / http.location.if,部分,acl.rs:653,expires/add_headers/add_trailers。変数・ステータス・継承を確認,変換 http.server L1069 / 変換 http.location L2049,src/http/modules/ngx_http_headers_filter_module.c:117
+http_image_filter,image_filter,http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_image_filter_module.c:124
+http_image_filter,image_filter_buffer,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_image_filter_module.c:166
+http_image_filter,image_filter_interlace,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_image_filter_module.c:159
+http_image_filter,image_filter_jpeg_quality,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_image_filter_module.c:131
+http_image_filter,image_filter_sharpen,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_image_filter_module.c:145
+http_image_filter,image_filter_transparency,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_image_filter_module.c:152
+http_image_filter,image_filter_webp_quality,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_image_filter_module.c:138
+http_index,index,http / http.server / http.location,部分,config.rs:584,単一名。複数候補・内部転送に実測差,変換 http.server L1040 / 変換 http.location L2019,src/http/modules/ngx_http_index_module.c:44
+http_limit_conn,limit_conn,http / http.server / http.location,部分,acl.rs:120,conn_limits。キー・上限と拒否コードを再指定,変換 http.location L2098,src/http/modules/ngx_http_limit_conn_module.c:100
+http_limit_conn,limit_conn_dry_run,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_limit_conn_module.c:121
+http_limit_conn,limit_conn_log_level,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_limit_conn_module.c:107
+http_limit_conn,limit_conn_status,http / http.server / http.location,部分,acl.rs:120,conn_limits。キー・上限と拒否コードを再指定,専用変換なし,src/http/modules/ngx_http_limit_conn_module.c:114
+http_limit_conn,limit_conn_zone,http,部分,acl.rs:120,conn_limits。キー・上限と拒否コードを再指定,近似 http L478,src/http/modules/ngx_http_limit_conn_module.c:93
+http_limit_req,limit_req,http / http.server / http.location,部分,rate_limit.rs:40,rate_limits。整数r/sとburst。遅延待ちとは別,近似 http.location L2091,src/http/modules/ngx_http_limit_req_module.c:113
+http_limit_req,limit_req_dry_run,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_limit_req_module.c:134
+http_limit_req,limit_req_log_level,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_limit_req_module.c:120
+http_limit_req,limit_req_status,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_limit_req_module.c:127
+http_limit_req,limit_req_zone,http,部分,rate_limit.rs:40,rate_limits。整数r/sとburst。遅延待ちとは別,近似 http L477,src/http/modules/ngx_http_limit_req_module.c:106
+http_log,access_log,http / http.server / http.location / http.location.if / http.limit_except,部分,access_log.rs:22,JSON/Combined/Custom。独自の変数集合・出力形式,変換 http L496 / 変換 http.server L1105 / 変換 http.location L2133,src/http/modules/ngx_http_log_module.c:177
+http_log,log_format,http,部分,access_log.rs:22,JSON/Combined/Custom。独自の変数集合・出力形式,手動 http L512,src/http/modules/ngx_http_log_module.c:170
+http_log,open_log_file_cache,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_log_module.c:185
+http_map,map,http,部分,traffic.rs:48,maps。評価順序・変数展開を確認,変換 http L479,src/http/modules/ngx_http_map_module.c:51
+http_map,map_hash_bucket_size,http,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_map_module.c:65
+http_map,map_hash_max_size,http,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_map_module.c:58
+http_memcached,memcached_bind,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_memcached_module.c:63
+http_memcached,memcached_buffer_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_memcached_module.c:91
+http_memcached,memcached_connect_timeout,http / http.server / http.location,別方式,gateway.rs:184,connect_timeout_msとresponse_timeout_ms。読み取り間隔とは別,専用変換なし,src/http/modules/ngx_http_memcached_module.c:77
+http_memcached,memcached_gzip_flag,http / http.server / http.location,部分,config.rs:668,action.gzip_flag,変換 http.location L1877,src/http/modules/ngx_http_memcached_module.c:126
+http_memcached,memcached_next_upstream,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_memcached_module.c:105
+http_memcached,memcached_next_upstream_timeout,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_memcached_module.c:119
+http_memcached,memcached_next_upstream_tries,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_memcached_module.c:112
+http_memcached,memcached_pass,http.location / http.location.if,部分,gateway.rs:184,専用のupstream・endpointを定義,変換 http.location L1872,src/http/modules/ngx_http_memcached_module.c:56
+http_memcached,memcached_read_timeout,http / http.server / http.location,別方式,gateway.rs:184,connect_timeout_msとresponse_timeout_ms。読み取り間隔とは別,専用変換なし,src/http/modules/ngx_http_memcached_module.c:98
+http_memcached,memcached_send_timeout,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_memcached_module.c:84
+http_memcached,memcached_socket_keepalive,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_memcached_module.c:70
+http_mirror,mirror,http / http.server / http.location,部分,traffic.rs:532,mirrorはupstream指定。内部locationとは異なる,変換 http.location L1695,src/http/modules/ngx_http_mirror_module.c:36
+http_mirror,mirror_request_body,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_mirror_module.c:43
+http_mp4,mp4,http.location,別方式,mp4.rs,MP4疑似ストリーミング。キーフレームの処理条件を照合,専用変換なし,src/http/modules/ngx_http_mp4_module.c:365
+http_mp4,mp4_buffer_size,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_mp4_module.c:372
+http_mp4,mp4_max_buffer_size,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_mp4_module.c:379
+http_mp4,mp4_start_key_frame,http / http.server / http.location,別方式,mp4.rs,MP4疑似ストリーミング。キーフレームの処理条件を照合,専用変換なし,src/http/modules/ngx_http_mp4_module.c:386
+http_perl,perl,http.location / http.limit_except,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/perl/ngx_http_perl_module.c:83
+http_perl,perl_modules,http,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/perl/ngx_http_perl_module.c:69
+http_perl,perl_require,http,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/perl/ngx_http_perl_module.c:76
+http_perl,perl_set,http,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/perl/ngx_http_perl_module.c:90
+http_proxy,proxy_bind,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:280
+http_proxy,proxy_buffer_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:378
+http_proxy,proxy_buffering,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,手動 http L525 / 手動 http.server L1132 / 手動 http.location L1742,src/http/modules/ngx_http_proxy_module.c:259
+http_proxy,proxy_buffers,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:392
+http_proxy,proxy_busy_buffers_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:399
+http_proxy,proxy_cache,http / http.server / http.location,部分,config.rs:683,cachesのL1/L2とaction.cache。パス・容量・温存方法が異なる,変換 http.location L1598,src/http/modules/ngx_http_proxy_module.c:422
+http_proxy,proxy_cache_background_update,http / http.server / http.location,別方式,cache.rs:1483,再検証・stale制御はレスポンス指示とキャッシュ規則を確認,専用変換なし,src/http/modules/ngx_http_proxy_module.c:527
+http_proxy,proxy_cache_bypass,http / http.server / http.location,部分,cache.rs:1724,cache_rules。ステータス、キー、ヘッダー条件の範囲で再定義,専用変換なし,src/http/modules/ngx_http_proxy_module.c:443
+http_proxy,proxy_cache_convert_head,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:520
+http_proxy,proxy_cache_key,http / http.server / http.location,部分,cache.rs:1724,cache_rules。ステータス、キー、ヘッダー条件の範囲で再定義,専用変換なし,src/http/modules/ngx_http_proxy_module.c:429
+http_proxy,proxy_cache_lock,http / http.server / http.location,別方式,config.rs:683,collapsed_forwardingとL2書込みポリシー。同じ制御単位ではない,専用変換なし,src/http/modules/ngx_http_proxy_module.c:492
+http_proxy,proxy_cache_lock_age,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:506
+http_proxy,proxy_cache_lock_timeout,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:499
+http_proxy,proxy_cache_max_range_offset,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:471
+http_proxy,proxy_cache_methods,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:485
+http_proxy,proxy_cache_min_uses,http / http.server / http.location,別方式,config.rs:683,collapsed_forwardingとL2書込みポリシー。同じ制御単位ではない,専用変換なし,src/http/modules/ngx_http_proxy_module.c:464
+http_proxy,proxy_cache_path,http,部分,config.rs:683,cachesのL1/L2とaction.cache。パス・容量・温存方法が異なる,変換 http L475,src/http/modules/ngx_http_proxy_module.c:436
+http_proxy,proxy_cache_revalidate,http / http.server / http.location,別方式,cache.rs:1483,再検証・stale制御はレスポンス指示とキャッシュ規則を確認,専用変換なし,src/http/modules/ngx_http_proxy_module.c:513
+http_proxy,proxy_cache_use_stale,http / http.server / http.location,別方式,cache.rs:1483,再検証・stale制御はレスポンス指示とキャッシュ規則を確認,専用変換なし,src/http/modules/ngx_http_proxy_module.c:478
+http_proxy,proxy_cache_valid,http / http.server / http.location,部分,cache.rs:1724,cache_rules。ステータス、キー、ヘッダー条件の範囲で再定義,変換 http.location L1652,src/http/modules/ngx_http_proxy_module.c:457
+http_proxy,proxy_connect_timeout,http / http.server / http.location,別方式,config.rs:793,接続・応答ヘッダー・ストリーム無通信の期限を分けて指定,手動 http.location L1728,src/http/modules/ngx_http_proxy_module.c:294
+http_proxy,proxy_cookie_domain,http / http.server / http.location,部分,config.rs:1026,明示的なルール。既定Location変換・正規表現に注意,変換 http.location L1623,src/http/modules/ngx_http_proxy_module.c:224
+http_proxy,proxy_cookie_flags,http / http.server / http.location,部分,config.rs:1026,明示的なルール。既定Location変換・正規表現に注意,変換 http.location L1639,src/http/modules/ngx_http_proxy_module.c:238
+http_proxy,proxy_cookie_path,http / http.server / http.location,部分,config.rs:1026,明示的なルール。既定Location変換・正規表現に注意,変換 http.location L1631,src/http/modules/ngx_http_proxy_module.c:231
+http_proxy,proxy_force_ranges,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:406
+http_proxy,proxy_headers_hash_bucket_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:336
+http_proxy,proxy_headers_hash_max_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:329
+http_proxy,proxy_hide_header,http / http.server / http.location,部分,config.rs:1020,proxy_set_headers/proxy_hide_headers。ヘッダーの扱い・変数に差,変換 http.location L1610,src/http/modules/ngx_http_proxy_module.c:585
+http_proxy,proxy_http_version,http / http.server / http.location,部分,config.rs:787,upstreams.http_version。自動変換は手動扱い,手動 http.location L1727,src/http/modules/ngx_http_proxy_module.c:599
+http_proxy,proxy_ignore_client_abort,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:273
+http_proxy,proxy_ignore_headers,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:592
+http_proxy,proxy_intercept_errors,http / http.server / http.location,別方式,server.rs:8052,error_pages。nginxと同じ切替設定は未確認,専用変換なし,src/http/modules/ngx_http_proxy_module.c:315
+http_proxy,proxy_limit_rate,http / http.server / http.location,別方式,config.rs:1005,クライアント側送信レートは設定可能。上流の受信速度とは異なる,専用変換なし,src/http/modules/ngx_http_proxy_module.c:413
+http_proxy,proxy_max_temp_file_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:543
+http_proxy,proxy_method,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:350
+http_proxy,proxy_next_upstream,http / http.server / http.location,別方式,proxy.rs:130,retry。対象メソッド・再試行予算・全体期限に差,専用変換なし,src/http/modules/ngx_http_proxy_module.c:557
+http_proxy,proxy_next_upstream_timeout,http / http.server / http.location,別方式,proxy.rs:130,retry。対象メソッド・再試行予算・全体期限に差,専用変換なし,src/http/modules/ngx_http_proxy_module.c:571
+http_proxy,proxy_next_upstream_tries,http / http.server / http.location,別方式,proxy.rs:130,retry。対象メソッド・再試行予算・全体期限に差,専用変換なし,src/http/modules/ngx_http_proxy_module.c:564
+http_proxy,proxy_no_cache,http / http.server / http.location,部分,cache.rs:1724,cache_rules。ステータス、キー、ヘッダー条件の範囲で再定義,専用変換なし,src/http/modules/ngx_http_proxy_module.c:450
+http_proxy,proxy_pass,http.location / http.location.if / http.limit_except,部分,config.rs:571,Proxyとupstreams。URI置換・scheme・Hostに注意,変換 http.location L1593,src/http/modules/ngx_http_proxy_module.c:210
+http_proxy,proxy_pass_header,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:578
+http_proxy,proxy_pass_request_body,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:364
+http_proxy,proxy_pass_request_headers,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:357
+http_proxy,proxy_pass_trailers,http / http.server / http.location,別方式,proxy.rs,トレーラー転送経路あり。プロトコル・キャッシュ別に確認,専用変換なし,src/http/modules/ngx_http_proxy_module.c:371
+http_proxy,proxy_read_timeout,http / http.server / http.location,別方式,config.rs:793,接続・応答ヘッダー・ストリーム無通信の期限を分けて指定,手動 http.location L1729,src/http/modules/ngx_http_proxy_module.c:385
+http_proxy,proxy_redirect,http / http.server / http.location,部分,config.rs:1026,明示的なルール。既定Location変換・正規表現に注意,変換 http.location L1615,src/http/modules/ngx_http_proxy_module.c:217
+http_proxy,proxy_request_buffering,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,手動 http L525 / 手動 http.server L1132 / 手動 http.location L1742,src/http/modules/ngx_http_proxy_module.c:266
+http_proxy,proxy_send_lowat,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:308
+http_proxy,proxy_send_timeout,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,手動 http.location L1730,src/http/modules/ngx_http_proxy_module.c:301
+http_proxy,proxy_set_body,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:343
+http_proxy,proxy_set_header,http / http.server / http.location,部分,config.rs:1020,proxy_set_headers/proxy_hide_headers。ヘッダーの扱い・変数に差,変換 http.location L1605,src/http/modules/ngx_http_proxy_module.c:322
+http_proxy,proxy_socket_keepalive,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:287
+http_proxy,proxy_ssl_certificate,http / http.server / http.location,別方式,config.rs:760,sni_server_name、trust_bundle、tls_profile、クライアント証明書。明示設定,専用変換なし,src/http/modules/ngx_http_proxy_module.c:671
+http_proxy,proxy_ssl_certificate_cache,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:685
+http_proxy,proxy_ssl_certificate_key,http / http.server / http.location,別方式,config.rs:760,sni_server_name、trust_bundle、tls_profile、クライアント証明書。明示設定,専用変換なし,src/http/modules/ngx_http_proxy_module.c:678
+http_proxy,proxy_ssl_ciphers,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:622
+http_proxy,proxy_ssl_conf_command,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:699
+http_proxy,proxy_ssl_crl,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:664
+http_proxy,proxy_ssl_name,http / http.server / http.location,別方式,config.rs:760,sni_server_name、trust_bundle、tls_profile、クライアント証明書。明示設定,専用変換なし,src/http/modules/ngx_http_proxy_module.c:629
+http_proxy,proxy_ssl_password_file,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:692
+http_proxy,proxy_ssl_protocols,http / http.server / http.location,別方式,config.rs:760,sni_server_name、trust_bundle、tls_profile、クライアント証明書。明示設定,専用変換なし,src/http/modules/ngx_http_proxy_module.c:615
+http_proxy,proxy_ssl_server_name,http / http.server / http.location,別方式,config.rs:760,sni_server_name、trust_bundle、tls_profile、クライアント証明書。明示設定,専用変換なし,src/http/modules/ngx_http_proxy_module.c:636
+http_proxy,proxy_ssl_session_reuse,http / http.server / http.location,別方式,proxy.rs:224,接続プールとTLSクライアントの再利用方針を確認,専用変換なし,src/http/modules/ngx_http_proxy_module.c:608
+http_proxy,proxy_ssl_trusted_certificate,http / http.server / http.location,別方式,config.rs:760,sni_server_name、trust_bundle、tls_profile、クライアント証明書。明示設定,専用変換なし,src/http/modules/ngx_http_proxy_module.c:657
+http_proxy,proxy_ssl_verify,http / http.server / http.location,別方式,config.rs:760,sni_server_name、trust_bundle、tls_profile、クライアント証明書。明示設定,専用変換なし,src/http/modules/ngx_http_proxy_module.c:643
+http_proxy,proxy_ssl_verify_depth,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:650
+http_proxy,proxy_store,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:245
+http_proxy,proxy_store_access,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:252
+http_proxy,proxy_temp_file_write_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:550
+http_proxy,proxy_temp_path,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_proxy_module.c:536
+http_random_index,random_index,http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_random_index_module.c:31
+http_realip,real_ip_header,http / http.server / http.location,別方式,config.rs:147,trusted_proxiesと転送ヘッダー処理。任意ヘッダー指定等は別,専用変換なし,src/http/modules/ngx_http_realip_module.c:67
+http_realip,real_ip_recursive,http / http.server / http.location,別方式,config.rs:147,trusted_proxiesと転送ヘッダー処理。任意ヘッダー指定等は別,専用変換なし,src/http/modules/ngx_http_realip_module.c:74
+http_realip,set_real_ip_from,http / http.server / http.location,別方式,config.rs:147,trusted_proxiesと転送ヘッダー処理。任意ヘッダー指定等は別,専用変換なし,src/http/modules/ngx_http_realip_module.c:60
+http_referer,referer_hash_bucket_size,http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_referer_module.c:69
+http_referer,referer_hash_max_size,http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_referer_module.c:62
+http_referer,valid_referers,http.server / http.location,部分,traffic.rs:397,valid_referers。条件分岐と一体で再設計,変換 http.location L1677,src/http/modules/ngx_http_referer_module.c:55
+http_rewrite,break,http.server / http.server.if / http.location / http.location.if,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_rewrite_module.c:62
+http_rewrite,if,http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,手動 http.location L2145,src/http/modules/ngx_http_rewrite_module.c:70
+http_rewrite,return,http.server / http.server.if / http.location / http.location.if,部分,acl.rs:529,rewritesとaction。serverの実行順・変数・Locationに差,変換 http.server L1048 / 変換 http.location L2138,src/http/modules/ngx_http_rewrite_module.c:54
+http_rewrite,rewrite,http.server / http.server.if / http.location / http.location.if,部分,acl.rs:529,rewritesとaction。serverの実行順・変数・Locationに差,変換 http.server L1090 / 変換 http.location L2027,src/http/modules/ngx_http_rewrite_module.c:46
+http_rewrite,rewrite_log,http / http.server / http.server.if / http.location / http.location.if,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_rewrite_module.c:85
+http_rewrite,set,http.server / http.server.if / http.location / http.location.if,部分,migrate_nginx.rs:1893,変換は$memcached_key用。汎用変数の代入は未確認,変換 http.location L1893,src/http/modules/ngx_http_rewrite_module.c:77
+http_rewrite,uninitialized_variable_warn,http / http.server / http.server.if / http.location / http.location.if,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_rewrite_module.c:93
+http_scgi,scgi_bind,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:140
+http_scgi,scgi_buffer_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:168
+http_scgi,scgi_buffering,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:119
+http_scgi,scgi_buffers,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:203
+http_scgi,scgi_busy_buffers_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:210
+http_scgi,scgi_cache,http / http.server / http.location,部分,config.rs:683,cachesのL1/L2とaction.cache。パス・容量・温存方法が異なる,変換 http.location L1865,src/http/modules/ngx_http_scgi_module.c:233
+http_scgi,scgi_cache_background_update,http / http.server / http.location,別方式,cache.rs:1483,再検証・stale制御はレスポンス指示とキャッシュ規則を確認,専用変換なし,src/http/modules/ngx_http_scgi_module.c:331
+http_scgi,scgi_cache_bypass,http / http.server / http.location,部分,cache.rs:1724,cache_rules。ステータス、キー、ヘッダー条件の範囲で再定義,専用変換なし,src/http/modules/ngx_http_scgi_module.c:254
+http_scgi,scgi_cache_key,http / http.server / http.location,部分,cache.rs:1724,cache_rules。ステータス、キー、ヘッダー条件の範囲で再定義,専用変換なし,src/http/modules/ngx_http_scgi_module.c:240
+http_scgi,scgi_cache_lock,http / http.server / http.location,別方式,config.rs:683,collapsed_forwardingとL2書込みポリシー。同じ制御単位ではない,専用変換なし,src/http/modules/ngx_http_scgi_module.c:303
+http_scgi,scgi_cache_lock_age,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:317
+http_scgi,scgi_cache_lock_timeout,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:310
+http_scgi,scgi_cache_max_range_offset,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:282
+http_scgi,scgi_cache_methods,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:296
+http_scgi,scgi_cache_min_uses,http / http.server / http.location,別方式,config.rs:683,collapsed_forwardingとL2書込みポリシー。同じ制御単位ではない,専用変換なし,src/http/modules/ngx_http_scgi_module.c:275
+http_scgi,scgi_cache_path,http,部分,config.rs:683,cachesのL1/L2とaction.cache。パス・容量・温存方法が異なる,変換 http L476,src/http/modules/ngx_http_scgi_module.c:247
+http_scgi,scgi_cache_revalidate,http / http.server / http.location,別方式,cache.rs:1483,再検証・stale制御はレスポンス指示とキャッシュ規則を確認,専用変換なし,src/http/modules/ngx_http_scgi_module.c:324
+http_scgi,scgi_cache_use_stale,http / http.server / http.location,別方式,cache.rs:1483,再検証・stale制御はレスポンス指示とキャッシュ規則を確認,専用変換なし,src/http/modules/ngx_http_scgi_module.c:289
+http_scgi,scgi_cache_valid,http / http.server / http.location,部分,cache.rs:1724,cache_rules。ステータス、キー、ヘッダー条件の範囲で再定義,専用変換なし,src/http/modules/ngx_http_scgi_module.c:268
+http_scgi,scgi_connect_timeout,http / http.server / http.location,別方式,gateway.rs:153,connect_timeout_msとresponse_timeout_ms。読み取り間隔とは別,専用変換なし,src/http/modules/ngx_http_scgi_module.c:154
+http_scgi,scgi_force_ranges,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:217
+http_scgi,scgi_hide_header,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:396
+http_scgi,scgi_ignore_client_abort,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:133
+http_scgi,scgi_ignore_headers,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:403
+http_scgi,scgi_intercept_errors,http / http.server / http.location,別方式,server.rs:8052,error_pages。nginxと同じ切替設定は未確認,専用変換なし,src/http/modules/ngx_http_scgi_module.c:189
+http_scgi,scgi_limit_rate,http / http.server / http.location,別方式,config.rs:1005,クライアント側送信レートは設定可能。上流の受信速度とは異なる,専用変換なし,src/http/modules/ngx_http_scgi_module.c:224
+http_scgi,scgi_max_temp_file_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:347
+http_scgi,scgi_next_upstream,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:361
+http_scgi,scgi_next_upstream_timeout,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:375
+http_scgi,scgi_next_upstream_tries,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:368
+http_scgi,scgi_no_cache,http / http.server / http.location,部分,cache.rs:1724,cache_rules。ステータス、キー、ヘッダー条件の範囲で再定義,専用変換なし,src/http/modules/ngx_http_scgi_module.c:261
+http_scgi,scgi_param,http / http.server / http.location,部分,config.rs:602,paramsと許可された変数で再構築,変換 http.location L1835,src/http/modules/ngx_http_scgi_module.c:382
+http_scgi,scgi_pass,http.location / http.location.if,部分,gateway.rs:153,専用のupstream・endpointを定義,変換 http.location L1830,src/http/modules/ngx_http_scgi_module.c:98
+http_scgi,scgi_pass_header,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:389
+http_scgi,scgi_pass_request_body,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:182
+http_scgi,scgi_pass_request_headers,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:175
+http_scgi,scgi_read_timeout,http / http.server / http.location,別方式,gateway.rs:153,connect_timeout_msとresponse_timeout_ms。読み取り間隔とは別,専用変換なし,src/http/modules/ngx_http_scgi_module.c:196
+http_scgi,scgi_request_buffering,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:126
+http_scgi,scgi_send_timeout,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:161
+http_scgi,scgi_socket_keepalive,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:147
+http_scgi,scgi_store,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:105
+http_scgi,scgi_store_access,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:112
+http_scgi,scgi_temp_file_write_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:354
+http_scgi,scgi_temp_path,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_scgi_module.c:340
+http_secure_link,secure_link,http / http.server / http.location,別方式,auth.rs:201,署名付きURLはHMAC-SHA256。発行側との契約を変更,専用変換なし,src/http/modules/ngx_http_secure_link_module.c:39
+http_secure_link,secure_link_md5,http / http.server / http.location,別方式,auth.rs:201,署名付きURLはHMAC-SHA256。発行側との契約を変更,専用変換なし,src/http/modules/ngx_http_secure_link_module.c:46
+http_secure_link,secure_link_secret,http / http.server / http.location,別方式,auth.rs:201,署名付きURLはHMAC-SHA256。発行側との契約を変更,専用変換なし,src/http/modules/ngx_http_secure_link_module.c:53
+http_slice_filter,slice,http / http.server / http.location,部分,cache.rs:1759,cache_rules.slice_size。範囲と対象条件を確認,専用変換なし,src/http/modules/ngx_http_slice_filter_module.c:53
+http_split_clients,split_clients,http,部分,traffic.rs:95,split_clients。同じ利用者のバケット維持を要検証,変換 http L481,src/http/modules/ngx_http_split_clients_module.c:32
+http_ssi_filter,ssi,http / http.server / http.location / http.location.if,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_ssi_filter_module.c:123
+http_ssi_filter,ssi_ignore_recycled_buffers,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_ssi_filter_module.c:138
+http_ssi_filter,ssi_last_modified,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_ssi_filter_module.c:166
+http_ssi_filter,ssi_min_file_chunk,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_ssi_filter_module.c:145
+http_ssi_filter,ssi_silent_errors,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_ssi_filter_module.c:131
+http_ssi_filter,ssi_types,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_ssi_filter_module.c:159
+http_ssi_filter,ssi_value_length,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_ssi_filter_module.c:152
+http_ssl,ssl_buffer_size,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_ssl_module.c:169
+http_ssl,ssl_certificate,http / http.server,部分,config.rs:503,certificatesで指定。移行時の複数組・ファイル形式を確認,変換 http.server L954,src/http/modules/ngx_http_ssl_module.c:99
+http_ssl,ssl_certificate_cache,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_ssl_module.c:113
+http_ssl,ssl_certificate_compression,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_ssl_module.c:134
+http_ssl,ssl_certificate_key,http / http.server,部分,config.rs:503,certificatesで指定。移行時の複数組・ファイル形式を確認,変換 http.server L959,src/http/modules/ngx_http_ssl_module.c:106
+http_ssl,ssl_ciphers,http / http.server,別方式,gateaegis-tls/src/lib.rs:140,tls_profilesでポリシーを選択。OpenSSLの設定文字列とは別,案内 http.server L1020,src/http/modules/ngx_http_ssl_module.c:162
+http_ssl,ssl_client_certificate,http / http.server,部分,config.rs:437,リスナー単位のclient_auth_trust_bundle・CRL。検証モードは個別照合,変換 http.server L984,src/http/modules/ngx_http_ssl_module.c:190
+http_ssl,ssl_conf_command,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_ssl_module.c:302
+http_ssl,ssl_crl,http / http.server,部分,config.rs:437,リスナー単位のclient_auth_trust_bundle・CRL。検証モードは個別照合,変換 http.server L989,src/http/modules/ngx_http_ssl_module.c:239
+http_ssl,ssl_dhparam,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_ssl_module.c:141
+http_ssl,ssl_early_data,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_ssl_module.c:295
+http_ssl,ssl_ecdh_curve,http / http.server,別方式,gateaegis-tls/src/lib.rs:140,tls_profilesでポリシーを選択。OpenSSLの設定文字列とは別,専用変換なし,src/http/modules/ngx_http_ssl_module.c:148
+http_ssl,ssl_ech_file,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_ssl_module.c:120
+http_ssl,ssl_ocsp,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_ssl_module.c:246
+http_ssl,ssl_ocsp_cache,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_ssl_module.c:260
+http_ssl,ssl_ocsp_responder,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_ssl_module.c:253
+http_ssl,ssl_password_file,http / http.server,部分,config.rs:503,certificatesで指定。移行時の複数組・ファイル形式を確認,変換 http.server L964,src/http/modules/ngx_http_ssl_module.c:127
+http_ssl,ssl_prefer_server_ciphers,http / http.server,別方式,gateaegis-tls/src/lib.rs:140,tls_profilesでポリシーを選択。OpenSSLの設定文字列とは別,案内 http.server L1021,src/http/modules/ngx_http_ssl_module.c:204
+http_ssl,ssl_protocols,http / http.server,別方式,gateaegis-tls/src/lib.rs:140,tls_profilesでポリシーを選択。OpenSSLの設定文字列とは別,変換 http.server L994,src/http/modules/ngx_http_ssl_module.c:155
+http_ssl,ssl_reject_handshake,http / http.server,別方式,config.rs:431,strict_sniは用途が限定的。任意のvhost拒否とは異なる,専用変換なし,src/http/modules/ngx_http_ssl_module.c:309
+http_ssl,ssl_session_cache,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,案内 http.server L1022,src/http/modules/ngx_http_ssl_module.c:211
+http_ssl,ssl_session_ticket_key,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_ssl_module.c:225
+http_ssl,ssl_session_tickets,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_ssl_module.c:218
+http_ssl,ssl_session_timeout,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,案内 http.server L1023,src/http/modules/ngx_http_ssl_module.c:232
+http_ssl,ssl_stapling,http / http.server,別方式,gateaegis-tls/src/lib.rs:335,OCSP応答ファイルの添付。自動取得の同等機能は未確認,案内 http.server L974,src/http/modules/ngx_http_ssl_module.c:267
+http_ssl,ssl_stapling_file,http / http.server,部分,config.rs:503,certificatesで指定。移行時の複数組・ファイル形式を確認,変換 http.server L969,src/http/modules/ngx_http_ssl_module.c:274
+http_ssl,ssl_stapling_responder,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_ssl_module.c:281
+http_ssl,ssl_stapling_verify,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_ssl_module.c:288
+http_ssl,ssl_trusted_certificate,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_ssl_module.c:197
+http_ssl,ssl_verify_client,http / http.server,部分,config.rs:437,リスナー単位のclient_auth_trust_bundle・CRL。検証モードは個別照合,専用変換なし,src/http/modules/ngx_http_ssl_module.c:176
+http_ssl,ssl_verify_depth,http / http.server,未確認,config.rs:419–538,リスナー・証明書・TLSプロファイルに同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_ssl_module.c:183
+http_status,stub_status,http.server / http.location,別方式,metrics.rs,AdminとPrometheus。stub_statusの応答形式とは別,専用変換なし,src/http/modules/ngx_http_stub_status_module.c:23
+http_sub_filter,sub_filter,http / http.server / http.location,部分,compression.rs:126,sub_filter。対象型・上限と圧縮順を照合,変換 http.location L1952,src/http/modules/ngx_http_sub_filter_module.c:103
+http_sub_filter,sub_filter_last_modified,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_sub_filter_module.c:124
+http_sub_filter,sub_filter_once,http / http.server / http.location,部分,compression.rs:126,sub_filter。対象型・上限と圧縮順を照合,変換 http.location L1962,src/http/modules/ngx_http_sub_filter_module.c:117
+http_sub_filter,sub_filter_types,http / http.server / http.location,部分,compression.rs:126,sub_filter。対象型・上限と圧縮順を照合,変換 http.location L1970,src/http/modules/ngx_http_sub_filter_module.c:110
+http_try_files,try_files,http.server / http.location,部分,static_files.rs:1302,try_files。名前付きlocation・ディレクトリ判定の移植を確認,変換 http.location L2024,src/http/modules/ngx_http_try_files_module.c:36
+http_upstream,resolver,http.upstream,別方式,config.rs:837,dns_ttl_ms・SRV・dns_server。全パラメーター同等性は未確認,専用変換なし,src/http/ngx_http_upstream.c:355
+http_upstream,resolver_timeout,http.upstream,別方式,config.rs:837,dns_ttl_ms・SRV・dns_server。全パラメーター同等性は未確認,専用変換なし,src/http/ngx_http_upstream.c:362
+http_upstream,server,http.upstream,部分,config.rs:752,upstreams.endpoints。重み・backup・down等を照合,変換 http.upstream L572,src/http/ngx_http_upstream.c:346
+http_upstream,upstream,http,部分,config.rs:752,upstreams.endpoints。重み・backup・down等を照合,変換 http L474,src/http/ngx_http_upstream.c:339
+http_upstream_hash,hash,http.upstream,部分,lb.rs:40,consistent_hash_key。変換時はPathに近似,近似 http.upstream L625,src/http/modules/ngx_http_upstream_hash_module.c:73
+http_upstream_ip_hash,ip_hash,http.upstream,別方式,lb.rs:40,ClientIpによる一貫ハッシュ。割当は再検証,近似 http.upstream L621,src/http/modules/ngx_http_upstream_ip_hash_module.c:38
+http_upstream_keepalive,keepalive,http.upstream,別方式,proxy.rs:224,組み込み接続プール。台数・世代・プロトコルの管理単位が異なる,案内 http.upstream L638,src/http/modules/ngx_http_upstream_keepalive_module.c:93
+http_upstream_keepalive,keepalive_requests,http.upstream,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_upstream_keepalive_module.c:114
+http_upstream_keepalive,keepalive_time,http.upstream,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_upstream_keepalive_module.c:100
+http_upstream_keepalive,keepalive_timeout,http.upstream,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_upstream_keepalive_module.c:107
+http_upstream_least_conn,least_conn,http.upstream,別方式,lb.rs:25,P2C least requestsへ近似,近似 http.upstream L618,src/http/modules/ngx_http_upstream_least_conn_module.c:23
+http_upstream_random,random,http.upstream,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_upstream_random_module.c:57
+http_upstream_sticky,sticky,http.upstream,別方式,traffic.rs:562,sticky_cookie。Cookie形式と有効期間を再設計,専用変換なし,src/http/modules/ngx_http_upstream_sticky_module.c:171
+http_upstream_zone,zone,http.upstream,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_upstream_zone_module.c:38
+http_userid,userid,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_userid_filter_module.c:122
+http_userid,userid_domain,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_userid_filter_module.c:143
+http_userid,userid_expires,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_userid_filter_module.c:157
+http_userid,userid_flags,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_userid_filter_module.c:164
+http_userid,userid_mark,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_userid_filter_module.c:178
+http_userid,userid_name,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_userid_filter_module.c:136
+http_userid,userid_p3p,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_userid_filter_module.c:171
+http_userid,userid_path,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_userid_filter_module.c:150
+http_userid,userid_service,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_userid_filter_module.c:129
+http_uwsgi,uwsgi_bind,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:208
+http_uwsgi,uwsgi_buffer_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:236
+http_uwsgi,uwsgi_buffering,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:187
+http_uwsgi,uwsgi_buffers,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:271
+http_uwsgi,uwsgi_busy_buffers_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:278
+http_uwsgi,uwsgi_cache,http / http.server / http.location,部分,config.rs:683,cachesのL1/L2とaction.cache。パス・容量・温存方法が異なる,変換 http.location L1823,src/http/modules/ngx_http_uwsgi_module.c:301
+http_uwsgi,uwsgi_cache_background_update,http / http.server / http.location,別方式,cache.rs:1483,再検証・stale制御はレスポンス指示とキャッシュ規則を確認,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:399
+http_uwsgi,uwsgi_cache_bypass,http / http.server / http.location,部分,cache.rs:1724,cache_rules。ステータス、キー、ヘッダー条件の範囲で再定義,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:322
+http_uwsgi,uwsgi_cache_key,http / http.server / http.location,部分,cache.rs:1724,cache_rules。ステータス、キー、ヘッダー条件の範囲で再定義,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:308
+http_uwsgi,uwsgi_cache_lock,http / http.server / http.location,別方式,config.rs:683,collapsed_forwardingとL2書込みポリシー。同じ制御単位ではない,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:371
+http_uwsgi,uwsgi_cache_lock_age,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:385
+http_uwsgi,uwsgi_cache_lock_timeout,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:378
+http_uwsgi,uwsgi_cache_max_range_offset,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:350
+http_uwsgi,uwsgi_cache_methods,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:364
+http_uwsgi,uwsgi_cache_min_uses,http / http.server / http.location,別方式,config.rs:683,collapsed_forwardingとL2書込みポリシー。同じ制御単位ではない,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:343
+http_uwsgi,uwsgi_cache_path,http,部分,config.rs:683,cachesのL1/L2とaction.cache。パス・容量・温存方法が異なる,変換 http L475,src/http/modules/ngx_http_uwsgi_module.c:315
+http_uwsgi,uwsgi_cache_revalidate,http / http.server / http.location,別方式,cache.rs:1483,再検証・stale制御はレスポンス指示とキャッシュ規則を確認,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:392
+http_uwsgi,uwsgi_cache_use_stale,http / http.server / http.location,別方式,cache.rs:1483,再検証・stale制御はレスポンス指示とキャッシュ規則を確認,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:357
+http_uwsgi,uwsgi_cache_valid,http / http.server / http.location,部分,cache.rs:1724,cache_rules。ステータス、キー、ヘッダー条件の範囲で再定義,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:336
+http_uwsgi,uwsgi_connect_timeout,http / http.server / http.location,別方式,gateway.rs:122,connect_timeout_msとresponse_timeout_ms。読み取り間隔とは別,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:222
+http_uwsgi,uwsgi_force_ranges,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:285
+http_uwsgi,uwsgi_hide_header,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:471
+http_uwsgi,uwsgi_ignore_client_abort,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:201
+http_uwsgi,uwsgi_ignore_headers,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:478
+http_uwsgi,uwsgi_intercept_errors,http / http.server / http.location,別方式,server.rs:8052,error_pages。nginxと同じ切替設定は未確認,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:257
+http_uwsgi,uwsgi_limit_rate,http / http.server / http.location,別方式,config.rs:1005,クライアント側送信レートは設定可能。上流の受信速度とは異なる,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:292
+http_uwsgi,uwsgi_max_temp_file_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:415
+http_uwsgi,uwsgi_modifier1,http / http.server / http.location,部分,config.rs:625,action.modifier1/2,変換 http.location L1795,src/http/modules/ngx_http_uwsgi_module.c:159
+http_uwsgi,uwsgi_modifier2,http / http.server / http.location,部分,config.rs:625,action.modifier1/2,変換 http.location L1809,src/http/modules/ngx_http_uwsgi_module.c:166
+http_uwsgi,uwsgi_next_upstream,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:429
+http_uwsgi,uwsgi_next_upstream_timeout,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:443
+http_uwsgi,uwsgi_next_upstream_tries,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:436
+http_uwsgi,uwsgi_no_cache,http / http.server / http.location,部分,cache.rs:1724,cache_rules。ステータス、キー、ヘッダー条件の範囲で再定義,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:329
+http_uwsgi,uwsgi_param,http / http.server / http.location,部分,config.rs:602,paramsと許可された変数で再構築,変換 http.location L1765,src/http/modules/ngx_http_uwsgi_module.c:450
+http_uwsgi,uwsgi_pass,http.location / http.location.if,部分,gateway.rs:122,専用のupstream・endpointを定義,変換 http.location L1760,src/http/modules/ngx_http_uwsgi_module.c:152
+http_uwsgi,uwsgi_pass_header,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:464
+http_uwsgi,uwsgi_pass_request_body,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:250
+http_uwsgi,uwsgi_pass_request_headers,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:243
+http_uwsgi,uwsgi_read_timeout,http / http.server / http.location,別方式,gateway.rs:122,connect_timeout_msとresponse_timeout_ms。読み取り間隔とは別,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:264
+http_uwsgi,uwsgi_request_buffering,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:194
+http_uwsgi,uwsgi_send_timeout,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:229
+http_uwsgi,uwsgi_socket_keepalive,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:215
+http_uwsgi,uwsgi_ssl_certificate,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:550
+http_uwsgi,uwsgi_ssl_certificate_cache,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:564
+http_uwsgi,uwsgi_ssl_certificate_key,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:557
+http_uwsgi,uwsgi_ssl_ciphers,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:501
+http_uwsgi,uwsgi_ssl_conf_command,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:578
+http_uwsgi,uwsgi_ssl_crl,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:543
+http_uwsgi,uwsgi_ssl_name,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:508
+http_uwsgi,uwsgi_ssl_password_file,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:571
+http_uwsgi,uwsgi_ssl_protocols,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:494
+http_uwsgi,uwsgi_ssl_server_name,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:515
+http_uwsgi,uwsgi_ssl_session_reuse,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:487
+http_uwsgi,uwsgi_ssl_trusted_certificate,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:536
+http_uwsgi,uwsgi_ssl_verify,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:522
+http_uwsgi,uwsgi_ssl_verify_depth,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:529
+http_uwsgi,uwsgi_store,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:173
+http_uwsgi,uwsgi_store_access,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:180
+http_uwsgi,uwsgi_string,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:457
+http_uwsgi,uwsgi_temp_file_write_size,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:422
+http_uwsgi,uwsgi_temp_path,http / http.server / http.location,未確認,config.rs:539–1113,転送先・ルート設定に同等の指定を確認できず,専用変換なし,src/http/modules/ngx_http_uwsgi_module.c:408
+http_v2,http2,http / http.server,部分,server.rs:5003,HTTP/2対応。limitsとhttp2チューニング。独立on/offに注意,案内 http.server L1024,src/http/v2/ngx_http_v2_module.c:76
+http_v2,http2_body_preread_size,http / http.server,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/v2/ngx_http_v2_module.c:132
+http_v2,http2_chunk_size,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/v2/ngx_http_v2_module.c:160
+http_v2,http2_idle_timeout,http / http.server,旧仕様,,nginx 1.30.9のobsoleteハンドラー,専用変換なし,src/http/v2/ngx_http_v2_module.c:153
+http_v2,http2_max_concurrent_pushes,http / http.server,旧仕様,,nginx 1.30.9のobsoleteハンドラー,専用変換なし,src/http/v2/ngx_http_v2_module.c:104
+http_v2,http2_max_concurrent_streams,http / http.server,部分,server.rs:5003,HTTP/2対応。limitsとhttp2チューニング。独立on/offに注意,専用変換なし,src/http/v2/ngx_http_v2_module.c:97
+http_v2,http2_max_field_size,http / http.server,旧仕様,,nginx 1.30.9のobsoleteハンドラー,専用変換なし,src/http/v2/ngx_http_v2_module.c:118
+http_v2,http2_max_header_size,http / http.server,旧仕様,,nginx 1.30.9のobsoleteハンドラー,専用変換なし,src/http/v2/ngx_http_v2_module.c:125
+http_v2,http2_max_requests,http / http.server,旧仕様,,nginx 1.30.9のobsoleteハンドラー,専用変換なし,src/http/v2/ngx_http_v2_module.c:111
+http_v2,http2_pool_size,http / http.server,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/v2/ngx_http_v2_module.c:90
+http_v2,http2_push,http / http.server / http.location,旧仕様,,nginx 1.30.9のobsoleteハンドラー,専用変換なし,src/http/v2/ngx_http_v2_module.c:174
+http_v2,http2_push_preload,http / http.server / http.location,旧仕様,,nginx 1.30.9のobsoleteハンドラー,専用変換なし,src/http/v2/ngx_http_v2_module.c:167
+http_v2,http2_recv_buffer_size,http,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/v2/ngx_http_v2_module.c:83
+http_v2,http2_recv_timeout,http / http.server,旧仕様,,nginx 1.30.9のobsoleteハンドラー,専用変換なし,src/http/v2/ngx_http_v2_module.c:146
+http_v2,http2_streams_index_size,http / http.server,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/v2/ngx_http_v2_module.c:139
+http_v3,http3,http / http.server,部分,config.rs:444,enable_http3、quic_require_retry。ソケット変更は再起動,専用変換なし,src/http/v3/ngx_http_v3_module.c:25
+http_v3,http3_hq,http / http.server,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/v3/ngx_http_v3_module.c:32
+http_v3,http3_max_concurrent_streams,http / http.server,別方式,server.rs:643,h2_max_concurrent_streamsを共有,専用変換なし,src/http/v3/ngx_http_v3_module.c:39
+http_v3,http3_stream_buffer_size,http / http.server,別方式,gateaegis-tls/src/quic_bridge.rs:87,QUICウィンドウとデータグラムを別指定,専用変換なし,src/http/v3/ngx_http_v3_module.c:46
+http_v3,quic_active_connection_id_limit,http / http.server,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/v3/ngx_http_v3_module.c:74
+http_v3,quic_gso,http / http.server,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/v3/ngx_http_v3_module.c:60
+http_v3,quic_host_key,http / http.server,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/v3/ngx_http_v3_module.c:67
+http_v3,quic_retry,http / http.server,部分,config.rs:444,enable_http3、quic_require_retry。ソケット変更は再起動,専用変換なし,src/http/v3/ngx_http_v3_module.c:53
+http_xslt_filter,xml_entities,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_xslt_filter_module.c:120
+http_xslt_filter,xslt_last_modified,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_xslt_filter_module.c:155
+http_xslt_filter,xslt_param,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_xslt_filter_module.c:134
+http_xslt_filter,xslt_string_param,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_xslt_filter_module.c:141
+http_xslt_filter,xslt_stylesheet,http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_xslt_filter_module.c:127
+http_xslt_filter,xslt_types,http / http.server / http.location,未確認,config.rs:56–1113,同等の標準設定を確認できず。別実装や外部委譲は個別判断,専用変換なし,src/http/modules/ngx_http_xslt_filter_module.c:148
+iocp,acceptex_read,events,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/modules/ngx_iocp_module.c:44
+iocp,iocp_threads,events,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/modules/ngx_iocp_module.c:30
+iocp,post_acceptex,events,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/modules/ngx_iocp_module.c:37
+kqueue,kqueue_changes,events,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/modules/ngx_kqueue_module.c:67
+kqueue,kqueue_events,events,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/modules/ngx_kqueue_module.c:74
+mail,mail,main,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail.c:32
+mail_auth_http,auth_http,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_auth_http_module.c:90
+mail_auth_http,auth_http_header,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_auth_http_module.c:104
+mail_auth_http,auth_http_pass_client_cert,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_auth_http_module.c:111
+mail_auth_http,auth_http_timeout,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_auth_http_module.c:97
+mail_core,error_log,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_core_module.c:67
+mail_core,listen,mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_core_module.c:39
+mail_core,max_errors,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_core_module.c:88
+mail_core,protocol,mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_core_module.c:46
+mail_core,resolver,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_core_module.c:74
+mail_core,resolver_timeout,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_core_module.c:81
+mail_core,server,mail,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_core_module.c:32
+mail_core,server_name,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_core_module.c:60
+mail_core,timeout,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_core_module.c:53
+mail_imap,imap_auth,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_imap_module.c:80
+mail_imap,imap_capabilities,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_imap_module.c:73
+mail_imap,imap_client_buffer,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_imap_module.c:66
+mail_pop3,pop3_auth,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_pop3_module.c:73
+mail_pop3,pop3_capabilities,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_pop3_module.c:66
+mail_proxy,proxy,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_proxy_module.c:46
+mail_proxy,proxy_buffer,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_proxy_module.c:53
+mail_proxy,proxy_pass_error_message,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_proxy_module.c:67
+mail_proxy,proxy_protocol,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_proxy_module.c:88
+mail_proxy,proxy_smtp_auth,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_proxy_module.c:81
+mail_proxy,proxy_timeout,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_proxy_module.c:60
+mail_proxy,xclient,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_proxy_module.c:74
+mail_realip,set_real_ip_from,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_realip_module.c:29
+mail_smtp,smtp_auth,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_smtp_module.c:80
+mail_smtp,smtp_capabilities,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_smtp_module.c:73
+mail_smtp,smtp_client_buffer,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_smtp_module.c:59
+mail_smtp,smtp_greeting_delay,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_smtp_module.c:66
+mail_ssl,ssl_certificate,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:79
+mail_ssl,ssl_certificate_compression,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:100
+mail_ssl,ssl_certificate_key,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:86
+mail_ssl,ssl_ciphers,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:128
+mail_ssl,ssl_client_certificate,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:184
+mail_ssl,ssl_conf_command,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:205
+mail_ssl,ssl_crl,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:198
+mail_ssl,ssl_dhparam,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:107
+mail_ssl,ssl_ecdh_curve,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:114
+mail_ssl,ssl_password_file,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:93
+mail_ssl,ssl_prefer_server_ciphers,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:135
+mail_ssl,ssl_protocols,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:121
+mail_ssl,ssl_session_cache,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:142
+mail_ssl,ssl_session_ticket_key,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:156
+mail_ssl,ssl_session_tickets,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:149
+mail_ssl,ssl_session_timeout,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:163
+mail_ssl,ssl_trusted_certificate,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:191
+mail_ssl,ssl_verify_client,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:170
+mail_ssl,ssl_verify_depth,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:177
+mail_ssl,starttls,mail / mail.server,未確認,config.rs:56,メールプロキシ専用の設定なし。L4転送とは別,専用変換なし,src/mail/ngx_mail_ssl_module.c:72
+openssl,ssl_engine,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/ngx_event_openssl.c:101
+openssl_cache,ssl_object_cache_inheritable,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/ngx_event_openssl_cache.c:130
+quic_bpf,quic_bpf,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/event/quic/ngx_event_quic_bpf.c:71
+regex,pcre_jit,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/core/ngx_regex.c:41
+stream,stream,main,部分,config.rs:126,stream_listenersとstream_upstreams,変換 main L413,src/stream/ngx_stream.c:57
+stream_access,allow,stream / stream.server,部分,stream.rs:187,access_rules。TCP/UDP別に照合,変換 stream.server L3105,src/stream/ngx_stream_access_module.c:71
+stream_access,deny,stream / stream.server,部分,stream.rs:187,access_rules。TCP/UDP別に照合,変換 stream.server L3113,src/stream/ngx_stream_access_module.c:78
+stream_core,error_log,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_core_module.c:87
+stream_core,listen,stream.server,部分,stream.rs:187,TCP/UDPリスナーとsocket_options,変換 stream.server L3049,src/stream/ngx_stream_core_module.c:73
+stream_core,preread_buffer_size,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_core_module.c:122
+stream_core,preread_timeout,stream / stream.server,別方式,stream.rs:146,SNI/ALPNルール・ssl_preread_timeout_msの範囲,専用変換なし,src/stream/ngx_stream_core_module.c:129
+stream_core,proxy_protocol_timeout,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_core_module.c:108
+stream_core,resolver,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_core_module.c:94
+stream_core,resolver_timeout,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_core_module.c:101
+stream_core,server,stream,部分,stream.rs:187,TCP/UDPリスナーとsocket_options,変換 stream L2924,src/stream/ngx_stream_core_module.c:66
+stream_core,server_name,stream.server,別方式,stream.rs:146,SNI/ALPNルール・ssl_preread_timeout_msの範囲,専用変換なし,src/stream/ngx_stream_core_module.c:80
+stream_core,server_names_hash_bucket_size,stream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_core_module.c:59
+stream_core,server_names_hash_max_size,stream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_core_module.c:52
+stream_core,tcp_nodelay,stream / stream.server,部分,gateaegis-platform/src/lib.rs:91,socket_options。TCPのみ,専用変換なし,src/stream/ngx_stream_core_module.c:115
+stream_core,variables_hash_bucket_size,stream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_core_module.c:45
+stream_core,variables_hash_max_size,stream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_core_module.c:38
+stream_geo,geo,stream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_geo_module.c:110
+stream_geoip,geoip_city,stream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_geoip_module.c:108
+stream_geoip,geoip_country,stream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_geoip_module.c:94
+stream_geoip,geoip_org,stream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_geoip_module.c:101
+stream_limit_conn,limit_conn,stream / stream.server,別方式,stream.rs:187,接続数とIP単位上限。キーと共有範囲に差,専用変換なし,src/stream/ngx_stream_limit_conn_module.c:94
+stream_limit_conn,limit_conn_dry_run,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_limit_conn_module.c:108
+stream_limit_conn,limit_conn_log_level,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_limit_conn_module.c:101
+stream_limit_conn,limit_conn_zone,stream,別方式,stream.rs:187,接続数とIP単位上限。キーと共有範囲に差,専用変換なし,src/stream/ngx_stream_limit_conn_module.c:87
+stream_log,access_log,stream / stream.server,部分,stream.rs:175,StreamLogConfig。JSON出力,専用変換なし,src/stream/ngx_stream_log_module.c:157
+stream_log,log_format,stream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_log_module.c:150
+stream_log,open_log_file_cache,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_log_module.c:164
+stream_map,map,stream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_map_module.c:52
+stream_map,map_hash_bucket_size,stream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_map_module.c:66
+stream_map,map_hash_max_size,stream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_map_module.c:59
+stream_pass,pass,stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_pass_module.c:32
+stream_proxy,proxy_bind,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:151
+stream_proxy,proxy_buffer_size,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:179
+stream_proxy,proxy_connect_timeout,stream / stream.server,部分,stream.rs:111,L4転送・タイムアウト・送信PROXY protocol。受信は別指定,変換 stream.server L3121,src/stream/ngx_stream_proxy_module.c:165
+stream_proxy,proxy_download_rate,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:207
+stream_proxy,proxy_downstream_buffer,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:186
+stream_proxy,proxy_half_close,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:256
+stream_proxy,proxy_next_upstream,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:228
+stream_proxy,proxy_next_upstream_timeout,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:242
+stream_proxy,proxy_next_upstream_tries,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:235
+stream_proxy,proxy_pass,stream.server,部分,stream.rs:111,L4転送・タイムアウト・送信PROXY protocol。受信は別指定,変換 stream.server L3072,src/stream/ngx_stream_proxy_module.c:144
+stream_proxy,proxy_protocol,stream / stream.server,部分,stream.rs:111,L4転送・タイムアウト・送信PROXY protocol。受信は別指定,変換 stream.server L3086,src/stream/ngx_stream_proxy_module.c:249
+stream_proxy,proxy_requests,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:214
+stream_proxy,proxy_responses,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:221
+stream_proxy,proxy_socket_keepalive,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:158
+stream_proxy,proxy_ssl,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:265
+stream_proxy,proxy_ssl_certificate,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:335
+stream_proxy,proxy_ssl_certificate_cache,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:349
+stream_proxy,proxy_ssl_certificate_key,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:342
+stream_proxy,proxy_ssl_ciphers,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:286
+stream_proxy,proxy_ssl_conf_command,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:363
+stream_proxy,proxy_ssl_crl,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:328
+stream_proxy,proxy_ssl_name,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:293
+stream_proxy,proxy_ssl_password_file,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:356
+stream_proxy,proxy_ssl_protocols,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:279
+stream_proxy,proxy_ssl_server_name,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:300
+stream_proxy,proxy_ssl_session_reuse,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:272
+stream_proxy,proxy_ssl_trusted_certificate,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:321
+stream_proxy,proxy_ssl_verify,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:307
+stream_proxy,proxy_ssl_verify_depth,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:314
+stream_proxy,proxy_timeout,stream / stream.server,部分,stream.rs:111,L4転送・タイムアウト・送信PROXY protocol。受信は別指定,変換 stream.server L3129,src/stream/ngx_stream_proxy_module.c:172
+stream_proxy,proxy_upload_rate,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:200
+stream_proxy,proxy_upstream_buffer,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_proxy_module.c:193
+stream_realip,set_real_ip_from,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_realip_module.c:45
+stream_return,return,stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_return_module.c:32
+stream_set,set,stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_set_module.c:36
+stream_split_clients,split_clients,stream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_split_clients_module.c:32
+stream_ssl,ssl_alpn,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:311
+stream_ssl,ssl_certificate,stream / stream.server,部分,config.rs:503,certificatesで指定。移行時の複数組・ファイル形式を確認,変換 stream.server L3095,src/stream/ngx_stream_ssl_module.c:108
+stream_ssl,ssl_certificate_cache,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:122
+stream_ssl,ssl_certificate_compression,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:143
+stream_ssl,ssl_certificate_key,stream / stream.server,部分,config.rs:503,certificatesで指定。移行時の複数組・ファイル形式を確認,変換 stream.server L3100,src/stream/ngx_stream_ssl_module.c:115
+stream_ssl,ssl_ciphers,stream / stream.server,別方式,gateaegis-tls/src/lib.rs:140,tls_profilesでポリシーを選択。OpenSSLの設定文字列とは別,専用変換なし,src/stream/ngx_stream_ssl_module.c:171
+stream_ssl,ssl_client_certificate,stream / stream.server,部分,stream.rs:187,リスナー単位のclient_auth_trust_bundle・CRL。検証モードは個別照合,専用変換なし,src/stream/ngx_stream_ssl_module.c:192
+stream_ssl,ssl_conf_command,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:297
+stream_ssl,ssl_crl,stream / stream.server,部分,stream.rs:187,リスナー単位のclient_auth_trust_bundle・CRL。検証モードは個別照合,専用変換なし,src/stream/ngx_stream_ssl_module.c:241
+stream_ssl,ssl_dhparam,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:150
+stream_ssl,ssl_ecdh_curve,stream / stream.server,別方式,gateaegis-tls/src/lib.rs:140,tls_profilesでポリシーを選択。OpenSSLの設定文字列とは別,専用変換なし,src/stream/ngx_stream_ssl_module.c:157
+stream_ssl,ssl_ech_file,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:129
+stream_ssl,ssl_handshake_timeout,stream / stream.server,別方式,config.rs:218,共通タイムアウトとの関係を確認,専用変換なし,src/stream/ngx_stream_ssl_module.c:101
+stream_ssl,ssl_ocsp,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:248
+stream_ssl,ssl_ocsp_cache,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:262
+stream_ssl,ssl_ocsp_responder,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:255
+stream_ssl,ssl_password_file,stream / stream.server,部分,config.rs:503,certificatesで指定。移行時の複数組・ファイル形式を確認,専用変換なし,src/stream/ngx_stream_ssl_module.c:136
+stream_ssl,ssl_prefer_server_ciphers,stream / stream.server,別方式,gateaegis-tls/src/lib.rs:140,tls_profilesでポリシーを選択。OpenSSLの設定文字列とは別,専用変換なし,src/stream/ngx_stream_ssl_module.c:206
+stream_ssl,ssl_protocols,stream / stream.server,別方式,gateaegis-tls/src/lib.rs:140,tls_profilesでポリシーを選択。OpenSSLの設定文字列とは別,専用変換なし,src/stream/ngx_stream_ssl_module.c:164
+stream_ssl,ssl_reject_handshake,stream / stream.server,別方式,stream.rs:187,strict_sniは用途が限定的。任意のvhost拒否とは異なる,専用変換なし,src/stream/ngx_stream_ssl_module.c:304
+stream_ssl,ssl_session_cache,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:213
+stream_ssl,ssl_session_ticket_key,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:227
+stream_ssl,ssl_session_tickets,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:220
+stream_ssl,ssl_session_timeout,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:234
+stream_ssl,ssl_stapling,stream / stream.server,別方式,gateaegis-tls/src/lib.rs:335,OCSP応答ファイルの添付。自動取得の同等機能は未確認,専用変換なし,src/stream/ngx_stream_ssl_module.c:269
+stream_ssl,ssl_stapling_file,stream / stream.server,部分,config.rs:503,certificatesで指定。移行時の複数組・ファイル形式を確認,専用変換なし,src/stream/ngx_stream_ssl_module.c:276
+stream_ssl,ssl_stapling_responder,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:283
+stream_ssl,ssl_stapling_verify,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:290
+stream_ssl,ssl_trusted_certificate,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:199
+stream_ssl,ssl_verify_client,stream / stream.server,部分,stream.rs:187,リスナー単位のclient_auth_trust_bundle・CRL。検証モードは個別照合,専用変換なし,src/stream/ngx_stream_ssl_module.c:178
+stream_ssl,ssl_verify_depth,stream / stream.server,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_ssl_module.c:185
+stream_ssl_preread,ssl_preread,stream / stream.server,部分,stream.rs:187,SNI/ALPNによるTLSパススルー,変換 stream.server L3077,src/stream/ngx_stream_ssl_preread_module.c:53
+stream_upstream,resolver,stream.upstream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_upstream.c:52
+stream_upstream,resolver_timeout,stream.upstream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_upstream.c:59
+stream_upstream,server,stream.upstream,部分,stream.rs:111,stream_upstreamsとendpoints,変換 stream.upstream L2963,src/stream/ngx_stream_upstream.c:43
+stream_upstream,upstream,stream,部分,stream.rs:111,stream_upstreamsとendpoints,変換 stream L2923,src/stream/ngx_stream_upstream.c:36
+stream_upstream_hash,hash,stream.upstream,別方式,stream.rs:111,consistent_hashへ近似。キー式の維持を要確認,近似 stream.upstream L2962,src/stream/ngx_stream_upstream_hash_module.c:73
+stream_upstream_least_conn,least_conn,stream.upstream,別方式,lb.rs:25,P2C least requestsへ近似,近似 stream.upstream L2960,src/stream/ngx_stream_upstream_least_conn_module.c:23
+stream_upstream_random,random,stream.upstream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_upstream_random_module.c:57
+stream_upstream_zone,zone,stream.upstream,未確認,stream.rs:111–251,stream設定に同等の指定を確認できず,専用変換なし,src/stream/ngx_stream_upstream_zone_module.c:38
+thread_pool,thread_pool,main,基盤差,gateaegis/src/main.rs:440,プロセス・OS・イベント・ライブラリ依存。運用手段を別途選定,専用変換なし,src/core/ngx_thread_pool.c:65

@@ -1,0 +1,2526 @@
+{
+  "matches": 66,
+  "total": 66,
+  "cases": {
+    "/from-0": {
+      "nginx": {
+        "method": "GET",
+        "status": 301,
+        "body": "<html>\r\n<head><title>301 Moved Permanently</title></head>\r\n<body>\r\n<center><h1>301 Moved Permanently</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 301,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-0": {
+      "nginx": {
+        "method": "GET",
+        "status": 301,
+        "body": "<html>\r\n<head><title>301 Moved Permanently</title></head>\r\n<body>\r\n<center><h1>301 Moved Permanently</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 301,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-1": {
+      "nginx": {
+        "method": "GET",
+        "status": 301,
+        "body": "<html>\r\n<head><title>301 Moved Permanently</title></head>\r\n<body>\r\n<center><h1>301 Moved Permanently</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 301,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-1": {
+      "nginx": {
+        "method": "GET",
+        "status": 301,
+        "body": "<html>\r\n<head><title>301 Moved Permanently</title></head>\r\n<body>\r\n<center><h1>301 Moved Permanently</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 301,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-2": {
+      "nginx": {
+        "method": "GET",
+        "status": 301,
+        "body": "<html>\r\n<head><title>301 Moved Permanently</title></head>\r\n<body>\r\n<center><h1>301 Moved Permanently</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 301,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-2": {
+      "nginx": {
+        "method": "GET",
+        "status": 301,
+        "body": "<html>\r\n<head><title>301 Moved Permanently</title></head>\r\n<body>\r\n<center><h1>301 Moved Permanently</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 301,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-3": {
+      "nginx": {
+        "method": "GET",
+        "status": 301,
+        "body": "<html>\r\n<head><title>301 Moved Permanently</title></head>\r\n<body>\r\n<center><h1>301 Moved Permanently</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 301,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-3": {
+      "nginx": {
+        "method": "GET",
+        "status": 301,
+        "body": "<html>\r\n<head><title>301 Moved Permanently</title></head>\r\n<body>\r\n<center><h1>301 Moved Permanently</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 301,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-4": {
+      "nginx": {
+        "method": "GET",
+        "status": 302,
+        "body": "<html>\r\n<head><title>302 Found</title></head>\r\n<body>\r\n<center><h1>302 Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://other.test/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 302,
+        "body": "",
+        "Location": [
+          "https://other.test/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-4": {
+      "nginx": {
+        "method": "GET",
+        "status": 302,
+        "body": "<html>\r\n<head><title>302 Found</title></head>\r\n<body>\r\n<center><h1>302 Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://other.test/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 302,
+        "body": "",
+        "Location": [
+          "https://other.test/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-5": {
+      "nginx": {
+        "method": "GET",
+        "status": 302,
+        "body": "<html>\r\n<head><title>302 Found</title></head>\r\n<body>\r\n<center><h1>302 Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://other.test/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 302,
+        "body": "",
+        "Location": [
+          "https://other.test/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-5": {
+      "nginx": {
+        "method": "GET",
+        "status": 302,
+        "body": "<html>\r\n<head><title>302 Found</title></head>\r\n<body>\r\n<center><h1>302 Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://other.test/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 302,
+        "body": "",
+        "Location": [
+          "https://other.test/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-6": {
+      "nginx": {
+        "method": "GET",
+        "status": 302,
+        "body": "<html>\r\n<head><title>302 Found</title></head>\r\n<body>\r\n<center><h1>302 Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://other.test/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 302,
+        "body": "",
+        "Location": [
+          "https://other.test/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-6": {
+      "nginx": {
+        "method": "GET",
+        "status": 302,
+        "body": "<html>\r\n<head><title>302 Found</title></head>\r\n<body>\r\n<center><h1>302 Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://other.test/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 302,
+        "body": "",
+        "Location": [
+          "https://other.test/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-7": {
+      "nginx": {
+        "method": "GET",
+        "status": 302,
+        "body": "<html>\r\n<head><title>302 Found</title></head>\r\n<body>\r\n<center><h1>302 Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://other.test/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 302,
+        "body": "",
+        "Location": [
+          "https://other.test/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-7": {
+      "nginx": {
+        "method": "GET",
+        "status": 302,
+        "body": "<html>\r\n<head><title>302 Found</title></head>\r\n<body>\r\n<center><h1>302 Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://other.test/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 302,
+        "body": "",
+        "Location": [
+          "https://other.test/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-8": {
+      "nginx": {
+        "method": "GET",
+        "status": 303,
+        "body": "<html>\r\n<head><title>303 See Other</title></head>\r\n<body>\r\n<center><h1>303 See Other</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 303,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-8": {
+      "nginx": {
+        "method": "GET",
+        "status": 303,
+        "body": "<html>\r\n<head><title>303 See Other</title></head>\r\n<body>\r\n<center><h1>303 See Other</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 303,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-9": {
+      "nginx": {
+        "method": "GET",
+        "status": 303,
+        "body": "<html>\r\n<head><title>303 See Other</title></head>\r\n<body>\r\n<center><h1>303 See Other</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 303,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-9": {
+      "nginx": {
+        "method": "GET",
+        "status": 303,
+        "body": "<html>\r\n<head><title>303 See Other</title></head>\r\n<body>\r\n<center><h1>303 See Other</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 303,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-10": {
+      "nginx": {
+        "method": "GET",
+        "status": 303,
+        "body": "<html>\r\n<head><title>303 See Other</title></head>\r\n<body>\r\n<center><h1>303 See Other</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 303,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-10": {
+      "nginx": {
+        "method": "GET",
+        "status": 303,
+        "body": "<html>\r\n<head><title>303 See Other</title></head>\r\n<body>\r\n<center><h1>303 See Other</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 303,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-11": {
+      "nginx": {
+        "method": "GET",
+        "status": 303,
+        "body": "<html>\r\n<head><title>303 See Other</title></head>\r\n<body>\r\n<center><h1>303 See Other</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 303,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-11": {
+      "nginx": {
+        "method": "GET",
+        "status": 303,
+        "body": "<html>\r\n<head><title>303 See Other</title></head>\r\n<body>\r\n<center><h1>303 See Other</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 303,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-12": {
+      "nginx": {
+        "method": "GET",
+        "status": 307,
+        "body": "<html>\r\n<head><title>307 Temporary Redirect</title></head>\r\n<body>\r\n<center><h1>307 Temporary Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://other.test/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 307,
+        "body": "",
+        "Location": [
+          "https://other.test/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-12": {
+      "nginx": {
+        "method": "GET",
+        "status": 307,
+        "body": "<html>\r\n<head><title>307 Temporary Redirect</title></head>\r\n<body>\r\n<center><h1>307 Temporary Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://other.test/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 307,
+        "body": "",
+        "Location": [
+          "https://other.test/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-13": {
+      "nginx": {
+        "method": "GET",
+        "status": 307,
+        "body": "<html>\r\n<head><title>307 Temporary Redirect</title></head>\r\n<body>\r\n<center><h1>307 Temporary Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://other.test/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 307,
+        "body": "",
+        "Location": [
+          "https://other.test/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-13": {
+      "nginx": {
+        "method": "GET",
+        "status": 307,
+        "body": "<html>\r\n<head><title>307 Temporary Redirect</title></head>\r\n<body>\r\n<center><h1>307 Temporary Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://other.test/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 307,
+        "body": "",
+        "Location": [
+          "https://other.test/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-14": {
+      "nginx": {
+        "method": "GET",
+        "status": 307,
+        "body": "<html>\r\n<head><title>307 Temporary Redirect</title></head>\r\n<body>\r\n<center><h1>307 Temporary Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://other.test/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 307,
+        "body": "",
+        "Location": [
+          "https://other.test/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-14": {
+      "nginx": {
+        "method": "GET",
+        "status": 307,
+        "body": "<html>\r\n<head><title>307 Temporary Redirect</title></head>\r\n<body>\r\n<center><h1>307 Temporary Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://other.test/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 307,
+        "body": "",
+        "Location": [
+          "https://other.test/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-15": {
+      "nginx": {
+        "method": "GET",
+        "status": 307,
+        "body": "<html>\r\n<head><title>307 Temporary Redirect</title></head>\r\n<body>\r\n<center><h1>307 Temporary Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://other.test/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 307,
+        "body": "",
+        "Location": [
+          "https://other.test/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-15": {
+      "nginx": {
+        "method": "GET",
+        "status": 307,
+        "body": "<html>\r\n<head><title>307 Temporary Redirect</title></head>\r\n<body>\r\n<center><h1>307 Temporary Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://other.test/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 307,
+        "body": "",
+        "Location": [
+          "https://other.test/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-16": {
+      "nginx": {
+        "method": "GET",
+        "status": 308,
+        "body": "<html>\r\n<head><title>308 Permanent Redirect</title></head>\r\n<body>\r\n<center><h1>308 Permanent Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 308,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-16": {
+      "nginx": {
+        "method": "GET",
+        "status": 308,
+        "body": "<html>\r\n<head><title>308 Permanent Redirect</title></head>\r\n<body>\r\n<center><h1>308 Permanent Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 308,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-17": {
+      "nginx": {
+        "method": "GET",
+        "status": 308,
+        "body": "<html>\r\n<head><title>308 Permanent Redirect</title></head>\r\n<body>\r\n<center><h1>308 Permanent Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 308,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-17": {
+      "nginx": {
+        "method": "GET",
+        "status": 308,
+        "body": "<html>\r\n<head><title>308 Permanent Redirect</title></head>\r\n<body>\r\n<center><h1>308 Permanent Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 308,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-18": {
+      "nginx": {
+        "method": "GET",
+        "status": 308,
+        "body": "<html>\r\n<head><title>308 Permanent Redirect</title></head>\r\n<body>\r\n<center><h1>308 Permanent Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 308,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-18": {
+      "nginx": {
+        "method": "GET",
+        "status": 308,
+        "body": "<html>\r\n<head><title>308 Permanent Redirect</title></head>\r\n<body>\r\n<center><h1>308 Permanent Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 308,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-19": {
+      "nginx": {
+        "method": "GET",
+        "status": 308,
+        "body": "<html>\r\n<head><title>308 Permanent Redirect</title></head>\r\n<body>\r\n<center><h1>308 Permanent Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 308,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-19": {
+      "nginx": {
+        "method": "GET",
+        "status": 308,
+        "body": "<html>\r\n<head><title>308 Permanent Redirect</title></head>\r\n<body>\r\n<center><h1>308 Permanent Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 308,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing/client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-20": {
+      "nginx": {
+        "method": "GET",
+        "status": 404,
+        "body": "/target-20|target|/from-20?from=client",
+        "Location": [],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 404,
+        "body": "/target-20|target|/from-20?from=client",
+        "Location": [],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin",
+        "body"
+      ],
+      "differences": []
+    },
+    "/target-20": {
+      "nginx": {
+        "method": "GET",
+        "status": 200,
+        "body": "/target-20|client|/target-20?from=client",
+        "Location": [],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 200,
+        "body": "/target-20|client|/target-20?from=client",
+        "Location": [],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin",
+        "body"
+      ],
+      "differences": []
+    },
+    "/from-21": {
+      "nginx": {
+        "method": "GET",
+        "status": 200,
+        "body": "/target-21|target|/from-21?from=client",
+        "Location": [],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 200,
+        "body": "/target-21|target|/from-21?from=client",
+        "Location": [],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin",
+        "body"
+      ],
+      "differences": []
+    },
+    "/target-21": {
+      "nginx": {
+        "method": "GET",
+        "status": 200,
+        "body": "/target-21|client|/target-21?from=client",
+        "Location": [],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 200,
+        "body": "/target-21|client|/target-21?from=client",
+        "Location": [],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin",
+        "body"
+      ],
+      "differences": []
+    },
+    "/from-22": {
+      "nginx": {
+        "method": "GET",
+        "status": 307,
+        "body": "/target-22|target|/from-22?from=client",
+        "Location": [],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 307,
+        "body": "/target-22|target|/from-22?from=client",
+        "Location": [],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin",
+        "body"
+      ],
+      "differences": []
+    },
+    "/target-22": {
+      "nginx": {
+        "method": "GET",
+        "status": 200,
+        "body": "/target-22|client|/target-22?from=client",
+        "Location": [],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 200,
+        "body": "/target-22|client|/target-22?from=client",
+        "Location": [],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin",
+        "body"
+      ],
+      "differences": []
+    },
+    "/from-23": {
+      "nginx": {
+        "method": "GET",
+        "status": 418,
+        "body": "/target-23|target|/from-23?from=client",
+        "Location": [],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 418,
+        "body": "/target-23|target|/from-23?from=client",
+        "Location": [],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin",
+        "body"
+      ],
+      "differences": []
+    },
+    "/target-23": {
+      "nginx": {
+        "method": "GET",
+        "status": 200,
+        "body": "/target-23|client|/target-23?from=client",
+        "Location": [],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 200,
+        "body": "/target-23|client|/target-23?from=client",
+        "Location": [],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin",
+        "body"
+      ],
+      "differences": []
+    },
+    "/from-24": {
+      "nginx": {
+        "method": "GET",
+        "status": 404,
+        "body": "/target-24|target|/from-24?from=client",
+        "Location": [],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 404,
+        "body": "/target-24|target|/from-24?from=client",
+        "Location": [],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin",
+        "body"
+      ],
+      "differences": []
+    },
+    "/target-24": {
+      "nginx": {
+        "method": "GET",
+        "status": 410,
+        "body": "/target-24|client|/target-24?from=client",
+        "Location": [],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 410,
+        "body": "/target-24|client|/target-24?from=client",
+        "Location": [],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin",
+        "body"
+      ],
+      "differences": []
+    },
+    "/from-25": {
+      "nginx": {
+        "method": "GET",
+        "status": 200,
+        "body": "/target-25|target|/from-25?from=client",
+        "Location": [],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 200,
+        "body": "/target-25|target|/from-25?from=client",
+        "Location": [],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin",
+        "body"
+      ],
+      "differences": []
+    },
+    "/target-25": {
+      "nginx": {
+        "method": "GET",
+        "status": 410,
+        "body": "/target-25|client|/target-25?from=client",
+        "Location": [],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 410,
+        "body": "/target-25|client|/target-25?from=client",
+        "Location": [],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin",
+        "body"
+      ],
+      "differences": []
+    },
+    "/from-26": {
+      "nginx": {
+        "method": "GET",
+        "status": 307,
+        "body": "/target-26|target|/from-26?from=client",
+        "Location": [],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 307,
+        "body": "/target-26|target|/from-26?from=client",
+        "Location": [],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [
+          "normal"
+        ],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin",
+        "body"
+      ],
+      "differences": []
+    },
+    "/target-26": {
+      "nginx": {
+        "method": "GET",
+        "status": 410,
+        "body": "/target-26|client|/target-26?from=client",
+        "Location": [],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 410,
+        "body": "/target-26|client|/target-26?from=client",
+        "Location": [],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin",
+        "body"
+      ],
+      "differences": []
+    },
+    "/from-27": {
+      "nginx": {
+        "method": "GET",
+        "status": 418,
+        "body": "/target-27|target|/from-27?from=client",
+        "Location": [],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 418,
+        "body": "/target-27|target|/from-27?from=client",
+        "Location": [],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin",
+        "body"
+      ],
+      "differences": []
+    },
+    "/target-27": {
+      "nginx": {
+        "method": "GET",
+        "status": 410,
+        "body": "/target-27|client|/target-27?from=client",
+        "Location": [],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 410,
+        "body": "/target-27|client|/target-27?from=client",
+        "Location": [],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin",
+        "body"
+      ],
+      "differences": []
+    },
+    "/from-https": {
+      "nginx": {
+        "method": "GET",
+        "status": 301,
+        "body": "<html>\r\n<head><title>301 Moved Permanently</title></head>\r\n<body>\r\n<center><h1>301 Moved Permanently</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://app.test/from-https?from=client"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 301,
+        "body": "",
+        "Location": [
+          "https://app.test/from-https?from=client"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-https": {
+      "nginx": {
+        "method": "GET",
+        "status": 301,
+        "body": "<html>\r\n<head><title>301 Moved Permanently</title></head>\r\n<body>\r\n<center><h1>301 Moved Permanently</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://app.test/target-https?from=client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 301,
+        "body": "",
+        "Location": [
+          "https://app.test/target-https?from=client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-relative": {
+      "nginx": {
+        "method": "GET",
+        "status": 308,
+        "body": "<html>\r\n<head><title>308 Permanent Redirect</title></head>\r\n<body>\r\n<center><h1>308 Permanent Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "/landing"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 308,
+        "body": "",
+        "Location": [
+          "/landing"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-relative": {
+      "nginx": {
+        "method": "GET",
+        "status": 308,
+        "body": "<html>\r\n<head><title>308 Permanent Redirect</title></head>\r\n<body>\r\n<center><h1>308 Permanent Redirect</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "/landing"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 308,
+        "body": "",
+        "Location": [
+          "/landing"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-method": {
+      "nginx": {
+        "method": "POST",
+        "status": 302,
+        "body": "<html>\r\n<head><title>302 Found</title></head>\r\n<body>\r\n<center><h1>302 Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing"
+        ],
+        "X-Query": [
+          "GET|target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "POST",
+        "status": 302,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing"
+        ],
+        "X-Query": [
+          "GET|target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-method": {
+      "nginx": {
+        "method": "GET",
+        "status": 302,
+        "body": "<html>\r\n<head><title>302 Found</title></head>\r\n<body>\r\n<center><h1>302 Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "http://app.test:PORT/landing"
+        ],
+        "X-Query": [
+          "GET|client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 302,
+        "body": "",
+        "Location": [
+          "http://app.test:PORT/landing"
+        ],
+        "X-Query": [
+          "GET|client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-path-relative": {
+      "nginx": {
+        "method": "GET",
+        "status": 303,
+        "body": "<html>\r\n<head><title>303 See Other</title></head>\r\n<body>\r\n<center><h1>303 See Other</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "help?from=target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 303,
+        "body": "",
+        "Location": [
+          "help?from=target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-path-relative": {
+      "nginx": {
+        "method": "GET",
+        "status": 303,
+        "body": "<html>\r\n<head><title>303 See Other</title></head>\r\n<body>\r\n<center><h1>303 See Other</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "help?from=client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 303,
+        "body": "",
+        "Location": [
+          "help?from=client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/from-url-only": {
+      "nginx": {
+        "method": "GET",
+        "status": 302,
+        "body": "<html>\r\n<head><title>302 Found</title></head>\r\n<body>\r\n<center><h1>302 Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://external.test/help?from=target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 302,
+        "body": "",
+        "Location": [
+          "https://external.test/help?from=target"
+        ],
+        "X-Query": [
+          "target"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    },
+    "/target-url-only": {
+      "nginx": {
+        "method": "GET",
+        "status": 302,
+        "body": "<html>\r\n<head><title>302 Found</title></head>\r\n<body>\r\n<center><h1>302 Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n",
+        "Location": [
+          "https://external.test/help?from=client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "gateaegis": {
+        "method": "GET",
+        "status": 302,
+        "body": "",
+        "Location": [
+          "https://external.test/help?from=client"
+        ],
+        "X-Query": [
+          "client"
+        ],
+        "X-Normal": [],
+        "X-Origin": []
+      },
+      "compared": [
+        "status",
+        "Location",
+        "X-Query",
+        "X-Normal",
+        "X-Origin"
+      ],
+      "differences": []
+    }
+  }
+}

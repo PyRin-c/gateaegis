@@ -1,0 +1,49 @@
+case,host,method,path,fields,nginx,gateaegis,match
+file,app.test,GET,/a.txt,status body content-length accept-ranges,200 0123456789 10 bytes,200 0123456789 10 bytes,1
+mime,app.test,GET,/a.txt,status content-type vary,200 text/plain -,200 text/plain; charset=utf-8 Accept-Encoding,0
+unknown-extension,app.test,GET,/asset.unknown,status content-type,200 text/plain,200 application/octet-stream,0
+head,app.test,HEAD,/a.txt,status content-length body,200 10 ,200 10 ,1
+range,app.test,GET,/a.txt,status content-range body,206 bytes 2-5/10 2345,206 bytes 2-5/10 2345,1
+suffix-range,app.test,GET,/a.txt,status content-range body,206 bytes 7-9/10 789,206 bytes 7-9/10 789,1
+unsatisfiable-range,app.test,GET,/a.txt,status content-range,416 bytes */10,416 bytes */10,1
+head-range,app.test,HEAD,/a.txt,status content-range content-length,206 bytes 1-3/10 3,200 - 10,0
+if-range,app.test,GET,/a.txt,status body,206 2345,206 2345,1
+if-none-match,app.test,GET,/a.txt,status,304,304,1
+if-modified-since,app.test,GET,/a.txt,status,304,304,1
+if-match,app.test,GET,/a.txt,status,412,200,0
+if-unmodified-since,app.test,GET,/a.txt,status,412,200,0
+precompressed,app.test,GET,/a.txt,status representation body,200 identity 0123456789,200 gzip 0123456789,0
+folder,app.test,GET,/dir?q=1,status location,301 http://app.test:PORT/dir/?q=1,404 -,0
+folder-index,app.test,GET,/dir/,status body,200 directory,200 directory,1
+empty-folder,app.test,GET,/empty/,status,403,404,0
+multiple-index,app.test,GET,/second/,status,200,404,0
+index-routing,app.test,GET,/reroute/,status body,200 routed,200 disk,0
+missing,app.test,GET,/missing.txt,status,404,404,1
+static-post,app.test,POST,/a.txt,status allow,405 -,"405 GET, HEAD",0
+alias,app.test,GET,/assets/a.txt,status body,200 0123456789,200 0123456789,1
+spa,app.test,GET,/spa/item,status body,200 home,200 home,1
+error-page,app.test,GET,/err/missing,status body,404 error,404 error,1
+plain-host,solo.test,GET,/,status body,200 solo,200 solo,1
+server-root,solo.test,GET,/a.txt,status body,200 0123456789,200 [GateAegis default],0
+server-return,moved.test,GET,/special,status location,301 https://new.test/,200 -,0
+unknown-host,unlisted.test,GET,/a.txt,status body,200 0123456789,200 [GateAegis default],0
+wildcard,a.wild.test,GET,/,status body,200 wild,200 wild,1
+multi-wildcard,a.b.wild.test,GET,/,status body,200 wild,200 [GateAegis default],0
+add-header,app.test,GET,/fixed,status x-site body,200 demo fixed,200 demo fixed,1
+variable-header,app.test,GET,/var?q=one,status x-args x-query,200 q=one one,200 q=one $arg_q,0
+return-vars,app.test,GET,/echo?q=one,status body,200 app.test/echo?q=one,200 $host$request_uri,0
+relative-redirect,app.test,GET,/rel,status location,302 http://app.test:PORT/next,302 /next,0
+rewrite,app.test,GET,/old/item?q=1,status location,301 http://app.test:PORT/new/item?q=1,301 /new/item?q=1,0
+regex,app.test,GET,/file.JPG,status body,200 regex,200 regex,1
+priority,app.test,GET,/images/file.JPG,status body,200 prefix,200 prefix,1
+proxy-default-headers,app.test,GET,/headers,status body,200 127.0.0.1:ORIGIN|-|-|-,200 app.test|http|-|127.0.0.1,0
+proxy-explicit-headers,app.test,GET,/headers/set?p=1,status body,200 app.test|http|/headers/set?p=1|127.0.0.1,200 app.test|http|/headers/set?p=1|127.0.0.1,1
+proxy-prefix,app.test,GET,/api/hello?q=1,status body,200 /hello?q=1,200 /hello?q=1,1
+proxy-no-slash,app.test,GET,/api,status location,301 http://app.test:PORT/api/,404 -,0
+proxy-redirect,app.test,GET,/jump,status location set-cookie,200 http://app.test:PORT/next sid=example; Path=/app/,200 http://127.0.0.1:ORIGIN/next sid=example; Path=/app/,0
+proxy-503,app.test,GET,/failure,status body,503 busy,503 busy,1
+proxy-intercept,error.test,GET,/failure,status body,503 busy,503 error,0
+proxy-post,app.test,POST,/post,status body,200 1024,200 1024,1
+proxy-large-post,app.test,POST,/post,status,413,200,0
+cache-first,app.test,GET,/cached,status body,200 origin-1,200 origin-1,1
+cache-second,app.test,GET,/cached,status body,200 origin-1,200 origin-1,1
