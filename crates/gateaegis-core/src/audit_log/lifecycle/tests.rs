@@ -13,25 +13,26 @@ struct Fixture {
     export: PathBuf,
 }
 
+fn restricted(root: &Path, name: &str) -> PathBuf {
+    let path = root.join(name);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(&path).unwrap();
+    path
+}
+
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let restricted = |name| {
-            let path = root.path().join(name);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt as _;
-                fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-            }
-            #[cfg(not(unix))]
-            fs::create_dir(&path).unwrap();
-            path
-        };
-        let local = restricted("local");
-        let external = restricted("independent");
-        let archive = restricted("archive");
-        let backup = restricted("backup");
-        let export = restricted("export");
+        let local = restricted(root.path(), "local");
+        let external = restricted(root.path(), "independent");
+        let archive = restricted(root.path(), "archive");
+        let backup = restricted(root.path(), "backup");
+        let export = restricted(root.path(), "export");
         let key = root.path().join("key");
         storage::publish(&key, &mut &[42; 32][..], false).unwrap();
         let config = AuditLogConfig {
@@ -339,6 +340,171 @@ fn checkpoint_failure_latches_writer_and_preserves_the_last_head() {
             .run_write(|j| j.append(event("started", None), 200))
             .is_ok()
     );
+}
+
+#[test]
+fn preflight_leaves_checkpoint_reads_to_the_live_writer() {
+    let f = Fixture::new();
+    initialize(&f.config, None).unwrap();
+    let log = f.logger();
+    let path = &f.options().checkpoint_file;
+    let saved = f.export.join("head");
+    fs::rename(path, &saved).unwrap();
+    // A locked journal is checked by its writer. Offline preflight must still
+    // report the missing checkpoint.
+    f.config.preflight().unwrap();
+    fs::rename(&saved, path).unwrap();
+    log.run_write(|j| j.append(event("denied", None), 100))
+        .unwrap();
+    fs::rename(path, &saved).unwrap();
+    drop(log);
+    assert!(f.config.preflight().is_err());
+    fs::rename(&saved, path).unwrap();
+    f.config.preflight().unwrap();
+}
+
+#[test]
+fn restore_to_new_directories_and_resume_an_interrupted_copy() {
+    let f = Fixture::new();
+    initialize(&f.config, None).unwrap();
+    let log = f.logger();
+    log.run_write(|j| {
+        for now in [100, 200] {
+            j.append(event("denied", None), now)?;
+            j.seal(now)?;
+        }
+        j.append(event("denied", None), 300)
+    })
+    .unwrap();
+    drop(log);
+    let tip = backup(&f.config, &f.backup).unwrap();
+    let original_store = Store::new(&f.config).unwrap();
+    let keys: Vec<_> = original_store
+        .local
+        .segments()
+        .unwrap()
+        .into_keys()
+        .collect();
+    for name in ["fresh", "interrupted"] {
+        let mut config = f.config.clone();
+        config.path = restricted(f.root.path(), name).join("audit.jsonl");
+        let store = Store::new(&config).unwrap();
+        assert!(!store.local.marker().exists());
+        if name == "interrupted" {
+            // The first segment and marker survive a collision on the second copy.
+            let obstruction = store.local.segment(keys[1]);
+            storage::publish(&obstruction, &mut &b"obstruction"[..], false).unwrap();
+            assert!(restore(&config, &f.backup).is_err());
+            assert!(store.local.marker().exists());
+            assert!(store.local.segment(keys[0]).exists());
+            assert_eq!(config.path.metadata().unwrap().len(), 0);
+            assert!(AuditLog::open(&config).is_err());
+            fs::rename(obstruction, f.export.join("quarantined-segment")).unwrap();
+        }
+        assert_eq!(restore(&config, &f.backup).unwrap(), tip);
+        assert_eq!(verify_lifecycle(&config, None, None).unwrap(), tip);
+        assert!(AuditLog::open(&config).is_ok());
+    }
+}
+
+#[test]
+fn oversized_legacy_history_is_sealed_as_one_segment() {
+    let f = Fixture::new();
+    let mut legacy = f.config.clone();
+    legacy.lifecycle = None;
+    let log = AuditLog::open(&legacy).unwrap();
+    log.run_write(|j| {
+        for _ in 0..40 {
+            j.append(event("denied", None), 100)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    drop(log);
+    let length = legacy.path.metadata().unwrap().len();
+    assert!(length > f.options().max_segment_bytes);
+    let tip = crate::audit_log::verify(&legacy.path, &legacy.key_file, None).unwrap();
+    initialize(&f.config, Some(&tip)).unwrap();
+    let log = f.logger();
+    assert_eq!(
+        log.run_write(|j| j.append(event("denied", None), 200))
+            .unwrap(),
+        42
+    );
+    drop(log);
+    let store = Store::new(&f.config).unwrap();
+    let segments = store.local.segments().unwrap();
+    assert_eq!(segments.len(), 1);
+    assert!(segments[&41].metadata().unwrap().len() > length);
+    verify_lifecycle(&f.config, Some(&tip), None).unwrap();
+}
+
+#[tokio::test]
+async fn server_idle_maintenance_rotates_updates_metrics_and_latches_failure() {
+    use crate::ServerBuilder;
+    use crate::config::{Config, ListenerConfig};
+    use std::time::Duration;
+
+    let mut f = Fixture::new();
+    f.config.lifecycle.as_mut().unwrap().max_age_seconds = 1;
+    initialize(&f.config, None).unwrap();
+    let log = f.logger();
+    log.run_write(|j| j.append(event("denied", None), 100))
+        .unwrap();
+    drop(log);
+    let mut config = Config {
+        listeners: vec![ListenerConfig {
+            id: "local".into(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    config.server.audit_log = Some(f.config.clone());
+    let server = ServerBuilder::new(config)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    let metrics = server.metrics();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rendered = metrics.render_prometheus();
+            if rendered.contains("gateaegis_audit_rotations_total 1\n")
+                && rendered.contains("gateaegis_audit_checkpoint_sequence 2\n")
+            {
+                assert!(rendered.contains("gateaegis_audit_unavailable 0\n"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(Store::new(&f.config).unwrap().local.segment(2).exists());
+    let anchor = &f.options().checkpoint_file;
+    let saved = f.export.join("head");
+    fs::rename(anchor, &saved).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rendered = metrics.render_prometheus();
+            if rendered.contains("gateaegis_audit_log_failures_total 1\n") {
+                assert!(rendered.contains("gateaegis_audit_unavailable 1\n"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(metrics);
+    tokio::time::timeout(Duration::from_secs(10), server.shutdown_gracefully())
+        .await
+        .unwrap()
+        .unwrap();
+    fs::rename(&saved, anchor).unwrap();
+    assert_eq!(inspect(&f.config).unwrap().sealed_segments, 1);
 }
 
 #[tokio::test]

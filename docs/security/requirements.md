@@ -15,7 +15,7 @@
 | SEC-007 | Release integrity and provenance | [Signed build and SBOM verification](release-verification.md) for a specific tag |
 | SEC-008 | Inference admission and stream lifetime | Model authorization, bounded generation, budget settlement, cancellation, first output deadlines, telemetry fallback, worker isolation through reloads and tenant-scoped KV estimates |
 | SEC-009 | Aegis Guard configuration gate | Effective route checks, ACL bounds, reload generation retention, Fleet rejection, and secret-free policy diagnostics |
-| SEC-012 | Long-term audit integrity and recovery | Segment continuity, independent checkpoints, verified retention and restore, key history, and mutation refusal. [Operations](../audit-lifecycle.md) |
+| SEC-012 | Long-term audit integrity and recovery | Segment continuity, live checkpoint verification, independent checkpoints, verified retention and restore, key-history redaction, and Fleet recovery after a confirmed audit refusal. [Operations](../audit-lifecycle.md) |
 
 ## Reproduce the CI checks
 

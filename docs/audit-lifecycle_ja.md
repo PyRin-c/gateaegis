@@ -44,6 +44,8 @@ gateaegis audit --config gateaegis.toml backup --destination /secure-backups/gat
 
 ローカル記録を同期してから独立チェックポイントを更新します。既存の書き込みキューの上限を維持し、保存障害後はそのプロセスで監査書き込みを停止します。`gateaegis_audit_log_failures_total`、`gateaegis_audit_unavailable`、`gateaegis_audit_checkpoint_sequence`、`gateaegis_audit_rotations_total` と `gateaegis::audit` のエラーを監視します。意図の保存に失敗した管理操作は拒否されます。反映後に結果の保存が失敗した場合は、現在の世代や対象リソースを確認してから再試行してください。
 
+`check --syntax-only` は、ジャーナル、チェックポイント、アーカイブのディレクトリが未作成でも、同一または包含するパスを拒否します。起動時には保管場所とチェーンも検証します。稼働中、設定プリフライトはロックを保持するライターにチェックポイントの読み取りを委ねます。`config diff` は現行鍵と履歴鍵のファイルパスをマスキングします。
+
 ## 障害調査と復元
 
 1. サービスを停止し、保管管理者がマウント、権限、独立して保持した最新のチェックポイントを確認します。元の記録を保全し、破損したファイルは制限済みの調査用領域へ隔離します。保守中はアクティブファイル名とロック、マーカーを維持します。

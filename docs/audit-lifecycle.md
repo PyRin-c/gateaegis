@@ -44,6 +44,8 @@ gateaegis audit --config gateaegis.toml backup --destination /secure-backups/gat
 
 The writer syncs the local record before advancing the independent checkpoint. It retains the existing bounded write admission and latches storage failures. Watch `gateaegis_audit_log_failures_total`, `gateaegis_audit_unavailable`, `gateaegis_audit_checkpoint_sequence`, and `gateaegis_audit_rotations_total`, and route `gateaegis::audit` errors to your alerting system. An intent persistence failure refuses the management change. A completion failure can occur after publication. Check the live generation or affected resource and the journal before retrying.
 
+`check --syntax-only` rejects overlapping journal, checkpoint and archive directories before their creation. Startup still verifies the live storage and chain. While the service holds the journal lock, configuration preflight leaves checkpoint reads to the writer. `config diff` masks both the current key-file path and historical key paths.
+
 ## Investigate and resume
 
 1. Stop the service. Have the storage owner check mounts, permissions, and the most recent independently retained checkpoint. Preserve the original journal and copy any damaged files into restricted incident storage. Keep the active filename and lifecycle lock and marker in place during maintenance.

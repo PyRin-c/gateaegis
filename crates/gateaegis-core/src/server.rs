@@ -2749,17 +2749,10 @@ impl ReloadController {
         };
         if let (Some(event), Some(log)) = (audit, &self.metrics.audit_log) {
             event.generation = active_generation;
-            log.begin_mutation(event).await.map_err(|source| {
-                if self.aegis_policy.is_some() {
-                    reject(Error::AegisAuditUnavailable {
-                        active_generation: Some(active_generation),
-                    })
-                } else {
-                    reject(Error::Io {
-                        context: "persisting reload audit intent".into(),
-                        source,
-                    })
-                }
+            log.begin_mutation(event).await.map_err(|_| {
+                reject(Error::AegisAuditUnavailable {
+                    active_generation: Some(active_generation),
+                })
             })?;
         }
         if generation.is_some_and(|expected| expected != active_generation) {

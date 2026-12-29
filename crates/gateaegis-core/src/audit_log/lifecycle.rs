@@ -256,7 +256,8 @@ pub fn initialize(config: &AuditLogConfig, expected: Option<&str>) -> io::Result
 
 pub(super) fn preflight(config: &AuditLogConfig) -> io::Result<()> {
     let store = Store::new(config)?;
-    store.checkpoint()?;
+    // A live writer owns the lock and verifies its checkpoint. Opening that
+    // file here could race its atomic replacement or prevent it on Windows.
     match store.lock() {
         Ok(_lock) => store.verified(None).map(|_| ()),
         Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(()),
