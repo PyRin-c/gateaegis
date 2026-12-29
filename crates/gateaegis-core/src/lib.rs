@@ -45,6 +45,7 @@ pub mod receipts;
 pub mod router;
 pub mod security_log;
 pub mod server;
+pub mod signed_policy;
 pub mod ssrf;
 pub mod static_files;
 pub mod stream;

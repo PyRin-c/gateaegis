@@ -14,10 +14,11 @@ use crate::config::{Config, ListenerConfig, ListenerProtocol, RouteAction, Route
 use crate::http_sec::{IpNet, validate_and_normalize_path};
 use crate::proxy::UpstreamScheme;
 use crate::router::{RouteTable, path_prefix_matches};
+use crate::signed_policy::PolicyIdentity;
 
 pub mod migration_diff;
 
-const MAX_POLICY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_POLICY_BYTES: usize = 64 * 1024;
 const MAX_SCOPES: usize = 64;
 const MAX_NETWORKS: usize = 128;
 const MAX_PROBES: usize = 4096;
@@ -184,6 +185,7 @@ struct ProtectedScope {
 
 /// Validated policy loaded from a trusted startup input separate from [`Config`].
 pub struct AegisPolicy {
+    verified: Option<PolicyIdentity>,
     mode: PolicyMode,
     require_audit_log: bool,
     require_security_log: bool,
@@ -243,6 +245,9 @@ pub struct PolicyReport {
     pub allowed: bool,
     /// Stable findings in deterministic order.
     pub findings: BTreeSet<PolicyFinding>,
+    /// Signature-verified policy pinned to this evaluation, when enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<Box<PolicyIdentity>>,
 }
 
 impl PolicyReport {
@@ -258,6 +263,7 @@ impl PolicyReport {
 
     pub(crate) fn trace(&self, source: &'static str, generation: u64) {
         tracing::info!(source, generation, mode = ?self.mode, reason = self.decision_code(),
+            verified = ?self.verified,
             findings = self.findings.len(), "Aegis Guard evaluated configuration");
         for finding in &self.findings {
             tracing::warn!(source, generation, scope = ?finding.scope, listener = ?finding.listener,
@@ -290,7 +296,7 @@ impl PolicyReport {
                     endpoint: source,
                     operation: "aegis_policy_check",
                     target: "configuration",
-                    target_id: None,
+                    target_id: self.verified.as_deref().map(PolicyIdentity::audit_label),
                     result: action,
                     reason: self.decision_code(),
                     generation,
@@ -323,6 +329,15 @@ pub struct PolicyDiff {
 }
 
 impl AegisPolicy {
+    pub(crate) fn with_verified_identity(mut self, identity: PolicyIdentity) -> Self {
+        self.verified = Some(identity);
+        self
+    }
+
+    pub(crate) fn verified_identity(&self) -> Option<&PolicyIdentity> {
+        self.verified.as_ref()
+    }
+
     /// Read one bounded TOML policy document. Includes are disallowed.
     pub fn load_file(path: &Path) -> Result<Self, PolicyInputError> {
         if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
@@ -366,6 +381,7 @@ impl AegisPolicy {
             .map(|(index, scope)| compile_scope(scope, index))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
+            verified: None,
             mode: doc.mode,
             require_audit_log: doc.require_audit_log,
             require_security_log: doc.require_security_log,
@@ -450,6 +466,7 @@ impl AegisPolicy {
             PolicyMode::Strict => findings.is_empty(),
         };
         PolicyReport {
+            verified: self.verified.clone().map(Box::new),
             mode: self.mode,
             allowed,
             findings,

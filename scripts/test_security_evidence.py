@@ -25,6 +25,7 @@ class EvidenceTests(unittest.TestCase):
         by_id = {r["id"]: r["result"] for r in result["requirements"]}
         self.assertEqual(by_id["SEC-007"], "requires-tag-verification")
         self.assertEqual(by_id["SEC-009"], "passed")
+        self.assertEqual(by_id["SEC-010"], "passed")
         self.assertEqual(by_id["SEC-013"], "passed")
         self.assertEqual(sum(s == "passed" for s in by_id.values()), len(self.records) - 1)
 
@@ -39,6 +40,16 @@ class EvidenceTests(unittest.TestCase):
                 observed = next(item for item in result["requirements"] if item["id"] == "SEC-013")
                 self.assertEqual(observed["result"], "failed")
                 self.assertFalse(result["ci_checks_passed"])
+
+    def test_signed_policy_evidence_requires_the_fleet_refusal_case(self):
+        control = next(row for row in self.records if row["id"] == "SEC-010")
+        full_name = next(ref.partition("::")[2] for ref in control["tests"]
+                         if ref.endswith("signed_fleet_refusal_restores_disk_and_reports_active_policy"))
+        log = self.log.replace(f"test {full_name} ... ok", "")
+        result = assess(self.records, log + self.summary, 0, 0)
+        self.assertFalse(result["ci_checks_passed"])
+        verified = next(row for row in result["requirements"] if row["id"] == "SEC-010")
+        self.assertEqual(verified["result"], "failed")
 
     def test_missing_duplicate_ignored_or_different_module_fails(self):
         name = self.names[0]

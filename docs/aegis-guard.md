@@ -18,6 +18,8 @@ Put the policy in a directory owned by the policy administrator. Protect the fil
 
 Configure `--aegis-policy` in the service definition. The policy file is a single TOML document, limited to 64 KiB. A specified file must load and validate in every mode. The server fixes the loaded policy for its process lifetime. Changing it requires an authorized restart. Deployments that omit the option retain their existing behavior. Library callers can pass the validated policy through `ServerBuilder::with_aegis_policy`.
 
+Set `--require-signed-policy` and configure separate verification trust and revision state to require a signed policy at startup. [Signed policy operations](signed-aegis-policy.md)
+
 | Mode | Effect |
 | --- | --- |
 | `observe` | Reports violations and unknowns. Ordinary validation still applies. |

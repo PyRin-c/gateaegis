@@ -4,6 +4,7 @@
 
 mod fleet;
 mod migration_security;
+mod policy;
 mod receipt;
 mod site;
 
@@ -15,7 +16,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use gateaegis_core::admin::AdminClient;
-use gateaegis_core::aegis_guard::{AegisPolicy, PolicyInputError, PolicyReport};
+use gateaegis_core::aegis_guard::PolicyReport;
 use gateaegis_core::cache::PurgeMode;
 use gateaegis_core::config::Config;
 use gateaegis_core::config_inspect::{
@@ -71,14 +72,18 @@ enum Commands {
     },
     /// Create local HTTPS sites, issue device identities and renew server certificates.
     Site(Box<site::Command>),
+    /// Sign, verify and administer Aegis Guard policy trust.
+    Policy {
+        #[command(subcommand)]
+        action: policy::Action,
+    },
     /// Run GateAegis in the foreground using the specified configuration file.
     Run {
         /// Path to `gateaegis.toml`.
         #[arg(short, long)]
         config: PathBuf,
-        /// Independently managed Aegis Guard policy, fixed for the life of the server.
-        #[arg(long)]
-        aegis_policy: Option<PathBuf>,
+        #[command(flatten)]
+        policy: policy::PolicyArgs,
     },
     /// Validate configuration syntax, semantics, TLS policies, and certificate diagnostics.
     #[command(
@@ -91,9 +96,8 @@ enum Commands {
         /// Validate TOML syntax and schema semantics only (skip reading PEM files / disk roots).
         #[arg(long)]
         syntax_only: bool,
-        /// Independently managed Aegis Guard policy to evaluate.
-        #[arg(long)]
-        aegis_policy: Option<PathBuf>,
+        #[command(flatten)]
+        policy: policy::PolicyArgs,
         /// Emit a machine-readable validation and Aegis Guard result.
         #[arg(long)]
         json: bool,
@@ -377,9 +381,8 @@ enum ConfigAction {
         /// Return a failure exit code when replay `expect` values do not match.
         #[arg(long)]
         fail_on_expectation: bool,
-        /// Evaluate both configurations against this Aegis Guard policy.
-        #[arg(long)]
-        aegis_policy: Option<PathBuf>,
+        #[command(flatten)]
+        policy: policy::PolicyArgs,
     },
 }
 
@@ -473,6 +476,7 @@ async fn main() -> ExitCode {
     match cli.command {
         Commands::Fleet { action } => Box::pin(fleet::execute(action)).await,
         Commands::Site(command) => report("site", Box::pin(site::run(*command)).await),
+        Commands::Policy { action } => policy::execute(action),
         Commands::Version => {
             println!("gateaegis {}", env!("CARGO_PKG_VERSION"));
             println!(
@@ -483,9 +487,9 @@ async fn main() -> ExitCode {
         Commands::Check {
             config,
             syntax_only,
-            aegis_policy,
+            policy,
             json,
-        } => run_check(&config, syntax_only, aegis_policy.as_deref(), json),
+        } => run_check(&config, syntax_only, &policy, json),
         Commands::Reload {
             config,
             force_ticket_rotation,
@@ -630,14 +634,14 @@ async fn main() -> ExitCode {
                 replay,
                 json,
                 fail_on_expectation,
-                aegis_policy,
+                policy,
             } => run_config_diff(
                 &old,
                 &new,
                 replay.as_deref(),
                 json,
                 fail_on_expectation,
-                aegis_policy.as_deref(),
+                &policy,
             ),
         },
         Commands::Plugin { action } => match action {
@@ -675,10 +679,7 @@ async fn main() -> ExitCode {
                 }
             },
         },
-        Commands::Run {
-            config,
-            aegis_policy,
-        } => Box::pin(run_server(&config, aegis_policy.as_deref())).await,
+        Commands::Run { config, policy } => Box::pin(run_server(&config, policy)).await,
     }
 }
 
@@ -830,6 +831,9 @@ async fn run_status(path: &Path, raw_metrics: bool) -> ExitCode {
         "status: {} (generation={})",
         health.status, health.generation
     );
+    if let Some(identity) = health.verified_policy {
+        print_verified_policy(&identity);
+    }
     if raw_metrics {
         print!("{metrics}");
     } else {
@@ -1065,9 +1069,9 @@ fn run_config_diff(
     replay_path: Option<&Path>,
     json: bool,
     fail_on_expectation: bool,
-    policy_path: Option<&Path>,
+    policy_args: &policy::PolicyArgs,
 ) -> ExitCode {
-    let policy = match load_aegis_policy(policy_path, json) {
+    let policy = match policy_args.load(json) {
         Ok(policy) => policy,
         Err(status) => return status,
     };
@@ -1105,7 +1109,7 @@ fn run_config_diff(
             return config_command_error("config diff", &err, policy.is_some(), json);
         }
     };
-    report.aegis_guard = policy.map(|policy| policy.diff(&old, &new));
+    report.aegis_guard = policy.map(|policy| policy.policy().diff(&old, &new));
     let status = if report
         .aegis_guard
         .as_ref()
@@ -1480,19 +1484,6 @@ fn run_plugin_trust_list(path: &Path, json: bool) -> ExitCode {
 
 const POLICY_REJECTED: u8 = 2;
 
-fn load_aegis_policy(path: Option<&Path>, json: bool) -> Result<Option<AegisPolicy>, ExitCode> {
-    path.map(AegisPolicy::load_file)
-        .transpose()
-        .map_err(|err: PolicyInputError| {
-            if json {
-                let _ = print_json_report(&serde_json::json!({"error": err}), "Aegis Guard");
-            } else {
-                eprintln!("Aegis Guard policy FAILED ({err})");
-            }
-            ExitCode::FAILURE
-        })
-}
-
 fn config_command_error(
     label: &str,
     err: &gateaegis_core::Error,
@@ -1510,6 +1501,9 @@ fn config_command_error(
 }
 
 fn print_policy_report(report: &PolicyReport) {
+    if let Some(identity) = &report.verified {
+        print_verified_policy(identity);
+    }
     println!(
         "Aegis Guard mode={:?} allowed={}",
         report.mode, report.allowed
@@ -1522,8 +1516,20 @@ fn print_policy_report(report: &PolicyReport) {
     }
 }
 
-fn run_check(path: &Path, syntax_only: bool, policy_path: Option<&Path>, json: bool) -> ExitCode {
-    let policy = match load_aegis_policy(policy_path, json) {
+fn print_verified_policy(identity: &gateaegis_core::signed_policy::PolicyIdentity) {
+    println!(
+        "Aegis Guard signature verified id={} revision={} key_id={} sha256={}",
+        identity.id, identity.revision, identity.key_id, identity.sha256
+    );
+}
+
+fn run_check(
+    path: &Path,
+    syntax_only: bool,
+    policy_args: &policy::PolicyArgs,
+    json: bool,
+) -> ExitCode {
+    let policy = match policy_args.load(json) {
         Ok(policy) => policy,
         Err(status) => return status,
     };
@@ -1533,7 +1539,7 @@ fn run_check(path: &Path, syntax_only: bool, policy_path: Option<&Path>, json: b
             return config_command_error("configuration check", &err, policy.is_some(), json);
         }
     };
-    let policy_report = policy.as_ref().map(|policy| policy.evaluate(&cfg));
+    let policy_report = policy.as_ref().map(|policy| policy.policy().evaluate(&cfg));
     if let Some(report) = &policy_report {
         if !json {
             print_policy_report(report);
@@ -1625,10 +1631,10 @@ fn print_inspection_diagnostics(config: &Config) {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn run_server(path: &Path, policy_path: Option<&Path>) -> ExitCode {
+async fn run_server(path: &Path, policy_args: policy::PolicyArgs) -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
-    let policy = match load_aegis_policy(policy_path, false) {
+    let policy = match policy_args.load(false) {
         Ok(policy) => policy,
         Err(status) => return status,
     };
@@ -1645,7 +1651,7 @@ async fn run_server(path: &Path, policy_path: Option<&Path>) -> ExitCode {
     let guarded = policy.is_some();
     let builder = ServerBuilder::new(cfg).with_config_path(path);
     let builder = if let Some(policy) = policy {
-        builder.with_aegis_policy(policy)
+        policy.apply(builder)
     } else {
         builder
     };
@@ -1678,8 +1684,13 @@ async fn run_server(path: &Path, policy_path: Option<&Path>) -> ExitCode {
     let handle = match server.start().await {
         Ok(handle) => handle,
         Err(err) => {
+            let verified = match &err {
+                gateaegis_core::Error::SignedPolicy(err) => err.verified.as_deref(),
+                _ => None,
+            };
             tracing::error!(
                 reason = err.log_code(),
+                ?verified,
                 "failed to start GateAegis listeners"
             );
             return ExitCode::FAILURE;

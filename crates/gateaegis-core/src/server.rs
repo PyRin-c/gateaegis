@@ -175,6 +175,7 @@ pub struct ServerBuilder {
     config: Config,
     config_path: Option<PathBuf>,
     aegis_policy: Option<Arc<crate::aegis_guard::AegisPolicy>>,
+    signed_policy: Option<Box<crate::signed_policy::VerifiedPolicy>>,
     handler: Option<Arc<dyn ErasedProxyHandler>>,
     in_memory: InMemoryTlsOverrides,
 }
@@ -186,6 +187,7 @@ impl ServerBuilder {
             config,
             config_path: None,
             aegis_policy: None,
+            signed_policy: None,
             handler: None,
             in_memory: InMemoryTlsOverrides {
                 certs: Vec::new(),
@@ -255,6 +257,18 @@ impl ServerBuilder {
     #[must_use]
     pub fn with_aegis_policy(mut self, policy: crate::aegis_guard::AegisPolicy) -> Self {
         self.aegis_policy = Some(Arc::new(policy));
+        self.signed_policy = None;
+        self
+    }
+
+    /// Require a verified signed policy and a durable revision check at activation.
+    #[must_use]
+    pub fn with_signed_aegis_policy(
+        mut self,
+        policy: crate::signed_policy::VerifiedPolicy,
+    ) -> Self {
+        self.aegis_policy = Some(policy.shared_policy());
+        self.signed_policy = Some(Box::new(policy));
         self
     }
 
@@ -484,6 +498,7 @@ impl ServerBuilder {
         Ok(Server {
             config_path: self.config_path,
             aegis_policy: self.aegis_policy,
+            signed_policy: self.signed_policy,
             startup_policy,
             handler: self.handler,
             snapshot: Arc::new(ArcSwap::from_pointee(snapshot)),
@@ -2501,6 +2516,9 @@ pub struct ReloadFailure {
 pub struct ReloadController {
     snapshot: Arc<ArcSwap<DataPlaneSnapshot>>,
     aegis_policy: Option<Arc<crate::aegis_guard::AegisPolicy>>,
+    signed_policy_lease: Option<crate::signed_policy::StateLease>,
+    policy_instance: Option<String>,
+    policy_activation: Option<watch::Receiver<bool>>,
     stream_plane: Arc<ArcSwap<StreamDataPlane>>,
     stream_reload_tx: watch::Sender<u64>,
     cache_scope_id: u64,
@@ -2522,6 +2540,20 @@ pub struct ReloadController {
 }
 
 impl ReloadController {
+    pub(crate) fn verified_policy(&self) -> Option<&crate::signed_policy::PolicyIdentity> {
+        self.aegis_policy
+            .as_ref()
+            .and_then(|policy| policy.verified_identity())
+    }
+
+    pub(crate) fn policy_instance(&self) -> Option<&str> {
+        self.policy_instance.as_deref()
+    }
+
+    pub(crate) async fn wait_policy_activation(&self) -> bool {
+        wait_policy_activation(self.policy_activation.clone()).await
+    }
+
     pub(crate) fn has_aegis_policy(&self) -> bool {
         self.aegis_policy.is_some()
     }
@@ -2683,6 +2715,7 @@ impl ReloadController {
         let path = path.to_path_buf();
         self.reload_checked(
             None,
+            None,
             move || Config::load_file(&path),
             force_ticket_rotation,
             audit,
@@ -2697,6 +2730,7 @@ impl ReloadController {
         path: &std::path::Path,
         generation: u64,
         digest: String,
+        expected_policy: Option<crate::signed_policy::PolicyPrecondition>,
         force: bool,
         audit: &mut crate::audit_log::AuditEvent,
     ) -> Result<ReloadOutcome, ReloadFailure> {
@@ -2704,6 +2738,7 @@ impl ReloadController {
         let path = path.to_owned();
         self.reload_checked(
             Some(generation),
+            expected_policy,
             move || {
                 let mut input = String::new();
                 let max = crate::config::ConfigFileLimits::default().max_bytes;
@@ -2737,13 +2772,14 @@ impl ReloadController {
         read_validated: impl FnOnce() -> Result<Config, Error> + Send + 'static,
         force_ticket_rotation: bool,
     ) -> Result<ReloadOutcome, ReloadFailure> {
-        self.reload_checked(None, read_validated, force_ticket_rotation, None)
+        self.reload_checked(None, None, read_validated, force_ticket_rotation, None)
             .await
     }
 
     async fn reload_checked(
         &self,
         generation: Option<u64>,
+        expected_policy: Option<crate::signed_policy::PolicyPrecondition>,
         read_validated: impl FnOnce() -> Result<Config, Error> + Send + 'static,
         force_ticket_rotation: bool,
         audit: Option<&mut crate::audit_log::AuditEvent>,
@@ -2760,6 +2796,9 @@ impl ReloadController {
         };
         if let (Some(event), Some(log)) = (audit, &self.metrics.audit_log) {
             event.generation = active_generation;
+            if let Some(identity) = self.verified_policy() {
+                event.target_id = Some(identity.audit_label());
+            }
             log.begin_mutation(event).await.map_err(|source| {
                 if self.aegis_policy.is_some() {
                     reject(Error::AegisAuditUnavailable {
@@ -2772,6 +2811,18 @@ impl ReloadController {
                     })
                 }
             })?;
+        }
+        if expected_policy.as_ref().is_some_and(|expected| {
+            self.verified_policy() != Some(&expected.identity)
+                || expected
+                    .instance
+                    .as_deref()
+                    .is_some_and(|instance| self.policy_instance() != Some(instance))
+        }) {
+            self.metrics
+                .security("aegis_guard", "conditional_reload", active_generation, None)
+                .policy("denied", "aegis_policy_identity_changed");
+            return Err(reject(Error::PolicyIdentityChanged { active_generation }));
         }
         if generation.is_some_and(|expected| expected != active_generation) {
             return Err(reject(Error::ConfigValidation(
@@ -3831,6 +3882,7 @@ struct PreparedStreamListener {
 pub struct Server {
     config_path: Option<PathBuf>,
     aegis_policy: Option<Arc<crate::aegis_guard::AegisPolicy>>,
+    signed_policy: Option<Box<crate::signed_policy::VerifiedPolicy>>,
     startup_policy: Option<crate::aegis_guard::PolicyReport>,
     handler: Option<Arc<dyn ErasedProxyHandler>>,
     snapshot: Arc<ArcSwap<DataPlaneSnapshot>>,
@@ -4145,6 +4197,24 @@ impl Server {
 
     #[allow(clippy::too_many_lines)]
     async fn start_inner(self) -> Result<ServerHandle, Error> {
+        let lease = self
+            .signed_policy
+            .as_deref()
+            .map(crate::signed_policy::VerifiedPolicy::lock_startup)
+            .transpose()
+            .map_err(Error::SignedPolicy)?;
+        let policy_instance = self
+            .signed_policy
+            .as_deref()
+            .map(crate::signed_policy::VerifiedPolicy::new_instance)
+            .transpose()
+            .map_err(Error::SignedPolicy)?;
+        let (activate, policy_activation) = if lease.is_some() {
+            let (tx, rx) = watch::channel(false);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let initial_snap = self.snapshot.load_full();
         let conn_permits = Arc::new(Semaphore::new(initial_snap.config.limits.max_connections));
         let handshake_permits = Arc::new(Semaphore::new(initial_snap.config.limits.max_handshakes));
@@ -4271,7 +4341,7 @@ impl Server {
                 })?;
                 let endpoint = quinn::Endpoint::new(
                     ep_cfg,
-                    Some(qcfg),
+                    activate.is_none().then_some(qcfg),
                     udp_socket,
                     Arc::new(quinn::TokioRuntime),
                 )
@@ -4294,7 +4364,11 @@ impl Server {
                     moq_relay: Arc::clone(&moq_relay),
                     force_cancel: force_cancel_rx.clone(),
                 };
-                tasks.spawn(run_h3_listener_loop(endpoint, h3_ctx, shutdown_rx.clone()));
+                spawn_when_active(
+                    &mut tasks,
+                    policy_activation.as_ref(),
+                    run_h3_listener_loop(endpoint, h3_ctx, shutdown_rx.clone()),
+                );
                 Some(quic_addr)
             } else {
                 None
@@ -4329,12 +4403,11 @@ impl Server {
             if let Some(unix_path) = listener.unix_bind {
                 let unix_listener = bind_client_unix_listener(&unix_path, listener.unix_mode)?;
                 let u_ctx = ctx.clone();
-                tasks.spawn(run_unix_listener_loop(
-                    unix_listener,
-                    unix_path,
-                    u_ctx,
-                    shutdown_rx.clone(),
-                ));
+                spawn_when_active(
+                    &mut tasks,
+                    policy_activation.as_ref(),
+                    run_unix_listener_loop(unix_listener, unix_path, u_ctx, shutdown_rx.clone()),
+                );
             }
             #[cfg(not(unix))]
             if let Some(unix_path) = listener.unix_bind {
@@ -4344,7 +4417,11 @@ impl Server {
                     "unix_bind listener ignored on non-Unix platform"
                 );
             }
-            tasks.spawn(run_listener_loop(tcp, ctx, shutdown_rx.clone()));
+            spawn_when_active(
+                &mut tasks,
+                policy_activation.as_ref(),
+                run_listener_loop(tcp, ctx, shutdown_rx.clone()),
+            );
         }
 
         let mut bound_streams = Vec::with_capacity(self.stream_listeners.len());
@@ -4384,7 +4461,11 @@ impl Server {
                         reload_rx: stream_reload_rx.clone(),
                         force_cancel: force_cancel_rx.clone(),
                     };
-                    tasks.spawn(run_tcp_stream_listener(tcp, sctx, shutdown_rx.clone()));
+                    spawn_when_active(
+                        &mut tasks,
+                        policy_activation.as_ref(),
+                        run_tcp_stream_listener(tcp, sctx, shutdown_rx.clone()),
+                    );
                 }
                 StreamProtocol::Udp => {
                     let udp = tokio::net::UdpSocket::bind(sl.bind)
@@ -4418,7 +4499,11 @@ impl Server {
                         reload_rx: stream_reload_rx.clone(),
                         force_cancel: force_cancel_rx.clone(),
                     };
-                    tasks.spawn(run_udp_stream_listener(udp, sctx, shutdown_rx.clone()));
+                    spawn_when_active(
+                        &mut tasks,
+                        policy_activation.as_ref(),
+                        run_udp_stream_listener(udp, sctx, shutdown_rx.clone()),
+                    );
                 }
             }
         }
@@ -4437,6 +4522,9 @@ impl Server {
         let controller = Arc::new(ReloadController {
             snapshot: Arc::clone(&self.snapshot),
             aegis_policy: self.aegis_policy,
+            signed_policy_lease: lease,
+            policy_instance,
+            policy_activation: policy_activation.clone(),
             stream_plane: Arc::clone(&self.stream_plane),
             stream_reload_tx,
             cache_scope_id: self.cache_scope_id,
@@ -4461,22 +4549,25 @@ impl Server {
         // failure so fresh deployments issue certificates right after challenge listeners bind (C-1).
         if !initial_snap.config.acme.is_empty() {
             let acme_ctrl = Arc::clone(&controller);
-            tasks.spawn(run_acme_renewal_loop(
-                Duration::from_secs(3600),
-                shutdown_rx.clone(),
-                move || {
+            spawn_when_active(
+                &mut tasks,
+                policy_activation.as_ref(),
+                run_acme_renewal_loop(Duration::from_secs(3600), shutdown_rx.clone(), move || {
                     let ctrl = Arc::clone(&acme_ctrl);
                     async move {
                         match ctrl.sync_acme_certificates().await {
                             Ok(_) => true,
                             Err(err) => {
-                                tracing::warn!(reason = err.log_code(), "background ACME issuance/renewal cycle failed; retrying with backoff");
+                                tracing::warn!(
+                                    reason = err.log_code(),
+                                    "background ACME issuance/renewal cycle failed; retrying with backoff"
+                                );
                                 false
                             }
                         }
                     }
-                },
-            ));
+                }),
+            );
         }
 
         let bound_admin = if let Some(admin_ep) = &initial_snap.config.admin {
@@ -4495,6 +4586,26 @@ impl Server {
             None
         };
 
+        // This is the activation point. Every fallible bind/preparation is done.
+        // Keep the synchronous durable commit and opening the gate in one poll.
+        if let Some((policy, lease)) = self
+            .signed_policy
+            .as_ref()
+            .zip(controller.signed_policy_lease.as_ref())
+        {
+            policy.commit_startup(lease).map_err(Error::SignedPolicy)?;
+            for (id, endpoint) in &controller.quic_endpoints {
+                let config = initial_snap
+                    .listener_tls
+                    .get(id)
+                    .and_then(|tls| tls.quic_server_config.clone());
+                endpoint.set_server_config(config);
+            }
+            if let Some(activate) = activate {
+                activate.send_replace(true);
+            }
+            tracing::info!(policy = ?policy.identity(), reason = "policy_signature_verified", "activated signed Aegis Guard policy");
+        }
         spawn_generation_upstream_tasks(&initial_snap, &metrics, hc_rx, shutdown_rx);
 
         Ok(ServerHandle {
@@ -4513,6 +4624,29 @@ impl Server {
             tasks,
             handshake_pool: self.handshake_pool,
         })
+    }
+}
+
+async fn wait_policy_activation(activation: Option<watch::Receiver<bool>>) -> bool {
+    match activation {
+        Some(mut activation) => activation.wait_for(|active| *active).await.is_ok(),
+        None => true,
+    }
+}
+
+fn spawn_when_active(
+    tasks: &mut JoinSet<()>,
+    activation: Option<&watch::Receiver<bool>>,
+    listener: impl Future<Output = ()> + Send + 'static,
+) {
+    if let Some(rx) = activation.cloned() {
+        tasks.spawn(async move {
+            if wait_policy_activation(Some(rx)).await {
+                listener.await;
+            }
+        });
+    } else {
+        tasks.spawn(listener);
     }
 }
 

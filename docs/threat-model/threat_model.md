@@ -34,6 +34,8 @@ The trust boundary includes the policy's file and directory permissions, the ser
 
 The nginx migration gate checks the serialized candidate before writing it. A manipulated, lossy, or ambiguous source can remove a protection or change the winning route. The independently controlled policy can reject the candidate. A separately trusted pre-migration baseline exposes changes in configured protections through runtime routing and ACL evaluation. Diagnostics carry fixed codes, line numbers and indexes to avoid disclosing credentials, paths, origins and log destinations. The candidate file can contain those values and requires restricted storage. Operators must verify nginx-specific behavior, baseline provenance and referenced assets before cutover. [nginx migration security](../nginx-migration-security.md)
 
+Signed-policy mode checks Ed25519 signatures and binds the raw policy bytes to a protected policy ID, key and strictly increasing local revision floor. A deployer who replaces or replays distributed artifacts cannot override these checks through ordinary configuration or Fleet. The service reads administrator-owned trust and syncs its protected revision state before activation. The Fleet reload precondition binds a candidate to a verified policy and the observed startup instance. Stolen signing keys, host or administrative compromise, and restoration of older protected storage require operator response. [Signed policy operations](../signed-aegis-policy.md)
+
 ```text
   [Untrusted Internet]
           │  (Boundary 1: Listener / TLS / QUIC / HTTP Parser)
