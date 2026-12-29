@@ -109,6 +109,7 @@ impl AuditEvent {
             self.result = "failed";
             self.reason = match &failure.error {
                 crate::Error::AegisPolicy(_) => "aegis_policy_rejected",
+                crate::Error::AegisAuditUnavailable { .. } => "audit_unavailable",
                 crate::Error::ConfigParse(_) => "reload_config_parse_failed",
                 crate::Error::ConfigValidation(_) => "reload_config_or_precondition_rejected",
                 crate::Error::Tls(_) => "reload_tls_failed",
@@ -157,7 +158,7 @@ impl std::str::FromStr for Head {
 struct Journal {
     file: File,
     #[cfg(test)]
-    completion_file: Option<File>,
+    failing_writer: Option<(TestWrite, File)>,
     #[cfg(unix)]
     path: PathBuf,
     length: u64,
@@ -171,6 +172,12 @@ pub(crate) struct AuditLog {
     journal: Mutex<Journal>,
     pending: Arc<tokio::sync::Semaphore>,
     failures: AtomicU64,
+}
+
+#[cfg(test)]
+enum TestWrite {
+    Completion,
+    Policy,
 }
 
 impl std::fmt::Debug for AuditLog {
@@ -206,7 +213,7 @@ impl AuditLog {
             journal: Mutex::new(Journal {
                 file,
                 #[cfg(test)]
-                completion_file: None,
+                failing_writer: None,
                 #[cfg(unix)]
                 path: config.path.clone(),
                 length,
@@ -233,8 +240,8 @@ impl AuditLog {
         self.write_async(event, Some(permit)).await
     }
 
-    // The caller holds a mutation permit for the whole operation, including its final write.
-    // Read-only requests and authentication failures cannot consume that capacity.
+    // The caller bounds writes with a mutation permit or serializes them with configuration
+    // publication. Read-only requests and authentication failures use separate capacity.
     pub(crate) async fn append_mutation(self: &Arc<Self>, event: AuditEvent) -> io::Result<u64> {
         self.write_async(event, None).await
     }
@@ -329,7 +336,13 @@ impl Journal {
             event: AuditEvent,
         }
         #[cfg(test)]
-        let is_completion = event.intent_sequence.is_some();
+        let fail_this_write = self
+            .failing_writer
+            .as_ref()
+            .is_some_and(|(stage, _)| match stage {
+                TestWrite::Completion => event.intent_sequence.is_some(),
+                TestWrite::Policy => event.operation == "aegis_policy_check",
+            });
         let record = to_raw_value(&Record {
             version: 1,
             timestamp_ms,
@@ -354,7 +367,7 @@ impl Journal {
         bytes.push(b'\n');
         self.check_file(self.length)?;
         #[cfg(test)]
-        if is_completion && let Some(file) = self.completion_file.take() {
+        if fail_this_write && let Some((_, file)) = self.failing_writer.take() {
             self.file = file;
         }
         self.file.write_all(&bytes)?;
@@ -625,6 +638,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guarded_reload_reserves_audit_capacity_and_refuses_a_failed_policy_write() {
+        use crate::{Error, aegis_guard::AegisPolicy};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let audit = test_config(dir.path());
+        let token_file = dir.path().join("admin.token");
+        let config_path = dir.path().join("config.toml");
+        let config = format!(
+            r#"
+[admin]
+type = "loopback_token"
+bind = "127.0.0.1:0"
+token_file = '{}'
+[server.audit_log]
+path = '{}'
+key_file = '{}'
+[[listeners]]
+id = "local"
+bind = "127.0.0.1:0"
+protocol = "http"
+"#,
+            token_file.display(),
+            audit.path.display(),
+            audit.key_file.display()
+        );
+        std::fs::write(&config_path, config).expect("disk config");
+        let candidate = Config::load_file(&config_path).expect("candidate");
+        let policy =
+            AegisPolicy::from_toml_str("version = 1\nmode = 'enforce'\nrequire_audit_log = true")
+                .expect("policy");
+        let handle = ServerBuilder::new(candidate.clone())
+            .with_config_path(&config_path)
+            .with_aegis_policy(policy)
+            .build()
+            .expect("build")
+            .start()
+            .await
+            .expect("start");
+        let metrics = handle.metrics();
+        let log = metrics.audit_log.as_ref().expect("journal");
+        let all_reads = log
+            .pending
+            .try_acquire_many(
+                log.pending
+                    .available_permits()
+                    .try_into()
+                    .expect("read permits"),
+            )
+            .expect("fill nonmutation queue");
+        assert_eq!(
+            handle
+                .reload_config(candidate.clone(), false)
+                .await
+                .expect("guarded reload")
+                .generation,
+            2
+        );
+        drop(all_reads);
+
+        log.journal.lock().expect("journal lock").failing_writer = Some((
+            TestWrite::Policy,
+            File::open(&audit.path).expect("read-only file"),
+        ));
+        let bind = handle
+            .bound_admin()
+            .and_then(|admin| admin.local_addr)
+            .expect("admin");
+        let client =
+            AdminClient::new(AdminEndpoint::LoopbackToken { bind, token_file }).expect("client");
+        assert!(matches!(
+            client.reload(false).await,
+            Err(Error::AegisAuditUnavailable {
+                active_generation: Some(2)
+            })
+        ));
+        assert_eq!(handle.current_generation(), 2);
+        let journal = std::fs::read_to_string(&audit.path).expect("intact journal");
+        assert_eq!(
+            journal
+                .matches(r#""operation":"aegis_policy_check""#)
+                .count(),
+            2
+        );
+        assert!(
+            journal.contains(r#""result":"started""#),
+            "the Admin intent persisted"
+        );
+        assert_eq!(log.failures(), 1);
+
+        let failed = handle
+            .reload_config_detailed(candidate, false)
+            .await
+            .expect_err("failed policy journal");
+        assert!(!failed.published);
+        assert_eq!(failed.active_generation, 2);
+        assert!(matches!(
+            failed.error,
+            Error::AegisAuditUnavailable {
+                active_generation: Some(2)
+            }
+        ));
+        handle.shutdown_gracefully().await.expect("shutdown");
+    }
+
+    #[tokio::test]
     async fn admin_change_requires_durable_intent() {
         let dir = tempfile::tempdir().expect("dir");
         let (handle, audit, bind, token_file) = start_audited_admin(dir.path()).await;
@@ -677,8 +795,10 @@ mod tests {
         let log = metrics.audit_log.as_ref().expect("audit");
         // The intent uses the original writer. Only its linked completion attempts a
         // real write through a read-only handle, leaving the signed intent intact.
-        log.journal.lock().expect("journal lock").completion_file =
-            Some(File::open(&audit.path).expect("read-only file"));
+        log.journal.lock().expect("journal lock").failing_writer = Some((
+            TestWrite::Completion,
+            File::open(&audit.path).expect("read-only file"),
+        ));
 
         let token = std::fs::read_to_string(token_file).expect("token");
         let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(10), async {

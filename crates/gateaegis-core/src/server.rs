@@ -149,6 +149,20 @@ impl InMemoryTlsOverrides {
             .collect();
         config.validate_with_in_memory_overrides(&certs, &wasm, &client_cas)
     }
+
+    fn evaluate_policy(
+        &self,
+        policy: &crate::aegis_guard::AegisPolicy,
+        config: &Config,
+        custom_handler: bool,
+    ) -> crate::aegis_guard::PolicyReport {
+        policy.evaluate_server(
+            config,
+            custom_handler,
+            |id| self.listener_client_cas.contains_key(id),
+            |id| self.upstream_roots.get(id).map(|roots| !roots.is_empty()),
+        )
+    }
 }
 
 /// Builder for assembling a [`Server`] with explicit dependencies and zero global side effects.
@@ -339,10 +353,7 @@ impl ServerBuilder {
         self
     }
 
-    /// Validates configuration, builds all policy-enforced TLS acceptors, routing tables,
-    /// upstreams, caches, static mounts, and rate limiters without opening sockets yet.
-    #[allow(clippy::too_many_lines)]
-    pub fn build(self) -> Result<Server, Error> {
+    fn evaluate_startup_policy(&self) -> Result<Option<crate::aegis_guard::PolicyReport>, Error> {
         if self.config.server.inference.is_some() && self.handler.is_some() {
             return Err(Error::ConfigValidation(
                 "inference routes cannot be combined with a custom ProxyHandler".into(),
@@ -350,16 +361,39 @@ impl ServerBuilder {
         }
         self.in_memory.validate_config(&self.config)?;
         let startup_policy = self.aegis_policy.as_ref().map(|policy| {
-            policy.evaluate_server(&self.config, self.handler.is_some(), |id| {
-                self.in_memory.listener_client_cas.contains_key(id)
-            })
+            self.in_memory
+                .evaluate_policy(policy, &self.config, self.handler.is_some())
         });
         if let Some(report) = &startup_policy {
             report.trace("startup", 0);
-            if !report.allowed {
-                return Err(Error::AegisPolicy(Box::new(report.clone())));
-            }
         }
+        match startup_policy {
+            Some(report) if !report.allowed => Err(Error::AegisPolicy(Box::new(report))),
+            allowed => Ok(allowed),
+        }
+    }
+
+    /// Validates configuration, builds all policy-enforced TLS acceptors, routing tables,
+    /// upstreams, caches, static mounts, and rate limiters without opening sockets yet.
+    pub fn build(self) -> Result<Server, Error> {
+        let startup_policy = self.evaluate_startup_policy()?;
+        self.build_validated(startup_policy)
+    }
+
+    /// Builds a server from file-backed configuration with an additional disk preflight.
+    /// The policy gate runs before the preflight opens any referenced resources.
+    pub fn build_with_preflight(self) -> Result<(Server, crate::config::PreflightReport), Error> {
+        let startup_policy = self.evaluate_startup_policy()?;
+        let preflight = self.config.preflight_check()?;
+        let server = self.build_validated(startup_policy)?;
+        Ok((server, preflight))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_validated(
+        self,
+        startup_policy: Option<crate::aegis_guard::PolicyReport>,
+    ) -> Result<Server, Error> {
         let in_memory = Arc::new(self.in_memory);
         let acme_challenges = Arc::new(AcmeChallengeStore::new());
         for (prov_id, provider) in &in_memory.dns01_providers {
@@ -2716,10 +2750,16 @@ impl ReloadController {
         if let (Some(event), Some(log)) = (audit, &self.metrics.audit_log) {
             event.generation = active_generation;
             log.begin_mutation(event).await.map_err(|source| {
-                reject(Error::Io {
-                    context: "persisting reload audit intent".into(),
-                    source,
-                })
+                if self.aegis_policy.is_some() {
+                    reject(Error::AegisAuditUnavailable {
+                        active_generation: Some(active_generation),
+                    })
+                } else {
+                    reject(Error::Io {
+                        context: "persisting reload audit intent".into(),
+                        source,
+                    })
+                }
             })?;
         }
         if generation.is_some_and(|expected| expected != active_generation) {
@@ -2783,9 +2823,7 @@ impl ReloadController {
                 if !already_validated {
                     overrides.validate_config(&next_config)?;
                 }
-                let report = policy.evaluate_server(&next_config, has_handler, |id| {
-                    overrides.listener_client_cas.contains_key(id)
-                });
+                let report = overrides.evaluate_policy(&policy, &next_config, has_handler);
                 Ok::<_, Error>((next_config, report))
             })
             .await
@@ -2796,7 +2834,14 @@ impl ReloadController {
             })?
             .map_err(reject)?;
             report.trace("reload", prev_gen);
-            report.record(&self.metrics, "reload", prev_gen).await;
+            report
+                .record(&self.metrics, "reload", prev_gen)
+                .await
+                .map_err(|_| {
+                    reject(Error::AegisAuditUnavailable {
+                        active_generation: Some(prev_gen),
+                    })
+                })?;
             if !report.allowed {
                 return Err(reject(Error::AegisPolicy(Box::new(report))));
             }
@@ -3944,10 +3989,13 @@ impl ServerHandle {
                     event.result = "succeeded";
                     event.reason = "completed";
                 }
-                Err(_) if event.reason == "audit_unavailable" => {
-                    return outcome.map_err(|failure| failure.error);
+                Err(failure) if event.reason != "audit_unavailable" => {
+                    event.record_reload_failure(failure);
                 }
-                Err(failure) => event.record_reload_failure(failure),
+                Err(_) => {}
+            }
+            if event.reason == "audit_unavailable" {
+                return outcome.map_err(|failure| failure.error);
             }
             journal.append_mutation(event).await.map_err(unavailable)?;
             outcome.map_err(|failure| failure.error)
@@ -4116,7 +4164,10 @@ impl Server {
         if let Some(report) = &self.startup_policy {
             report
                 .record(&metrics, "startup", initial_snap.generation)
-                .await;
+                .await
+                .map_err(|_| Error::AegisAuditUnavailable {
+                    active_generation: None,
+                })?;
         }
         metrics.publish_inference_routing(initial_snap.inference_routing.clone());
         let moq_relay = MoqRelay::new(MoqRelayConfig::default());

@@ -42,7 +42,7 @@ With `[server.audit_log]` enabled, each node records the Fleet request as a
 node's audit and security log settings stable in the candidate files. A change
 to either requires a server restart. [Audit log configuration](security-logging.md)
 
-Each server evaluates a conditional reload with its locally configured Aegis Guard policy. An explicit policy rejection keeps the active generation and causes the watcher to restore the staged configuration file. Ship the policy through the service administration channel and use a separate path from the release candidates. [Aegis Guard operations](aegis-guard.md)
+Each server evaluates a conditional reload with its locally configured Aegis Guard policy. When the server confirms a policy or audit refusal before publication, the watcher restores the staged configuration file and preserves the active generation. Ship the policy through the service administration channel and use a separate path from the release candidates. [Aegis Guard operations](aegis-guard.md)
 
 Use a private shared directory with coherent reads, working cross-host
 exclusive file locks and atomic same-directory rename. Set restrictive ACLs,

@@ -43,7 +43,7 @@ The security writer uses a bounded background FIFO and drops the newest record i
 
 ## Access and diagnostic log masking
 
-Aegis Guard reports its decisions in the audit journal with operation `aegis_policy_check` and in security events with plane `aegis_guard`, when those sinks are available. Reload denials also use the existing management completion record. The generation identifies the active configuration at the time of evaluation. Policy records contain fixed decision and reason codes. [Aegis Guard operations](aegis-guard.md)
+Aegis Guard records its decisions in the configured audit journal with operation `aegis_policy_check` and in security events with plane `aegis_guard`. The policy audit write uses the serialized publication path and stays available when the read-only audit queue is full. A write failure prevents startup or publication of a new generation. Reload denials also use the management completion record when the journal is writable. Records contain fixed decision and reason codes and the active generation at evaluation. [Aegis Guard operations](aegis-guard.md)
 
 JSON, Combined, and custom HTTP access logs emit path-only `request_uri` and `uri`, including early rejections. Referer values appear as `[redacted]` when present. Credential headers, cookies, JWTs, cache purge keys, request bodies, and raw authentication or audit errors are excluded from the structured logs. The custom format has a fixed variable list. Request-header and query variables outside that list do not expand. Logging masks leave the URI and headers used for routing, signature checks, and forwarding intact.
 

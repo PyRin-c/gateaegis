@@ -19,6 +19,11 @@ pub enum Error {
     ConfigValidation(String),
     /// Candidate rejected by independently configured Aegis Guard requirements.
     AegisPolicy(Box<crate::aegis_guard::PolicyReport>),
+    /// A guarded configuration was refused before publication because its audit could not be persisted.
+    AegisAuditUnavailable {
+        /// Active generation during reload. Initial startup has no active generation.
+        active_generation: Option<u64>,
+    },
     /// TLS policy, certificate loading, or preflight error.
     Tls(gateaegis_tls::Error),
     /// Cross-platform OS/admin boundary error.
@@ -40,6 +45,7 @@ impl Error {
             Self::ConfigParse(_) => "config_parse",
             Self::ConfigValidation(_) => "config_validation",
             Self::AegisPolicy(_) | Self::AdminPolicyRejected { .. } => "aegis_policy_rejected",
+            Self::AegisAuditUnavailable { .. } => "audit_unavailable",
             Self::Tls(_) => "tls",
             Self::Platform(_) => "platform",
             Self::Admin(_) => "admin",
@@ -56,6 +62,9 @@ impl fmt::Display for Error {
             Self::AegisPolicy(_) | Self::AdminPolicyRejected { .. } => {
                 f.write_str("configuration rejected by Aegis Guard")
             }
+            Self::AegisAuditUnavailable { .. } => f.write_str(
+                "configuration refused before publication because the audit journal is unavailable",
+            ),
             Self::Tls(err) => write!(f, "TLS error: {err}"),
             Self::Platform(err) => write!(f, "platform error: {err}"),
             Self::Admin(msg) => write!(f, "admin error: {msg}"),

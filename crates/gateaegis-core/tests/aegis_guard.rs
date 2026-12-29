@@ -5,7 +5,8 @@
 use std::{fs, net::SocketAddr};
 
 use gateaegis_core::aegis_guard::{AegisPolicy, FindingKind};
-use gateaegis_core::config::Config;
+use gateaegis_core::config::{Config, RouteAction, UpstreamConfig};
+use gateaegis_core::proxy::UpstreamScheme;
 use gateaegis_core::server::ServerBuilder;
 use gateaegis_core::{Error, admin::AdminClient, admin::config_digest};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -38,6 +39,308 @@ fn config(text: &str) -> Config {
 
 const PREFIX: &str = "host = 'api.example.test'\npath_prefix = '/private'";
 const AUTH: &str = "required_auth = 'basic'";
+const VERIFIED: &str = "require_verified_https = true";
+
+fn require_https(upstream: &mut UpstreamConfig) {
+    upstream.scheme = UpstreamScheme::Https;
+    upstream.tls_profile = Some("origin".into());
+    upstream.sni_server_name = Some("backend.example.test".into());
+    upstream.trust_bundle = Some("test-root.pem".into());
+}
+
+fn proxy_config() -> Config {
+    config(&format!(
+        r#"
+[tls_profiles.origin]
+[[upstreams]]
+id = "backend"
+endpoints = [{{addr = "192.0.2.1:443"}}]
+{EDGE}
+"#
+    ))
+}
+
+#[test]
+fn verified_https_checks_cache_shield_and_each_inference_service() {
+    let mut cache_config = proxy_config();
+    require_https(&mut cache_config.upstreams[0]);
+    let mut shield = cache_config.upstreams[0].clone();
+    shield.id = "shield".into();
+    shield.scheme = UpstreamScheme::Http;
+    shield.tls_profile = None;
+    shield.sni_server_name = None;
+    shield.trust_bundle = None;
+    cache_config.upstreams.push(shield);
+    cache_config.caches.insert(
+        "fixture".into(),
+        toml::from_str("origin_shield_upstream = 'shield'").expect("cache"),
+    );
+    cache_config.routes[0].action = RouteAction::Proxy {
+        upstream: "backend".into(),
+        cache: Some("fixture".into()),
+    };
+    cache_config.validate().expect("valid cache candidate");
+    for mode in ["enforce", "strict"] {
+        let result = policy(mode, PREFIX, VERIFIED).evaluate(&cache_config);
+        assert!(!result.allowed);
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| f.code == "upstream_https_required")
+        );
+    }
+    require_https(&mut cache_config.upstreams[1]);
+    assert!(
+        policy("strict", PREFIX, VERIFIED)
+            .evaluate(&cache_config)
+            .allowed
+    );
+
+    let mut inference = config(include_str!(
+        "../../../examples/gateaegis.inference-routing.toml"
+    ));
+    inference
+        .tls_profiles
+        .insert("origin".into(), gateaegis_tls::TlsPolicySpec::default());
+    for upstream in &mut inference.upstreams {
+        require_https(upstream);
+    }
+    let selector = "host = '*'\npath_exact = '/v1/chat/completions'";
+    for service in ["quota", "tokenizer", "cancel"] {
+        let mut candidate = inference.clone();
+        let mut auxiliary = proxy_config().upstreams.remove(0);
+        auxiliary.id = "control".into();
+        candidate.upstreams.push(auxiliary);
+        let service_config =
+            Some(toml::from_str("upstream = 'control'\npath = '/control'").expect("service"));
+        let settings = candidate.server.inference.as_mut().expect("inference");
+        let profile = settings.routes.get_mut("chat").expect("profile");
+        match service {
+            "quota" => settings.quota_service = service_config,
+            "tokenizer" => profile.tokenizer = service_config,
+            _ => profile.cancel = service_config,
+        }
+        candidate.validate().expect("valid inference candidate");
+        let result = policy("enforce", selector, VERIFIED).evaluate(&candidate);
+        assert!(!result.allowed, "{service}");
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| f.code == "upstream_https_required"),
+            "{service}"
+        );
+        require_https(candidate.upstreams.last_mut().expect("auxiliary"));
+        assert!(
+            policy("strict", selector, VERIFIED)
+                .evaluate(&candidate)
+                .allowed,
+            "worker selection inside the same HTTPS upstream preserves verification: {service}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn strict_accepts_in_memory_upstream_roots_at_startup_and_reload() {
+    use gateaegis_core::acme::local::{Authority, Purpose};
+
+    let mut candidate = proxy_config();
+    require_https(&mut candidate.upstreams[0]);
+    candidate.upstreams[0].trust_bundle = None;
+    candidate.routes[0].action = RouteAction::Proxy {
+        upstream: "backend".into(),
+        cache: None,
+    };
+    let strict = || policy("strict", PREFIX, VERIFIED);
+    assert!(!strict().evaluate(&candidate).allowed);
+    let root = Authority::create(Purpose::Server).expect("test CA");
+    let handle = ServerBuilder::new(candidate.clone())
+        .with_in_memory_upstream_roots("backend", vec![root.certificate.into()])
+        .with_aegis_policy(strict())
+        .build()
+        .expect("strict build with embedded CA")
+        .start()
+        .await
+        .expect("start");
+    assert_eq!(
+        handle
+            .reload_config(candidate.clone(), false)
+            .await
+            .expect("strict reload")
+            .generation,
+        2
+    );
+    handle.shutdown_gracefully().await.expect("shutdown");
+
+    candidate.upstreams[0].trust_bundle = Some("unused-root.pem".into());
+    let empty_override = ServerBuilder::new(candidate)
+        .with_in_memory_upstream_roots("backend", Vec::new())
+        .with_aegis_policy(strict())
+        .build();
+    assert!(matches!(empty_override, Err(Error::AegisPolicy(_))));
+}
+
+#[test]
+fn suffixes_cover_nested_prefix_cells_and_canonical_request_paths() {
+    let outer = EDGE.replace("path_prefix =", "path_prefix_priority =");
+    let nested = outer
+        .replace("id = \"original\"", "id = \"nested\"")
+        .replace(
+            "path_prefix_priority = \"/private\"",
+            "path_prefix = \"/private/app\"",
+        );
+    let scoped = policy("enforce", PREFIX, AUTH);
+    for suffix in [".PhP", ".pHp%3a", "/index.php"] {
+        let mut candidate = config(&outer);
+        candidate.routes.push(config(&nested).routes.remove(0));
+        let mut exact = candidate.routes[0].clone();
+        exact.id = Some("known-paths".into());
+        exact.path_prefix_priority = None;
+        exact.path_exact = Some(format!("/private/app/aegis-0/a{suffix}").replace("%3a", "%3A"));
+        candidate.routes.push(exact);
+        let mut route = candidate.routes[0].clone();
+        route.id = Some("suffix".into());
+        route.path_prefix_priority = None;
+        route.path_suffix = Some(suffix.into());
+        route.auth_basic = None;
+        candidate.routes.push(route);
+        let result = scoped.evaluate(&candidate);
+        assert!(!result.allowed, "{suffix}");
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| f.code == "route_authentication_required")
+        );
+        candidate.routes.remove(1);
+        assert!(
+            policy("strict", PREFIX, AUTH).evaluate(&candidate).allowed,
+            "{suffix}"
+        );
+    }
+
+    let mut candidate = config(EDGE);
+    let mut never_matches = candidate.routes[0].clone();
+    never_matches.id = Some("noncanonical-escape".into());
+    never_matches.path_prefix = None;
+    never_matches.path_suffix = Some("%41".into());
+    never_matches.auth_basic = None;
+    candidate.routes.push(never_matches);
+    assert!(policy("strict", PREFIX, AUTH).evaluate(&candidate).allowed);
+}
+
+#[test]
+fn policy_scope_and_network_limits_reject_the_next_entry() {
+    let scope = "[[scopes]]\nhost = '*'\npath_exact = '/private'\nrequired_auth = 'basic'\n";
+    let document = |count| format!("version = 1\nmode = 'enforce'\n{}", scope.repeat(count));
+    assert!(AegisPolicy::from_toml_str(&document(64)).is_ok());
+    assert!(matches!(
+        AegisPolicy::from_toml_str(&document(65)),
+        Err(error) if error.code == "policy_too_many_scopes"
+    ));
+    for field in ["allowed_client_cidrs", "trusted_proxy_cidrs"] {
+        let document = |count| {
+            let cidrs = vec!["'192.0.2.0/24'"; count].join(", ");
+            let prerequisite = if field == "trusted_proxy_cidrs" {
+                "allowed_client_cidrs = []\n"
+            } else {
+                ""
+            };
+            format!("version = 1\nmode = 'enforce'\n{scope}{prerequisite}{field} = [{cidrs}]")
+        };
+        assert!(AegisPolicy::from_toml_str(&document(128)).is_ok());
+        assert!(matches!(
+            AegisPolicy::from_toml_str(&document(129)),
+            Err(error) if error.code == "policy_too_many_networks"
+        ));
+    }
+}
+
+#[test]
+fn route_and_acl_analysis_limits_are_violations() {
+    use gateaegis_core::acl::{AccessAction, IpAccessRule};
+
+    let exact = "host = 'api.example.test'\npath_exact = '/private'";
+    let base = config(EDGE);
+    let enforce = policy("enforce", exact, AUTH);
+    let duplicates = |count| {
+        let mut candidate = base.clone();
+        let mut route = base.routes[0].clone();
+        route.id = None;
+        candidate.routes = vec![route; count];
+        candidate.validate().expect("valid declarations");
+        candidate
+    };
+    assert!(enforce.evaluate(&duplicates(4096)).allowed);
+    let too_many = duplicates(4097);
+    let result = enforce.evaluate(&too_many);
+    assert!(!result.allowed);
+    assert!(
+        result
+            .findings
+            .iter()
+            .any(|f| f.code == "route_analysis_limit" && f.kind == FindingKind::Violation)
+    );
+    assert!(policy("observe", exact, AUTH).evaluate(&too_many).allowed);
+
+    // 1,024 routes and 1,024 probes in one host bucket spend exactly the match-work budget.
+    let mut work = duplicates(1024);
+    for (index, route) in work.routes.iter_mut().enumerate().skip(1) {
+        route.path_prefix = None;
+        route.path_exact = Some(format!("/private/case-{index}"));
+    }
+    // The prefix root contributes its own boundary, descendant root, and open-cell probe.
+    // Remove two extra boundaries without changing the route count.
+    work.routes[1022].path_exact = work.routes[1].path_exact.clone();
+    work.routes[1023].path_exact = work.routes[2].path_exact.clone();
+    let prefix_policy = policy("enforce", PREFIX, AUTH);
+    assert!(prefix_policy.evaluate(&work).allowed);
+    work.routes[1023].path_exact = Some("/private/new-boundary".into());
+    assert!(
+        prefix_policy
+            .evaluate(&work)
+            .findings
+            .iter()
+            .any(|f| f.code == "route_analysis_limit")
+    );
+
+    let acl = policy(
+        "enforce",
+        exact,
+        "allowed_client_cidrs = ['192.0.2.0/24']\ntrusted_proxy_cidrs = ['192.0.2.0/24']",
+    );
+    let mut candidate = base;
+    let rule = IpAccessRule {
+        action: AccessAction::Deny,
+        cidr: "0.0.0.0/0".into(),
+    };
+    candidate.server.access_rules = vec![rule; 4095];
+    candidate.server.access_rules.insert(
+        0,
+        IpAccessRule {
+            action: AccessAction::Deny,
+            cidr: "all".into(),
+        },
+    );
+    candidate.server.trusted_proxies = vec!["192.0.2.1".into(); 4095];
+    assert!(acl.evaluate(&candidate).allowed);
+    candidate.routes[0].access_rules.push(IpAccessRule {
+        action: AccessAction::Deny,
+        cidr: "::/0".into(),
+    });
+    candidate.server.trusted_proxies.push("192.0.2.1".into());
+    let result = acl.evaluate(&candidate);
+    assert!(!result.allowed);
+    for code in ["client_acl_analysis_limit", "trusted_proxy_analysis_limit"] {
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| f.code == code && f.kind == FindingKind::Violation)
+        );
+    }
+}
 
 #[test]
 fn startup_policy_modes_and_unknown_routing() {

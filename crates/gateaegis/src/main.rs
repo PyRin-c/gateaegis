@@ -1625,37 +1625,21 @@ async fn run_server(path: &Path, policy_path: Option<&Path>) -> ExitCode {
         }
     };
 
-    match cfg.preflight_check() {
-        Ok(report) => {
-            let budget = cfg.capacity_diagnostic();
-            tracing::info!(code = budget.code, "{}", budget.message);
-            for diag in report.diagnostics.iter().filter(|_| policy.is_none()) {
-                match diag.severity {
-                    DiagnosticSeverity::Warning => {
-                        tracing::warn!(code = diag.code, "{}", diag.message);
-                    }
-                    DiagnosticSeverity::Info => {
-                        tracing::info!(code = diag.code, "{}", diag.message);
-                    }
-                }
-            }
-        }
-        Err(err) => {
-            tracing::error!(reason = err.log_code(), "startup preflight check failed");
-            return ExitCode::FAILURE;
-        }
-    }
-
+    let budget = cfg.capacity_diagnostic();
+    let guarded = policy.is_some();
     let builder = ServerBuilder::new(cfg).with_config_path(path);
     let builder = if let Some(policy) = policy {
         builder.with_aegis_policy(policy)
     } else {
         builder
     };
-    let server = match builder.build() {
-        Ok(server) => server,
+    let (server, preflight) = match builder.build_with_preflight() {
+        Ok(startup) => startup,
         Err(err) => {
-            tracing::error!(reason = err.log_code(), "failed to build GateAegis server");
+            tracing::error!(
+                reason = err.log_code(),
+                "failed to prepare GateAegis server"
+            );
             return if matches!(err, gateaegis_core::Error::AegisPolicy(_)) {
                 ExitCode::from(POLICY_REJECTED)
             } else {
@@ -1663,6 +1647,17 @@ async fn run_server(path: &Path, policy_path: Option<&Path>) -> ExitCode {
             };
         }
     };
+    tracing::info!(code = budget.code, "{}", budget.message);
+    for diag in preflight.diagnostics.iter().filter(|_| !guarded) {
+        match diag.severity {
+            DiagnosticSeverity::Warning => {
+                tracing::warn!(code = diag.code, "{}", diag.message);
+            }
+            DiagnosticSeverity::Info => {
+                tracing::info!(code = diag.code, "{}", diag.message);
+            }
+        }
+    }
 
     let handle = match server.start().await {
         Ok(handle) => handle,

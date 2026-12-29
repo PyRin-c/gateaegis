@@ -437,7 +437,10 @@ struct Agent {
 }
 
 enum InstallFailure {
-    PolicyRejected(u64),
+    Refused {
+        generation: u64,
+        reason: &'static str,
+    },
     Other(io::Error),
 }
 
@@ -450,7 +453,7 @@ impl From<io::Error> for InstallFailure {
 impl InstallFailure {
     fn into_io(self) -> io::Error {
         match self {
-            Self::PolicyRejected(_) => invalid("server rejected configuration under Aegis Guard"),
+            Self::Refused { reason, .. } => invalid(reason),
             Self::Other(error) => error,
         }
     }
@@ -534,8 +537,17 @@ impl Agent {
             .await
             .map_err(|error| match error {
                 gateaegis_core::Error::AdminPolicyRejected { active_generation } => {
-                    InstallFailure::PolicyRejected(active_generation)
+                    InstallFailure::Refused {
+                        generation: active_generation,
+                        reason: "server rejected configuration under Aegis Guard",
+                    }
                 }
+                gateaegis_core::Error::AegisAuditUnavailable {
+                    active_generation: Some(generation),
+                } => InstallFailure::Refused {
+                    generation,
+                    reason: "server audit unavailable before configuration publication",
+                },
                 _ => invalid("server rejected conditional reload").into(),
             })?;
         self.verify(client, published.generation).await?;
@@ -578,7 +590,7 @@ impl Agent {
             .map_err(InstallFailure::into_io)
     }
 
-    async fn restore_policy_rejection(
+    async fn restore_rejected_candidate(
         &self,
         client: &AdminClient,
         j: &Journal,
@@ -586,7 +598,9 @@ impl Agent {
         previous_bytes: &[u8],
     ) -> io::Result<()> {
         if rejected_generation != j.generation || live(client).await? != rejected_generation {
-            return Err(invalid("active generation changed after policy rejection"));
+            return Err(invalid(
+                "active generation changed after publication was refused",
+            ));
         }
         // The authenticated rejection confirms no publication. Restore only the staged file.
         let disk = digest(&read(&self.cfg)?);
@@ -688,8 +702,8 @@ impl Agent {
                 Ok(next)
             }
             Err(e) => {
-                if let InstallFailure::PolicyRejected(rejected_generation) = &e {
-                    self.restore_policy_rejection(&client, &j, *rejected_generation, &existing)
+                if let InstallFailure::Refused { generation, .. } = &e {
+                    self.restore_rejected_candidate(&client, &j, *generation, &existing)
                         .await?;
                 } else {
                     j.generation = self.restore(&client, &mut j).await?;

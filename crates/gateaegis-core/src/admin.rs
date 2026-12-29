@@ -95,7 +95,7 @@ struct ReloadRequestBody {
 }
 
 #[derive(Deserialize)]
-struct PolicyRejection {
+struct PublicationRefusal {
     error: String,
     active_generation: u64,
 }
@@ -884,6 +884,17 @@ async fn handle_admin_reload(
             let body = serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".to_string());
             admin_json_response(StatusCode::OK, body)
         }
+        Err(failure) if matches!(failure.error, Error::AegisAuditUnavailable { .. }) => {
+            event.record_reload_failure(&failure);
+            admin_json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({
+                    "error": failure.error.log_code(),
+                    "active_generation": failure.active_generation,
+                })
+                .to_string(),
+            )
+        }
         Err(_) if event.reason == "audit_unavailable" => audit_unavailable(),
         Err(failure) => {
             event.record_reload_failure(&failure);
@@ -1279,13 +1290,20 @@ impl AdminClient {
             .send_request_raw(Method::POST, "/reload", Some(Bytes::from(payload)))
             .await?;
         if !status.is_success() {
-            if status == StatusCode::UNPROCESSABLE_ENTITY
-                && let Ok(rejection) = serde_json::from_slice::<PolicyRejection>(&body)
-                && rejection.error == "aegis_policy_rejected"
-            {
-                return Err(Error::AdminPolicyRejected {
-                    active_generation: rejection.active_generation,
-                });
+            if let Ok(refusal) = serde_json::from_slice::<PublicationRefusal>(&body) {
+                match (status, refusal.error.as_str()) {
+                    (StatusCode::UNPROCESSABLE_ENTITY, "aegis_policy_rejected") => {
+                        return Err(Error::AdminPolicyRejected {
+                            active_generation: refusal.active_generation,
+                        });
+                    }
+                    (StatusCode::SERVICE_UNAVAILABLE, "audit_unavailable") => {
+                        return Err(Error::AegisAuditUnavailable {
+                            active_generation: Some(refusal.active_generation),
+                        });
+                    }
+                    _ => {}
+                }
             }
             return Err(Error::Admin(format!(
                 "admin API returned HTTP {}",

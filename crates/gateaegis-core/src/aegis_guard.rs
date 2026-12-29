@@ -268,18 +268,17 @@ impl PolicyReport {
         metrics: &crate::metrics::ServerMetrics,
         source: &'static str,
         generation: u64,
-    ) {
+    ) -> std::io::Result<()> {
         use crate::audit_log::{AuditActor, AuditEvent};
 
         let action = if self.allowed { "allowed" } else { "denied" };
         let security = metrics.security("aegis_guard", source, generation, None);
-        security.policy(action, self.decision_code());
         for finding in &self.findings {
             security.policy("finding", finding.code);
         }
         if let Some(log) = &metrics.audit_log {
-            let _ = log
-                .append(AuditEvent {
+            let result = log
+                .append_mutation(AuditEvent {
                     actor: AuditActor {
                         transport: "internal",
                         peer: None,
@@ -298,7 +297,13 @@ impl PolicyReport {
                     http_status: None,
                 })
                 .await;
+            if let Err(error) = result {
+                security.policy("denied", "audit_unavailable");
+                return Err(error);
+            }
         }
+        security.policy(action, self.decision_code());
+        Ok(())
     }
 }
 
@@ -390,7 +395,7 @@ impl AegisPolicy {
 
     /// Evaluate an already validated, declarative configuration without opening its resources.
     pub fn evaluate(&self, config: &Config) -> PolicyReport {
-        self.evaluate_server(config, false, |_| false)
+        self.evaluate_server(config, false, |_| false, |_| None)
     }
 
     pub(crate) fn evaluate_server(
@@ -398,6 +403,7 @@ impl AegisPolicy {
         config: &Config,
         custom_handler: bool,
         has_client_ca_override: impl Fn(&str) -> bool,
+        upstream_roots_override: impl Fn(&str) -> Option<bool>,
     ) -> PolicyReport {
         let mut findings = BTreeSet::new();
         for (required, absent, code) in [
@@ -428,6 +434,7 @@ impl AegisPolicy {
                 global_acl: CompiledAccessList::compile(&config.server.access_rules),
                 trusted_proxies: config.parsed_trusted_proxies(),
                 custom_handler,
+                upstream_roots_override: &upstream_roots_override,
             };
             for (index, scope) in self.scopes.iter().enumerate() {
                 evaluation.scope(scope, index, &has_client_ca_override, &mut findings);
@@ -524,6 +531,7 @@ struct Evaluation<'a> {
     global_acl: Result<CompiledAccessList, crate::Error>,
     trusted_proxies: Result<Vec<IpNet>, crate::Error>,
     custom_handler: bool,
+    upstream_roots_override: &'a dyn Fn(&str) -> Option<bool>,
 }
 
 type Reason = (FindingKind, &'static str);
@@ -647,17 +655,20 @@ impl Evaluation<'_> {
                     matcher.rank(&host).map(|rank| (*index, *route, rank))
                 })
                 .collect();
-            let (paths, complete) = path_representatives(&scope.scope, &applicable);
-            if !complete {
-                reasons.insert((Unknown, "path_partition_incomplete"));
-            }
-            let work = applicable.len().max(1).saturating_mul(paths.len());
-            let Some(left) = budget.checked_sub(work) else {
+            let match_cost = applicable.len().max(1);
+            let Ok(probes) = path_representatives(
+                &scope.scope,
+                &applicable,
+                (budget / match_cost).min(MAX_PROBES),
+            ) else {
                 reasons.insert((Violation, "route_analysis_limit"));
                 break;
             };
-            budget = left;
-            for (path, open_cell) in paths {
+            if !probes.complete {
+                reasons.insert((Unknown, "path_partition_incomplete"));
+            }
+            budget -= match_cost * probes.paths.len();
+            for (path, open_cell) in probes.paths {
                 let matched = self.router.match_compiled(&listener.id, &host, &path);
                 if let Some(matched) = matched {
                     if checked.insert(matched.config_index) {
@@ -670,8 +681,7 @@ impl Evaluation<'_> {
                 } else {
                     reasons.insert((Violation, "protected_route_missing"));
                 }
-                if open_cell && dynamic_path_possible(&applicable, matched.map(|r| r.config_index))
-                {
+                if open_cell && regex_path_possible(&applicable, matched.map(|r| r.config_index)) {
                     reasons.insert((Unknown, "dynamic_path_selection"));
                 }
             }
@@ -748,7 +758,16 @@ impl Evaluation<'_> {
     fn verified_upstreams(&self, route: &RouteConfig, reasons: &mut BTreeSet<Reason>) {
         use FindingKind::{Unknown, Violation};
         match &route.action {
-            RouteAction::Proxy { upstream, .. } => self.verified_upstream(upstream, reasons),
+            RouteAction::Proxy { upstream, cache } => {
+                self.verified_upstream(upstream, reasons);
+                if let Some(shield) = cache
+                    .as_ref()
+                    .and_then(|id| self.config.caches.get(id))
+                    .and_then(|cache| cache.origin_shield_upstream.as_deref())
+                {
+                    self.verified_upstream(shield, reasons);
+                }
+            }
             RouteAction::FastCgi { .. }
             | RouteAction::Uwsgi { .. }
             | RouteAction::Scgi { .. }
@@ -773,19 +792,23 @@ impl Evaluation<'_> {
         {
             self.verified_upstream(id, reasons);
         }
-        if route.upstream_var.is_some()
-            || self
-                .config
-                .server
-                .inference
-                .as_ref()
-                .is_some_and(|inference| {
-                    route
-                        .id
-                        .as_ref()
-                        .is_some_and(|id| inference.routes.contains_key(id))
-                })
+        if let Some(inference) = &self.config.server.inference
+            && let Some(profile) = route.id.as_ref().and_then(|id| inference.routes.get(id))
         {
+            // Worker choice stays inside the route's configured upstream and shares its TLS
+            // settings. The control services use their own named upstreams.
+            for service in [
+                &inference.quota_service,
+                &profile.tokenizer,
+                &profile.cancel,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                self.verified_upstream(&service.upstream, reasons);
+            }
+        }
+        if route.upstream_var.is_some() {
             reasons.insert((Unknown, "dynamic_upstream_selection"));
         }
     }
@@ -803,7 +826,9 @@ impl Evaluation<'_> {
             }
             // Normal config validation and TLS materialization also require valid roots and name verification.
             Some(upstream)
-                if upstream.trust_bundle.is_some() && upstream.sni_server_name.is_some() => {}
+                if upstream.sni_server_name.is_some()
+                    && (self.upstream_roots_override)(id)
+                        .unwrap_or(upstream.trust_bundle.is_some()) => {}
             _ => {
                 reasons.insert((Unknown, "upstream_verification_undetermined"));
             }
@@ -887,16 +912,26 @@ where
     }
 }
 
+struct PathProbes {
+    paths: BTreeSet<(String, bool)>,
+    complete: bool,
+}
+
 fn path_representatives(
     scope: &Scope,
     routes: &[(usize, &RouteConfig, u8)],
-) -> (BTreeSet<(String, bool)>, bool) {
+    max_paths: usize,
+) -> Result<PathProbes, ()> {
     if let Some(path) = &scope.path_exact {
-        return (BTreeSet::from([(path.clone(), false)]), true);
+        return (max_paths > 0)
+            .then(|| PathProbes {
+                paths: BTreeSet::from([(path.clone(), false)]),
+                complete: true,
+            })
+            .ok_or(());
     }
     let prefix = scope.path_prefix.as_deref().unwrap_or("/");
-    let scope_descendants = descendant_prefix(prefix);
-    let mut roots = BTreeSet::from([scope_descendants.clone()]);
+    let mut roots = BTreeSet::from([descendant_prefix(prefix)]);
     let mut boundaries = BTreeSet::from([prefix.to_owned()]);
     let mut suffixes = BTreeSet::new();
     for (_, route, _) in routes {
@@ -914,42 +949,84 @@ fn path_representatives(
             roots.insert(descendant_prefix(path));
             boundaries.insert(path.clone());
         }
-        if let Some(suffix) = &route.path_suffix {
+        if let Some(suffix) = route.path_suffix.as_deref().and_then(normalize_suffix) {
             suffixes.insert(suffix);
         }
     }
+    roots.retain(|root| is_path(root));
     boundaries.extend(roots.iter().cloned());
+    // Bound the cross-product before allocating or normalizing any of its paths.
+    let count = boundaries
+        .len()
+        .saturating_add(roots.len().saturating_mul(suffixes.len() + 1));
+    if count > max_paths {
+        return Err(());
+    }
     let mut paths: BTreeSet<_> = boundaries
         .iter()
         .filter(|path| is_path(path))
         .map(|path| (path.clone(), false))
         .collect();
-    let mut complete = true;
+    let (tails, mut complete) = suffix_representatives(&suffixes);
     for root in roots {
-        // In a cell with no more-specific boundary, the static prefix precedence is fixed.
-        let candidate = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_~!-@"
-            .chars()
-            .map(|ch| format!("{root}{ch}"))
-            .find(|path| {
-                is_path(path)
-                    && !boundaries
-                        .range(path.clone()..)
-                        .next()
-                        .is_some_and(|boundary| boundary.starts_with(path.as_str()))
-            });
-        if let Some(path) = candidate {
-            paths.insert((path, true));
+        // Put each tail in a fresh child segment of this prefix cell. Neither an exact
+        // route nor a more-specific prefix can absorb its witnesses.
+        let directory = (0..=boundaries.len()).find_map(|index| {
+            let segment = format!("{root}aegis-{index}");
+            let directory = format!("{segment}/");
+            (!boundaries.contains(&segment) && !has_prefix(&boundaries, &directory))
+                .then_some(directory)
+        });
+        if let Some(directory) = directory {
+            paths.extend(
+                tails
+                    .iter()
+                    .map(|tail| (format!("{directory}{tail}"), true)),
+            );
         } else {
             complete = false;
         }
     }
-    for suffix in suffixes {
-        let path = format!("{scope_descendants}aegis-guard{suffix}");
-        if is_path(&path) {
-            paths.insert((path, false));
-        }
+    Ok(PathProbes { paths, complete })
+}
+
+fn normalize_suffix(suffix: &str) -> Option<String> {
+    let normalized = validate_and_normalize_path(&format!("/a{suffix}")).ok()?;
+    let tail = normalized.strip_prefix("/a")?;
+    // The router matches suffixes case-insensitively against the already canonical path.
+    // Normalization of an unreserved percent escape changes the literal and cannot match it.
+    (tail.eq_ignore_ascii_case(suffix) && !tail.contains(['?', '#'])).then(|| tail.to_owned())
+}
+
+fn suffix_representatives(suffixes: &BTreeSet<String>) -> (Vec<String>, bool) {
+    let reverse = |suffix: &str| {
+        suffix
+            .chars()
+            .rev()
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect::<String>()
+    };
+    let reversed: BTreeSet<_> = suffixes.iter().map(|suffix| reverse(suffix)).collect();
+    let mut complete = true;
+    let mut tails = Vec::with_capacity(suffixes.len() + 1);
+    for suffix in std::iter::once("").chain(suffixes.iter().map(String::as_str)) {
+        let reversed_suffix = reverse(suffix);
+        // The preceding character disambiguates this suffix from every longer one
+        // (and the empty suffix from every configured suffix).
+        let guard = "abcdefghijklmnopqrstuvwxyz0123456789_~-!"
+            .chars()
+            .find(|ch| !has_prefix(&reversed, &format!("{reversed_suffix}{ch}")));
+        complete &= guard.is_some();
+        tails.push(format!("{}{suffix}", guard.unwrap_or('a')));
     }
-    (paths, complete)
+    (tails, complete)
+}
+
+fn has_prefix(values: &BTreeSet<String>, prefix: &str) -> bool {
+    values
+        .range(prefix.to_owned()..)
+        .next()
+        .is_some_and(|value| value.starts_with(prefix))
 }
 
 fn descendant_prefix(path: &str) -> String {
@@ -960,15 +1037,12 @@ fn descendant_prefix(path: &str) -> String {
     }
 }
 
-fn dynamic_path_possible(
-    routes: &[(usize, &RouteConfig, u8)],
-    matched_index: Option<usize>,
-) -> bool {
+fn regex_path_possible(routes: &[(usize, &RouteConfig, u8)], matched_index: Option<usize>) -> bool {
     let winner = routes
         .iter()
         .find(|(index, _, _)| Some(*index) == matched_index);
     routes.iter().any(|(_, route, rank)| {
-        (route.path_regex.is_some() || route.path_regex_ci.is_some() || route.path_suffix.is_some())
+        (route.path_regex.is_some() || route.path_regex_ci.is_some())
             && winner.is_none_or(|(_, selected, winning_rank)| {
                 rank > winning_rank
                     || (rank == winning_rank && selected.path_prefix_priority.is_none())
