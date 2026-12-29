@@ -248,6 +248,33 @@ scope = "Local preset generation, configured ingress selectors and synthetic HTT
 verification = "cargo-tests"
 
 [[requirements]]
+id = "SEC-012"
+title = "Long-term audit integrity and recovery"
+status = "implemented"
+control = "Managed HMAC audit journals seal segments by size and age, anchor each acknowledged append independently, authenticate key transitions, verify retained archives, and refuse audited changes when their intent cannot be persisted."
+implementation = [
+  "crates/gateaegis-core/src/audit_log.rs",
+  "crates/gateaegis-core/src/audit_log/lifecycle.rs",
+  "crates/gateaegis-core/src/audit_log/lifecycle/scan.rs",
+  "crates/gateaegis-core/src/audit_log/lifecycle/storage.rs",
+  "crates/gateaegis/src/audit.rs",
+]
+tests = [
+  "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::size_age_and_restart_preserve_intent_across_segments",
+  "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::rejects_missing_reordered_and_truncated_segments_and_tail",
+  "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::interrupted_seal_and_checkpoint_require_the_correct_recovery",
+  "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::archive_retention_key_history_and_verified_restore",
+  "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::interrupted_copy_and_downgrade_do_not_reset_the_journal",
+  "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::checkpoint_failure_latches_writer_and_preserves_the_last_head",
+  "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::managed_checkpoint_failure_refuses_admin_mutation",
+  "crates/gateaegis/tests/audit_lifecycle_cli.rs::legacy_and_managed_cli_verify_export_rotate_archive_restore",
+  "crates/gateaegis/src/fleet_audit_tests.rs::fleet::audit_tests::confirmed_audit_503_restores_staged_file_and_preserves_generation",
+]
+evidence = "cargo test --workspace --all-targets --locked"
+scope = "Synthetic audit keys, temporary storage, loopback Admin API, and a controlled clock. Independent storage permissions, durability and snapshot policy require deployment controls."
+verification = "cargo-tests"
+
+[[requirements]]
 id = "SEC-013"
 title = "Security assessment during nginx migration"
 status = "implemented"

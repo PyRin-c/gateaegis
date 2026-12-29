@@ -1,0 +1,411 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::Write as _;
+
+use super::*;
+use crate::audit_log::{AuditActor, AuditEvent};
+
+struct Fixture {
+    root: tempfile::TempDir,
+    config: AuditLogConfig,
+    archive: PathBuf,
+    backup: PathBuf,
+    export: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let restricted = |name| {
+            let path = root.path().join(name);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            }
+            #[cfg(not(unix))]
+            fs::create_dir(&path).unwrap();
+            path
+        };
+        let local = restricted("local");
+        let external = restricted("independent");
+        let archive = restricted("archive");
+        let backup = restricted("backup");
+        let export = restricted("export");
+        let key = root.path().join("key");
+        storage::publish(&key, &mut &[42; 32][..], false).unwrap();
+        let config = AuditLogConfig {
+            path: local.join("audit.jsonl"),
+            key_file: key,
+            lifecycle: Some(Box::new(AuditLifecycleConfig {
+                max_segment_bytes: MAX_LINE as u64 + SEAL_RESERVE,
+                max_age_seconds: 2,
+                checkpoint_file: external.join("head"),
+                archive_directory: Some(archive.clone()),
+                retain_seconds: Some(10),
+                key_history: Vec::new(),
+            })),
+        };
+        Self {
+            root,
+            config,
+            archive,
+            backup,
+            export,
+        }
+    }
+
+    fn logger(&self) -> AuditLog {
+        AuditLog::open(&self.config).unwrap()
+    }
+
+    fn options(&self) -> &AuditLifecycleConfig {
+        self.config.lifecycle.as_ref().unwrap()
+    }
+}
+
+fn event(result: &'static str, intent_sequence: Option<u64>) -> AuditEvent {
+    AuditEvent {
+        actor: AuditActor {
+            transport: "loopback",
+            peer: None,
+            unix_uid: None,
+        },
+        authentication: "token",
+        endpoint: "reload",
+        operation: "reload",
+        target: "configuration",
+        target_id: Some("synthetic".repeat(25)),
+        result,
+        reason: "fixture",
+        generation: 1,
+        expected_generation: None,
+        intent_sequence,
+        http_status: None,
+    }
+}
+
+#[test]
+fn size_age_and_restart_preserve_intent_across_segments() {
+    let f = Fixture::new();
+    initialize(&f.config, None).unwrap();
+    let log = f.logger();
+    let intent = log
+        .run_write(|j| j.append(event("started", None), 100))
+        .unwrap();
+    for _ in 0..40 {
+        log.run_write(|j| j.append(event("denied", None), 100))
+            .unwrap();
+    }
+    log.run_write(|j| j.append(event("succeeded", Some(intent)), 100))
+        .unwrap();
+    let store = Store::new(&f.config).unwrap();
+    let by_size = store.local.segments().unwrap();
+    assert!(by_size.len() >= 2);
+    for path in by_size.values() {
+        assert!(path.metadata().unwrap().len() <= f.options().max_segment_bytes);
+    }
+    log.run_write(|j| j.maintain(2099)).unwrap();
+    assert_eq!(by_size, store.local.segments().unwrap());
+    log.run_write(|j| j.maintain(2100)).unwrap();
+    drop(log);
+    let status = inspect(&f.config).unwrap();
+    assert_eq!(status.sealed_segments, by_size.len() + 1);
+    assert_eq!(status.incomplete_intents, 0);
+    assert_eq!(status.checkpoint_status, "matched");
+    let log = f.logger();
+    let sequence = log
+        .run_write(|j| j.append(event("started", None), 2200))
+        .unwrap();
+    drop(log);
+    assert_eq!(
+        inspect(&f.config).unwrap().incomplete_intent_examples,
+        [sequence]
+    );
+    assert!(verify_lifecycle(&f.config, Some(&status.head), None).is_ok());
+}
+
+#[test]
+fn rejects_missing_reordered_and_truncated_segments_and_tail() {
+    let f = Fixture::new();
+    initialize(&f.config, None).unwrap();
+    let log = f.logger();
+    for now in [100, 200, 300] {
+        log.run_write(|j| {
+            j.append(event("denied", None), now)?;
+            j.seal(now)
+        })
+        .unwrap();
+    }
+    log.run_write(|j| j.append(event("denied", None), 400))
+        .unwrap();
+    drop(log);
+    let store = Store::new(&f.config).unwrap();
+    let paths: Vec<_> = store.local.segments().unwrap().into_values().collect();
+    let original = fs::read(&paths[1]).unwrap();
+    let moved = f.export.join("moved");
+    fs::rename(&paths[1], &moved).unwrap();
+    assert!(verify_lifecycle(&f.config, None, None).is_err());
+    fs::rename(&moved, &paths[1]).unwrap();
+    fs::write(&paths[1], fs::read(&paths[0]).unwrap()).unwrap();
+    assert!(AuditLog::open(&f.config).is_err());
+    fs::write(&paths[1], &original[..original.len() - 1]).unwrap();
+    assert!(AuditLog::open(&f.config).is_err());
+    fs::write(&paths[1], original).unwrap();
+    verify_lifecycle(&f.config, None, None).unwrap();
+    fs::write(&f.config.path, []).unwrap();
+    assert_eq!(
+        inspect(&f.config).unwrap().checkpoint_status,
+        "checkpoint_missing_from_chain"
+    );
+    assert!(AuditLog::open(&f.config).is_err());
+}
+
+#[test]
+fn interrupted_seal_and_checkpoint_require_the_correct_recovery() {
+    let f = Fixture::new();
+    let genesis = initialize(&f.config, None).unwrap();
+    let log = f.logger();
+    log.run_write(|j| {
+        j.append(event("started", None), 100)?;
+        let record = to_raw_value(&MaintenanceRecord {
+            version: 2,
+            kind: "seal",
+            timestamp_ms: 2100,
+            next_key: None,
+        })?;
+        j.commit(&record, 2100)
+    })
+    .unwrap();
+    drop(log);
+    let status = inspect(&f.config).unwrap();
+    assert!(status.active_sealed);
+    backup(&f.config, &f.backup).unwrap();
+    let log = f.logger();
+    assert_eq!(f.config.path.metadata().unwrap().len(), 0);
+    drop(log);
+    assert_eq!(restore(&f.config, &f.backup).unwrap(), status.head);
+    fs::remove_file(&f.config.path).unwrap();
+    let log = f.logger();
+    log.run_write(|j| j.append(event("denied", None), 2200))
+        .unwrap();
+    drop(log);
+    let latest = verify_lifecycle(&f.config, None, None).unwrap();
+    let anchor = &f.options().checkpoint_file;
+    storage::write_checkpoint(anchor, status.head.parse().unwrap(), true).unwrap();
+    assert!(AuditLog::open(&f.config).is_err());
+    let report = inspect(&f.config).unwrap();
+    assert_eq!(report.checkpoint_status, "unanchored_tail");
+    assert_eq!(report.head, latest);
+    assert!(reconcile_checkpoint(&f.config, &genesis, &latest).is_err());
+    assert!(reconcile_checkpoint(&f.config, &status.head, &status.head).is_err());
+    assert_eq!(
+        reconcile_checkpoint(&f.config, &status.head, &latest).unwrap(),
+        latest
+    );
+    assert_eq!(inspect(&f.config).unwrap().incomplete_intents, 1);
+    let active = fs::read(&f.config.path).unwrap();
+    fs::write(&f.config.path, &active[..active.len() - 1]).unwrap();
+    assert!(inspect(&f.config).is_err());
+}
+
+#[test]
+fn archive_retention_key_history_and_verified_restore() {
+    let mut f = Fixture::new();
+    let next = f.root.path().join("key-next");
+    storage::publish(&next, &mut &[43; 32][..], false).unwrap();
+    f.config
+        .lifecycle
+        .as_mut()
+        .unwrap()
+        .key_history
+        .push(next.clone());
+    let genesis = initialize(&f.config, None).unwrap();
+    let log = f.logger();
+    log.run_write(|j| {
+        j.append(event("denied", None), 100)?;
+        j.seal(100)
+    })
+    .unwrap();
+    drop(log);
+    let before = export_checkpoint(&f.config, &f.export.join("pin")).unwrap();
+    assert_ne!(genesis, before);
+    assert!(export_checkpoint(&f.config, &f.export.join("pin")).is_err());
+    rotate_key(&f.config, &next).unwrap();
+    assert!(rotate_key(&f.config, &f.config.key_file).is_err());
+    let log = f.logger();
+    log.run_write(|j| j.append(event("denied", None), 2000))
+        .unwrap();
+    drop(log);
+    let mut missing_key = f.config.clone();
+    missing_key.lifecycle.as_mut().unwrap().key_history.clear();
+    assert!(AuditLog::open(&missing_key).is_err());
+    assert!(verify_lifecycle(&f.config, None, Some(&f.export.join("pin"))).is_ok());
+    let store = Store::new(&f.config).unwrap();
+    archive_at(&f.config, true, 10_099).unwrap();
+    assert_eq!(store.local.segments().unwrap().len(), 1);
+    archive_at(&f.config, false, 99_999).unwrap();
+    assert_eq!(store.local.segments().unwrap().len(), 1);
+    let anchor = &f.options().checkpoint_file;
+    let saved = checkpoint(anchor).unwrap();
+    fs::remove_file(anchor).unwrap();
+    assert!(archive_at(&f.config, true, 10_100).is_err());
+    assert_eq!(store.local.segments().unwrap().len(), 1);
+    storage::write_checkpoint(anchor, saved, false).unwrap();
+    let archive = store.archive.as_ref().unwrap();
+    let part = archive.segments().unwrap().into_values().next().unwrap();
+    let bytes = fs::read(&part).unwrap();
+    fs::write(&part, b"corrupt").unwrap();
+    assert!(archive_at(&f.config, true, 10_100).is_err());
+    assert_eq!(store.local.segments().unwrap().len(), 1);
+    fs::write(&part, bytes).unwrap();
+    archive_at(&f.config, true, 10_100).unwrap();
+    assert!(store.local.segments().unwrap().is_empty());
+    assert!(part.starts_with(f.archive.canonicalize().unwrap()));
+    let tip = backup(&f.config, &f.backup).unwrap();
+    let isolated = f.export.join("damaged");
+    fs::rename(&f.config.path, &isolated).unwrap();
+    assert!(AuditLog::open(&f.config).is_err());
+    assert_eq!(restore(&f.config, &f.backup).unwrap(), tip);
+    let log = f.logger();
+    log.run_write(|j| j.append(event("denied", None), 3000))
+        .unwrap();
+    drop(log);
+    assert!(restore(&f.config, &f.backup).is_err());
+    assert_ne!(verify_lifecycle(&f.config, None, None).unwrap(), tip);
+}
+
+#[test]
+fn interrupted_copy_and_downgrade_do_not_reset_the_journal() {
+    let f = Fixture::new();
+    let mut legacy = f.config.clone();
+    legacy.lifecycle = None;
+    let log = AuditLog::open(&legacy).unwrap();
+    log.run_write(|j| j.append(event("denied", None), 100))
+        .unwrap();
+    drop(log);
+    assert!(initialize(&f.config, None).is_err());
+    let expected = crate::audit_log::verify(&legacy.path, &legacy.key_file, None).unwrap();
+    initialize(&f.config, Some(&expected)).unwrap();
+    assert!(AuditLog::open(&legacy).is_err());
+    let log = f.logger();
+    log.run_write(|j| j.seal(150)).unwrap();
+    drop(log);
+    let store = Store::new(&f.config).unwrap();
+    let (end, source) = store.local.segments().unwrap().into_iter().next().unwrap();
+    let incomplete = store.independent_layout(&f.backup).unwrap();
+    storage::copy(&source, &incomplete.segment(end)).unwrap();
+    assert!(restore(&f.config, &f.backup).is_err());
+    backup(&f.config, &f.backup).unwrap();
+    let mut partial = fs::OpenOptions::new()
+        .append(true)
+        .open(&f.config.path)
+        .unwrap();
+    partial.write_all(b"{").unwrap();
+    drop(partial);
+    assert!(restore(&f.config, &f.backup).is_err());
+    assert_eq!(fs::read(&f.config.path).unwrap(), b"{");
+}
+
+#[test]
+fn checkpoint_failure_latches_writer_and_preserves_the_last_head() {
+    let f = Fixture::new();
+    initialize(&f.config, None).unwrap();
+    let log = f.logger();
+    log.run_write(|j| j.append(event("denied", None), 100))
+        .unwrap();
+    let path = &f.options().checkpoint_file;
+    let saved = f.export.join("protected-checkpoint");
+    fs::rename(path, &saved).unwrap();
+    fs::create_dir(path).unwrap();
+    let length = f.config.path.metadata().unwrap().len();
+    assert!(
+        log.run_write(|j| j.append(event("started", None), 200))
+            .is_err()
+    );
+    assert_eq!(length, f.config.path.metadata().unwrap().len());
+    let mut metrics = String::new();
+    log.render_lifecycle_metrics(&mut metrics);
+    assert!(metrics.contains("gateaegis_audit_unavailable 1"));
+    fs::remove_dir(path).unwrap();
+    fs::rename(&saved, path).unwrap();
+    assert!(
+        log.run_write(|j| j.append(event("started", None), 200))
+            .is_err()
+    );
+    drop(log);
+    assert!(
+        f.logger()
+            .run_write(|j| j.append(event("started", None), 200))
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn managed_checkpoint_failure_refuses_admin_mutation() {
+    use crate::config::{Config, ListenerConfig, UpstreamConfig, UpstreamEndpointConfig};
+    use crate::{AdminClient, ServerBuilder, UpstreamMutationOp};
+    use gateaegis_platform::AdminEndpoint;
+
+    let f = Fixture::new();
+    initialize(&f.config, None).unwrap();
+    let token_file = f.root.path().join("admin.token");
+    let mut config = Config {
+        admin: Some(AdminEndpoint::LoopbackToken {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            token_file: token_file.clone(),
+        }),
+        listeners: vec![ListenerConfig {
+            id: "local".into(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        }],
+        upstreams: vec![UpstreamConfig {
+            id: "backend".into(),
+            allow_private_ips: true,
+            endpoints: vec![UpstreamEndpointConfig {
+                addr: "127.0.0.1:8080".into(),
+                weight: 1,
+                backup: false,
+                down: false,
+                slow_start_ms: 0,
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    config.server.audit_log = Some(f.config.clone());
+    let server = ServerBuilder::new(config)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    let bind = server
+        .bound_admin()
+        .and_then(|admin| admin.local_addr)
+        .unwrap();
+    let client = AdminClient::new(AdminEndpoint::LoopbackToken { bind, token_file }).unwrap();
+    let anchor = &f.options().checkpoint_file;
+    let detached = f.export.join("detached");
+    fs::rename(anchor, &detached).unwrap();
+    fs::create_dir(anchor).unwrap();
+    let result = client
+        .mutate_upstream(
+            "backend",
+            UpstreamMutationOp::Add {
+                address: "127.0.0.1:8081".into(),
+                weight: 1,
+                backup: false,
+                down: false,
+                slow_start_ms: 0,
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(crate::Error::Admin(message)) if message.ends_with(" 503")));
+    assert_eq!(server.list_upstreams()[0].endpoints.len(), 1);
+    let metrics = server.metrics().render_prometheus();
+    assert!(metrics.contains("gateaegis_audit_unavailable 1"));
+    assert!(metrics.contains("gateaegis_audit_log_failures_total 1"));
+    server.shutdown_gracefully().await.unwrap();
+}

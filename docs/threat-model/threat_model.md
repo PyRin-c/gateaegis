@@ -36,6 +36,8 @@ The nginx migration gate checks the serialized candidate before writing it. A ma
 
 Signed-policy mode checks Ed25519 signatures and binds the raw policy bytes to a protected policy ID, key and strictly increasing local revision floor. A deployer who replaces or replays distributed artifacts cannot override these checks through ordinary configuration or Fleet. The service reads administrator-owned trust and syncs its protected revision state before activation. The Fleet reload precondition binds a candidate to a verified policy and the observed startup instance. Stolen signing keys, host or administrative compromise, and restoration of older protected storage require operator response. [Signed policy operations](../signed-aegis-policy.md)
 
+Managed audit journals detect missing, reordered, or altered segments and check the verified tail against an independent checkpoint. A required intent is persisted on both stores before publishing its management change. The operator investigates an unmatched intent after a crash or unavailable completion write. Keep checkpoint history outside the authority of the local journal writer. HMAC signing keys and trusted checkpoint state together define the integrity boundary. Storage denial can prevent administrative updates and startup, so the operations guide covers a separate recovery role and checks before resuming. [Audit journal operations](../audit-lifecycle.md)
+
 ```text
   [Untrusted Internet]
           │  (Boundary 1: Listener / TLS / QUIC / HTTP Parser)

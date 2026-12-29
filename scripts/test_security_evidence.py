@@ -27,6 +27,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(by_id["SEC-009"], "passed")
         self.assertEqual(by_id["SEC-010"], "passed")
         self.assertEqual(by_id["SEC-011"], "passed")
+        self.assertEqual(by_id["SEC-012"], "passed")
         self.assertEqual(by_id["SEC-013"], "passed")
         self.assertEqual(sum(s == "passed" for s in by_id.values()), len(self.records) - 1)
 
@@ -61,6 +62,17 @@ class EvidenceTests(unittest.TestCase):
                 result = assess(self.records, log, 0, 0)
                 self.assertFalse(result["ci_checks_passed"])
                 self.assertEqual(next(r for r in result["requirements"] if r["id"] == "SEC-011")["result"], "failed")
+
+    def test_audit_lifecycle_requires_cli_and_storage_evidence(self):
+        audit = next(record for record in self.records if record["id"] == "SEC-012")
+        for reference in audit["tests"]:
+            name = reference.partition("::")[2]
+            with self.subTest(test=name):
+                log = self.log.replace(f"test {name} ... ok", "") + self.summary
+                result = assess(self.records, log, 0, 0)
+                self.assertFalse(result["ci_checks_passed"])
+                check = next(row for row in result["requirements"] if row["id"] == "SEC-012")
+                self.assertEqual(check["result"], "failed")
 
     def test_missing_duplicate_ignored_or_different_module_fails(self):
         name = self.names[0]

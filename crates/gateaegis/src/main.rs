@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod audit;
 mod fleet;
 mod migration_security;
 mod policy;
@@ -118,17 +119,9 @@ enum Commands {
         force_ticket_rotation: bool,
     },
     /// Verify an audit journal and print its current signed checkpoint.
-    VerifyAudit {
-        /// JSON Lines audit journal, preferably a consistent snapshot.
-        #[arg(long)]
-        log: PathBuf,
-        /// Audit key file.
-        #[arg(long)]
-        key_file: PathBuf,
-        /// Previously saved sequence:tag checkpoint to require in the verified journal.
-        #[arg(long)]
-        checkpoint: Option<String>,
-    },
+    VerifyAudit(audit::Verify),
+    /// Manage an offline audit journal, its checkpoints, and its verified archives.
+    Audit(audit::Command),
     /// Query live generation, listener health, and PQC/HTTP metrics from the Admin API.
     Status {
         /// Path to `gateaegis.toml` containing the `[admin]` endpoint configuration.
@@ -501,20 +494,8 @@ async fn main() -> ExitCode {
             config,
             force_ticket_rotation,
         } => run_reload(&config, force_ticket_rotation).await,
-        Commands::VerifyAudit {
-            log,
-            key_file,
-            checkpoint,
-        } => match gateaegis_core::audit_log::verify(&log, &key_file, checkpoint.as_deref()) {
-            Ok(head) => {
-                println!("{head}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("audit verification failed: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        Commands::VerifyAudit(args) => args.run(),
+        Commands::Audit(command) => command.run(),
         Commands::Status {
             config,
             raw_metrics,

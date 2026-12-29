@@ -17,6 +17,7 @@
 | SEC-009 | Aegis Guard configuration gate | Effective route checks, ACL bounds, reload generation retention, Fleet rejection, and secret-free policy diagnostics |
 | SEC-010 | Signed Aegis Guard policy | Signature and trust refusal, durable revision floor, key recovery, CLI verification, and Fleet conditional reload |
 | SEC-011 | Aegis Guard deployment presets | Five generated pairs, independent policies, scoped findings and diffs, file preflight, no-clobber output, and loopback enforcement |
+| SEC-012 | Long-term audit integrity and recovery | Segment continuity, independent checkpoints, verified retention and restore, key history, and mutation refusal. [Operations](../audit-lifecycle.md) |
 | SEC-013 | nginx migration security | Policy decisions on the serialized candidate, destination retention, effective protection diff, redacted output, and loopback publication parity |
 
 ## Reproduce the CI checks
