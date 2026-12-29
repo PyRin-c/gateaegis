@@ -205,13 +205,9 @@ pub(crate) fn check_log_parent(path: &Path, allow_missing: bool) -> io::Result<(
                     "log parent must be a directory",
                 ));
             }
-            Ok(metadata) if metadata.permissions().readonly() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "log directory is read-only",
-                ));
-            }
             Ok(_) => {
+                // Windows can set FILE_ATTRIBUTE_READONLY on writable folders.
+                // Existing Windows destinations are checked by opening the file.
                 #[cfg(unix)]
                 rustix::fs::accessat(
                     rustix::fs::CWD,

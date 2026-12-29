@@ -550,6 +550,69 @@ async fn assert_inference_preflight_denials(addr: SocketAddr) {
 }
 
 #[tokio::test]
+async fn inference_preflight_records_tokenizer_and_request_policy_rejections() {
+    let auth = identity().await;
+    let (engine, mut engines) = engine().await;
+    let (control, _cancels) = control().await;
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("security.jsonl");
+    let mut config = config(auth.addr, engine.addr, control.addr, 1, 3500);
+    config
+        .server
+        .inference
+        .as_mut()
+        .expect("inference")
+        .routes
+        .get_mut("chat")
+        .expect("chat")
+        .max_input_tokens = 4;
+    config.server.security_log = Some(gateaegis_core::security_log::SecurityLogConfig {
+        path: path.clone(),
+        queue_records: 32,
+        queue_bytes: 8192,
+        drain_timeout_ms: 1000,
+        max_bytes: None,
+        max_backups: 0,
+    });
+    let gateway = start(config).await;
+    let addr = gateway.bound_listeners()[0].local_addr;
+    assert_eq!(
+        send_status(addr, "Bearer first-test-key", "beta", "mock").await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let (response, _) = within(send(
+        addr,
+        "/v1/chat/completions?key=SYNTHETIC_INFERENCE_SECRET",
+        "Bearer first-test-key",
+        "beta",
+        "mock",
+    ))
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    within(response.collect())
+        .await
+        .expect("complete error body");
+    assert!(engines.try_recv().is_err());
+    gateway.shutdown_gracefully().await.expect("shutdown");
+    let text = std::fs::read_to_string(path).expect("events");
+    assert!(!text.contains("SYNTHETIC_INFERENCE_SECRET"));
+    let events: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSON Lines"))
+        .collect();
+    for status in [400, 413] {
+        assert!(
+            events
+                .iter()
+                .any(|event| event["reason"] == "inference_request_policy"
+                    && event["status"] == status
+                    && event["route"] == "chat"),
+            "missing event for {status}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn inference_rejects_before_dispatch_and_retains_quota_on_reload() {
     let auth = identity().await;
     let (engine, mut engines) = engine().await;

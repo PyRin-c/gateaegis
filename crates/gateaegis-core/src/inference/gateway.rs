@@ -388,7 +388,7 @@ impl Preflight<'_> {
         completion: &mut Completion,
     ) -> Result<(Response<GateBody>, bool), Failure> {
         if request.method() != Method::POST || request.uri().query().is_some() {
-            return Err(Failure::reject(StatusCode::BAD_REQUEST));
+            return Err(Failure::request_policy(StatusCode::BAD_REQUEST));
         }
         let (tenant_id, tenant) = tenant(self.config, self.profile, request.headers())?;
         let (mut parts, bytes) = self
@@ -426,7 +426,7 @@ impl Preflight<'_> {
             )
             .await?;
         if input_tokens > self.profile.max_input_tokens {
-            return Err(Failure::reject(StatusCode::PAYLOAD_TOO_LARGE));
+            return Err(Failure::request_policy(StatusCode::PAYLOAD_TOO_LARGE));
         }
         let usage = Usage {
             input_tokens,
@@ -492,14 +492,15 @@ impl Preflight<'_> {
         shutdown: &mut watch::Receiver<bool>,
         completion: &mut Completion,
     ) -> Result<(http::request::Parts, Bytes), Failure> {
-        policy::check_headers(request.headers()).map_err(Failure::reject)?;
-        let declared = declared_length(request.headers())?;
+        policy::check_headers(request.headers()).map_err(Failure::request_policy)?;
+        let declared = declared_length(request.headers())
+            .map_err(|failure| Failure::request_policy(failure.code))?;
         let body_limit = declared.unwrap_or(self.profile.max_body_bytes);
         if body_limit > self.profile.max_body_bytes {
-            return Err(Failure::reject(StatusCode::PAYLOAD_TOO_LARGE));
+            return Err(Failure::request_policy(StatusCode::PAYLOAD_TOO_LARGE));
         }
         if body_limit == 0 {
-            return Err(Failure::reject(StatusCode::BAD_REQUEST));
+            return Err(Failure::request_policy(StatusCode::BAD_REQUEST));
         }
         let gateway = &completion.gateway;
         completion.running = Some(
@@ -527,9 +528,16 @@ impl Preflight<'_> {
             collect_body(&mut body, body_limit),
             Failure::timeout(StatusCode::REQUEST_TIMEOUT),
         )
-        .await??;
+        .await?
+        .map_err(|failure| {
+            if failure.outcome == Outcome::Rejected {
+                Failure::request_policy(failure.code)
+            } else {
+                failure
+            }
+        })?;
         if declared.is_some_and(|declared| declared != bytes.len()) {
-            return Err(Failure::reject(StatusCode::BAD_REQUEST));
+            return Err(Failure::request_policy(StatusCode::BAD_REQUEST));
         }
         // The shared allocation carries its permit through tokenizer and engine request bodies.
         let bytes = Bytes::from_owner(RequestBuffer {

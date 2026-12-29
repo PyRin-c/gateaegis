@@ -506,6 +506,36 @@ protocol = "http"
     assert!(cfg.preflight_check().is_err(), "invalid journal");
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_preflight_accepts_writable_folder_with_readonly_attribute() {
+    let dir = tempfile::tempdir().expect("directory");
+    let log = dir.path().join("security.jsonl");
+    let input = format!(
+        r#"
+[server.security_log]
+path = {}
+[[listeners]]
+id = "public"
+bind = "127.0.0.1:0"
+protocol = "http"
+"#,
+        path_value(&log)
+    );
+    let config = Config::from_toml_str(&input).expect("config");
+    let permissions = std::fs::metadata(dir.path())
+        .expect("metadata")
+        .permissions();
+    let mut readonly = permissions.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(dir.path(), readonly).expect("set attribute");
+    let preflight = config.preflight_check();
+    let writable = std::fs::write(&log, b"");
+    std::fs::set_permissions(dir.path(), permissions).expect("restore attribute");
+    writable.expect("folder accepts new files");
+    preflight.expect("writable folder preflight");
+}
+
 #[test]
 fn protected_log_destinations_cannot_overlap_writers_or_backups() {
     let dir = tempfile::tempdir().expect("directory");
