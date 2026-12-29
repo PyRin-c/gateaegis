@@ -1,0 +1,8 @@
+include Cargo.toml Cargo.lock
+include crates/gateaegis/LICENSE-webpki-roots
+include python/Cargo.toml python/Cargo.lock
+include python/README.md python/README_ja.md
+include examples/gateaegis.python.toml examples/python_proxy.py
+recursive-include python/src *.rs
+recursive-include python/tests *.py
+recursive-include crates Cargo.toml *.rs *.html *.css *.js
