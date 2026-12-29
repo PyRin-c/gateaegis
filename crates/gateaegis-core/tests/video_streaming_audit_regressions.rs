@@ -16691,6 +16691,36 @@ fn cache_l2_fast_path_truncation_regressions() {
     use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
 
+    // The HTTP response can finish before the L2 writer renames its temporary
+    // file. Wait for each generation in order before truncating or reloading.
+    async fn wait_for_l2_files(dir: &std::path::Path, count: usize) -> Vec<(u64, PathBuf, u64)> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut files: Vec<_> = std::fs::read_dir(dir)
+                .expect("read L2 directory")
+                .filter_map(|entry| {
+                    let entry = entry.expect("read L2 entry");
+                    let path = entry.path();
+                    let name = path.file_name()?.to_str()?.strip_suffix(".cache")?;
+                    let generation = name.rsplit_once("-g")?.1.parse::<u64>().ok()?;
+                    let len = entry.metadata().expect("read L2 metadata").len();
+                    Some((generation, path, len))
+                })
+                .collect();
+            if files.len() >= count || Instant::now() >= deadline {
+                assert_eq!(
+                    files.len(),
+                    count,
+                    "L2 files in {}: {files:?}",
+                    dir.display()
+                );
+                files.sort_by_key(|(generation, _, _)| *generation);
+                return files;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -16939,28 +16969,9 @@ fn cache_l2_fast_path_truncation_regressions() {
                     .expect("req")
             };
             let (_, body_a) = send_h1(addr, mk_get("/a", "en")).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            wait_for_l2_files(&fdir, 1).await;
             let _ = send_h1(addr, mk_get("/x", "en")).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
-
-            let mut files: Vec<(u64, std::path::PathBuf, u64)> = std::fs::read_dir(&fdir)
-                .expect("rd fht")
-                .flatten()
-                .filter_map(|e| {
-                    let p = e.path();
-                    let n = p.file_name()?.to_str()?;
-                    let g = n
-                        .strip_suffix(".cache")?
-                        .rsplit_once("-g")?
-                        .1
-                        .parse::<u64>()
-                        .ok()?;
-                    let len = e.metadata().ok()?.len();
-                    Some((g, p, len))
-                })
-                .collect();
-            files.sort_by_key(|(g, _, _)| *g);
-            assert_eq!(files.len(), 2);
+            let files = wait_for_l2_files(&fdir, 2).await;
             let a_len = files[0].2;
             std::fs::write(&files[1].1, b"").expect("trunc x");
 
@@ -17003,28 +17014,9 @@ fn cache_l2_fast_path_truncation_regressions() {
                     .expect("req")
             };
             let (_, body_obj) = send_h1(addr, mk_get("/obj.bin", "en")).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            wait_for_l2_files(&vdir, 1).await;
             let _ = send_h1(addr, mk_get("/two.bin", "en")).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
-
-            let mut files: Vec<(u64, std::path::PathBuf, u64)> = std::fs::read_dir(&vdir)
-                .expect("rd thv")
-                .flatten()
-                .filter_map(|e| {
-                    let p = e.path();
-                    let n = p.file_name()?.to_str()?;
-                    let g = n
-                        .strip_suffix(".cache")?
-                        .rsplit_once("-g")?
-                        .1
-                        .parse::<u64>()
-                        .ok()?;
-                    let len = e.metadata().ok()?.len();
-                    Some((g, p, len))
-                })
-                .collect();
-            files.sort_by_key(|(g, _, _)| *g);
-            assert_eq!(files.len(), 2);
+            let files = wait_for_l2_files(&vdir, 2).await;
             let two_file_budget = files[0].2 + files[1].2 + 100;
             // Place an owned `.tmp-*` so Stage 1 takes FullScan.
             std::fs::write(vdir.join(format!(".tmp-{}-1", "c".repeat(64))), b"").expect("tmp");
