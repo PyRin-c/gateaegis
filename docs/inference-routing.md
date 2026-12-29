@@ -68,7 +68,7 @@ The [adjustments](../crates/gateaegis-core/src/inference/routing.rs) together co
 
 Missing, invalid, stale or reset telemetry returns selection to P2C within the healthy authorized tier. A confirmed different model excludes that peer until a valid matching sample arrives. When no authorized live candidate remains the gateway rejects the request. An unsampled pool still relies on the operator's deployment boundary. Drain workloads before repurposing addresses and update the declared configuration when changing membership.
 
-Both modes honor `ejection_fail_closed`. By default, when passive ejection leaves no available worker, baseline P2C can still select an authorized worker that passes active health checks and is not marked `down`. Set `ejection_fail_closed = true` to return 503 in that case. A recovered primary takes priority for new requests. An already selected backup can proceed if it still passes the dispatch checks.
+Both modes honor `ejection_fail_closed`. By default, when passive ejection leaves no available worker, baseline P2C can still select an authorized worker that passes active health checks and is not marked `down`. Set `ejection_fail_closed = true` to return 503 in that case. A recovered worker is eligible for new requests. An already selected backup or fail-open target can proceed if it still passes the dispatch checks.
 
 ### Scheduling by estimated completion time
 

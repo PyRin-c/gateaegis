@@ -1632,7 +1632,8 @@ impl UpstreamPool {
         if state.is_down() || !state.is_active_healthy() || !authorized(state) {
             return false;
         }
-        // Recovery of another worker must not invalidate a still-eligible backup.
+        // A peer's recovery affects the next selection, not an already claimed
+        // backup or fail-open target. Only the selected worker is revalidated.
         let snap = self.inner.load();
         if !snap.endpoints.iter().any(|ep| Arc::ptr_eq(ep, state)) {
             return false;
@@ -1640,13 +1641,7 @@ impl UpstreamPool {
         if target.guard.half_open_probe {
             return now_ms >= state.ejected_until_ms.load(Ordering::Acquire);
         }
-        state.is_available(now_ms)
-            || (target.fail_open
-                && !self.passive.fail_closed
-                && !snap
-                    .endpoints
-                    .iter()
-                    .any(|ep| ep.is_available(now_ms) && authorized(ep)))
+        state.is_available(now_ms) || (target.fail_open && !self.passive.fail_closed)
     }
 
     fn claim(&self, snap: &PoolSnapshot, index: usize, half_open_probe: bool) -> SelectedTarget {
@@ -2013,7 +2008,7 @@ mod tests {
             assert_eq!(target.index, 0);
             assert!(pool.ranked_target_available(&target, authorized));
             assert!(!pool.ranked_target_available(&target, |_| false));
-            assert!(!pool.ranked_target_available(&target, |_| true));
+            assert!(pool.ranked_target_available(&target, |_| true));
             first.down.store(true, Ordering::Release);
             assert!(!pool.ranked_target_available(&target, authorized));
             assert!(select().is_none());
@@ -2022,6 +2017,36 @@ mod tests {
             assert!(select().is_none());
             assert!(!ranked);
         }
+    }
+
+    #[test]
+    fn ranked_fail_open_survives_peer_recovery_until_next_selection() {
+        let pool = UpstreamPool::new(
+            LbPolicyKind::P2cLeastRequests,
+            ConsistentHashKey::Path,
+            sample_specs(),
+            PassiveHealthPolicy::default(),
+        );
+        let snap = pool.inner.load();
+        for ep in snap.endpoints.iter() {
+            ep.ejected_until_ms.store(u64::MAX, Ordering::Release);
+        }
+        let select = || {
+            pool.select_ranked_p2c(|_| true, |_, _, baseline, _| baseline)
+                .expect("selection")
+        };
+        let target = select();
+        assert!(target.fail_open);
+        let peer = 1 - target.index;
+        snap.endpoints[peer]
+            .ejected_until_ms
+            .store(0, Ordering::Release);
+        assert!(pool.ranked_target_available(&target, |_| true));
+        let next = select();
+        assert_eq!(next.index, peer);
+        assert!(!next.fail_open);
+        target.state().record_active_probe(false, 1, 1);
+        assert!(!pool.ranked_target_available(&target, |_| true));
     }
 
     #[test]

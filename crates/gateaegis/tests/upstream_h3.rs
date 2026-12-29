@@ -825,12 +825,31 @@ async fn h3_inference_timeout_cancels_the_dispatched_request() {
 }
 
 #[tokio::test]
-async fn prefer_h3_inference_metrics_use_h2_after_a_quic_timeout() {
+async fn prefer_h3_inference_scrape_and_publication_dispatch_use_h2_after_a_quic_timeout() {
     let files = OriginFiles::new();
     let handler = Origin::default();
     let (origin, silent_udp) = files.start_with_silent_udp(&handler).await;
     let addr = silent_udp.local_addr().unwrap();
-    let proxy = start_proxy(inference_config(files.proxy_config(addr, "prefer_h3"))).await;
+    let mut config = inference_config(files.proxy_config(addr, "prefer_h3"));
+    config.server.publication =
+        toml::from_str("[site.POST]\nends_at = '2099-01-01T00:00:00Z'").unwrap();
+    let routing = config
+        .server
+        .inference
+        .as_mut()
+        .unwrap()
+        .routes
+        .get_mut("site")
+        .unwrap()
+        .routing
+        .as_mut()
+        .unwrap();
+    routing.mode = gateaegis_core::inference::RoutingMode::Enforce;
+    routing.estimated_time = Some(
+        toml::from_str("prefill_us_per_token = 60\ndecode_us_per_token = 300\nparallelism = 4")
+            .unwrap(),
+    );
+    let proxy = start_proxy(config).await;
     await_inference_scrape(&proxy).await;
     assert!(
         handler
@@ -840,6 +859,25 @@ async fn prefer_h3_inference_metrics_use_h2_after_a_quic_timeout() {
             .iter()
             .any(|s| s.path == "/metrics" && s.version == Version::HTTP_2)
     );
+
+    // A publication deadline routes the POST through the dedicated HTTP/2 sender.
+    let mut client = front_client(&proxy, &files).await;
+    let response = timeout(BUDGET, client.send_request(chat_request(r#""123""#)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await.unwrap();
+    assert!(
+        handler
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.path == "/chat" && s.version == Version::HTTP_2)
+    );
+    assert!(proxy.metrics().render_prometheus().lines().any(|line|
+        line == r#"gateaegis_inference_routing_estimates_total{mode="enforce",stage="dispatch",kind="estimated_time"} 1"#));
     proxy.shutdown_gracefully().await.unwrap();
     origin.shutdown_gracefully().await.unwrap();
 }
