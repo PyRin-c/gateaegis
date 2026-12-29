@@ -559,9 +559,9 @@ impl NginxConverter {
     }
 
     fn apply_http_settings(&mut self, stmt: &Statement, settings: &mut HttpMigrationDefaults) {
-        match (stmt.name.as_str(), stmt.args.as_slice()) {
-            ("root", [root]) if !root.contains('$') => settings.root = Some(PathBuf::from(root)),
-            ("index", indexes) if !indexes.is_empty()
+        match (stmt.name.as_str(), stmt.args.as_slice(), stmt.block.as_deref()) {
+            ("root", [root], _) if !root.contains('$') => settings.root = Some(PathBuf::from(root)),
+            ("index", indexes, _) if !indexes.is_empty()
                 && indexes.iter().all(|name| {
                     name.bytes().all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'$' | b'?' | b'#' | b'%'))
                         && crate::fastcgi::validate_safe_fs_segment(name).is_ok()
@@ -573,11 +573,11 @@ impl NginxConverter {
                 }
                 settings.index.extend_from_slice(indexes);
             }
-            ("proxy_intercept_errors", [flag]) if matches!(flag.as_str(), "on" | "off") => settings.route.proxy_intercept_errors = flag == "on",
-            ("absolute_redirect", [flag]) if matches!(flag.as_str(), "on" | "off") => settings.route.relative_redirects = flag == "off",
-            ("port_in_redirect", [flag]) if matches!(flag.as_str(), "on" | "off") => settings.route.omit_redirect_port = flag == "off",
-            ("server_name_in_redirect", [flag]) if matches!(flag.as_str(), "on" | "off") => settings.route.server_name_in_redirect = flag == "on",
-            ("client_max_body_size", [size]) if stmt.block.is_none() => {
+            ("proxy_intercept_errors", [flag], _) if matches!(flag.as_str(), "on" | "off") => settings.route.proxy_intercept_errors = flag == "on",
+            ("absolute_redirect", [flag], _) if matches!(flag.as_str(), "on" | "off") => settings.route.relative_redirects = flag == "off",
+            ("port_in_redirect", [flag], _) if matches!(flag.as_str(), "on" | "off") => settings.route.omit_redirect_port = flag == "off",
+            ("server_name_in_redirect", [flag], _) if matches!(flag.as_str(), "on" | "off") => settings.route.server_name_in_redirect = flag == "on",
+            ("client_max_body_size", [size], None) => {
                 if let Some(bytes) = parse_nginx_size_bytes(size).and_then(|n| usize::try_from(n).ok())
                     && (1..=crate::body::MAX_HTTP_BUFFER_BYTES).contains(&bytes)
                 {
@@ -587,7 +587,7 @@ impl NginxConverter {
                         "set a finite literal client_max_body_size from 1 byte to 64 MiB (bytes, k, m, or g); review GateAegis request limits for larger uploads");
                 }
             }
-            ("types", []) if let Some(entries) = &stmt.block => {
+            ("types", [], Some(entries)) => {
                 if !settings.types_declared {
                     settings.mime_types.clear();
                     settings.types_declared = true;
@@ -607,23 +607,23 @@ impl NginxConverter {
                     }
                 }
             }
-            ("default_type", [value]) if stmt.block.is_none() && valid_mime_value(value) =>
+            ("default_type", [value], None) if valid_mime_value(value) =>
                 value.clone_into(&mut settings.default_type),
-            ("gzip_static", [flag]) if stmt.block.is_none() && matches!(flag.as_str(), "on" | "off") =>
+            ("gzip_static", [flag], None) if matches!(flag.as_str(), "on" | "off") =>
                 settings.gzip_static = flag == "on",
-            ("gzip_vary", [flag]) if stmt.block.is_none() && matches!(flag.as_str(), "on" | "off") => {
+            ("gzip_vary", [flag], None) if matches!(flag.as_str(), "on" | "off") => {
                 if flag == "off" {
                     self.diag(stmt.line, MigrationSeverity::Warning, &stmt.name,
                         "GateAegis keeps Vary: Accept-Encoding when a precompressed representation can be selected, to protect shared caches");
                 }
             }
-            ("gzip", [flag]) if stmt.block.is_none() && flag == "off" => {}
+            ("gzip", [flag], None) if flag == "off" => {}
             (name @ ("client_max_body_size" | "types" | "default_type" | "gzip"
-                | "gzip_static" | "gzip_vary"), _) => self.diag(stmt.line,
+                | "gzip_static" | "gzip_vary"), _, _) => self.diag(stmt.line,
                 MigrationSeverity::ManualActionRequired, name,
                 "use a finite literal body size, an inline types block, a literal default_type, or gzip_static on/off with gzip off; configure dynamic compression explicitly in GateAegis"),
-            ("proxy_set_header" | "proxy_redirect", _) => {}
-            (name, _) if HttpMigrationDefaults::handles(name) => self.diag(stmt.line,
+            ("proxy_set_header" | "proxy_redirect", _, _) => {}
+            (name, _, _) if HttpMigrationDefaults::handles(name) => self.diag(stmt.line,
                 MigrationSeverity::ManualActionRequired, name,
                 format!("unsupported `{name} {}`; use literal paths for root, literal single-component index names or an on/off value as applicable", stmt.args.join(" "))),
             _ => {}
