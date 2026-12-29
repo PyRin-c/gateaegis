@@ -2799,17 +2799,10 @@ impl ReloadController {
             if let Some(identity) = self.verified_policy() {
                 event.target_id = Some(identity.audit_label());
             }
-            log.begin_mutation(event).await.map_err(|source| {
-                if self.aegis_policy.is_some() {
-                    reject(Error::AegisAuditUnavailable {
-                        active_generation: Some(active_generation),
-                    })
-                } else {
-                    reject(Error::Io {
-                        context: "persisting reload audit intent".into(),
-                        source,
-                    })
-                }
+            log.begin_mutation(event).await.map_err(|_| {
+                reject(Error::AegisAuditUnavailable {
+                    active_generation: Some(active_generation),
+                })
             })?;
         }
         if expected_policy.as_ref().is_some_and(|expected| {

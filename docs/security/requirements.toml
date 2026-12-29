@@ -273,13 +273,16 @@ verification = "cargo-tests"
 id = "SEC-012"
 title = "Long-term audit integrity and recovery"
 status = "implemented"
-control = "Managed HMAC audit journals seal segments by size and age, anchor each acknowledged append independently, authenticate key transitions, verify retained archives, and refuse audited changes when their intent cannot be persisted."
+control = "Managed HMAC audit journals seal segments by size and age, anchor each acknowledged append independently, authenticate key transitions, verify retained archives, and refuse audited changes when their intent cannot be persisted. Both guarded and unguarded reloads report confirmed pre-publication audit refusals so Fleet can restore staged files."
 implementation = [
   "crates/gateaegis-core/src/audit_log.rs",
   "crates/gateaegis-core/src/audit_log/lifecycle.rs",
   "crates/gateaegis-core/src/audit_log/lifecycle/scan.rs",
   "crates/gateaegis-core/src/audit_log/lifecycle/storage.rs",
+  "crates/gateaegis-core/src/server.rs",
+  "crates/gateaegis-core/src/config_inspect.rs",
   "crates/gateaegis/src/audit.rs",
+  "crates/gateaegis/src/fleet.rs",
 ]
 tests = [
   "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::size_age_and_restart_preserve_intent_across_segments",
@@ -292,6 +295,16 @@ tests = [
   "crates/gateaegis/tests/audit_lifecycle_cli.rs::legacy_and_managed_cli_verify_export_rotate_archive_restore",
   "crates/gateaegis/src/fleet_audit_tests.rs::fleet::audit_tests::confirmed_audit_503_restores_staged_file_and_preserves_generation",
   "crates/gateaegis/tests/preset_cli.rs::signed_strict_preset_audits_conditional_refusals_across_segments",
+  "crates/gateaegis/src/fleet_audit_tests.rs::fleet::audit_tests::real_audit_refusal_restores_fleet_and_converges_rollback",
+  "crates/gateaegis/src/fleet_audit_tests.rs::fleet::audit_tests::real_audit_refusal_preserves_previously_deployed_fleet_release",
+  "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::preflight_leaves_checkpoint_reads_to_the_live_writer",
+  "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::restore_to_new_directories_and_resume_an_interrupted_copy",
+  "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::oversized_legacy_history_is_sealed_as_one_segment",
+  "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::server_idle_maintenance_rotates_updates_metrics_and_latches_failure",
+  "crates/gateaegis-core/src/config_inspect.rs::config_inspect::tests::diff_redacts_audit_key_history_changes_and_additions",
+  "crates/gateaegis/tests/audit_lifecycle_cli.rs::cli_migrates_nonempty_legacy_and_reconciles_then_prunes",
+  "crates/gateaegis/tests/audit_lifecycle_cli.rs::audit_example_checks_syntax_and_rejects_overlapping_storage",
+  "crates/gateaegis/tests/audit_lifecycle_cli.rs::config_diff_masks_audit_history_in_text_and_json",
 ]
 evidence = "cargo test --workspace --all-targets --locked"
 scope = "Synthetic audit keys, temporary storage, loopback Admin API, and a controlled clock. Independent storage permissions, durability and snapshot policy require deployment controls."

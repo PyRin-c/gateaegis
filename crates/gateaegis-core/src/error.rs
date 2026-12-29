@@ -26,7 +26,7 @@ pub enum Error {
         /// Generation retained after refusal.
         active_generation: u64,
     },
-    /// A guarded configuration was refused before publication because its audit could not be persisted.
+    /// Configuration was refused before publication because its audit could not be persisted.
     AegisAuditUnavailable {
         /// Active generation during reload. Initial startup has no active generation.
         active_generation: Option<u64>,

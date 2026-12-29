@@ -161,7 +161,7 @@ struct Receipt {
     reason: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Journal {
     target: Target,
     previous_sha256: String,
@@ -699,12 +699,13 @@ impl Agent {
         Ok(published.generation)
     }
 
-    async fn restore(&self, client: &AdminClient, j: &mut Journal) -> io::Result<u64> {
+    async fn restore(&self, client: &AdminClient, j: &Journal) -> io::Result<u64> {
         let bytes = read(&self.backup)?;
         if digest(&bytes) != j.previous_sha256 {
             return Err(invalid("backup digest mismatch"));
         }
-        let disk = digest(&read(&self.cfg)?);
+        let current = read(&self.cfg)?;
+        let disk = digest(&current);
         if disk != j.target.config_digest()? && disk != j.previous_sha256 {
             return Err(invalid("refusing to overwrite unmanaged edits"));
         }
@@ -730,41 +731,60 @@ impl Agent {
         if j.result == Some(true) && disk != j.target.config_digest()? {
             return Err(invalid("deployed configuration drift"));
         }
-        j.result = None;
-        j.generation = generation;
-        save(&self.journal, j)?;
+        let pending = Journal {
+            generation,
+            result: None,
+            ..j.clone()
+        };
+        save(&self.journal, &pending)?;
         // A rejected publication leaves the original generation live. A lost
         // response can also leave its successor live. Re-publish the backup
         // conditionally so the running and on-disk versions converge.
-        self.install(client, &observed, &disk, &bytes, None)
-            .await
-            .map_err(InstallFailure::into_io)
+        match self.install(client, &observed, &disk, &bytes, None).await {
+            Ok(next) => Ok(next),
+            Err(error) => {
+                if let InstallFailure::Refused {
+                    generation: rejected,
+                    ..
+                } = &error
+                {
+                    self.restore_rejected_candidate(
+                        client,
+                        &observed,
+                        *rejected,
+                        &j.previous_sha256,
+                        &current,
+                    )
+                    .await?;
+                    save(&self.journal, j)?;
+                }
+                Err(error.into_io())
+            }
+        }
     }
 
     async fn restore_rejected_candidate(
         &self,
         client: &AdminClient,
-        j: &Journal,
+        expected: &Live,
         rejected_generation: u64,
+        staged_sha256: &str,
         previous_bytes: &[u8],
     ) -> io::Result<()> {
-        let expected = Live {
-            generation: j.generation,
-            policy: j.policy.clone(),
-        };
-        if rejected_generation != j.generation || active(client).await? != expected {
+        if rejected_generation != expected.generation || active(client).await? != *expected {
             return Err(invalid(
                 "active server changed after publication was refused",
             ));
         }
         // The authenticated rejection confirms no publication. Restore only the staged file.
         let disk = digest(&read(&self.cfg)?);
-        if disk == j.target.config_digest()? {
+        if disk != digest(previous_bytes) {
+            if disk != staged_sha256 {
+                return Err(invalid("refusing to overwrite unmanaged edits"));
+            }
             atomic(&self.cfg, previous_bytes)?;
-        } else if disk != j.previous_sha256 {
-            return Err(invalid("refusing to overwrite unmanaged edits"));
         }
-        if active(client).await? != expected {
+        if active(client).await? != *expected {
             return Err(invalid(
                 "active server changed while restoring rejected file",
             ));
@@ -840,7 +860,7 @@ impl Agent {
             }
             // Recover an interrupted switch before doing anything else.
             // If the controller has advanced, the next poll starts its revision.
-            j.generation = self.restore(client, &mut j).await?;
+            j.generation = self.restore(client, &j).await?;
             j.target.rollback = true;
             j.result = Some(true);
             save(&self.journal, &j)?;
@@ -928,11 +948,17 @@ impl Agent {
             }
             Err(e) => {
                 if let InstallFailure::Refused { generation, reason } = &e {
-                    self.restore_rejected_candidate(client, &j, *generation, existing)
-                        .await?;
+                    self.restore_rejected_candidate(
+                        client,
+                        observed,
+                        *generation,
+                        j.target.config_digest()?,
+                        existing,
+                    )
+                    .await?;
                     j.refusal = Some(*reason);
                 } else {
-                    j.generation = self.restore(client, &mut j).await?;
+                    j.generation = self.restore(client, &j).await?;
                 }
                 j.result = Some(false);
                 save(&self.journal, &j)?;

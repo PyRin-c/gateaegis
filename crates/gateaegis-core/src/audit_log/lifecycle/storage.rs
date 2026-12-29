@@ -173,13 +173,34 @@ pub(super) fn publish(path: &Path, source: &mut impl Read, replace: bool) -> io:
     temp.as_file_mut().flush()?;
     temp.as_file().sync_all()?;
     let file = if replace {
-        temp.persist(path)
+        persist_replacing(temp, path)
     } else {
         temp.persist_noclobber(path)
     }
     .map_err(|error| error.error)?;
     file.sync_all()?;
     sync_parent(path)
+}
+
+fn persist_replacing(
+    temp: tempfile::NamedTempFile,
+    path: &Path,
+) -> Result<File, tempfile::PersistError> {
+    // A snapshot reader or scanner can briefly prevent replacement on Windows.
+    // Retry the same synced temporary file without unlinking the destination.
+    #[cfg(windows)]
+    let mut temp = temp;
+    #[cfg(windows)]
+    for delay_ms in [10, 20, 40, 80] {
+        match temp.persist(path) {
+            Err(error) if matches!(error.error.raw_os_error(), Some(5 | 32 | 33)) => {
+                temp = error.file;
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    temp.persist(path)
 }
 
 pub(super) fn write_checkpoint(path: &Path, head: Head, replace: bool) -> io::Result<()> {

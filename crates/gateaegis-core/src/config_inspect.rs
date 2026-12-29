@@ -1201,6 +1201,7 @@ fn is_sensitive_segment(segment: &str) -> bool {
         || segment.contains("cookie")
         || segment.contains("location")
         || segment.contains("key_file")
+        || segment == "key_history"
         || segment.contains("cache_key")
         || segment.contains("replacement")
         || segment.contains("certificate")
@@ -1552,6 +1553,61 @@ endpoints = [{ addr = "192.0.2.10:8080" }]
         assert_eq!(report.summary.total, 1);
         assert_eq!(report.summary.changed, 1);
         assert_eq!(report.summary.newly_rejected, 1);
+    }
+
+    #[test]
+    fn diff_redacts_audit_key_history_changes_and_additions() {
+        let empty = config();
+        let mut old = empty.clone();
+        let audit = crate::audit_log::AuditLogConfig {
+            path: "journal/audit.jsonl".into(),
+            key_file: "keys/current.key".into(),
+            lifecycle: Some(Box::new(crate::audit_log::AuditLifecycleConfig {
+                max_segment_bytes: 16384,
+                max_age_seconds: 3600,
+                checkpoint_file: "checkpoints/head".into(),
+                archive_directory: None,
+                retain_seconds: None,
+                key_history: vec!["synthetic-old-audit-key.key".into()],
+            })),
+        };
+        old.server.audit_log = Some(audit);
+        let mut new = old.clone();
+        new.server
+            .audit_log
+            .as_mut()
+            .expect("audit config")
+            .lifecycle
+            .as_mut()
+            .expect("lifecycle config")
+            .key_history = vec![
+            "synthetic-new-audit-key.key".into(),
+            "synthetic-staged-audit-key.key".into(),
+        ];
+        let changed = diff_configurations(&old, &new, &[]).expect("diff");
+        let key_changes: Vec<_> = changed
+            .changes
+            .iter()
+            .filter(|change| {
+                change
+                    .path
+                    .starts_with("server.audit_log.lifecycle.key_history")
+            })
+            .collect();
+        assert_eq!(key_changes.len(), 2);
+        for change in key_changes {
+            assert!(change.redacted);
+            assert_eq!(change.old, "[REDACTED]");
+            assert_eq!(change.new, "[REDACTED]");
+        }
+        let added = diff_configurations(&empty, &new, &[]).expect("added audit config");
+        for report in [changed, added] {
+            assert!(
+                !serde_json::to_string(&report)
+                    .expect("JSON")
+                    .contains("-audit-key.key")
+            );
+        }
     }
 
     #[test]
