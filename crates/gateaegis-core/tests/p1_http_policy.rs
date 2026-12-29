@@ -19,7 +19,7 @@ use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 async fn client(addr: SocketAddr, start: &str) -> TcpStream {
@@ -35,6 +35,52 @@ async fn receive(mut conn: TcpStream) -> String {
         .expect("response deadline")
         .expect("read response");
     String::from_utf8(bytes).expect("text response")
+}
+
+async fn receive_upload_response(conn: TcpStream, status: u16, case: &str) -> String {
+    // An early rejection can close the socket while the upload is in progress.
+    // Require the complete HTTP response, which is delimited by Content-Length.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut reader = BufReader::new(conn);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .await
+            .expect("read upload status");
+        assert!(
+            line.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{case}: {line:?}"
+        );
+
+        let mut content_length = None;
+        loop {
+            line.clear();
+            reader
+                .read_line(&mut line)
+                .await
+                .expect("read upload headers");
+            assert!(
+                line.ends_with("\r\n"),
+                "{case}: incomplete response headers"
+            );
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').expect("response header");
+            if name.eq_ignore_ascii_case("content-length") {
+                assert!(content_length.is_none(), "{case}: duplicate Content-Length");
+                content_length = Some(value.trim().parse().expect("valid Content-Length"));
+            }
+        }
+        let mut body = vec![0; content_length.expect("upload response has Content-Length")];
+        reader
+            .read_exact(&mut body)
+            .await
+            .expect("read complete upload response body");
+        String::from_utf8(body).expect("text response")
+    })
+    .await
+    .expect("upload response deadline")
 }
 
 fn request(path: &str, method: &str, headers: &str, wire_body: &str) -> String {
@@ -205,16 +251,14 @@ async fn assert_upload_limit(addr: SocketAddr, cap: usize) {
         .write_all(&vec![b'x'; cap])
         .await
         .expect("upload at cap");
-    let response = receive(upload).await;
-    assert!(
-        response.starts_with("HTTP/1.1 200") && response.ends_with(&cap.to_string()),
-        "{response}"
-    );
+    let body = receive_upload_response(upload, 200, "declared upload at cap").await;
+    assert_eq!(body, cap.to_string());
+
     let oversize = format!("Content-Length: {}\r\nExpect: 100-continue\r\n", cap + 1);
-    assert!(
-        receive(client(addr, &request("/size", "POST", &oversize, "")).await)
-            .await
-            .starts_with("HTTP/1.1 413")
+    let declared = client(addr, &request("/size", "POST", &oversize, "")).await;
+    assert_eq!(
+        receive_upload_response(declared, 413, "declared upload over cap").await,
+        "request body exceeds configured max_body_bytes"
     );
 
     let mut chunked = client(
@@ -231,10 +275,10 @@ async fn assert_upload_limit(addr: SocketAddr, cap: usize) {
         .write_all(&vec![b'x'; cap + 1])
         .await
         .expect("chunked upload over cap");
-    // The peer can reject when it consumes the last data byte, even if the
-    // client has not sent the terminal frame yet.
-    let _ = chunked.write_all(b"\r\n0\r\n\r\n").await;
-    assert!(receive(chunked).await.starts_with("HTTP/1.1 413"));
+    // The extra data byte must trigger rejection immediately. Sending the
+    // terminator would race the server closing with unread request bytes.
+    let body = receive_upload_response(chunked, 413, "chunked upload over cap").await;
+    assert!(!body.is_empty(), "chunked rejection body");
 }
 
 #[tokio::test]
