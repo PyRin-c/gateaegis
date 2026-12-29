@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=80", "setuptools-rust>=1.12,<2"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gateaegis"
+version = "0.1.0a1"
+requires-python = ">=3.11"
+description = "GateAegis standalone CLI and in-process Python reverse proxy"
+readme = "python/README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "crates/gateaegis/LICENSE-webpki-roots"]
+
+[project.urls]
+Repository = "https://github.com/PyRin-c/gateaegis"
+Documentation = "https://github.com/PyRin-c/gateaegis/blob/main/python/README.md"
+Issues = "https://github.com/PyRin-c/gateaegis/issues"
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+packages = ["gateaegis"]
+
+[[tool.setuptools-rust.ext-modules]]
+target = "gateaegis._native"
+path = "python/Cargo.toml"
+binding = "PyO3"
+cargo-manifest-args = ["--locked"]
+
+[[tool.setuptools-rust.bins]]
+target = "gateaegis"
+path = "crates/gateaegis/Cargo.toml"
+cargo-manifest-args = ["--locked"]
+args = ["--profile=wheel"]

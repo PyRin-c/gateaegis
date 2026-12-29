@@ -151,6 +151,12 @@ pub struct ServerConfigSection {
     /// Global structured HTTP access log configuration (applies to all routes unless overridden).
     #[serde(default)]
     pub access_log: Option<AccessLogConfig>,
+    /// Optional persistent management audit journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_log: Option<crate::audit_log::AuditLogConfig>,
+    /// Optional bounded log for local security policy decisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_log: Option<crate::security_log::SecurityLogConfig>,
     /// Global ordered IP/CIDR `allow`/`deny` rules evaluated before route-level rules.
     #[serde(default)]
     pub access_rules: Vec<IpAccessRule>,
@@ -190,6 +196,8 @@ impl Default for ServerConfigSection {
             graceful_shutdown_timeout_ms: default_graceful_shutdown_timeout_ms(),
             trusted_proxies: Vec::new(),
             access_log: None,
+            audit_log: None,
+            security_log: None,
             access_rules: Vec::new(),
             api_access: BTreeMap::new(),
             add_headers: Vec::new(),
@@ -1783,6 +1791,7 @@ impl Config {
         if let Some(log) = &self.server.access_log {
             validate_access_log("server.access_log", log)?;
         }
+        crate::security_log::validate_destinations(self)?;
         validate_compression("server.compression", &self.server.compression)?;
         if let Some(receipts) = &self.server.receipts {
             receipts.validate(&self.routes)?;
@@ -3379,6 +3388,18 @@ impl Config {
     #[allow(clippy::too_many_lines)]
     pub fn preflight_check(&self) -> Result<PreflightReport, Error> {
         self.validate()?;
+        if let Some(config) = &self.server.audit_log {
+            config.preflight().map_err(|source| Error::Io {
+                context: "checking audit journal and key".into(),
+                source,
+            })?;
+        }
+        if let Some(config) = &self.server.security_log {
+            config.preflight().map_err(|source| Error::Io {
+                context: "checking security log destination".into(),
+                source,
+            })?;
+        }
         let mut diagnostics = Vec::new();
 
         for listener in &self.listeners {

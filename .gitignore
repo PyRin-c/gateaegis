@@ -19,6 +19,15 @@ tarpaulin-report.*
 /fuzz/corpus/
 /fuzz/target/
 
+# Optional Python extension and local builds
+/build/
+/dist/
+/python/*.egg-info/
+/python/target/
+/python/.venv/
+/python/gateaegis/_native*.so
+/python/gateaegis/_native*.pyd
+
 # External test vectors / temporary fixtures
 /.cache/
 

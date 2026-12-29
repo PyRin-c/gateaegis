@@ -58,6 +58,18 @@ cargo run -p gateaegis -- upstream list --config examples/gateaegis.quickstart.t
 cargo run -p gateaegis -- cache purge --config gateaegis.toml --cache edge_cache --mode prefix --key "api.example.com/v1/"
 ```
 
+### Install the CLI and Python API with pip
+
+From an active virtual environment at the repository root, build with CPython 3.11+ and Rust 1.88+.
+
+```bash
+python -m pip install .
+gateaegis check --config examples/gateaegis.python.toml
+gateaegis run --config examples/gateaegis.python.toml
+```
+
+This forwards traffic from `127.0.0.1:8080` to an application on `127.0.0.1:8000`. To try embedding, stop the CLI and run `python examples/python_proxy.py`. The example starts the application and proxy in one process and handles `/healthz` in a Python hook. See the [Python API guide](python/README.md) for lifecycle and reload examples.
+
 ### Library-First Programmable Proxy
 
 See [`crates/gateaegis-core/examples/programmable_proxy.rs`](crates/gateaegis-core/examples/programmable_proxy.rs):
@@ -113,6 +125,7 @@ QuantAegis (Pure-Rust PQC primitives: ML-KEM / ML-DSA / SLH-DSA)
 - [Adaptive traffic control](docs/adaptive-traffic.md)
 - [TLS inventory and PQC readiness](docs/pqc-operations.md)
 - [Fleet rollout and rollback](docs/fleet-rollout.md)
+- [Audit logs, security events, and log redaction](docs/security-logging.md)
 - [Streaming fill, origin shield and shared purge](docs/distributed-cache.md)
 - [Signed WASM plugins and TCP hooks](docs/wasm-plugins.md)
 - [Gateway API controller and xDS](docs/gateway-api-xds.md)

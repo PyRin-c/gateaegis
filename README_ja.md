@@ -58,6 +58,18 @@ cargo run -p gateaegis -- upstream list --config examples/gateaegis.quickstart.t
 cargo run -p gateaegis -- cache purge --config gateaegis.toml --cache edge_cache --mode prefix --key "api.example.com/v1/"
 ```
 
+### pip で CLI と Python API をインストール
+
+リポジトリのルートで、仮想環境を有効にして実行します。ソースからのビルドには CPython 3.11 以降と Rust 1.88 以降が必要です。
+
+```bash
+python -m pip install .
+gateaegis check --config examples/gateaegis.python.toml
+gateaegis run --config examples/gateaegis.python.toml
+```
+
+この設定は `127.0.0.1:8080` から `127.0.0.1:8000` のアプリに転送します。Python プロセス内で起動する場合は、CLI を停止してから `python examples/python_proxy.py` を実行してください。サンプルはアプリも起動し、`/healthz` だけを Python フックで処理します。[組み込み方と再読み込み](python/README_ja.md)も参照してください。
+
 ### Library-First プログラマブルプロキシ
 
 [`crates/gateaegis-core/examples/programmable_proxy.rs`](crates/gateaegis-core/examples/programmable_proxy.rs) を参照してください：
@@ -113,6 +125,7 @@ QuantAegis (Pure-Rust PQC プリミティブ: ML-KEM / ML-DSA / SLH-DSA)
 - [適応型トラフィック制御](docs/adaptive-traffic.md)
 - [TLS インベントリと PQC 移行準備](docs/pqc-operations_ja.md)
 - [クラスタへの段階配布とロールバック](docs/fleet-rollout_ja.md)
+- [監査ログ・セキュリティイベント・ログのマスキング](docs/security-logging_ja.md)
 - [キャッシュ配信と分散パージ](docs/distributed-cache.md)
 - [署名付き WASM プラグインと TCP フック](docs/wasm-plugins.md)
 - [Gateway API コントローラーと xDS](docs/gateway-api-xds.md)

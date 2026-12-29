@@ -25,6 +25,20 @@ pub enum Error {
     Admin(String),
 }
 
+impl Error {
+    /// Stable diagnostic category suitable for logs that must omit input and error text.
+    pub const fn log_code(&self) -> &'static str {
+        match self {
+            Self::Io { .. } => "io",
+            Self::ConfigParse(_) => "config_parse",
+            Self::ConfigValidation(_) => "config_validation",
+            Self::Tls(_) => "tls",
+            Self::Platform(_) => "platform",
+            Self::Admin(_) => "admin",
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

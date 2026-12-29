@@ -4196,6 +4196,7 @@ fn parse_nginx_access_log(args: &[String]) -> Option<AccessLogConfig> {
         sink,
         min_status: None,
         exclude_paths: Vec::new(),
+        redact_path: false,
     })
 }
 

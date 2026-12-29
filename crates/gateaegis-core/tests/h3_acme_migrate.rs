@@ -288,6 +288,12 @@ impl ProxyHandler for EchoPqcHandler {
 
 #[tokio::test]
 async fn http3_quic_pure_rust_pqc_retry_421_streaming_and_alt_svc() {
+    use gateaegis_core::access_log::{AccessLogConfig, AccessLogSink};
+    use gateaegis_core::security_log::SecurityLogConfig;
+
+    let logs = tempfile::tempdir().expect("log directory");
+    let access_path = logs.path().join("access.jsonl");
+    let security_path = logs.path().join("security.jsonl");
     let policy_spec = TlsPolicySpec {
         policy: TlsProfileKind::HybridRequired,
         min_version: MinTlsVersion::Tls13,
@@ -302,6 +308,26 @@ async fn http3_quic_pure_rust_pqc_retry_421_streaming_and_alt_svc() {
     tls_profiles.insert("hybrid".to_string(), policy_spec.clone());
 
     let cfg = Config {
+        server: gateaegis_core::config::ServerConfigSection {
+            access_log: Some(AccessLogConfig {
+                enabled: true,
+                sink: AccessLogSink::File {
+                    path: access_path.clone(),
+                    max_bytes: None,
+                    max_backups: 0,
+                },
+                ..AccessLogConfig::default()
+            }),
+            security_log: Some(SecurityLogConfig {
+                path: security_path.clone(),
+                queue_records: 128,
+                queue_bytes: 65536,
+                drain_timeout_ms: 2000,
+                max_bytes: None,
+                max_backups: 0,
+            }),
+            ..Default::default()
+        },
         limits: gateaegis_core::config::LimitsConfig {
             max_body_bytes: 1024,
             ..Default::default()
@@ -476,7 +502,7 @@ async fn http3_quic_pure_rust_pqc_retry_421_streaming_and_alt_svc() {
     // 1d. [H-2] HTTP/3 RFC 9114 §4.2 forbidden connection-specific header -> MUST return `400`!
     let bad_h3_req = Request::builder()
         .method(Method::GET)
-        .uri("https://h3.example/hello")
+        .uri("https://unvalidated.example/hello?token=SYNTHETIC_H3_TOKEN")
         .header("connection", "authorization")
         .body(())
         .expect("req");
@@ -530,6 +556,22 @@ async fn http3_quic_pure_rust_pqc_retry_421_streaming_and_alt_svc() {
 
     client_ep.close(0u32.into(), b"done");
     handle.shutdown_gracefully().await.expect("shutdown");
+    let events = std::fs::read_to_string(security_path).expect("security events");
+    for reason in [
+        "quic_address_validation_required",
+        "tls_sni_host_mismatch",
+        "h3_forbidden_connection_header",
+    ] {
+        assert!(events.contains(reason), "{reason}");
+    }
+    let access = std::fs::read_to_string(access_path).expect("access logs");
+    let early = access
+        .lines()
+        .map(|row| serde_json::from_str::<serde_json::Value>(row).expect("row"))
+        .find(|row| row["status"] == 400 && row["protocol"] == "HTTP/3.0" && row["uri"] == "/hello")
+        .expect("early HTTP/3 access log");
+    assert_eq!(early["host"], "");
+    assert!(!access.contains("SYNTHETIC_H3_TOKEN"));
 }
 
 #[derive(Default)]

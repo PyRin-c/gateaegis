@@ -474,7 +474,7 @@ impl OtlpHttpExporter {
             losses
                 .failed
                 .fetch_add(batch.len() as u64, Ordering::Relaxed);
-            tracing::debug!(error = ?result, "OTLP span export batch failed");
+            tracing::debug!(timeout = result.is_err(), "OTLP span export batch failed");
         }
         batch.clear();
     }

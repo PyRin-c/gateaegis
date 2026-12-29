@@ -32,7 +32,7 @@ use tokio::task::JoinSet;
 use crate::body::{BodyError, RequestBody};
 use crate::handler::{ConnectionInfo, ErasedProxyHandler};
 use crate::metrics::ServerMetrics;
-use crate::moq::{MoqRelay, handle_moq_quic_connection};
+use crate::moq::{MoqRelay, handle_moq_quic_connection_with_security};
 use crate::proxy::EarlyHintsLinks;
 use crate::server::{ConnRuntime, DataPlaneSnapshot, dispatch_http_request, wait_shutdown};
 
@@ -66,24 +66,31 @@ pub(crate) async fn run_h3_listener_loop(
                     break;
                 };
 
-                let Some(live_tls) = ctx.snapshot.load().listener_tls.get(&ctx.id).cloned() else {
+                let snap = ctx.snapshot.load();
+                let generation = snap.generation;
+                let security = ctx.metrics.security("quic", &ctx.id, generation, Some(incoming.remote_address().ip()));
+                let Some(live_tls) = snap.listener_tls.get(&ctx.id).cloned() else {
+                    security.deny("quic_tls_policy_unavailable");
                     incoming.refuse();
                     continue;
                 };
                 if live_tls.quic_require_retry && !incoming.remote_address_validated() {
                     if incoming.retry().is_ok() {
                         ctx.metrics.inc_quic_retry_sent();
+                        security.challenge("quic_address_validation_required");
                     }
                     continue;
                 }
 
                 let Ok(conn_permit) = Arc::clone(&ctx.conn_permits).try_acquire_owned() else {
                     ctx.metrics.inc_connection_shed();
+                    security.limit("connection_limit");
                     incoming.refuse();
                     continue;
                 };
                 let Ok(hs_permit) = Arc::clone(&ctx.handshake_permits).try_acquire_owned() else {
                     ctx.metrics.inc_handshake_shed();
+                    security.limit("tls_handshake_concurrency_limit");
                     drop(conn_permit);
                     incoming.refuse();
                     continue;
@@ -112,6 +119,7 @@ pub(crate) async fn run_h3_listener_loop(
                     drop(hs_permit);
                     drop(conn_permit);
                     ctx.metrics.inc_handshake_failed();
+                    security.deny("quic_tls_policy_unavailable");
                     continue;
                 };
                 conn_tasks.spawn(async move {
@@ -122,7 +130,7 @@ pub(crate) async fn run_h3_listener_loop(
                         runtime,
                         moq_relay,
                         accepted_quic_cfg,
-                        accepted_moq_trust_fp,
+                        (accepted_moq_trust_fp, generation),
                         conn_shutdown,
                     )
                     .await;
@@ -144,10 +152,16 @@ async fn handle_h3_connection(
     runtime: Arc<ConnRuntime>,
     moq_relay: Arc<MoqRelay>,
     accepted_quic_cfg: quinn::ServerConfig,
-    accepted_moq_trust_fp: [u8; 32],
+    (accepted_moq_trust_fp, generation): ([u8; 32], u64),
     mut shutdown: watch::Receiver<bool>,
 ) {
     let peer_addr = incoming.remote_address();
+    let security = runtime.metrics.security(
+        "quic",
+        &runtime.listener_id,
+        generation,
+        Some(peer_addr.ip()),
+    );
     let hs_timeout = Duration::from_millis(
         runtime
             .snapshot
@@ -163,6 +177,7 @@ async fn handle_h3_connection(
     let Ok(connecting) = incoming.accept_with(Arc::new(accepted_quic_cfg)) else {
         drop(hs_permit);
         runtime.metrics.inc_handshake_failed();
+        security.deny("quic_handshake_rejected");
         return;
     };
 
@@ -180,14 +195,14 @@ async fn handle_h3_connection(
             drop(hs_permit);
             match res {
                 Ok(Ok(c)) => c,
-                Ok(Err(err)) => {
+                Ok(Err(_)) => {
                     runtime.metrics.inc_handshake_failed();
-                    tracing::debug!(listener_id = %runtime.listener_id, peer = %peer_addr, error = %err, "QUIC handshake rejected");
+                    security.deny("quic_handshake_rejected");
                     return;
                 }
                 Err(_) => {
                     runtime.metrics.inc_handshake_timed_out();
-                    tracing::debug!(listener_id = %runtime.listener_id, peer = %peer_addr, "QUIC handshake timed out");
+                    security.deny("quic_handshake_timeout");
                     return;
                 }
             }
@@ -200,19 +215,26 @@ async fn handle_h3_connection(
         .map(|data| data.tls_info)
     else {
         runtime.metrics.inc_handshake_failed();
+        security.deny("quic_tls_handshake_data_missing");
         conn.close(0x010au32.into(), b"missing QUIC TLS handshake data");
         return;
     };
 
     if tls_info.alpn.as_deref() == Some("moq-00") {
-        let live_tls = runtime
-            .snapshot
-            .load()
+        let snap = runtime.snapshot.load();
+        let live_tls = snap
             .listener_tls
             .get(&runtime.listener_id)
+            .filter(|tls| tls.moq_alpn)
             .cloned();
-        let Some(live_tls) = live_tls.filter(|t| t.moq_alpn) else {
+        let security = crate::security_log::SecurityContext {
+            generation: snap.generation,
+            ..security
+        };
+        drop(snap);
+        let Some(live_tls) = live_tls else {
             runtime.metrics.inc_handshake_failed();
+            security.deny("moq_disabled");
             conn.close(0x010au32.into(), b"moq-00 disabled on listener");
             return;
         };
@@ -220,11 +242,11 @@ async fn handle_h3_connection(
         // N4 & H10: Immediately verify `moq_drain` is not signaled AND that the current snapshot's
         // `moq_alpn`, `moq_policy`, AND `moq_trust_fingerprint` (client CAs, CRLs, TLS/PQC policy)
         // still match the trust context under which this handshake was authenticated!
+        let snap = runtime.snapshot.load();
+        let generation = snap.generation;
         let still_valid = !*moq_drain.borrow()
             && live_tls.moq_trust_fingerprint == accepted_moq_trust_fp
-            && runtime
-                .snapshot
-                .load()
+            && snap
                 .listener_tls
                 .get(&runtime.listener_id)
                 .is_some_and(|cur| {
@@ -232,8 +254,14 @@ async fn handle_h3_connection(
                         && cur.moq_policy == live_tls.moq_policy
                         && cur.moq_trust_fingerprint == accepted_moq_trust_fp
                 });
+        drop(snap);
         if !still_valid {
             runtime.metrics.inc_handshake_failed();
+            crate::security_log::SecurityContext {
+                generation,
+                ..security
+            }
+            .deny("moq_tls_policy_changed");
             conn.close(
                 0x010au32.into(),
                 b"moq-00 policy or trust revoked during reload",
@@ -246,7 +274,7 @@ async fn handle_h3_connection(
         runtime.metrics.record_handshake_success(&tls_info);
         let has_client_cert = tls_info.peer_chain_posture != gateaegis_tls::PeerChainPosture::None;
         let peer_spiffe_id = tls_info.peer_spiffe_id.clone();
-        handle_moq_quic_connection(
+        handle_moq_quic_connection_with_security(
             conn,
             runtime.listener_id.clone(),
             live_tls.moq_policy.clone(),
@@ -255,12 +283,14 @@ async fn handle_h3_connection(
             moq_relay,
             shutdown,
             moq_drain,
+            Some((Arc::clone(&runtime.metrics), generation)),
         )
         .await;
         return;
     }
 
     if tls_info.alpn.as_deref() != Some("h3") {
+        security.deny("tls_alpn_unsupported");
         runtime.metrics.inc_handshake_failed();
         conn.close(0x010au32.into(), b"expected ALPN h3");
         return;
@@ -282,12 +312,9 @@ async fn handle_h3_connection(
         .max_field_section_size(max_header_bytes)
         .build(h3_quinn::Connection::new(conn.clone()))
         .await;
-    let mut h3_conn = match h3_conn_res {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::debug!(listener_id = %runtime.listener_id, peer = %peer_addr, error = %err, "HTTP/3 connection setup failed");
-            return;
-        }
+    let Ok(mut h3_conn) = h3_conn_res else {
+        tracing::debug!(listener_id = %runtime.listener_id, peer = %peer_addr, "HTTP/3 connection setup failed");
+        return;
     };
 
     let mut req_tasks = JoinSet::new();
@@ -317,8 +344,8 @@ async fn handle_h3_connection(
                         });
                     }
                     Ok(None) => break,
-                    Err(err) => {
-                        tracing::debug!(listener_id = %runtime.listener_id, peer = %peer_addr, error = %err, "HTTP/3 connection closed");
+                    Err(_) => {
+                        tracing::debug!(listener_id = %runtime.listener_id, peer = %peer_addr, "HTTP/3 connection closed");
                         break;
                     }
                 }
@@ -378,9 +405,21 @@ async fn handle_h3_request_stream(
             let _ = send_stream.send_data(Bytes::from_static(body_bytes)).await;
             let _ = send_stream.finish().await;
         }
-        if let Some(logger) = runtime
-            .snapshot
-            .load()
+        let snap = runtime.snapshot.load_full();
+        runtime
+            .metrics
+            .security(
+                "http",
+                &runtime.listener_id,
+                snap.generation,
+                Some(conn_info.peer_addr.ip()),
+            )
+            .http(
+                "h3_forbidden_connection_header",
+                None,
+                StatusCode::BAD_REQUEST,
+            );
+        if let Some(logger) = snap
             .global_access_logger
             .as_ref()
             .filter(|l| l.is_enabled())
@@ -388,22 +427,20 @@ async fn handle_h3_request_stream(
             let timestamp_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-            let req_uri = req_head.uri().path_and_query().map_or_else(
-                || req_head.uri().path().to_string(),
-                |pq| pq.as_str().to_string(),
-            );
+            let req_uri = req_head.uri().path().to_string();
             let ua = req_head
                 .headers()
                 .get(http::header::USER_AGENT)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string();
-            let referer = req_head
-                .headers()
-                .get(http::header::REFERER)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
+            let referer = if snap.config.server.inference.is_none()
+                && req_head.headers().contains_key(http::header::REFERER)
+            {
+                "[redacted]".into()
+            } else {
+                String::new()
+            };
             let tls_protocol = conn_info
                 .tls
                 .as_ref()
@@ -424,7 +461,7 @@ async fn handle_h3_request_stream(
                 remote_addr: conn_info.peer_addr.ip().to_string(),
                 listener: conn_info.listener_id.clone(),
                 route_id: None,
-                host: req_head.uri().host().unwrap_or("").to_string(),
+                host: String::new(),
                 method: req_head.method().as_str().to_string(),
                 uri: req_head.uri().path().to_string(),
                 request_uri: req_uri,

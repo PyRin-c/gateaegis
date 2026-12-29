@@ -784,8 +784,34 @@ pub async fn handle_moq_quic_connection(
     has_client_cert: bool,
     peer_spiffe_id: Option<String>,
     relay: Arc<MoqRelay>,
+    shutdown: watch::Receiver<bool>,
+    drain: watch::Receiver<bool>,
+) {
+    handle_moq_quic_connection_with_security(
+        conn,
+        listener_id,
+        policy,
+        has_client_cert,
+        peer_spiffe_id,
+        relay,
+        shutdown,
+        drain,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(crate) async fn handle_moq_quic_connection_with_security(
+    conn: quinn::Connection,
+    listener_id: String,
+    policy: MoqAccessPolicy,
+    has_client_cert: bool,
+    peer_spiffe_id: Option<String>,
+    relay: Arc<MoqRelay>,
     mut shutdown: watch::Receiver<bool>,
     mut drain: watch::Receiver<bool>,
+    observation: Option<(Arc<crate::metrics::ServerMetrics>, u64)>,
 ) {
     let next_sub_id = Arc::new(AtomicU32::new(1));
     let mut stream_tasks: JoinSet<()> = JoinSet::new();
@@ -802,6 +828,9 @@ pub async fn handle_moq_quic_connection(
                     break;
                 };
                 if stream_tasks.len() >= MAX_STREAMS_PER_CONN {
+                    if let Some((metrics, generation)) = &observation {
+                        metrics.security("moq", &listener_id, *generation, Some(conn.remote_address().ip())).limit("moq_stream_limit");
+                    }
                     let _ = send.reset(0x01u32.into());
                     let _ = recv.stop(0x01u32.into());
                     continue;
@@ -814,6 +843,7 @@ pub async fn handle_moq_quic_connection(
                 let pol = policy.clone();
                 let peer_spiffe = peer_spiffe_id.clone();
                 let sub_id_gen = Arc::clone(&next_sub_id);
+                let observation = observation.clone();
 
                 stream_tasks.spawn(async move {
                     let mut op = [0u8; 1];
@@ -834,6 +864,9 @@ pub async fn handle_moq_quic_connection(
                     match op[0] {
                         0x01 => {
                             if !pol.can_subscribe(&ns) {
+                                if let Some((metrics, generation)) = &observation {
+                                    metrics.security("moq", &lid, *generation, Some(conn_c.remote_address().ip())).deny("moq_subscribe_denied");
+                                }
                                 let _ = send.reset(0x03u32.into());
                                 return;
                             }
@@ -962,6 +995,9 @@ pub async fn handle_moq_quic_connection(
                         }
                         0x02 => {
                             if !pol.can_publish(&ns, has_client_cert, peer_spiffe.as_deref()) {
+                                if let Some((metrics, generation)) = &observation {
+                                    metrics.security("moq", &lid, *generation, Some(conn_c.remote_address().ip())).deny("moq_publish_denied");
+                                }
                                 let _ = send.reset(0x03u32.into());
                                 let _ = recv.stop(0x03u32.into());
                                 return;
