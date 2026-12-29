@@ -116,6 +116,58 @@ filesystem and certificate preflight. Stream-only configurations are supported.
   existing behavior. Keep nginx virtual-server routes together on their own
   listener when combining generated and native configurations.
 
+### HTTP traffic expressions and response substitution
+
+The converter checks HTTP `map` inputs, entry values, and `default` expressions.
+Literal text can be combined with `$name` or `${name}`. The checks use the
+variables available to the traffic engine, including `$host`, `$uri`, `$args`,
+and lowercase `$http_*` headers after request sanitization. Geo tables run
+first, then maps in variable-name order, then splits. A map can use a translated
+geo variable or an earlier map, even if that earlier map is declared farther
+down the nginx file. External module variables, regex captures, and expressions
+such as `$arg_name` and `$is_args` are unavailable in these templates.
+
+Newly migrated maps compare literal keys without regard to ASCII case. They
+try exact keys first, then the longest matching `*.example.com` mask, the
+longest matching `mail.*` mask, the first matching regex in configuration
+order, and finally `default`. `hostnames` enables masks only for entries that
+follow it. For example, `.example.com` matches the apex and subdomains when it
+appears after `hostnames`. The same key before it is literal. If `hostnames`
+appears anywhere in the map, a single final dot is removed from the lookup
+input for every entry, including earlier literal keys. The converter compiles
+the keys and masks to ordered matchers. Native maps and previously generated TOML
+retain case-sensitive literal keys and first-match order for mixed tables.
+`hostnames` combined with regex requires manual migration because the regex
+would otherwise receive the untrimmed input. Regex entries in ordinary maps
+must compile with GateAegis's bounded Rust regex engine. Before cutover, use
+representative requests for overlapping keys, masks, and regexes. [nginx map](https://nginx.org/en/docs/http/ngx_http_map_module.html#map)
+
+An HTTP `geo` table with an implicit input or explicit `$remote_addr` uses
+GateAegis's effective client IP and trusted-proxy policy. Review that policy
+when an nginx deployment resolves its client IP differently. Other explicit
+address variables, including client-controlled headers and query parameters,
+need a manual lookup design. nginx resolves `map` and `geo` variables on demand
+and their `volatile` options disable the nginx request-variable cache. GateAegis
+evaluates both tables in its traffic evaluation pass. The converter reports
+`volatile` as `MANUAL`, naming its source line, and strict mode preserves the
+destination. Remove `volatile` only after verifying the input stays invariant
+at every use within a request. [nginx map](https://nginx.org/en/docs/http/ngx_http_map_module.html#map) · [nginx geo](https://nginx.org/en/docs/http/ngx_http_geo_module.html#geo)
+
+A location's `sub_filter` can use a literal search and a replacement with
+supported request or translated traffic variables. nginx includes `text/html`
+when `sub_filter_types` lists additional media types. New migration output
+keeps the explicit `types` list and emits `include_html = true` when HTML must
+be added. A native nonempty `types` list without that option is the entire
+allowlist, which also preserves older migration outputs. Verify response media
+types, encoding, and size. [nginx sub_filter_types](https://nginx.org/en/docs/http/ngx_http_sub_module.html#sub_filter_types)
+
+Unavailable expressions and dynamic search patterns produce `MANUAL` diagnostics
+on their source directives. For a multiline map, the message also identifies the
+affected entry or default line. Normal conversion writes a draft. Strict
+conversion stops before writing, including when the destination already exists.
+Check variable evaluation timing and response filter coverage against the
+original service before switching production traffic.
+
 ### Reviewing an existing migration
 
 An earlier generated TOML file can run as-is. Static routes without

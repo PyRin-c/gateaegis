@@ -1,0 +1,28 @@
+Windows / release-independent debug profile / compiler and selected test output
+rustc 1.100.1 (20ddd0171 2026-11-25)
+
+cargo test --locked -j 1 -p gateaegis --test inspection_cli
+running 7 tests
+test verify_nginx_reports_source_diagnostics_when_generated_config_cannot_replay ... ok
+test tls_commands_report_missing_material_without_disclosing_paths ... ok
+test strict_nginx_requires_an_explicit_document_root_before_writing ... ok
+test replay_gates_exit_status_and_omits_query_and_body ... ok
+test strict_nginx_preserves_destinations_and_validates_serialized_routes ... ok
+test strict_nginx_reports_untranslatable_http_policies_without_writing ... ok
+test strict_nginx_guards_traffic_expressions_and_destination_files ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.43s
+
+cargo test --locked -j 1 -p gateaegis-core --lib migrate_nginx::tests
+running 7 tests
+test migrate_nginx::tests::migration_depth_is_bounded_and_preserves_directive_lines ... ok
+test migrate_nginx::tests::proxy_buffering_requires_manual_review_with_sse_and_inference_guidance ... ok
+test migrate_nginx::tests::migrated_traffic_tables_and_literal_sub_filter_expand_supported_values ... ok
+test migrate_nginx::tests::standalone_route_fanout_preserves_order_and_inheritance ... ok
+test migrate_nginx::tests::migrates_wordpress_and_spa_api_nginx_conf_with_loud_diagnostics ... ok
+test migrate_nginx::tests::migrated_vhosts_select_one_server_before_matching_locations ... ok
+test migrate_nginx::tests::nginx_http_names_and_certificate_names_are_distinct ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 368 filtered out; finished in 0.01s
+
+rustc 1.88.0 (6b00bc388 2025-06-23)
+cargo +1.88.0 check --locked -j 2 -p gateaegis-core --lib
+    Finished `dev` profile [unoptimized] target(s) in 53.60s

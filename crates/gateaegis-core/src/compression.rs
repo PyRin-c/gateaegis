@@ -122,7 +122,7 @@ pub struct SubFilterRule {
 
 /// Declarative response body substitution configuration (`sub_filter` / `sub_filter_types`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "SubFilterInput")]
 pub struct SubFilterConfig {
     /// Ordered substitution rules applied to eligible uncompressed responses.
     #[serde(default)]
@@ -133,6 +133,40 @@ pub struct SubFilterConfig {
     /// Maximum body size in bytes eligible for substitution (default 4 MiB).
     #[serde(default = "default_max_length")]
     pub max_body_bytes: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubFilterInput {
+    #[serde(default)]
+    rules: Vec<SubFilterRule>,
+    #[serde(default)]
+    types: Vec<String>,
+    #[serde(default = "default_max_length")]
+    max_body_bytes: usize,
+    #[serde(default)]
+    include_html: bool,
+}
+
+impl From<SubFilterInput> for SubFilterConfig {
+    fn from(mut input: SubFilterInput) -> Self {
+        if input.include_html && needs_sub_filter_html(&input.types) {
+            input.types.push("text/html".into());
+        }
+        Self {
+            rules: input.rules,
+            types: input.types,
+            max_body_bytes: input.max_body_bytes,
+        }
+    }
+}
+
+pub(crate) fn needs_sub_filter_html(types: &[String]) -> bool {
+    !types.is_empty()
+        && !types.iter().any(|media| {
+            let media = media.trim();
+            media == "*" || media.eq_ignore_ascii_case("text/html")
+        })
 }
 
 impl SubFilterConfig {

@@ -25,7 +25,7 @@ use crate::acl::{
 use crate::auth::{AuthRequestConfig, SecureLinkConfig, SignedCookieConfig};
 use crate::cache::RouteCacheRules;
 use crate::compression::{CompressionConfig, SubFilterConfig};
-use crate::config::{RouteAction, RouteConfig};
+use crate::config::{RouteAction, RouteConfig, normalize_route_host};
 use crate::media::MediaStreamingConfig;
 use crate::traffic::{CorsConfig, MirrorConfig, ValidReferersConfig};
 
@@ -586,7 +586,7 @@ impl RouteTable {
             };
 
             let entry = by_listener.entry(cfg.listener.clone()).or_default();
-            let norm_host = cfg.host.trim().trim_end_matches('.').to_ascii_lowercase();
+            let norm_host = normalize_route_host(&cfg.host);
             if let Some(nginx) = &cfg.nginx {
                 entry
                     .nginx

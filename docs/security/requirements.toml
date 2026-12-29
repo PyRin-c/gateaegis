@@ -162,9 +162,11 @@ verification = "cargo-tests"
 id = "SEC-009"
 title = "Aegis Guard configuration publication"
 status = "implemented"
-control = "A service-owned policy limits changes to effective HTTP route authentication, inbound and upstream TLS, IP access ranges and logging. Startup and every reload share the decision engine."
+control = "A service-owned policy limits changes to effective HTTP route authentication, inbound and upstream TLS, IP access ranges and logging. Startup and every reload share the decision engine. Strict policy refuses publication when a protected nginx directory index can select another route and leave a required control unknown."
 implementation = [
   "crates/gateaegis-core/src/aegis_guard.rs",
+  "crates/gateaegis-core/src/config.rs",
+  "crates/gateaegis-core/src/router.rs",
   "crates/gateaegis-core/src/server.rs",
   "crates/gateaegis-core/src/admin.rs",
   "crates/gateaegis/src/fleet.rs",
@@ -173,6 +175,13 @@ implementation = [
 tests = [
   "crates/gateaegis-core/tests/aegis_guard.rs::startup_policy_modes_and_unknown_routing",
   "crates/gateaegis-core/tests/aegis_guard.rs::precedence_exact_longer_prefix_wildcard_reorder_and_fallthrough",
+  "crates/gateaegis-core/tests/aegis_guard.rs::guard_checks_the_migrated_default_server_for_an_unmatched_host",
+  "crates/gateaegis-core/tests/aegis_guard.rs::guard_checks_location_boundaries_in_the_selected_nginx_server",
+  "crates/gateaegis-core/tests/aegis_guard.rs::guard_marks_nginx_directory_index_selection_unknown",
+  "crates/gateaegis-core/tests/aegis_guard.rs::duplicate_nginx_contexts_use_normalized_hosts",
+  "crates/gateaegis-core/tests/aegis_guard.rs::guard_checks_nginx_slash_redirect_boundaries",
+  "crates/gateaegis-core/tests/aegis_guard.rs::guard_checks_nginx_server_selected_without_a_host",
+  "crates/gateaegis-core/tests/aegis_guard.rs::guard_limits_nginx_regex_analysis_to_reachable_locations",
   "crates/gateaegis-core/tests/aegis_guard.rs::acl_uses_ordered_intersection_defaults_and_both_address_families",
   "crates/gateaegis-core/tests/aegis_guard.rs::transport_logs_and_masking_have_independent_requirements",
   "crates/gateaegis-core/tests/aegis_guard.rs::policy_input_is_bounded_sanitized_and_distinct_from_config",

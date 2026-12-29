@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::access_log::AccessLogConfig;
 use crate::acl::{CompiledAccessList, ErrorPageTarget, RewriteFlag};
-use crate::config::{Config, ListenerConfig, ListenerProtocol, RouteAction, RouteConfig};
+use crate::config::{
+    Config, ListenerConfig, ListenerProtocol, RouteAction, RouteConfig, normalize_route_host,
+};
 use crate::http_sec::{IpNet, validate_and_normalize_path};
 use crate::proxy::UpstreamScheme;
 use crate::router::{RouteTable, path_prefix_matches};
@@ -88,7 +90,7 @@ enum Host {
 
 impl Host {
     fn new(host: &str) -> Self {
-        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let host = normalize_route_host(host);
         if host == "*" {
             Self::Any
         } else if let Some(parent) = host.strip_prefix("*.") {
@@ -773,6 +775,16 @@ impl Evaluation<'_> {
         if requirements.require_verified_https {
             self.verified_upstreams(route, reasons);
         }
+        // A static nginx directory can re-enter routing if an index exists on disk.
+        let nginx_directory_index = route.nginx.is_some()
+            && matches!(route.action, RouteAction::StaticFiles { .. })
+            && (requirements
+                .path_exact
+                .as_deref()
+                .is_none_or(|path| path.ends_with('/'))
+                || route.alias
+                || route.strip_prefix.is_some()
+                || !route.rewrites.is_empty());
         if (requirements.required_auth.is_some()
             || scope.allowed_clients.is_some()
             || requirements.require_verified_https
@@ -786,7 +798,8 @@ impl Evaluation<'_> {
                     .rewrites
                     .iter()
                     .any(|rule| rule.flag == RewriteFlag::Last)
-                || !route.try_files.is_empty())
+                || !route.try_files.is_empty()
+                || nginx_directory_index)
         {
             reasons.insert((Unknown, "internal_route_transition"));
         }

@@ -1,0 +1,1937 @@
+{
+  "executables": {
+    "windows": "3bd16b1272ee8703aa9ff68291a189a6c33e55320057510a31202568a0cb4884",
+    "linux": "35a9de5022c792001373ec66f914acc181c485d6d105c3bb1b670acf80e8c708",
+    "nginx": "e531d16d9633f0fe7c8915d490a9c7cebc3521227d407d4eb1580ff39a4a3ae0"
+  },
+  "snapshot_sha256": "21dcf8d27ab9efa34c9053acc1df7c651494de684c420fd43123a30ab830710d",
+  "working_product_files_verified_against_snapshot": {
+    "crates/gateaegis-core/src/compression.rs": "21ca240794a3c546e0242d7ea0065aeb7b68c3d40005fc9ee8a4be6d5f000cd7",
+    "crates/gateaegis-core/src/migrate_nginx.rs": "b2d7fbfc3f3160c38b40d5a8f39b0b28d8b591c11255cb0085d0fae4ed615e8c",
+    "crates/gateaegis/tests/inspection_cli.rs": "b00014f6c41bb5edad077070f34f6774c5c1860762af0f6c8631c28f3d393b75"
+  },
+  "totals": {
+    "accepted": 28,
+    "refused_and_preserved": 72
+  },
+  "suites": {
+    "56": {
+      "counts": {
+        "accepted": 8,
+        "refused_and_preserved": 48
+      },
+      "cases": {
+        "http-control/single": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "http-control/mixed": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "cidr-geo-control/single": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "cidr-geo-control/mixed": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "stream-control/single": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "stream-control/mixed": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "sub-filter-literal-control/single": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "sub-filter-literal-control/mixed": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "mail/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              1,
+              "configuration"
+            ],
+            [
+              2,
+              "mail"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "mail/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              2,
+              "mail"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "webdav/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "dav_methods"
+            ],
+            [
+              9,
+              "create_full_put_path"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "webdav/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "dav_methods"
+            ],
+            [
+              9,
+              "create_full_put_path"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "ssi/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "ssi"
+            ],
+            [
+              9,
+              "ssi_types"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "ssi/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "ssi"
+            ],
+            [
+              9,
+              "ssi_types"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "ssi-variable/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "add_header"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "ssi-variable/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "add_header"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "ssi-map-variable/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "ssi-map-variable/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "geoip-http/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "geoip_country"
+            ],
+            [
+              4,
+              "geoip_city"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "geoip-http/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "geoip_country"
+            ],
+            [
+              4,
+              "geoip_city"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "geoip-header-variable/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "add_header"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "geoip-header-variable/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "add_header"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "geoip-map-variable/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "geoip-map-variable/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "geoip-stream-db/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "geoip_country"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "geoip-stream-db/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "geoip_country"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "geoip-stream-routing/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              1,
+              "configuration"
+            ],
+            [
+              3,
+              "geoip_country"
+            ],
+            [
+              4,
+              "map"
+            ],
+            [
+              7,
+              "proxy_pass"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "geoip-stream-routing/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "geoip_country"
+            ],
+            [
+              4,
+              "map"
+            ],
+            [
+              7,
+              "proxy_pass"
+            ],
+            [
+              15,
+              "location"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "charset/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "charset"
+            ],
+            [
+              4,
+              "source_charset"
+            ],
+            [
+              5,
+              "charset_map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "charset/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "charset"
+            ],
+            [
+              4,
+              "source_charset"
+            ],
+            [
+              5,
+              "charset_map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "gunzip/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              9,
+              "gunzip"
+            ],
+            [
+              10,
+              "gunzip_buffers"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "gunzip/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              9,
+              "gunzip"
+            ],
+            [
+              10,
+              "gunzip_buffers"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "flv/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "flv"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "flv/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "flv"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "image/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "image_filter"
+            ],
+            [
+              9,
+              "image_filter_buffer"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "image/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "image_filter"
+            ],
+            [
+              9,
+              "image_filter_buffer"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "xslt/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "xml_entities"
+            ],
+            [
+              9,
+              "xslt_stylesheet"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "xslt/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "xml_entities"
+            ],
+            [
+              9,
+              "xslt_stylesheet"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "perl/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "perl_modules"
+            ],
+            [
+              4,
+              "perl_require"
+            ],
+            [
+              5,
+              "perl_set"
+            ],
+            [
+              11,
+              "perl"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "perl/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "perl_modules"
+            ],
+            [
+              4,
+              "perl_require"
+            ],
+            [
+              5,
+              "perl_set"
+            ],
+            [
+              11,
+              "perl"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "dynamic-module/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              1,
+              "configuration"
+            ],
+            [
+              2,
+              "load_module"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "dynamic-module/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              2,
+              "load_module"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "njs/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "js_import"
+            ],
+            [
+              4,
+              "js_set"
+            ],
+            [
+              10,
+              "js_content"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "njs/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "js_import"
+            ],
+            [
+              4,
+              "js_set"
+            ],
+            [
+              10,
+              "js_content"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "lua/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "set_by_lua_file"
+            ],
+            [
+              9,
+              "content_by_lua_file"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "lua/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "set_by_lua_file"
+            ],
+            [
+              9,
+              "content_by_lua_file"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "addition/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "add_before_body"
+            ],
+            [
+              9,
+              "addition_types"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "addition/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "add_before_body"
+            ],
+            [
+              9,
+              "addition_types"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "mp4/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "mp4"
+            ],
+            [
+              9,
+              "mp4_buffer_size"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "mp4/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "mp4"
+            ],
+            [
+              9,
+              "mp4_buffer_size"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "sub-filter-last-modified/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              9,
+              "sub_filter_last_modified"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "sub-filter-last-modified/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              9,
+              "sub_filter_last_modified"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "sub-filter-dynamic-pattern/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "sub_filter"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "sub-filter-dynamic-pattern/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "sub_filter"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "sub-filter-unsupported-replacement/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "sub_filter"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "sub-filter-unsupported-replacement/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "sub_filter"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        }
+      }
+    },
+    "20": {
+      "counts": {
+        "accepted": 8,
+        "refused_and_preserved": 12
+      },
+      "cases": {
+        "geo-peer-control/single": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "geo-peer-control/mixed": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "geo-explicit-arg/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "geo"
+            ],
+            [
+              9,
+              "sub_filter"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "geo-explicit-arg/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "geo"
+            ],
+            [
+              9,
+              "sub_filter"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "map-supported-control/single": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "map-supported-control/mixed": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "map-ssi-input/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "map-ssi-input/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "map-ssi-entry/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "map-ssi-entry/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "map-ssi-default/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "map-ssi-default/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "sub-literal-control/single": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "sub-literal-control/mixed": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "sub-supported-replacement/single": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "sub-supported-replacement/mixed": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "sub-dynamic-search/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "sub_filter"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "sub-dynamic-search/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "sub_filter"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "sub-ssi-replacement/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "sub_filter"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "sub-ssi-replacement/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "sub_filter"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        }
+      },
+      "nginx_syntax_pass": 20,
+      "matches": [
+        {
+          "case": "geo-peer-control/single",
+          "request": "/probe.txt?addr=192.0.2.8",
+          "x_marker": "before",
+          "status": 200,
+          "body": "local and local\n",
+          "content_type": "text/plain"
+        },
+        {
+          "case": "geo-peer-control/single",
+          "request": "/probe.txt?addr=127.0.0.1",
+          "x_marker": "before",
+          "status": 200,
+          "body": "local and local\n",
+          "content_type": "text/plain"
+        },
+        {
+          "case": "geo-peer-control/single",
+          "request": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "local and local\n",
+          "content_type": "text/plain"
+        },
+        {
+          "case": "map-supported-control/single",
+          "request": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "special.test-hit and special.test-hit\n",
+          "content_type": "text/plain"
+        },
+        {
+          "case": "map-supported-control/single",
+          "request": "/default.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "special.test-default and special.test-default\n",
+          "content_type": "text/plain"
+        },
+        {
+          "case": "sub-literal-control/single",
+          "request": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "fixed and fixed\n",
+          "content_type": "text/plain"
+        },
+        {
+          "case": "sub-supported-replacement/single",
+          "request": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "special.test/ok and special.test/ok\n",
+          "content_type": "text/plain"
+        }
+      ],
+      "nginx_only_due_to_strict_rejection": [
+        {
+          "case": "geo-explicit-arg/single",
+          "requests": 3
+        },
+        {
+          "case": "map-ssi-input/single",
+          "requests": 1
+        },
+        {
+          "case": "map-ssi-entry/single",
+          "requests": 2
+        },
+        {
+          "case": "map-ssi-default/single",
+          "requests": 2
+        },
+        {
+          "case": "sub-dynamic-search/single",
+          "requests": 1
+        },
+        {
+          "case": "sub-ssi-replacement/single",
+          "requests": 1
+        }
+      ]
+    },
+    "related": {
+      "counts": {
+        "accepted": 4,
+        "refused_and_preserved": 8
+      },
+      "cases": {
+        "ordered-map-chain/single": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "ordered-map-chain/mixed": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "known-request-variables/single": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "known-request-variables/mixed": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "reverse-map-order/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "reverse-map-order/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "map-before-split/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              4,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "map-before-split/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              4,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "map-numeric-capture/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "map-numeric-capture/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "sub-args-alias/single": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "sub_filter"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "sub-args-alias/mixed": {
+          "previous": "refused_and_preserved",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              8,
+              "sub_filter"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        }
+      },
+      "nginx_syntax_pass": 12,
+      "matches": [
+        {
+          "case": "ordered-map-chain/single",
+          "request": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "hit-local/stable/before and hit-local/stable/before\n",
+          "content_type": "text/plain"
+        },
+        {
+          "case": "ordered-map-chain/single",
+          "request": "/default.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "fallback-special.test-local/stable/before and fallback-special.test-local/stable/before\n",
+          "content_type": "text/plain"
+        },
+        {
+          "case": "known-request-variables/single",
+          "request": "/probe.txt?key=value",
+          "x_marker": "before",
+          "status": 200,
+          "body": "special.test|127.0.0.1|key=value|before and special.test|127.0.0.1|key=value|before\n",
+          "content_type": "text/plain"
+        }
+      ],
+      "nginx_only_due_to_strict_rejection": [
+        {
+          "case": "reverse-map-order/single",
+          "requests": 1
+        },
+        {
+          "case": "map-before-split/single",
+          "requests": 1
+        },
+        {
+          "case": "map-numeric-capture/single",
+          "requests": 1
+        },
+        {
+          "case": "sub-args-alias/single",
+          "requests": 1
+        }
+      ]
+    },
+    "semantics": {
+      "counts": {
+        "accepted": 8,
+        "refused_and_preserved": 4
+      },
+      "cases": {
+        "sub-explicit-types/single": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "sub-explicit-types/mixed": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "map-literal-case/single": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "map-literal-case/mixed": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "map-match-priority/single": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "map-match-priority/mixed": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "map-hostnames/single": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "map-hostnames/mixed": {
+          "previous": "accepted",
+          "after": "accepted",
+          "manual_sites_in_normal_and_both_strict_runs": [],
+          "new_destination_created": true,
+          "existing_destination_retained": false
+        },
+        "map-volatile-diagnostic/single": {
+          "previous": "accepted",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "map-volatile-diagnostic/mixed": {
+          "previous": "accepted",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "map"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "geo-volatile-diagnostic/single": {
+          "previous": "accepted",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "geo"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        },
+        "geo-volatile-diagnostic/mixed": {
+          "previous": "accepted",
+          "after": "refused_and_preserved",
+          "manual_sites_in_normal_and_both_strict_runs": [
+            [
+              3,
+              "geo"
+            ]
+          ],
+          "new_destination_created": false,
+          "existing_destination_retained": true
+        }
+      },
+      "nginx_syntax_pass": 12,
+      "matches": [
+        {
+          "case": "sub-explicit-types/single",
+          "request": "/probe.html",
+          "x_marker": "before",
+          "status": 200,
+          "body": "filtered and filtered\n",
+          "content_type": "text/html",
+          "previous_gateaegis": {
+            "status": 200,
+            "body": "before and before\n",
+            "content_type": "text/html"
+          }
+        },
+        {
+          "case": "sub-explicit-types/single",
+          "request": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "filtered and filtered\n",
+          "content_type": "text/plain"
+        },
+        {
+          "case": "map-literal-case/single",
+          "request": "/probe.txt",
+          "x_marker": "BeFoRe",
+          "status": 200,
+          "body": "matched and matched\n",
+          "content_type": "text/plain",
+          "previous_gateaegis": {
+            "status": 200,
+            "body": "other and other\n",
+            "content_type": "text/plain"
+          }
+        },
+        {
+          "case": "map-literal-case/single",
+          "request": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "matched and matched\n",
+          "content_type": "text/plain"
+        },
+        {
+          "case": "map-match-priority/single",
+          "request": "/probe.txt",
+          "x_marker": "before",
+          "status": 200,
+          "body": "exact and exact\n",
+          "content_type": "text/plain",
+          "previous_gateaegis": {
+            "status": 200,
+            "body": "first and first\n",
+            "content_type": "text/plain"
+          }
+        },
+        {
+          "case": "map-match-priority/single",
+          "request": "/probe.txt",
+          "x_marker": "before-and-after",
+          "status": 200,
+          "body": "first and first\n",
+          "content_type": "text/plain"
+        },
+        {
+          "case": "map-hostnames/single",
+          "request": "/probe.txt",
+          "x_marker": "nested.example.test",
+          "status": 200,
+          "body": "narrow and narrow\n",
+          "content_type": "text/plain",
+          "previous_gateaegis": {
+            "status": 200,
+            "body": "wide and wide\n",
+            "content_type": "text/plain"
+          }
+        },
+        {
+          "case": "map-hostnames/single",
+          "request": "/probe.txt",
+          "x_marker": "deep.nested.example.test",
+          "status": 200,
+          "body": "narrow and narrow\n",
+          "content_type": "text/plain",
+          "previous_gateaegis": {
+            "status": 200,
+            "body": "wide and wide\n",
+            "content_type": "text/plain"
+          }
+        },
+        {
+          "case": "map-hostnames/single",
+          "request": "/probe.txt",
+          "x_marker": "other.example.test",
+          "status": 200,
+          "body": "wide and wide\n",
+          "content_type": "text/plain"
+        }
+      ],
+      "nginx_only_due_to_strict_rejection": [
+        {
+          "case": "map-volatile-diagnostic/single",
+          "requests": 2
+        },
+        {
+          "case": "geo-volatile-diagnostic/single",
+          "requests": 1
+        }
+      ]
+    }
+  },
+  "preservation_old_and_native": {
+    "sha256": {
+      "before": "c0c87a2a48fac10bc93607c7ad3ad68e114c9f57e77a484044a7d7317cea3d97",
+      "after": "3bd16b1272ee8703aa9ff68291a189a6c33e55320057510a31202568a0cb4884"
+    },
+    "cases": [
+      {
+        "name": "native",
+        "before": {
+          "check": {
+            "exit": 0,
+            "stdout": "configuration OK: 1 listener(s), 0 tls profile(s), 0 certificate(s), 1 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+            "stderr": ""
+          },
+          "responses": [
+            {
+              "target": "/probe.html",
+              "x_marker": "before",
+              "status": 200,
+              "body": "before and before\n",
+              "content_type": "text/html; charset=utf-8",
+              "expected_body": "before and before\n",
+              "expected_is_regex": false,
+              "matches_expected": true
+            },
+            {
+              "target": "/probe.txt",
+              "x_marker": "before",
+              "status": 200,
+              "body": "first and first\n",
+              "content_type": "text/plain; charset=utf-8",
+              "expected_body": "first and first\n",
+              "expected_is_regex": false,
+              "matches_expected": true
+            },
+            {
+              "target": "/probe.txt",
+              "x_marker": "BeFoRe",
+              "status": 200,
+              "body": "other and other\n",
+              "content_type": "text/plain; charset=utf-8",
+              "expected_body": "other and other\n",
+              "expected_is_regex": false,
+              "matches_expected": true
+            }
+          ]
+        },
+        "after": {
+          "check": {
+            "exit": 0,
+            "stdout": "configuration OK: 1 listener(s), 0 tls profile(s), 0 certificate(s), 1 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+            "stderr": ""
+          }
+        },
+        "retained": true,
+        "same_responses": true,
+        "passed": true
+      },
+      {
+        "name": "legacy",
+        "before": {
+          "check": {
+            "exit": 0,
+            "stdout": "configuration OK: 1 listener(s), 0 tls profile(s), 0 certificate(s), 1 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+            "stderr": ""
+          },
+          "responses": [
+            {
+              "target": "/probe.html",
+              "x_marker": "before",
+              "status": 200,
+              "body": "before and before\n",
+              "content_type": "text/html",
+              "expected_body": "before and before\n",
+              "expected_is_regex": false,
+              "matches_expected": true
+            },
+            {
+              "target": "/probe.txt",
+              "x_marker": "before",
+              "status": 200,
+              "body": "first and first\n",
+              "content_type": "text/plain",
+              "expected_body": "first and first\n",
+              "expected_is_regex": false,
+              "matches_expected": true
+            },
+            {
+              "target": "/probe.txt",
+              "x_marker": "BeFoRe",
+              "status": 200,
+              "body": "other and other\n",
+              "content_type": "text/plain",
+              "expected_body": "other and other\n",
+              "expected_is_regex": false,
+              "matches_expected": true
+            }
+          ]
+        },
+        "after": {
+          "check": {
+            "exit": 0,
+            "stdout": "configuration OK: 1 listener(s), 0 tls profile(s), 0 certificate(s), 1 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+            "stderr": ""
+          }
+        },
+        "retained": true,
+        "same_responses": true,
+        "passed": true,
+        "generated_with": {
+          "exit": 0,
+          "stdout": "",
+          "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\nwrote migrated configuration to 'legacy.toml'\n"
+        }
+      }
+    ]
+  },
+  "additional_hostnames_regression": {
+    "nginx": {
+      "sha256": "e531d16d9633f0fe7c8915d490a9c7cebc3521227d407d4eb1580ff39a4a3ae0",
+      "syntax_accepted": true,
+      "strict": null,
+      "strict_created_new": null,
+      "strict_retained_existing": null,
+      "response": {
+        "status": 200,
+        "body": "other and other\n",
+        "content_type": "text/plain"
+      }
+    },
+    "4431972": {
+      "sha256": "c0c87a2a48fac10bc93607c7ad3ad68e114c9f57e77a484044a7d7317cea3d97",
+      "syntax_accepted": null,
+      "strict": "accepted",
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "response": {
+        "status": 200,
+        "body": "other and other\n",
+        "content_type": "text/plain"
+      }
+    },
+    "previous": {
+      "sha256": "9263ab4d4f4049714d4cf56f902719624cd74c5cdd8e97c89de05ca68118eb75",
+      "syntax_accepted": null,
+      "strict": "accepted",
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "response": {
+        "status": 200,
+        "body": "other and other\n",
+        "content_type": "text/plain"
+      }
+    },
+    "latest": {
+      "sha256": "3bd16b1272ee8703aa9ff68291a189a6c33e55320057510a31202568a0cb4884",
+      "syntax_accepted": null,
+      "strict": "accepted",
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "response": {
+        "status": 200,
+        "body": "early and early\n",
+        "content_type": "text/plain"
+      }
+    },
+    "linux-previous": {
+      "sha256": "8e576bc18504dd711c0575d5266051bd1a333eb558466c98c45f75e9d02d76cb",
+      "syntax_accepted": null,
+      "strict": "accepted",
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "response": {
+        "status": 200,
+        "body": "other and other\n",
+        "content_type": "text/plain"
+      }
+    },
+    "linux-latest": {
+      "sha256": "35a9de5022c792001373ec66f914acc181c485d6d105c3bb1b670acf80e8c708",
+      "syntax_accepted": null,
+      "strict": "accepted",
+      "strict_created_new": true,
+      "strict_retained_existing": false,
+      "response": {
+        "status": 200,
+        "body": "early and early\n",
+        "content_type": "text/plain"
+      }
+    },
+    "source": "events {}\nhttp {\n    map $http_x_marker $result { .example.test early; hostnames; *.nested.example.test later; default other; }\n    server {\n        listen 127.0.0.1:53733;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n"
+  },
+  "p0_p1": {
+    "csv_sha256": "6bfccbc61e44a13bc0fc901175fc445e575f6bb451bf68cc8009ab047a22f7c9",
+    "csv_byte_equal_to_p1_final": true,
+    "counts": {
+      "agreement": 46,
+      "intentional-difference": 2
+    },
+    "regressions": [],
+    "p0_guard": {
+      "guard-ran": true,
+      "untrusted-xff-removed": true,
+      "untrusted-xff-template-scrubbed": true,
+      "trusted-forwarding": true,
+      "native-forwarding": true,
+      "slash-acl": true,
+      "slash-auth": true,
+      "error-page-slash": true
+    },
+    "p1_contract_checks": {
+      "p0/guard-ran": true,
+      "p0/untrusted-xff-removed": true,
+      "p0/untrusted-xff-template-scrubbed": true,
+      "p0/trusted-forwarding": true,
+      "p0/native-forwarding": true,
+      "p0/slash-acl": true,
+      "p0/slash-auth": true,
+      "p0/error-page-slash": true,
+      "native-static/ordinary": true,
+      "native-static/match-strong-get": true,
+      "native-static/match-strong-head": true,
+      "native-static/match-weak-get": true,
+      "native-static/match-weak-head": true,
+      "native-static/match-list-get": true,
+      "native-static/match-list-head": true,
+      "native-static/match-list-weak-only-get": true,
+      "native-static/match-list-weak-only-head": true,
+      "native-static/match-list-quoted-comma-get": true,
+      "native-static/match-list-quoted-comma-head": true,
+      "native-static/match-wildcard-get": true,
+      "native-static/match-wildcard-head": true,
+      "native-static/match-wrong-get": true,
+      "native-static/match-wrong-head": true,
+      "native-static/ius-before-get": true,
+      "native-static/ius-before-head": true,
+      "native-static/ius-equal-get": true,
+      "native-static/ius-equal-head": true,
+      "native-static/ius-after-get": true,
+      "native-static/ius-after-head": true,
+      "native-static/ius-invalid-get": true,
+      "native-static/ius-invalid-head": true,
+      "native-static/match-before-ius-get": true,
+      "native-static/match-before-ius-head": true,
+      "native-static/failed-match-before-inm-get": true,
+      "native-static/failed-match-before-inm-head": true,
+      "native-static/failed-ius-before-inm-get": true,
+      "native-static/failed-ius-before-inm-head": true,
+      "native-static/inm-weak-get": true,
+      "native-static/inm-weak-head": true,
+      "native-static/inm-before-ims-get": true,
+      "native-static/inm-before-ims-head": true,
+      "native-static/ims-before-get": true,
+      "native-static/ims-before-head": true,
+      "native-static/ims-equal-get": true,
+      "native-static/ims-equal-head": true,
+      "native-static/ims-after-get": true,
+      "native-static/ims-after-head": true,
+      "native-static/ims-invalid-get": true,
+      "native-static/ims-invalid-head": true,
+      "native-static/match-then-inm-get": true,
+      "native-static/match-then-inm-head": true,
+      "native-static/inm-before-range-get": true,
+      "native-static/inm-before-range-head": true,
+      "native-static/failed-match-before-range-get": true,
+      "native-static/failed-match-before-range-head": true,
+      "native-static/failed-ius-before-range-get": true,
+      "native-static/failed-ius-before-range-head": true,
+      "native-static/passed-match-range": true,
+      "native-static/if-range-strong": true,
+      "native-static/if-range-weak": true,
+      "native-static/if-range-wrong": true,
+      "native-static/head-range": true,
+      "native-static/static-post": true,
+      "native-static/mime-txt": true,
+      "native-static/unknown-suffix": true,
+      "native-static/compression-gzip": true,
+      "native-static/compression-identity": true,
+      "native-limit/native-default/10485759/length": true,
+      "native-limit/native-default/10485759/chunked": true,
+      "native-limit/native-default/10485760/length": true,
+      "native-limit/native-default/10485760/chunked": true,
+      "native-limit/native-default/10485761/length": true,
+      "native-limit/native-default/10485761/chunked": true,
+      "native-default-limit/observed": true,
+      "native-limit/native-256k/262143/length": true,
+      "native-limit/native-256k/262143/chunked": true,
+      "native-limit/native-256k/262144/length": true,
+      "native-limit/native-256k/262144/chunked": true,
+      "native-limit/native-256k/262145/length": true,
+      "native-limit/native-256k/262145/chunked": true,
+      "native-explicit-limit/observed": true,
+      "transport/native/recovered": true,
+      "transport/native/origin-idle": true,
+      "transport/native/slow-header-timeout": true,
+      "transport/native/slow-body-terminates": true,
+      "transport/native/stalled-upload-ended": true,
+      "transport/nginx/recovered": true,
+      "transport/nginx/origin-idle": true,
+      "transport/nginx/slow-header-timeout": true,
+      "transport/nginx/slow-body-terminates": true,
+      "transport/nginx/stalled-upload-ended": true
+    },
+    "buffer_checks": {
+      "native": {
+        "request/16383/chunked": true,
+        "request/16383/length": true,
+        "response/16383/bytes": true,
+        "response/16383/chunks": true,
+        "request/16384/chunked": true,
+        "request/16384/length": true,
+        "response/16384/bytes": true,
+        "response/16384/chunks": true,
+        "request/16385/chunked": true,
+        "request/16385/length": true,
+        "response/16385/bytes": true,
+        "response/16385/chunks": true,
+        "global/24576": true,
+        "global/24577": true,
+        "request-before-upstream": true,
+        "unconfigured-request-streaming": true,
+        "request-timeout": true,
+        "abort-request": true,
+        "response-timeout": true,
+        "short-response": true,
+        "response-before-client-headers": true,
+        "unconfigured-response-streaming": true,
+        "sse-immediate": true,
+        "recover-and-drain": true
+      },
+      "migrated": {
+        "request/16383/chunked": true,
+        "request/16383/length": true,
+        "response/16383/bytes": true,
+        "response/16383/chunks": true,
+        "request/16384/chunked": true,
+        "request/16384/length": true,
+        "response/16384/bytes": true,
+        "response/16384/chunks": true,
+        "request/16385/chunked": true,
+        "request/16385/length": true,
+        "response/16385/bytes": true,
+        "response/16385/chunks": true,
+        "global/24576": true,
+        "global/24577": true,
+        "reroute/8192/chunked": true,
+        "reroute/8192/length": true,
+        "reroute/8193/chunked": true,
+        "reroute/8193/length": true,
+        "request-before-upstream": true,
+        "unconfigured-request-streaming": true,
+        "request-timeout": true,
+        "abort-request": true,
+        "response-timeout": true,
+        "short-response": true,
+        "response-before-client-headers": true,
+        "unconfigured-response-streaming": true,
+        "sse-immediate": true,
+        "recover-and-drain": true
+      }
+    },
+    "old_toml": {
+      "p0_toml_retained": true,
+      "differences": {
+        "upgrade_same_toml": {
+          "static": {
+            "/note.txt/identity": [],
+            "/note.txt/gzip": [],
+            "/data.unknown/identity": [],
+            "/data.unknown/gzip": []
+          },
+          "request_body": {
+            "1048576/length": [],
+            "1048576/chunked": [],
+            "1048577/length": [],
+            "1048577/chunked": [],
+            "10485760/length": [],
+            "10485760/chunked": [],
+            "10485761/length": [],
+            "10485761/chunked": [
+              "status"
+            ]
+          }
+        },
+        "p1_remigration_vs_nginx": {
+          "static": {
+            "/note.txt/identity": [],
+            "/note.txt/gzip": [],
+            "/data.unknown/identity": [],
+            "/data.unknown/gzip": []
+          },
+          "request_body": {
+            "1048576/length": [],
+            "1048576/chunked": [],
+            "1048577/length": [],
+            "1048577/chunked": [],
+            "10485760/length": [],
+            "10485760/chunked": [],
+            "10485761/length": [],
+            "10485761/chunked": []
+          }
+        }
+      }
+    }
+  },
+  "rust": {
+    "windows_inspection_cli": [
+      "Finished `test` profile [unoptimized] target(s) in 0.61s",
+      "test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.83s"
+    ],
+    "windows_migrate_unit": [
+      "Finished `test` profile [unoptimized] target(s) in 43.11s",
+      "test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 368 filtered out; finished in 0.02s"
+    ],
+    "rust_1_88_core_check": [
+      "Finished `dev` profile [unoptimized] target(s) in 11.46s"
+    ]
+  }
+}

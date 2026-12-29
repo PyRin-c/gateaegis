@@ -1,0 +1,346 @@
+{
+  "source_snapshot_sha256": "d355f809fe57124ba9d019e63d6172484ea55721b56221d732f696e5058beead",
+  "product_and_test_files_verified_against_snapshot": {
+    "crates/gateaegis-core/src/compression.rs": "21ca240794a3c546e0242d7ea0065aeb7b68c3d40005fc9ee8a4be6d5f000cd7",
+    "crates/gateaegis-core/src/migrate_nginx.rs": "8e4904480198f7e21ae4479558c81e2f470a265b0ec1e2adcf7216d7a6e221e6",
+    "crates/gateaegis/tests/inspection_cli.rs": "ef1a28700c174ec0a83a99c09e35435573502220151286d0330f19619df802a5"
+  },
+  "previous_acceptance_evidence": {
+    "file": "p2-migration-acceptance.json",
+    "sha256": "48c30f073d5b91e259025116b2feb28ce384521c1ec2d60ad8d05e39aa34e756"
+  },
+  "late_hostnames": {
+    "fixture": "events {}\nhttp {\n    map $http_x_marker $result { .example.test early; hostnames; *.nested.example.test later; default other; }\n    server {\n        listen 127.0.0.1:51233;\n        server_name special.test;\n        root html;\n        location / {\n            sub_filter 'before' '$result';\n            sub_filter_once off;\n            sub_filter_types text/plain;\n        }\n    }\n}\n",
+    "nginx_sha256": "e531d16d9633f0fe7c8915d490a9c7cebc3521227d407d4eb1580ff39a4a3ae0",
+    "nginx_syntax_exit": {
+      "map-hostnames-after-entry/single": 0,
+      "map-hostnames-after-entry/mixed": 0
+    },
+    "gateaegis": {
+      "windows": {
+        "sha256": "878edafa48dfa28054ccdd13e0478b38e7aae3c1a3a12858dc288c74cb3cf60a",
+        "statuses": {
+          "map-hostnames-after-entry/single": {
+            "strict": "accepted",
+            "new_written": true,
+            "destinations_equal_to_draft": true
+          },
+          "map-hostnames-after-entry/mixed": {
+            "strict": "accepted",
+            "new_written": true,
+            "destinations_equal_to_draft": true
+          }
+        }
+      },
+      "linux": {
+        "sha256": "be6628f06553a7d32b81c542ee0ff6cee35e8a5ede71631a69a4eae45738923e",
+        "statuses": {
+          "map-hostnames-after-entry/single": {
+            "strict": "accepted",
+            "new_written": true,
+            "destinations_equal_to_draft": true
+          },
+          "map-hostnames-after-entry/mixed": {
+            "strict": "accepted",
+            "new_written": true,
+            "destinations_equal_to_draft": true
+          }
+        }
+      },
+      "previous": {
+        "sha256": "3bd16b1272ee8703aa9ff68291a189a6c33e55320057510a31202568a0cb4884",
+        "statuses": {
+          "map-hostnames-after-entry/single": {
+            "strict": "accepted",
+            "new_written": true,
+            "destinations_equal_to_draft": true
+          },
+          "map-hostnames-after-entry/mixed": {
+            "strict": "accepted",
+            "new_written": true,
+            "destinations_equal_to_draft": true
+          }
+        }
+      }
+    },
+    "responses": {
+      "example.test": {
+        "nginx": {
+          "status": 200,
+          "body": "other and other\n",
+          "content_type": "text/plain"
+        },
+        "windows": {
+          "status": 200,
+          "body": "other and other\n",
+          "content_type": "text/plain"
+        },
+        "linux": {
+          "status": 200,
+          "body": "other and other\n",
+          "content_type": "text/plain"
+        },
+        "previous": {
+          "status": 200,
+          "body": "early and early\n",
+          "content_type": "text/plain"
+        }
+      },
+      "a.nested.example.test": {
+        "nginx": {
+          "status": 200,
+          "body": "later and later\n",
+          "content_type": "text/plain"
+        },
+        "windows": {
+          "status": 200,
+          "body": "later and later\n",
+          "content_type": "text/plain"
+        },
+        "linux": {
+          "status": 200,
+          "body": "later and later\n",
+          "content_type": "text/plain"
+        },
+        "previous": {
+          "status": 200,
+          "body": "later and later\n",
+          "content_type": "text/plain"
+        }
+      },
+      ".example.test": {
+        "nginx": {
+          "status": 200,
+          "body": "early and early\n",
+          "content_type": "text/plain"
+        },
+        "windows": {
+          "status": 200,
+          "body": "early and early\n",
+          "content_type": "text/plain"
+        },
+        "linux": {
+          "status": 200,
+          "body": "early and early\n",
+          "content_type": "text/plain"
+        },
+        "previous": {
+          "status": 200,
+          "body": "early and early\n",
+          "content_type": "text/plain"
+        }
+      },
+      ".example.test.": {
+        "nginx": {
+          "status": 200,
+          "body": "early and early\n",
+          "content_type": "text/plain"
+        },
+        "windows": {
+          "status": 200,
+          "body": "early and early\n",
+          "content_type": "text/plain"
+        },
+        "linux": {
+          "status": 200,
+          "body": "early and early\n",
+          "content_type": "text/plain"
+        },
+        "previous": {
+          "status": 200,
+          "body": "early and early\n",
+          "content_type": "text/plain"
+        }
+      },
+      ".example.test..": {
+        "nginx": {
+          "status": 200,
+          "body": "other and other\n",
+          "content_type": "text/plain"
+        },
+        "windows": {
+          "status": 200,
+          "body": "other and other\n",
+          "content_type": "text/plain"
+        },
+        "linux": {
+          "status": 200,
+          "body": "other and other\n",
+          "content_type": "text/plain"
+        },
+        "previous": {
+          "status": 200,
+          "body": "other and other\n",
+          "content_type": "text/plain"
+        }
+      },
+      "example.test.": {
+        "nginx": {
+          "status": 200,
+          "body": "other and other\n",
+          "content_type": "text/plain"
+        },
+        "windows": {
+          "status": 200,
+          "body": "other and other\n",
+          "content_type": "text/plain"
+        },
+        "linux": {
+          "status": 200,
+          "body": "other and other\n",
+          "content_type": "text/plain"
+        },
+        "previous": {
+          "status": 200,
+          "body": "early and early\n",
+          "content_type": "text/plain"
+        }
+      },
+      "a.nested.example.test.": {
+        "nginx": {
+          "status": 200,
+          "body": "later and later\n",
+          "content_type": "text/plain"
+        },
+        "windows": {
+          "status": 200,
+          "body": "later and later\n",
+          "content_type": "text/plain"
+        },
+        "linux": {
+          "status": 200,
+          "body": "later and later\n",
+          "content_type": "text/plain"
+        },
+        "previous": {
+          "status": 200,
+          "body": "later and later\n",
+          "content_type": "text/plain"
+        }
+      },
+      "a.nested.example.test..": {
+        "nginx": {
+          "status": 200,
+          "body": "other and other\n",
+          "content_type": "text/plain"
+        },
+        "windows": {
+          "status": 200,
+          "body": "other and other\n",
+          "content_type": "text/plain"
+        },
+        "linux": {
+          "status": 200,
+          "body": "other and other\n",
+          "content_type": "text/plain"
+        },
+        "previous": {
+          "status": 200,
+          "body": "other and other\n",
+          "content_type": "text/plain"
+        }
+      }
+    },
+    "corrected_inputs_from_previous": [
+      "example.test",
+      "example.test."
+    ]
+  },
+  "existing_100": {
+    "totals": {
+      "accepted": 28,
+      "refused_and_preserved": 72
+    },
+    "suites": {
+      "56": {
+        "counts": {
+          "accepted": 8,
+          "refused_and_preserved": 48
+        },
+        "strict_outcomes_diagnostics_and_protection_equal_to_prior": true
+      },
+      "20": {
+        "counts": {
+          "accepted": 8,
+          "refused_and_preserved": 12
+        },
+        "strict_outcomes_diagnostics_and_protection_equal_to_prior": true,
+        "live_matches": 7,
+        "nginx_syntax_accepted": 20
+      },
+      "related": {
+        "counts": {
+          "accepted": 4,
+          "refused_and_preserved": 8
+        },
+        "strict_outcomes_diagnostics_and_protection_equal_to_prior": true,
+        "live_matches": 3,
+        "nginx_syntax_accepted": 12
+      },
+      "semantics": {
+        "counts": {
+          "accepted": 8,
+          "refused_and_preserved": 4
+        },
+        "strict_outcomes_diagnostics_and_protection_equal_to_prior": true,
+        "live_matches": 9,
+        "nginx_syntax_accepted": 12
+      }
+    }
+  },
+  "old_toml_and_native": {
+    "configs_retained": 2,
+    "responses_equal": 6,
+    "p0_toml_unchanged_and_previous_outcome_retained": true
+  },
+  "p0_p1": {
+    "http48_counts": {
+      "agreement": 46,
+      "intentional-difference": 2
+    },
+    "http48_csv_equal": true,
+    "http48_sha256": "6bfccbc61e44a13bc0fc901175fc445e575f6bb451bf68cc8009ab047a22f7c9",
+    "p0_guards": 8,
+    "p1_contracts": 91,
+    "buffers": 52,
+    "p1_regressions": [],
+    "p0_suites": {
+      "p0-31": {
+        "cases": 31,
+        "compare_equal": true,
+        "normalized": null
+      },
+      "p0-followup": {
+        "cases": 11,
+        "compare_equal": true,
+        "normalized": "rendered listen port only"
+      },
+      "p0-final": {
+        "cases": 6,
+        "compare_equal": true,
+        "normalized": null
+      },
+      "p0-redirect_matrix": {
+        "cases": 66,
+        "compare_equal": true,
+        "normalized": null
+      },
+      "p0-slash_error": {
+        "cases": 7,
+        "compare_equal": true,
+        "normalized": null
+      }
+    }
+  },
+  "rust": {
+    "inspection_cli_pass": 7,
+    "migrate_nginx_unit_pass": 10,
+    "rust_1_88_core_check": "passed"
+  },
+  "p0_p1_retained_archive": {
+    "file": "p0-p1-evidence.tar.gz",
+    "sha256": "d4395495d7da711dd050b8ecf992a07a975536fc7c9a807b227da7055c33627d",
+    "bytes": 53845250,
+    "verified_members": 126
+  }
+}
