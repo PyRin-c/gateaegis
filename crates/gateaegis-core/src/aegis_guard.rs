@@ -910,7 +910,7 @@ fn check_auth(route: &RouteConfig, auth: Authentication, reasons: &mut BTreeSet<
 }
 
 fn unmasked(log: Option<&AccessLogConfig>, global: Option<&AccessLogConfig>) -> bool {
-    // Runtime route loggers inherit global redaction even if the global sink is disabled.
+    // The runtime inherits global redaction even when the global sink is disabled.
     log.is_some_and(|log| log.enabled && !log.redact_path)
         && !global.is_some_and(|log| log.redact_path)
 }

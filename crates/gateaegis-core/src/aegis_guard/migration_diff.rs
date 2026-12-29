@@ -12,7 +12,7 @@ use super::{
 };
 use crate::Error;
 use crate::access_log::AccessLogConfig;
-use crate::acl::CompiledAccessList;
+use crate::acl::{CompiledAccessList, ErrorPageTarget};
 use crate::config::{Config, ListenerConfig, ListenerProtocol, RouteAction, RouteConfig};
 use crate::proxy::UpstreamScheme;
 use crate::router::RouteTable;
@@ -268,6 +268,14 @@ impl Compare<'_> {
             (old.access_log.as_ref(), None),
             (new.access_log.as_ref(), None),
         );
+        if old
+            .error_pages
+            .values()
+            .chain(new.error_pages.values())
+            .any(|target| matches!(target, ErrorPageTarget::InternalUri { .. }))
+        {
+            self.add(location, "dynamic_request_handling", ChangeKind::Unknown);
+        }
         if old.trusted_proxies != new.trusted_proxies {
             // Changing the trusted peers can alter which client address the ACL sees.
             self.add(location, "trusted_proxy_identity", ChangeKind::Unknown);
@@ -466,6 +474,7 @@ impl Compare<'_> {
         }
         self.authentication(location, old, new);
         self.client_acl(location, old, new);
+        self.methods(location, &old.allowed_methods, &new.allowed_methods);
         let old_global = self.before.config.server.access_log.as_ref();
         let new_global = self.after.config.server.access_log.as_ref();
         self.logging(
@@ -548,6 +557,21 @@ impl Compare<'_> {
         }
         if broadened {
             self.add(location, "client_acl", ChangeKind::Weakened);
+        }
+    }
+
+    fn methods(&mut self, location: ChangeLocation, old: &[String], new: &[String]) {
+        if old == new {
+            return;
+        }
+        // Match the runtime's interpretation of validated methods. An empty list allows all.
+        let old: HashSet<_> = old.iter().map(|method| method.trim()).collect();
+        let new: HashSet<_> = new.iter().map(|method| method.trim()).collect();
+        if !old.is_empty() && (new.is_empty() || !new.is_subset(&old)) {
+            self.add(location, "route_allowed_methods", ChangeKind::Weakened);
+        }
+        if !new.is_empty() && (old.is_empty() || !old.is_subset(&new)) {
+            self.add(location, "route_allowed_methods", ChangeKind::Improved);
         }
     }
 
@@ -705,7 +729,7 @@ fn same_matcher(old: &RouteConfig, new: &RouteConfig) -> bool {
     Host::new(&old.host) == Host::new(&new.host)
         && old.path_exact == new.path_exact
         && old.path_prefix_priority == new.path_prefix_priority
-        && old.path_prefix == new.path_prefix
+        && old.path_prefix.as_deref().unwrap_or("/") == new.path_prefix.as_deref().unwrap_or("/")
         && old.path_suffix == new.path_suffix
         && old.path_regex == new.path_regex
         && old.path_regex_ci == new.path_regex_ci

@@ -7,6 +7,7 @@ use std::io;
 use std::path::Path;
 use std::process::{Command, Output};
 
+use gateaegis_core::config::{Config, RouteAction};
 use serde_json::Value;
 
 const MARKER: &str = "fixture-sensitive-4741";
@@ -211,6 +212,164 @@ fn nginx_security_cli_errors_and_manual_actions_keep_destination() -> io::Result
         "migration_output_write_failed"
     );
     assert_eq!(fs::read_dir(path)?.count(), 4);
+    Ok(())
+}
+
+#[test]
+fn nginx_security_cli_refuses_to_replace_any_input_file() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    fs::write(path.join("nginx.conf"), SOURCE)?;
+    write_policy(path, "observe")?;
+    fs::write(path.join("baseline.toml"), BASELINE)?;
+    let inputs = ["nginx.conf", "policy.toml", "baseline.toml"];
+    let original = inputs.map(|name| fs::read(path.join(name)).expect("input fixture"));
+    for destination in ["./nginx.conf", "policy.toml", "./baseline.toml"] {
+        let output = migrate(
+            path,
+            &[
+                "--aegis-policy",
+                "policy.toml",
+                "--baseline",
+                "baseline.toml",
+                "--json",
+                "--output",
+                destination,
+            ],
+        )?;
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            read_report(&output)["error"],
+            "migration_output_conflicts_with_input"
+        );
+        for (name, contents) in inputs.iter().zip(&original) {
+            assert_eq!(&fs::read(path.join(name))?, contents);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nginx_security_cli_keeps_candidate_stdout_separate_from_diagnostics() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    fs::write(path.join("nginx.conf"), SOURCE)?;
+    let args = ["--aegis-policy", "policy.toml"];
+    write_policy(path, "observe")?;
+    let allowed = migrate(path, &args)?;
+    assert!(allowed.status.success());
+    let config = Config::from_toml_str(std::str::from_utf8(&allowed.stdout).expect("TOML output"))
+        .expect("only valid candidate TOML on stdout");
+    assert!(config.routes.iter().any(
+        |route| matches!(&route.action, RouteAction::FixedResponse { body, .. } if body == MARKER)
+    ));
+    let diagnostics = String::from_utf8_lossy(&allowed.stderr);
+    assert!(diagnostics.contains("route_authentication_required"));
+    assert!(!diagnostics.contains(MARKER));
+
+    write_policy(path, "enforce")?;
+    let denied = migrate(path, &args)?;
+    assert_eq!(denied.status.code(), Some(2));
+    assert_eq!(denied.stdout, b"");
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("route_authentication_required"));
+    assert_redacted(&denied);
+    Ok(())
+}
+
+#[test]
+fn nginx_security_cli_reports_policy_scope_and_preserves_strict_precedence() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    fs::write(
+        path.join("nginx.conf"),
+        SOURCE.replace("return 200", &format!("auth_basic '{MARKER}'; return 200")),
+    )?;
+    let policy_path = path.join("policy.toml");
+    let destination = path.join("candidate.toml");
+    fs::write(&destination, b"prior generation")?;
+    fs::write(
+        &policy_path,
+        format!(
+            "version = 1\nmode = 'enforce'\n[[scopes]]\nhost = '*'\npath_prefix = '/private'\npath_exact = '/{MARKER}'\nrequired_auth = 'basic'"
+        ),
+    )?;
+    let args = [
+        "--aegis-policy",
+        "policy.toml",
+        "--output",
+        "candidate.toml",
+        "--json",
+        "--strict",
+    ];
+    let invalid_scope = migrate(path, &args)?;
+    assert_eq!(invalid_scope.status.code(), Some(1));
+    let report = read_report(&invalid_scope);
+    assert_eq!(report["error"], "policy_requires_one_path_selector");
+    assert_eq!(report["policy_scope"], 0);
+    assert_eq!(fs::read(&destination)?, b"prior generation");
+
+    write_policy(path, "enforce")?;
+    let both = migrate(path, &args)?;
+    assert_eq!(both.status.code(), Some(1));
+    let report = read_report(&both);
+    assert_eq!(report["error"], "migration_manual_action_required");
+    assert_eq!(report["aegis_guard"]["allowed"], false);
+    assert_eq!(
+        report["aegis_guard"]["findings"][0]["code"],
+        "route_authentication_required"
+    );
+    assert_eq!(fs::read(&destination)?, b"prior generation");
+    Ok(())
+}
+
+#[test]
+fn bundled_nginx_security_example_reports_weaker_masking() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    for (name, contents) in [
+        (
+            "nginx.conf",
+            include_str!("../../../examples/nginx-security/nginx.conf"),
+        ),
+        (
+            "policy.toml",
+            include_str!("../../../examples/nginx-security/policy.toml"),
+        ),
+        (
+            "baseline.toml",
+            include_str!("../../../examples/nginx-security/baseline.toml"),
+        ),
+    ] {
+        fs::write(path.join(name), contents)?;
+    }
+    let output = migrate(
+        path,
+        &[
+            "--aegis-policy",
+            "policy.toml",
+            "--baseline",
+            "baseline.toml",
+            "--json",
+        ],
+    )?;
+    let report = read_report(&output);
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["aegis_guard"]["allowed"], true);
+    assert_eq!(report["nginx_semantics"], "nginx_runtime_not_verified");
+    assert_eq!(
+        report["nginx_unknowns"][0]["code"],
+        "nginx_access_log_format"
+    );
+    assert!(
+        report["security_diff"]["changes"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .any(
+                |change| change["kind"] == "weakened" && change["control"] == "access_path_masking"
+            )
+    );
+    assert_eq!(fs::read_dir(path)?.count(), 3);
     Ok(())
 }
 
