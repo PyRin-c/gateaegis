@@ -753,7 +753,8 @@ def rehearse(args, root, report):
         # Deliberately bypass check only inside this isolated run to exercise rejection.
         atomic_write(config, candidate + "\n[broken\n")
         gate.send_signal(signal.SIGHUP)
-        eventually(lambda: "SIGHUP reload rejected" in read_log(gate_log),
+        eventually(lambda: re.search(r"SIGHUP reload (?:rejected|did not complete successfully)\b",
+                                     read_log(gate_log)),
                    "missing rejection diagnostic")
         rejected_generation, _ = generation(args.gateaegis, cwd)
         require(rejected_generation == candidate_generation and gate.poll() is None

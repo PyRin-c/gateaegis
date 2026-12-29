@@ -260,12 +260,13 @@ def reload_check(base, ga, port, proc):
     if original == version:
         raise RuntimeError("fixture changed")
 
-    def publish(text, expected, message):
+    def publish(text, expected, messages):
         before = (base / "run.log").stat().st_size
         config.write_text(text)
         proc.send_signal(signal.SIGHUP)
         for _ in range(250):
-            if message in (base / "run.log").read_bytes()[before:]:
+            log = (base / "run.log").read_bytes()[before:]
+            if any(message in log for message in messages):
                 break
             time.sleep(0.02)
         else:
@@ -274,7 +275,8 @@ def reload_check(base, ga, port, proc):
         if (code, body) != (200, expected):
             raise RuntimeError(f"reload: {code} {body!r}")
 
-    ok, reject = b"reload succeeded", b"reload rejected"
+    ok = (b"reload succeeded",)
+    reject = (b"SIGHUP reload rejected", b"SIGHUP reload did not complete successfully")
     publish(version, b"updated", ok)
     publish("[invalid", b"updated", reject)
     publish(original.replace(f'bind = "{IP}:{port}"', f'bind = "{IP}:{available_port()}"'),
