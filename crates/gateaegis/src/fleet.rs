@@ -19,6 +19,10 @@ use tokio::time::{Instant, sleep, timeout};
 
 const TICK: Duration = Duration::from_millis(250);
 
+#[cfg(test)]
+#[path = "fleet_audit_tests.rs"]
+mod audit_tests;
+
 #[derive(Debug, Subcommand)]
 pub(super) enum Action {
     /// Deploy a new monotonically increasing revision, canaries first.

@@ -18,6 +18,13 @@ pub(crate) fn validate_destinations(config: &crate::config::Config) -> Result<()
     if let Some(audit) = &config.server.audit_log {
         protected.push((audit.path.as_path(), 0));
         protected.push((audit.key_file.as_path(), 0));
+        if let Some(lifecycle) = &audit.lifecycle {
+            lifecycle
+                .validate(&audit.path)
+                .map_err(|err| Error::ConfigValidation(err.to_string()))?;
+            protected.push((lifecycle.checkpoint_file.as_path(), 0));
+            protected.extend(lifecycle.key_history.iter().map(|path| (path.as_path(), 0)));
+        }
     }
     let security_sink = config
         .server

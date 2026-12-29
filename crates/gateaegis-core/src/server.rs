@@ -4192,6 +4192,11 @@ impl Server {
             source,
         })?;
         let mut tasks = JoinSet::new();
+        if let Some(log) = &metrics.audit_log
+            && let Some(interval) = log.maintenance_interval()
+        {
+            tasks.spawn(Arc::clone(log).maintain(interval, shutdown_rx.clone()));
+        }
         let mut bound = Vec::with_capacity(self.listeners.len());
         let mut quic_endpoints = HashMap::new();
         let handshake_handle = self.handshake_pool.as_ref().and_then(HandshakePool::handle);

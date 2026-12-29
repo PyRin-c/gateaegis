@@ -13,6 +13,13 @@ use serde_json::value::{RawValue, to_raw_value};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+mod lifecycle;
+pub use lifecycle::{
+    AuditLifecycleConfig, AuditStatus, archive, backup, export_checkpoint, initialize, inspect,
+    reconcile_checkpoint, restore, rotate_key, verify_lifecycle,
+};
+use lifecycle::{Managed, has_marker, sync_parent};
+
 const DOMAIN: &[u8] = b"GateAegis audit log v1\0";
 const MAX_LINE: usize = 8 * 1024;
 const GENESIS: [u8; 32] = [0; 32];
@@ -25,14 +32,24 @@ pub struct AuditLogConfig {
     pub path: PathBuf,
     /// Restricted file containing exactly 32 random bytes.
     pub key_file: PathBuf,
+    /// Optional segment management and independent checkpoint storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<Box<AuditLifecycleConfig>>,
 }
 
 impl AuditLogConfig {
     pub(crate) fn preflight(&self) -> io::Result<()> {
+        if self.lifecycle.is_some() {
+            return lifecycle::preflight(self);
+        }
+        reject_disabled_lifecycle(&self.path)?;
         let key = read_key(&self.key_file)?;
         crate::security_log::check_log_parent(&self.path, false)?;
         match open_journal(&self.path, false) {
-            Ok(mut file) => scan(&mut file, &key, None).map(|_| ()),
+            Ok(mut file) => {
+                reject_disabled_lifecycle(&self.path)?;
+                scan(&mut file, &key, None).map(|_| ())
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             // A running server verifies its own journal. Reading its changing tail
             // during a live preflight would race a concurrent append.
@@ -45,6 +62,15 @@ impl AuditLogConfig {
             Err(error) => Err(error),
         }
     }
+}
+
+fn reject_disabled_lifecycle(path: &Path) -> io::Result<()> {
+    if has_marker(path)? {
+        return Err(invalid_data(
+            "managed audit journal requires lifecycle configuration",
+        ));
+    }
+    Ok(())
 }
 
 fn open_journal(path: &Path, create: bool) -> io::Result<File> {
@@ -156,22 +182,30 @@ impl std::str::FromStr for Head {
 }
 
 struct Journal {
-    file: File,
+    file: Option<File>,
     #[cfg(test)]
     failing_writer: Option<(TestWrite, File)>,
-    #[cfg(unix)]
     path: PathBuf,
     length: u64,
     key: Zeroizing<[u8; 32]>,
     session_id: String,
     head: Head,
     failed: bool,
+    managed: Option<Managed>,
 }
 
 pub(crate) struct AuditLog {
     journal: Mutex<Journal>,
     pending: Arc<tokio::sync::Semaphore>,
     failures: AtomicU64,
+    lifecycle_metrics: Option<LifecycleMetrics>,
+}
+
+#[derive(Default)]
+struct LifecycleMetrics {
+    checkpoint: AtomicU64,
+    rotations: AtomicU64,
+    unavailable: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -190,45 +224,93 @@ impl std::fmt::Debug for AuditLog {
 
 impl AuditLog {
     pub(crate) fn open(config: &AuditLogConfig) -> io::Result<Self> {
-        let key = read_key(&config.key_file)?;
         let mut nonce = [0; 16];
         gateaegis_tls::fill_os_random(&mut nonce)
             .map_err(|_| io::Error::other("audit session ID unavailable"))?;
         let session_id = format!("{:032x}", u128::from_be_bytes(nonce));
-        let mut file = open_journal(&config.path, true)?;
-        let head = scan(&mut file, &key, None)?;
-        let length = file.seek(io::SeekFrom::End(0))?;
-        // Persist a newly created file's directory entry before admitting operations.
-        file.sync_all()?;
-        #[cfg(unix)]
-        File::open(
-            config
-                .path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new(".")),
-        )?
-        .sync_all()?;
+        let journal = if config.lifecycle.is_some() {
+            lifecycle::open(config, session_id)?
+        } else {
+            reject_disabled_lifecycle(&config.path)?;
+            let key = read_key(&config.key_file)?;
+            let mut file = open_journal(&config.path, true)?;
+            reject_disabled_lifecycle(&config.path)?;
+            let head = scan(&mut file, &key, None)?;
+            let length = file.seek(io::SeekFrom::End(0))?;
+            file.sync_all()?;
+            sync_parent(&config.path)?;
+            Journal::new(config.path.clone(), file, length, key, session_id, head)
+        };
+        let lifecycle_metrics = journal.managed.as_ref().map(|_| {
+            let metrics = LifecycleMetrics::default();
+            metrics
+                .checkpoint
+                .store(journal.head.sequence, Ordering::Relaxed);
+            metrics
+        });
         Ok(Self {
-            journal: Mutex::new(Journal {
-                file,
-                #[cfg(test)]
-                failing_writer: None,
-                #[cfg(unix)]
-                path: config.path.clone(),
-                length,
-                key,
-                session_id,
-                head,
-                failed: false,
-            }),
+            journal: Mutex::new(journal),
             pending: Arc::new(tokio::sync::Semaphore::new(32)),
             failures: AtomicU64::new(0),
+            lifecycle_metrics,
         })
     }
 
     pub(crate) fn failures(&self) -> u64 {
         self.failures.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn render_lifecycle_metrics(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        if let Some(metrics) = &self.lifecycle_metrics {
+            let _ = writeln!(
+                out,
+                "# TYPE gateaegis_audit_checkpoint_sequence gauge\ngateaegis_audit_checkpoint_sequence {}\n\
+                 # TYPE gateaegis_audit_rotations_total counter\ngateaegis_audit_rotations_total {}\n\
+                 # TYPE gateaegis_audit_unavailable gauge\ngateaegis_audit_unavailable {}",
+                metrics.checkpoint.load(Ordering::Relaxed),
+                metrics.rotations.load(Ordering::Relaxed),
+                u8::from(metrics.unavailable.load(Ordering::Relaxed)),
+            );
+        }
+    }
+
+    pub(crate) fn maintenance_interval(&self) -> Option<std::time::Duration> {
+        let journal = self.journal.lock().ok()?;
+        let config = journal.managed.as_ref()?.config();
+        Some(std::time::Duration::from_secs(
+            config.max_age_seconds.min(30),
+        ))
+    }
+
+    pub(crate) async fn maintain(
+        self: Arc<Self>,
+        interval: std::time::Duration,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return,
+                () = tokio::time::sleep(interval) => {},
+            }
+            let logger = Arc::clone(&self);
+            let result = tokio::task::spawn_blocking(move || {
+                logger.run_write(|journal| journal.maintain(now_ms()))
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    self.report_failure(&error);
+                    return;
+                }
+                Err(_) => {
+                    self.report_failure(&io::Error::other("audit maintenance task failed"));
+                    return;
+                }
+            }
+        }
     }
 
     pub(crate) async fn append(self: &Arc<Self>, event: AuditEvent) -> io::Result<u64> {
@@ -267,11 +349,10 @@ impl AuditLog {
         event: AuditEvent,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> io::Result<u64> {
-        let timestamp_ms = crate::telemetry::now_unix_nanos() / 1_000_000;
         let logger = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let result = logger.write(event, timestamp_ms);
+            let result = logger.run_write(|journal| journal.append(event, now_ms()));
             if let Err(err) = &result {
                 logger.report_failure(err);
             }
@@ -285,7 +366,7 @@ impl AuditLog {
         })?
     }
 
-    fn write(&self, event: AuditEvent, timestamp_ms: u64) -> io::Result<u64> {
+    fn run_write<T>(&self, write: impl FnOnce(&mut Journal) -> io::Result<T>) -> io::Result<T> {
         let mut journal = self
             .journal
             .lock()
@@ -293,10 +374,21 @@ impl AuditLog {
         if journal.failed {
             return Err(io::Error::other("audit journal unavailable"));
         }
-        let result = journal.append(event, timestamp_ms);
+        let result = write(&mut journal);
         if result.is_err() {
             // After a short write or failed sync the tail is indeterminate.
             journal.failed = true;
+        }
+        if let Some(metrics) = &self.lifecycle_metrics {
+            metrics.unavailable.store(journal.failed, Ordering::Relaxed);
+            if let Some(managed) = &journal.managed {
+                metrics
+                    .checkpoint
+                    .store(managed.anchored.sequence, Ordering::Relaxed);
+                metrics
+                    .rotations
+                    .store(managed.rotations, Ordering::Relaxed);
+            }
         }
         result
     }
@@ -309,9 +401,39 @@ impl AuditLog {
     }
 }
 
+fn now_ms() -> u64 {
+    crate::telemetry::now_unix_nanos() / 1_000_000
+}
+
 impl Journal {
+    fn new(
+        path: PathBuf,
+        file: File,
+        length: u64,
+        key: Zeroizing<[u8; 32]>,
+        session_id: String,
+        head: Head,
+    ) -> Self {
+        Self {
+            file: Some(file),
+            #[cfg(test)]
+            failing_writer: None,
+            path,
+            length,
+            key,
+            session_id,
+            head,
+            failed: false,
+            managed: None,
+        }
+    }
+
     fn check_file(&self, length: u64) -> io::Result<()> {
-        let open = self.file.metadata()?;
+        let open = self
+            .file
+            .as_ref()
+            .ok_or_else(|| invalid_data("audit file closed"))?
+            .metadata()?;
         if open.len() != length {
             return Err(invalid_data("audit journal size changed externally"));
         }
@@ -349,12 +471,26 @@ impl Journal {
             session_id: &self.session_id,
             event,
         })?;
+        if let Some(managed) = &self.managed {
+            let predicted = self.length.saturating_add(record.get().len() as u64 + 256);
+            if managed.should_rotate(self.length, predicted, timestamp_ms) {
+                self.seal(timestamp_ms)?;
+            }
+        }
+        #[cfg(test)]
+        if fail_this_write && let Some((_, file)) = self.failing_writer.take() {
+            self.file = Some(file);
+        }
+        self.commit(&record, timestamp_ms)
+    }
+
+    fn commit(&mut self, record: &RawValue, timestamp_ms: u64) -> io::Result<u64> {
         let sequence = self
             .head
             .sequence
             .checked_add(1)
             .ok_or_else(|| invalid_data("audit sequence exhausted"))?;
-        let tag = mac(&self.key, &self.head.tag, sequence, &record)?
+        let tag = mac(&self.key, &self.head.tag, sequence, record)?
             .finalize()
             .into_bytes()
             .into();
@@ -362,20 +498,29 @@ impl Journal {
             sequence,
             previous_tag: encode_tag(&self.head.tag),
             tag: encode_tag(&tag),
-            record: &record,
+            record,
         })?;
         bytes.push(b'\n');
-        self.check_file(self.length)?;
-        #[cfg(test)]
-        if fail_this_write && let Some((_, file)) = self.failing_writer.take() {
-            self.file = file;
+        if bytes.len() > MAX_LINE {
+            return Err(invalid_data("audit record exceeds maximum line size"));
         }
-        self.file.write_all(&bytes)?;
-        self.file.sync_all()?;
+        self.check_file(self.length)?;
+        if let Some(managed) = &self.managed {
+            managed.require_checkpoint(self.head)?;
+        }
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| invalid_data("audit file closed"))?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
         let length = self.length + bytes.len() as u64;
         self.check_file(length)?;
         self.length = length;
         self.head = Head { sequence, tag };
+        if let Some(managed) = &mut self.managed {
+            managed.checkpoint(self.head, timestamp_ms)?;
+        }
         Ok(sequence)
     }
 }
@@ -383,6 +528,7 @@ impl Journal {
 /// Verifies a JSON Lines audit journal and returns its current checkpoint (`sequence:tag`).
 /// Supply a previously saved checkpoint to detect rollback or deletion of that prefix.
 pub fn verify(path: &Path, key_file: &Path, checkpoint: Option<&str>) -> io::Result<String> {
+    reject_disabled_lifecycle(path)?;
     let key = read_key(key_file)?;
     let mut file = File::open(path)?;
     if !file.metadata()?.is_file() {
@@ -396,37 +542,8 @@ fn scan(file: &mut File, key: &[u8; 32], checkpoint: Option<Head>) -> io::Result
     let mut buffer = Vec::new();
     let mut head = Head::default();
     let mut seen_checkpoint = checkpoint.is_none() || checkpoint == Some(head);
-    loop {
-        buffer.clear();
-        if reader
-            .by_ref()
-            .take(MAX_LINE as u64 + 1)
-            .read_until(b'\n', &mut buffer)?
-            == 0
-        {
-            break;
-        }
-        let sequence = head
-            .sequence
-            .checked_add(1)
-            .ok_or_else(|| invalid_data("audit sequence exhausted"))?;
-        let invalid = || {
-            invalid_data(format!(
-                "audit integrity check failed at sequence {sequence}"
-            ))
-        };
-        if buffer.len() > MAX_LINE || buffer.last() != Some(&b'\n') {
-            return Err(invalid());
-        }
-        let line: Line<'_> = serde_json::from_slice(&buffer).map_err(|_| invalid())?;
-        let tag = decode_tag(&line.tag).ok_or_else(invalid)?;
-        if line.sequence != sequence || decode_tag(&line.previous_tag) != Some(head.tag) {
-            return Err(invalid());
-        }
-        mac(key, &head.tag, sequence, line.record)?
-            .verify_slice(&tag)
-            .map_err(|_| invalid())?;
-        head = Head { sequence, tag };
+    while let Some((verified, _)) = next_line(&mut reader, &mut buffer, head, key)? {
+        head = verified;
         seen_checkpoint |= checkpoint == Some(head);
     }
     if !seen_checkpoint {
@@ -435,6 +552,44 @@ fn scan(file: &mut File, key: &[u8; 32], checkpoint: Option<Head>) -> io::Result
         ));
     }
     Ok(head)
+}
+
+fn next_line<'a>(
+    reader: &mut impl BufRead,
+    buffer: &'a mut Vec<u8>,
+    head: Head,
+    key: &[u8; 32],
+) -> io::Result<Option<(Head, &'a RawValue)>> {
+    buffer.clear();
+    if reader
+        .by_ref()
+        .take(MAX_LINE as u64 + 1)
+        .read_until(b'\n', buffer)?
+        == 0
+    {
+        return Ok(None);
+    }
+    let sequence = head
+        .sequence
+        .checked_add(1)
+        .ok_or_else(|| invalid_data("audit sequence exhausted"))?;
+    let invalid = || {
+        invalid_data(format!(
+            "audit integrity check failed at sequence {sequence}"
+        ))
+    };
+    if buffer.len() > MAX_LINE || buffer.last() != Some(&b'\n') {
+        return Err(invalid());
+    }
+    let line: Line<'_> = serde_json::from_slice(buffer).map_err(|_| invalid())?;
+    let tag = decode_tag(&line.tag).ok_or_else(invalid)?;
+    if line.sequence != sequence || decode_tag(&line.previous_tag) != Some(head.tag) {
+        return Err(invalid());
+    }
+    mac(key, &head.tag, sequence, line.record)?
+        .verify_slice(&tag)
+        .map_err(|_| invalid())?;
+    Ok(Some((Head { sequence, tag }, line.record)))
 }
 
 fn mac(
@@ -500,6 +655,7 @@ mod tests {
         let config = AuditLogConfig {
             path: dir.join("audit.log"),
             key_file: dir.join("audit.key"),
+            lifecycle: None,
         };
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -559,7 +715,7 @@ mod tests {
         drop(all_reads);
         {
             let mut journal = log.journal.lock().expect("journal lock");
-            journal.file = File::open(&config.path).expect("read-only file");
+            journal.file = Some(File::open(&config.path).expect("read-only file"));
         }
         assert!(log.append_mutation(event.clone()).await.is_err());
         assert!(log.journal.lock().expect("journal").failed);
@@ -755,7 +911,7 @@ protocol = "http"
                 .journal
                 .lock()
                 .expect("lock");
-            journal.file = File::open(&audit.path).expect("read-only file");
+            journal.file = Some(File::open(&audit.path).expect("read-only file"));
         }
         let client =
             AdminClient::new(AdminEndpoint::LoopbackToken { bind, token_file }).expect("client");

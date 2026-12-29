@@ -32,6 +32,8 @@ Aegis Guard treats an ordinary configuration editor or Fleet publisher as a sepa
 
 The trust boundary includes the policy's file and directory permissions, the service manager, and the integrity of referenced trust roots, authentication data and log material. Scope selection identifies entry points by listener, normalized host and path. Backend aliases, external authentication decisions, and L4 stream listeners are outside this assessment. Strict mode rejects unknowns when rewrites or other dynamic behavior prevents a static conclusion. [Aegis Guard operations](../aegis-guard.md)
 
+Managed audit journals detect missing, reordered, or altered segments and check the verified tail against an independent checkpoint. A required intent is persisted on both stores before publishing its management change. The operator investigates an unmatched intent after a crash or unavailable completion write. Keep checkpoint history outside the authority of the local journal writer. HMAC signing keys and trusted checkpoint state together define the integrity boundary. Storage denial can prevent administrative updates and startup, so the operations guide covers a separate recovery role and checks before resuming. [Audit journal operations](../audit-lifecycle.md)
+
 ```text
   [Untrusted Internet]
           │  (Boundary 1: Listener / TLS / QUIC / HTTP Parser)
