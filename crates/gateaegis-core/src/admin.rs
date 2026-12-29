@@ -425,7 +425,7 @@ fn start_unix_admin(
             ),
             source,
         })?;
-        cleanup.path = path.to_owned();
+        path.clone_into(&mut cleanup.path);
         Ok((listener, cleanup))
     })();
     let _ = std::fs::remove_dir(&staging_dir);
