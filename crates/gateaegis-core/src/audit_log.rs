@@ -155,6 +155,8 @@ impl std::str::FromStr for Head {
 
 struct Journal {
     file: File,
+    #[cfg(test)]
+    completion_file: Option<File>,
     #[cfg(unix)]
     path: PathBuf,
     length: u64,
@@ -202,6 +204,8 @@ impl AuditLog {
         Ok(Self {
             journal: Mutex::new(Journal {
                 file,
+                #[cfg(test)]
+                completion_file: None,
                 #[cfg(unix)]
                 path: config.path.clone(),
                 length,
@@ -323,6 +327,8 @@ impl Journal {
             #[serde(flatten)]
             event: AuditEvent,
         }
+        #[cfg(test)]
+        let is_completion = event.intent_sequence.is_some();
         let record = to_raw_value(&Record {
             version: 1,
             timestamp_ms,
@@ -346,6 +352,10 @@ impl Journal {
         })?;
         bytes.push(b'\n');
         self.check_file(self.length)?;
+        #[cfg(test)]
+        if is_completion && let Some(file) = self.completion_file.take() {
+            self.file = file;
+        }
         self.file.write_all(&bytes)?;
         self.file.sync_all()?;
         let length = self.length + bytes.len() as u64;
@@ -468,6 +478,9 @@ fn invalid_data(msg: impl Into<String>) -> io::Error {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::config::{Config, ListenerConfig, UpstreamConfig, UpstreamEndpointConfig};
+    use crate::{AdminClient, ServerBuilder, ServerHandle, UpstreamMutationOp};
+    use gateaegis_platform::AdminEndpoint;
 
     fn test_config(dir: &Path) -> AuditLogConfig {
         let config = AuditLogConfig {
@@ -567,15 +580,11 @@ mod tests {
         assert_eq!(std::fs::metadata(&cfg.key_file).expect("key").len(), 32);
     }
 
-    #[tokio::test]
-    async fn admin_change_requires_durable_intent() {
-        use crate::config::{Config, ListenerConfig, UpstreamConfig, UpstreamEndpointConfig};
-        use crate::{AdminClient, ServerBuilder, UpstreamMutationOp};
-        use gateaegis_platform::AdminEndpoint;
-
-        let dir = tempfile::tempdir().expect("dir");
-        let audit = test_config(dir.path());
-        let token_file = dir.path().join("admin.token");
+    async fn start_audited_admin(
+        dir: &Path,
+    ) -> (ServerHandle, AuditLogConfig, SocketAddr, PathBuf) {
+        let audit = test_config(dir);
+        let token_file = dir.join("admin.token");
         let mut config = Config {
             admin: Some(AdminEndpoint::LoopbackToken {
                 bind: "127.0.0.1:0".parse().expect("bind"),
@@ -607,6 +616,17 @@ mod tests {
             .start()
             .await
             .expect("server");
+        let bind = handle
+            .bound_admin()
+            .and_then(|admin| admin.local_addr)
+            .expect("bound admin address");
+        (handle, audit, bind, token_file)
+    }
+
+    #[tokio::test]
+    async fn admin_change_requires_durable_intent() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (handle, audit, bind, token_file) = start_audited_admin(dir.path()).await;
         {
             let metrics = handle.metrics();
             let mut journal = metrics
@@ -618,15 +638,8 @@ mod tests {
                 .expect("lock");
             journal.file = File::open(&audit.path).expect("read-only file");
         }
-        let client = AdminClient::new(AdminEndpoint::LoopbackToken {
-            bind: handle
-                .bound_admin()
-                .expect("admin")
-                .local_addr
-                .expect("addr"),
-            token_file,
-        })
-        .expect("client");
+        let client =
+            AdminClient::new(AdminEndpoint::LoopbackToken { bind, token_file }).expect("client");
         let result = client
             .mutate_upstream(
                 "origin",
@@ -648,5 +661,86 @@ mod tests {
                 .contains("gateaegis_audit_log_failures_total 1")
         );
         handle.shutdown_gracefully().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn admin_change_returns_503_if_only_completion_write_fails() {
+        use bytes::Bytes;
+        use http::{Request, StatusCode};
+        use http_body_util::{BodyExt as _, Full};
+        use hyper_util::rt::TokioIo;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let (handle, audit, bind, token_file) = start_audited_admin(dir.path()).await;
+        let metrics = handle.metrics();
+        let log = metrics.audit_log.as_ref().expect("audit");
+        // The intent uses the original writer. Only its linked completion attempts a
+        // real write through a read-only handle, leaving the signed intent intact.
+        log.journal.lock().expect("journal lock").completion_file =
+            Some(File::open(&audit.path).expect("read-only file"));
+
+        let token = std::fs::read_to_string(token_file).expect("token");
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let tcp = tokio::net::TcpStream::connect(bind).await.expect("connect");
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+                .await
+                .expect("handshake");
+            tokio::spawn(conn);
+            let response = sender
+                .send_request(
+                    Request::post("/upstreams/mutate")
+                        .header("host", bind.to_string())
+                        .header("authorization", format!("Bearer {}", token.trim()))
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from_static(
+                            br#"{"upstream":"origin","operation":{"op":"add","address":"127.0.0.1:3002"}}"#,
+                        )))
+                        .expect("request"),
+                )
+                .await
+                .expect("HTTP response");
+            let status = response.status();
+            let body = response.into_body().collect().await.expect("response body");
+            (status, body.to_bytes())
+        })
+        .await
+        .expect("admin response deadline");
+
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("error response");
+        assert_eq!(
+            body["error"],
+            "audit journal unavailable; verify operation state before retrying"
+        );
+        let upstreams = handle.list_upstreams();
+        assert_eq!(upstreams[0].endpoints.len(), 2);
+        assert!(
+            upstreams[0]
+                .endpoints
+                .iter()
+                .any(|e| e.address == "127.0.0.1:3002")
+        );
+        assert_eq!(log.failures(), 1);
+        assert!(log.journal.lock().expect("journal lock").failed);
+        handle.shutdown_gracefully().await.expect("shutdown");
+
+        let text = std::fs::read_to_string(&audit.path).expect("journal");
+        let mut lines = text.lines();
+        let intent: serde_json::Value =
+            serde_json::from_str(lines.next().expect("durable intent")).expect("JSON record");
+        assert_eq!(intent["sequence"], 1);
+        let record = &intent["record"];
+        assert_eq!(record["operation"], "upstream_add");
+        assert_eq!(record["target_id"], "origin");
+        assert_eq!(record["result"], "started");
+        assert_eq!(record["reason"], "authorized");
+        assert!(lines.next().is_none(), "no completion record was persisted");
+        let head = verify(&audit.path, &audit.key_file, None).expect("verified intent");
+        assert!(head.starts_with("1:"));
     }
 }
