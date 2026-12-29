@@ -436,6 +436,29 @@ struct Agent {
     healthy_seconds: u32,
 }
 
+enum InstallFailure {
+    Refused {
+        generation: u64,
+        reason: &'static str,
+    },
+    Other(io::Error),
+}
+
+impl From<io::Error> for InstallFailure {
+    fn from(error: io::Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl InstallFailure {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Refused { reason, .. } => invalid(reason),
+            Self::Other(error) => error,
+        }
+    }
+}
+
 async fn live(client: &AdminClient) -> io::Result<u64> {
     let health = client
         .healthz()
@@ -496,23 +519,37 @@ impl Agent {
         expected: u64,
         previous: &str,
         data: &[u8],
-    ) -> io::Result<u64> {
+    ) -> Result<u64, InstallFailure> {
         let candidate = parse(data)?;
         let existing = read(&self.cfg)?;
         if digest(&existing) != previous || parse(&existing)?.admin != candidate.admin {
-            return Err(invalid("configuration drift or admin endpoint change"));
+            return Err(invalid("configuration drift or admin endpoint change").into());
         }
         candidate
             .preflight_check()
             .map_err(|_| invalid("candidate preflight failed"))?;
         if live(client).await? != expected {
-            return Err(invalid("expected generation no longer active"));
+            return Err(invalid("expected generation no longer active").into());
         }
         atomic(&self.cfg, data)?;
         let published = client
             .reload_if_current(expected, digest(data))
             .await
-            .map_err(|_| invalid("server rejected conditional reload"))?;
+            .map_err(|error| match error {
+                gateaegis_core::Error::AdminPolicyRejected { active_generation } => {
+                    InstallFailure::Refused {
+                        generation: active_generation,
+                        reason: "server rejected configuration under Aegis Guard",
+                    }
+                }
+                gateaegis_core::Error::AegisAuditUnavailable {
+                    active_generation: Some(generation),
+                } => InstallFailure::Refused {
+                    generation,
+                    reason: "server audit unavailable before configuration publication",
+                },
+                _ => invalid("server rejected conditional reload").into(),
+            })?;
         self.verify(client, published.generation).await?;
         Ok(published.generation)
     }
@@ -548,7 +585,36 @@ impl Agent {
         // A rejected publication leaves the original generation live. A lost
         // response can also leave its successor live. Re-publish the backup
         // conditionally so the running and on-disk versions converge.
-        self.install(client, generation, &disk, &bytes).await
+        self.install(client, generation, &disk, &bytes)
+            .await
+            .map_err(InstallFailure::into_io)
+    }
+
+    async fn restore_rejected_candidate(
+        &self,
+        client: &AdminClient,
+        j: &Journal,
+        rejected_generation: u64,
+        previous_bytes: &[u8],
+    ) -> io::Result<()> {
+        if rejected_generation != j.generation || live(client).await? != rejected_generation {
+            return Err(invalid(
+                "active generation changed after publication was refused",
+            ));
+        }
+        // The authenticated rejection confirms no publication. Restore only the staged file.
+        let disk = digest(&read(&self.cfg)?);
+        if disk == j.target.sha256 {
+            atomic(&self.cfg, previous_bytes)?;
+        } else if disk != j.previous_sha256 {
+            return Err(invalid("refusing to overwrite unmanaged edits"));
+        }
+        if live(client).await? != rejected_generation {
+            return Err(invalid(
+                "active generation changed while restoring rejected file",
+            ));
+        }
+        Ok(())
     }
 
     async fn reconcile(&self, t: &Target) -> io::Result<u64> {
@@ -636,10 +702,15 @@ impl Agent {
                 Ok(next)
             }
             Err(e) => {
-                j.generation = self.restore(&client, &mut j).await?;
+                if let InstallFailure::Refused { generation, .. } = &e {
+                    self.restore_rejected_candidate(&client, &j, *generation, &existing)
+                        .await?;
+                } else {
+                    j.generation = self.restore(&client, &mut j).await?;
+                }
                 j.result = Some(false);
                 save(&self.journal, &j)?;
-                Err(e)
+                Err(e.into_io())
             }
         }
     }
@@ -794,11 +865,15 @@ mod tests {
         }
     }
 
-    async fn node(dir: &Path, id: &str) -> io::Result<(Arc<Agent>, ServerHandle, String)> {
+    async fn node(
+        dir: &Path,
+        id: &str,
+        policy: Option<gateaegis_core::aegis_guard::AegisPolicy>,
+    ) -> io::Result<(Arc<Agent>, ServerHandle, String)> {
         let cfg = dir.join(format!("{id}.toml"));
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let token = dir.join(format!("{id}.token"));
-        let text = format!(
+        let mut text = format!(
             r#"
 [admin]
 type="loopback_token"
@@ -820,9 +895,17 @@ content_type="text/plain"
 "#,
             token.display()
         );
+        if policy.is_some() {
+            text.push_str("\n[server.access_log]\nredact_path = true\n");
+        }
         fs::write(&cfg, &text)?;
-        let handle = ServerBuilder::new(parse(text.as_bytes())?)
-            .with_config_path(&cfg)
+        let builder = ServerBuilder::new(parse(text.as_bytes())?).with_config_path(&cfg);
+        let builder = if let Some(policy) = policy {
+            builder.with_aegis_policy(policy)
+        } else {
+            builder
+        };
+        let handle = builder
             .build()
             .expect("build")
             .start()
@@ -847,7 +930,7 @@ content_type="text/plain"
             std::env::temp_dir().join(format!("gateaegis-interrupted-{}", std::process::id())),
         );
         fs::create_dir(&dir.0)?;
-        let (agent, server, original) = node(&dir.0, "a").await?;
+        let (agent, server, original) = node(&dir.0, "a", None).await?;
         let client = Agent::client(original.as_bytes())?;
         let generation = live(&client).await?;
         let next = original.replace("current", "next");
@@ -871,7 +954,8 @@ content_type="text/plain"
                 &journal.previous_sha256,
                 next.as_bytes(),
             )
-            .await?;
+            .await
+            .map_err(InstallFailure::into_io)?;
         // Simulate an interrupted publication before the agent could journal the reply.
         assert!(agent.reconcile(&target).await.is_err());
         assert_eq!(fs::read_to_string(&agent.cfg)?, original);
@@ -886,6 +970,58 @@ content_type="text/plain"
         atomic(&agent.cfg, next.as_bytes())?;
         assert!(agent.reconcile(&rollback).await.is_err());
         assert_eq!(fs::read_to_string(&agent.cfg)?, next);
+        server.shutdown_gracefully().await.expect("shutdown");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn policy_rejection_restores_disk_without_publishing_another_generation() -> io::Result<()>
+    {
+        let dir = Temp(
+            std::env::temp_dir().join(format!("gateaegis-fleet-policy-{}", std::process::id())),
+        );
+        fs::create_dir(&dir.0)?;
+        let policy = gateaegis_core::aegis_guard::AegisPolicy::from_toml_str(
+            r#"
+version = 1
+mode = "enforce"
+[[scopes]]
+host = "*"
+path_prefix = "/"
+require_path_masking = true
+"#,
+        )
+        .expect("policy");
+        let (agent, server, original) = node(&dir.0, "a", Some(policy)).await?;
+        let client = Agent::client(original.as_bytes())?;
+        let generation = live(&client).await?;
+        let next = original.replace("redact_path = true", "redact_path = false");
+        let target = Target {
+            revision: 1,
+            sha256: digest(next.as_bytes()),
+            rollback: false,
+        };
+        let file = payload(&agent.store, 1, &agent.node);
+        fs::create_dir(file.parent().expect("payload directory"))?;
+        fs::write(file, next)?;
+        let error = agent
+            .reconcile(&target)
+            .await
+            .expect_err("policy rejection");
+        assert!(error.to_string().contains("Aegis Guard"));
+        assert_eq!(live(&client).await?, generation);
+        assert_eq!(fs::read_to_string(&agent.cfg)?, original);
+        assert!(agent.reconcile(&target).await.is_err());
+        let next = original.replace("current", "next");
+        let file = payload(&agent.store, 2, &agent.node);
+        fs::create_dir(file.parent().expect("payload directory"))?;
+        fs::write(file, &next)?;
+        let target = Target {
+            revision: 2,
+            sha256: digest(next.as_bytes()),
+            rollback: false,
+        };
+        assert_eq!(agent.reconcile(&target).await?, generation + 1);
         server.shutdown_gracefully().await.expect("shutdown");
         Ok(())
     }
@@ -910,8 +1046,8 @@ content_type="text/plain"
             Temp(std::env::temp_dir().join(format!("gateaegis-rollout-{}", std::process::id())));
         fs::create_dir(&dir.0)?;
         let store = &dir.0;
-        let (first, server_a, a) = node(store, "a").await?;
-        let (second, server_b, b) = node(store, "b").await?;
+        let (first, server_a, a) = node(store, "a", None).await?;
+        let (second, server_b, b) = node(store, "b", None).await?;
         let client = Agent::client(a.as_bytes())?;
         let generation = live(&client).await?;
         assert!(

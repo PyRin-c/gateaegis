@@ -138,10 +138,38 @@ struct InMemoryTlsOverrides {
     wasm_modules: HashMap<String, Vec<u8>>,
 }
 
+impl InMemoryTlsOverrides {
+    fn validate_config(&self, config: &Config) -> Result<(), Error> {
+        let certs = self.certs.iter().map(|(id, _, _)| id.as_str()).collect();
+        let wasm = self.wasm_modules.keys().map(String::as_str).collect();
+        let client_cas = self
+            .listener_client_cas
+            .keys()
+            .map(String::as_str)
+            .collect();
+        config.validate_with_in_memory_overrides(&certs, &wasm, &client_cas)
+    }
+
+    fn evaluate_policy(
+        &self,
+        policy: &crate::aegis_guard::AegisPolicy,
+        config: &Config,
+        custom_handler: bool,
+    ) -> crate::aegis_guard::PolicyReport {
+        policy.evaluate_server(
+            config,
+            custom_handler,
+            |id| self.listener_client_cas.contains_key(id),
+            |id| self.upstream_roots.get(id).map(|roots| !roots.is_empty()),
+        )
+    }
+}
+
 /// Builder for assembling a [`Server`] with explicit dependencies and zero global side effects.
 pub struct ServerBuilder {
     config: Config,
     config_path: Option<PathBuf>,
+    aegis_policy: Option<Arc<crate::aegis_guard::AegisPolicy>>,
     handler: Option<Arc<dyn ErasedProxyHandler>>,
     in_memory: InMemoryTlsOverrides,
 }
@@ -152,6 +180,7 @@ impl ServerBuilder {
         Self {
             config,
             config_path: None,
+            aegis_policy: None,
             handler: None,
             in_memory: InMemoryTlsOverrides {
                 certs: Vec::new(),
@@ -213,6 +242,14 @@ impl ServerBuilder {
     #[must_use]
     pub fn with_config_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.config_path = Some(path.into());
+        self
+    }
+
+    /// Retain a trusted Aegis Guard policy for startup and every subsequent config reload.
+    /// Supply it from a separate administrative input, such as a service-manager launch option.
+    #[must_use]
+    pub fn with_aegis_policy(mut self, policy: crate::aegis_guard::AegisPolicy) -> Self {
+        self.aegis_policy = Some(Arc::new(policy));
         self
     }
 
@@ -316,38 +353,47 @@ impl ServerBuilder {
         self
     }
 
-    /// Validates configuration, builds all policy-enforced TLS acceptors, routing tables,
-    /// upstreams, caches, static mounts, and rate limiters without opening sockets yet.
-    #[allow(clippy::too_many_lines)]
-    pub fn build(self) -> Result<Server, Error> {
+    fn evaluate_startup_policy(&self) -> Result<Option<crate::aegis_guard::PolicyReport>, Error> {
         if self.config.server.inference.is_some() && self.handler.is_some() {
             return Err(Error::ConfigValidation(
                 "inference routes cannot be combined with a custom ProxyHandler".into(),
             ));
         }
-        let extra_cert_ids: HashSet<&str> = self
-            .in_memory
-            .certs
-            .iter()
-            .map(|(id, _, _)| id.as_str())
-            .collect();
-        let extra_wasm_ids: HashSet<&str> = self
-            .in_memory
-            .wasm_modules
-            .keys()
-            .map(String::as_str)
-            .collect();
-        let extra_client_ca_listeners: HashSet<&str> = self
-            .in_memory
-            .listener_client_cas
-            .keys()
-            .map(String::as_str)
-            .collect();
-        self.config.validate_with_in_memory_overrides(
-            &extra_cert_ids,
-            &extra_wasm_ids,
-            &extra_client_ca_listeners,
-        )?;
+        self.in_memory.validate_config(&self.config)?;
+        let startup_policy = self.aegis_policy.as_ref().map(|policy| {
+            self.in_memory
+                .evaluate_policy(policy, &self.config, self.handler.is_some())
+        });
+        if let Some(report) = &startup_policy {
+            report.trace("startup", 0);
+        }
+        match startup_policy {
+            Some(report) if !report.allowed => Err(Error::AegisPolicy(Box::new(report))),
+            allowed => Ok(allowed),
+        }
+    }
+
+    /// Validates configuration, builds all policy-enforced TLS acceptors, routing tables,
+    /// upstreams, caches, static mounts, and rate limiters without opening sockets yet.
+    pub fn build(self) -> Result<Server, Error> {
+        let startup_policy = self.evaluate_startup_policy()?;
+        self.build_validated(startup_policy)
+    }
+
+    /// Builds a server from file-backed configuration with an additional disk preflight.
+    /// The policy gate runs before the preflight opens any referenced resources.
+    pub fn build_with_preflight(self) -> Result<(Server, crate::config::PreflightReport), Error> {
+        let startup_policy = self.evaluate_startup_policy()?;
+        let preflight = self.config.preflight_check()?;
+        let server = self.build_validated(startup_policy)?;
+        Ok((server, preflight))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_validated(
+        self,
+        startup_policy: Option<crate::aegis_guard::PolicyReport>,
+    ) -> Result<Server, Error> {
         let in_memory = Arc::new(self.in_memory);
         let acme_challenges = Arc::new(AcmeChallengeStore::new());
         for (prov_id, provider) in &in_memory.dns01_providers {
@@ -432,6 +478,8 @@ impl ServerBuilder {
 
         Ok(Server {
             config_path: self.config_path,
+            aegis_policy: self.aegis_policy,
+            startup_policy,
             handler: self.handler,
             snapshot: Arc::new(ArcSwap::from_pointee(snapshot)),
             stream_plane: Arc::new(ArcSwap::from_pointee(stream_plane)),
@@ -2441,6 +2489,7 @@ pub struct ReloadFailure {
 /// Admin HTTP API (`/reload`, `/cache/purge`, `/healthz`).
 pub struct ReloadController {
     snapshot: Arc<ArcSwap<DataPlaneSnapshot>>,
+    aegis_policy: Option<Arc<crate::aegis_guard::AegisPolicy>>,
     stream_plane: Arc<ArcSwap<StreamDataPlane>>,
     stream_reload_tx: watch::Sender<u64>,
     cache_scope_id: u64,
@@ -2462,6 +2511,10 @@ pub struct ReloadController {
 }
 
 impl ReloadController {
+    pub(crate) fn has_aegis_policy(&self) -> bool {
+        self.aegis_policy.is_some()
+    }
+
     pub(crate) async fn lock_management_generation(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.reload_lock.lock().await
     }
@@ -2697,10 +2750,16 @@ impl ReloadController {
         if let (Some(event), Some(log)) = (audit, &self.metrics.audit_log) {
             event.generation = active_generation;
             log.begin_mutation(event).await.map_err(|source| {
-                reject(Error::Io {
-                    context: "persisting reload audit intent".into(),
-                    source,
-                })
+                if self.aegis_policy.is_some() {
+                    reject(Error::AegisAuditUnavailable {
+                        active_generation: Some(active_generation),
+                    })
+                } else {
+                    reject(Error::Io {
+                        context: "persisting reload audit intent".into(),
+                        source,
+                    })
+                }
             })?;
         }
         if generation.is_some_and(|expected| expected != active_generation) {
@@ -2755,6 +2814,40 @@ impl ReloadController {
             published: false,
             active_generation: prev_gen,
             error,
+        };
+        let (next_config, already_validated) = if let Some(policy) = &self.aegis_policy {
+            let policy = Arc::clone(policy);
+            let overrides = Arc::clone(&self.in_memory);
+            let has_handler = self.has_proxy_handler;
+            let (candidate, report) = tokio::task::spawn_blocking(move || {
+                if !already_validated {
+                    overrides.validate_config(&next_config)?;
+                }
+                let report = overrides.evaluate_policy(&policy, &next_config, has_handler);
+                Ok::<_, Error>((next_config, report))
+            })
+            .await
+            .map_err(|_| {
+                reject(Error::ConfigValidation(
+                    "Aegis Guard evaluation task failed".into(),
+                ))
+            })?
+            .map_err(reject)?;
+            report.trace("reload", prev_gen);
+            report
+                .record(&self.metrics, "reload", prev_gen)
+                .await
+                .map_err(|_| {
+                    reject(Error::AegisAuditUnavailable {
+                        active_generation: Some(prev_gen),
+                    })
+                })?;
+            if !report.allowed {
+                return Err(reject(Error::AegisPolicy(Box::new(report))));
+            }
+            (candidate, true)
+        } else {
+            (next_config, already_validated)
         };
         if next_config.admin != prev_snap.config.admin {
             return Err(reject(Error::ConfigValidation(
@@ -2889,26 +2982,7 @@ impl ReloadController {
         let (next_snap, next_stream_plane, tls_preserved, tls_rebuilt, pending_quic_updates) =
             tokio::task::spawn_blocking(move || -> Result<_, Error> {
                 if !already_validated {
-                    let extra_cert_ids: HashSet<&str> = in_memory_bg
-                        .certs
-                        .iter()
-                        .map(|(id, _, _)| id.as_str())
-                        .collect();
-                    let extra_wasm_ids: HashSet<&str> = in_memory_bg
-                        .wasm_modules
-                        .keys()
-                        .map(String::as_str)
-                        .collect();
-                    let extra_client_ca_listeners: HashSet<&str> = in_memory_bg
-                        .listener_client_cas
-                        .keys()
-                        .map(String::as_str)
-                        .collect();
-                    next_config.validate_with_in_memory_overrides(
-                        &extra_cert_ids,
-                        &extra_wasm_ids,
-                        &extra_client_ca_listeners,
-                    )?;
+                    in_memory_bg.validate_config(&next_config)?;
                 }
 
                 let wasm_plugins = build_wasm_plugins(&next_config, &in_memory_bg)?;
@@ -3745,6 +3819,8 @@ struct PreparedStreamListener {
 /// Configured GateAegis server ready to bind listeners and serve traffic.
 pub struct Server {
     config_path: Option<PathBuf>,
+    aegis_policy: Option<Arc<crate::aegis_guard::AegisPolicy>>,
+    startup_policy: Option<crate::aegis_guard::PolicyReport>,
     handler: Option<Arc<dyn ErasedProxyHandler>>,
     snapshot: Arc<ArcSwap<DataPlaneSnapshot>>,
     stream_plane: Arc<ArcSwap<StreamDataPlane>>,
@@ -3913,10 +3989,13 @@ impl ServerHandle {
                     event.result = "succeeded";
                     event.reason = "completed";
                 }
-                Err(_) if event.reason == "audit_unavailable" => {
-                    return outcome.map_err(|failure| failure.error);
+                Err(failure) if event.reason != "audit_unavailable" => {
+                    event.record_reload_failure(failure);
                 }
-                Err(failure) => event.record_reload_failure(failure),
+                Err(_) => {}
+            }
+            if event.reason == "audit_unavailable" {
+                return outcome.map_err(|failure| failure.error);
             }
             journal.append_mutation(event).await.map_err(unavailable)?;
             outcome.map_err(|failure| failure.error)
@@ -4082,6 +4161,14 @@ impl Server {
             ServerMetrics::with_inference(initial_snap.config.server.inference.as_ref())
                 .with_logs(audit_log, security_log),
         );
+        if let Some(report) = &self.startup_policy {
+            report
+                .record(&metrics, "startup", initial_snap.generation)
+                .await
+                .map_err(|_| Error::AegisAuditUnavailable {
+                    active_generation: None,
+                })?;
+        }
         metrics.publish_inference_routing(initial_snap.inference_routing.clone());
         let moq_relay = MoqRelay::new(MoqRelayConfig::default());
         let next_request_id = Arc::new(AtomicU64::new(1));
@@ -4338,6 +4425,7 @@ impl Server {
 
         let controller = Arc::new(ReloadController {
             snapshot: Arc::clone(&self.snapshot),
+            aegis_policy: self.aegis_policy,
             stream_plane: Arc::clone(&self.stream_plane),
             stream_reload_tx,
             cache_scope_id: self.cache_scope_id,

@@ -108,6 +108,13 @@ impl CompiledAccessList {
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
+
+    pub(crate) fn networks(&self) -> impl Iterator<Item = IpNet> + '_ {
+        self.rules.iter().filter_map(|(_, matcher)| match matcher {
+            CompiledIpMatcher::All => None,
+            CompiledIpMatcher::Net(net) => Some(*net),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------

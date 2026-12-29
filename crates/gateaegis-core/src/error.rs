@@ -17,12 +17,24 @@ pub enum Error {
     ConfigParse(String),
     /// Semantic or cross-reference configuration validation error.
     ConfigValidation(String),
+    /// Candidate rejected by independently configured Aegis Guard requirements.
+    AegisPolicy(Box<crate::aegis_guard::PolicyReport>),
+    /// A guarded configuration was refused before publication because its audit could not be persisted.
+    AegisAuditUnavailable {
+        /// Active generation during reload. Initial startup has no active generation.
+        active_generation: Option<u64>,
+    },
     /// TLS policy, certificate loading, or preflight error.
     Tls(gateaegis_tls::Error),
     /// Cross-platform OS/admin boundary error.
     Platform(gateaegis_platform::PlatformError),
     /// Administrative control-plane client or protocol error.
     Admin(String),
+    /// The Admin API confirmed that Aegis Guard rejected a reload before publication.
+    AdminPolicyRejected {
+        /// Generation that was still active when the policy gate rejected the candidate.
+        active_generation: u64,
+    },
 }
 
 impl Error {
@@ -32,6 +44,8 @@ impl Error {
             Self::Io { .. } => "io",
             Self::ConfigParse(_) => "config_parse",
             Self::ConfigValidation(_) => "config_validation",
+            Self::AegisPolicy(_) | Self::AdminPolicyRejected { .. } => "aegis_policy_rejected",
+            Self::AegisAuditUnavailable { .. } => "audit_unavailable",
             Self::Tls(_) => "tls",
             Self::Platform(_) => "platform",
             Self::Admin(_) => "admin",
@@ -45,6 +59,12 @@ impl fmt::Display for Error {
             Self::Io { context, source } => write!(f, "I/O error ({context}): {source}"),
             Self::ConfigParse(msg) => write!(f, "configuration parse error: {msg}"),
             Self::ConfigValidation(msg) => write!(f, "configuration validation error: {msg}"),
+            Self::AegisPolicy(_) | Self::AdminPolicyRejected { .. } => {
+                f.write_str("configuration rejected by Aegis Guard")
+            }
+            Self::AegisAuditUnavailable { .. } => f.write_str(
+                "configuration refused before publication because the audit journal is unavailable",
+            ),
             Self::Tls(err) => write!(f, "TLS error: {err}"),
             Self::Platform(err) => write!(f, "platform error: {err}"),
             Self::Admin(msg) => write!(f, "admin error: {msg}"),

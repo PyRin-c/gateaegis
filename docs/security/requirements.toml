@@ -157,3 +157,40 @@ tests = [
 evidence = "cargo test --workspace --all-targets --locked"
 scope = "Gateway behavior with synthetic payloads. Engine-side GPU release needs separate deployment evidence."
 verification = "cargo-tests"
+
+[[requirements]]
+id = "SEC-009"
+title = "Aegis Guard configuration publication"
+status = "implemented"
+control = "A service-owned policy limits changes to effective HTTP route authentication, inbound and upstream TLS, IP access ranges and logging. Startup and every reload share the decision engine."
+implementation = [
+  "crates/gateaegis-core/src/aegis_guard.rs",
+  "crates/gateaegis-core/src/server.rs",
+  "crates/gateaegis-core/src/admin.rs",
+  "crates/gateaegis/src/fleet.rs",
+  "crates/gateaegis/src/main.rs",
+]
+tests = [
+  "crates/gateaegis-core/tests/aegis_guard.rs::startup_policy_modes_and_unknown_routing",
+  "crates/gateaegis-core/tests/aegis_guard.rs::precedence_exact_longer_prefix_wildcard_reorder_and_fallthrough",
+  "crates/gateaegis-core/tests/aegis_guard.rs::acl_uses_ordered_intersection_defaults_and_both_address_families",
+  "crates/gateaegis-core/tests/aegis_guard.rs::transport_logs_and_masking_have_independent_requirements",
+  "crates/gateaegis-core/tests/aegis_guard.rs::policy_input_is_bounded_sanitized_and_distinct_from_config",
+  "crates/gateaegis-core/tests/aegis_guard.rs::enforcement_keeps_state_after_programmatic_admin_signal_and_conditional_rejection",
+  "crates/gateaegis-core/tests/aegis_guard.rs::observe_applies_violations_and_strict_keeps_the_previous_generation_on_unknown",
+  "crates/gateaegis-core/tests/aegis_guard.rs::verified_https_checks_cache_shield_and_each_inference_service",
+  "crates/gateaegis-core/tests/aegis_guard.rs::strict_accepts_in_memory_upstream_roots_at_startup_and_reload",
+  "crates/gateaegis-core/tests/aegis_guard.rs::suffixes_cover_nested_prefix_cells_and_canonical_request_paths",
+  "crates/gateaegis-core/tests/aegis_guard.rs::policy_scope_and_network_limits_reject_the_next_entry",
+  "crates/gateaegis-core/tests/aegis_guard.rs::route_and_acl_analysis_limits_are_violations",
+  "crates/gateaegis-core/src/audit_log.rs::audit_log::tests::guarded_reload_reserves_audit_capacity_and_refuses_a_failed_policy_write",
+  "crates/gateaegis/src/fleet.rs::fleet::tests::policy_rejection_restores_disk_without_publishing_another_generation",
+  "crates/gateaegis/tests/inspection_cli.rs::aegis_check_and_diff_gate_cli_without_exposing_configuration_values",
+  "crates/gateaegis/tests/inspection_cli.rs::bundled_aegis_example_passes_the_strict_cli_check",
+  "crates/gateaegis/tests/inspection_cli.rs::aegis_full_check_and_start_gate_before_disk_preflight",
+  "crates/gateaegis/tests/inspection_cli.rs::aegis_replay_and_policy_exit_status_precedence",
+  "crates/gateaegis/tests/inspection_cli.rs::aegis_cli_reload_reports_policy_refusal_and_retains_generation",
+]
+evidence = "cargo test --workspace --all-targets --locked"
+scope = "Static HTTP ingress assessment and local configuration publication. The service operator owns policy permissions and referenced assets."
+verification = "cargo-tests"

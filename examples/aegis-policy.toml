@@ -1,0 +1,26 @@
+# Independently managed Aegis Guard policy for gateaegis.aegis-guard.toml.
+# gateaegis.aegis-guard.toml 用の独立管理ポリシーです。
+# Start in observe mode during migration, then restart with enforce or strict.
+# 移行時は observe で確認し、enforce または strict に変更して再起動します。
+version = 1
+mode = "strict"
+require_audit_log = true
+require_security_log = true
+
+[[scopes]]
+# Restrict the scope to this HTTPS listener. Omit listener to cover all HTTP listeners.
+# HTTPS リスナーを指定します。listener を省略すると全 HTTP リスナーが対象です。
+listener = "edge"
+host = "api.example.net"
+path_prefix = "/private/"
+required_auth = "basic"
+min_tls_version = "1.3"
+require_mtls = true
+require_verified_https = true
+require_path_masking = true
+# Replace the documentation networks with the approved client networks.
+# 文書用のネットワークを、承認済みの接続元ネットワークに置き換えてください。
+allowed_client_cidrs = ["192.0.2.0/24", "2001:db8:42::/48"]
+# This example accepts no forwarding proxies.
+# この例では転送ヘッダーを信頼するプロキシを許可しません。
+trusted_proxy_cidrs = []
