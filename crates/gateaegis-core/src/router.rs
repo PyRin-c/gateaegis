@@ -250,6 +250,7 @@ impl HostRouteBucket {
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledRoute {
     pub(crate) id: String,
+    pub(crate) config_index: usize,
     pub(crate) nginx: Option<crate::config::NginxRouteConfig>,
     path_matcher: PathMatcher,
     strip_prefix: Option<String>,
@@ -340,16 +341,7 @@ impl PathMatcher {
         match self {
             Self::Exact(exact) => path == exact,
             Self::Prefix(prefix) | Self::PrefixPriority(prefix) => {
-                if prefix == "/" {
-                    path.starts_with('/')
-                } else if prefix.ends_with('/') {
-                    path.starts_with(prefix.as_str())
-                } else {
-                    path == prefix
-                        || path
-                            .strip_prefix(prefix.as_str())
-                            .is_some_and(|rest| rest.starts_with('/'))
-                }
+                path_prefix_matches(prefix, path)
             }
             Self::Regex(re) => re.is_match(path),
             Self::Suffix(suffix) => {
@@ -358,6 +350,17 @@ impl PathMatcher {
                         .eq_ignore_ascii_case(suffix.as_bytes())
             }
         }
+    }
+}
+
+pub(crate) fn path_prefix_matches(prefix: &str, path: &str) -> bool {
+    if prefix.ends_with('/') {
+        path.starts_with(prefix)
+    } else {
+        path == prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
     }
 }
 
@@ -507,6 +510,7 @@ impl RouteTable {
 
             let compiled = CompiledRoute {
                 id: cfg.id.clone().unwrap_or_else(|| format!("route_{idx}")),
+                config_index: idx,
                 nginx: cfg.nginx.clone(),
                 path_matcher,
                 strip_prefix: cfg.strip_prefix.clone(),

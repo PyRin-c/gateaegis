@@ -24,7 +24,8 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(result["ci_checks_passed"])
         by_id = {r["id"]: r["result"] for r in result["requirements"]}
         self.assertEqual(by_id["SEC-007"], "requires-tag-verification")
-        self.assertEqual(sum(s == "passed" for s in by_id.values()), 7)
+        self.assertEqual(by_id["SEC-009"], "passed")
+        self.assertEqual(sum(s == "passed" for s in by_id.values()), 8)
 
     def test_missing_duplicate_ignored_or_different_module_fails(self):
         name = self.names[0]

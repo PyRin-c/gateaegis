@@ -14,6 +14,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use gateaegis_core::admin::AdminClient;
+use gateaegis_core::aegis_guard::{AegisPolicy, PolicyInputError, PolicyReport};
 use gateaegis_core::cache::PurgeMode;
 use gateaegis_core::config::Config;
 use gateaegis_core::config_inspect::{
@@ -74,6 +75,9 @@ enum Commands {
         /// Path to `gateaegis.toml`.
         #[arg(short, long)]
         config: PathBuf,
+        /// Independently managed Aegis Guard policy, fixed for the life of the server.
+        #[arg(long)]
+        aegis_policy: Option<PathBuf>,
     },
     /// Validate configuration syntax, semantics, TLS policies, and certificate diagnostics.
     #[command(
@@ -86,6 +90,12 @@ enum Commands {
         /// Validate TOML syntax and schema semantics only (skip reading PEM files / disk roots).
         #[arg(long)]
         syntax_only: bool,
+        /// Independently managed Aegis Guard policy to evaluate.
+        #[arg(long)]
+        aegis_policy: Option<PathBuf>,
+        /// Emit a machine-readable validation and Aegis Guard result.
+        #[arg(long)]
+        json: bool,
     },
     /// Trigger an atomic zero-downtime reload via the isolated administrative control plane.
     Reload {
@@ -364,6 +374,9 @@ enum ConfigAction {
         /// Return a failure exit code when replay `expect` values do not match.
         #[arg(long)]
         fail_on_expectation: bool,
+        /// Evaluate both configurations against this Aegis Guard policy.
+        #[arg(long)]
+        aegis_policy: Option<PathBuf>,
     },
 }
 
@@ -467,7 +480,9 @@ async fn main() -> ExitCode {
         Commands::Check {
             config,
             syntax_only,
-        } => run_check(&config, syntax_only),
+            aegis_policy,
+            json,
+        } => run_check(&config, syntax_only, aegis_policy.as_deref(), json),
         Commands::Reload {
             config,
             force_ticket_rotation,
@@ -605,7 +620,15 @@ async fn main() -> ExitCode {
                 replay,
                 json,
                 fail_on_expectation,
-            } => run_config_diff(&old, &new, replay.as_deref(), json, fail_on_expectation),
+                aegis_policy,
+            } => run_config_diff(
+                &old,
+                &new,
+                replay.as_deref(),
+                json,
+                fail_on_expectation,
+                aegis_policy.as_deref(),
+            ),
         },
         Commands::Plugin { action } => match action {
             PluginAction::Install {
@@ -642,7 +665,10 @@ async fn main() -> ExitCode {
                 }
             },
         },
-        Commands::Run { config } => Box::pin(run_server(&config)).await,
+        Commands::Run {
+            config,
+            aegis_policy,
+        } => Box::pin(run_server(&config, aegis_policy.as_deref())).await,
     }
 }
 
@@ -758,7 +784,11 @@ async fn run_reload(path: &Path, force_ticket_rotation: bool) -> ExitCode {
         }
         Err(err) => {
             eprintln!("reload FAILED: {err}");
-            ExitCode::FAILURE
+            if matches!(err, gateaegis_core::Error::AdminPolicyRejected { .. }) {
+                ExitCode::from(POLICY_REJECTED)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -1025,46 +1055,85 @@ fn run_config_diff(
     replay_path: Option<&Path>,
     json: bool,
     fail_on_expectation: bool,
+    policy_path: Option<&Path>,
 ) -> ExitCode {
+    let policy = match load_aegis_policy(policy_path, json) {
+        Ok(policy) => policy,
+        Err(status) => return status,
+    };
     let old = match Config::load_file(old_path) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("config diff FAILED (old): {err}");
-            return ExitCode::FAILURE;
+            return config_command_error("config diff (old)", &err, policy.is_some(), json);
         }
     };
     let new = match Config::load_file(new_path) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("config diff FAILED (new): {err}");
-            return ExitCode::FAILURE;
+            return config_command_error("config diff (new)", &err, policy.is_some(), json);
         }
     };
     let replay = match replay_path.map(parse_replay_file).transpose() {
         Ok(replay) => replay.unwrap_or_default(),
         Err(err) => {
-            eprintln!("config diff FAILED: {err}");
+            if json {
+                let _ = print_json_report(
+                    &serde_json::json!({"error": "replay_invalid"}),
+                    "config diff",
+                );
+            } else if policy.is_some() {
+                eprintln!("config diff FAILED (replay_invalid)");
+            } else {
+                eprintln!("config diff FAILED: {err}");
+            }
             return ExitCode::FAILURE;
         }
     };
-    let report = match diff_configurations(&old, &new, &replay) {
+    let mut report = match diff_configurations(&old, &new, &replay) {
         Ok(report) => report,
         Err(err) => {
-            eprintln!("config diff FAILED: {err}");
-            return ExitCode::FAILURE;
+            return config_command_error("config diff", &err, policy.is_some(), json);
         }
     };
+    report.aegis_guard = policy.map(|policy| policy.diff(&old, &new));
+    let status = if report
+        .aegis_guard
+        .as_ref()
+        .is_some_and(|diff| !diff.after.allowed)
+    {
+        ExitCode::from(POLICY_REJECTED)
+    } else if fail_on_expectation
+        && report
+            .replay
+            .iter()
+            .any(|item| !item.expectation_errors.is_empty())
+    {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    };
     if json {
-        let status = print_json_report(&report, "config diff");
-        if fail_on_expectation
-            && report
-                .replay
-                .iter()
-                .any(|item| !item.expectation_errors.is_empty())
-        {
-            return ExitCode::FAILURE;
-        }
-        return status;
+        return if print_json_report(&report, "config diff") == ExitCode::SUCCESS {
+            status
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    print_config_diff(&report);
+    status
+}
+
+fn print_config_diff(report: &gateaegis_core::ConfigDiffReport) {
+    if let Some(diff) = &report.aegis_guard {
+        println!("Aegis Guard before");
+        print_policy_report(&diff.before);
+        println!("Aegis Guard after");
+        print_policy_report(&diff.after);
+        println!(
+            "policy findings introduced={} resolved={}",
+            diff.introduced.len(),
+            diff.resolved.len()
+        );
     }
     println!("static changes: {}", report.changes.len());
     println!("route diagnostics: {}", report.diagnostics.len());
@@ -1109,16 +1178,6 @@ fn run_config_diff(
                 println!("    expectation: {error}");
             }
         }
-    }
-    if fail_on_expectation
-        && report
-            .replay
-            .iter()
-            .any(|item| !item.expectation_errors.is_empty())
-    {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
     }
 }
 
@@ -1409,15 +1468,100 @@ fn run_plugin_trust_list(path: &Path, json: bool) -> ExitCode {
     }
 }
 
-fn run_check(path: &Path, syntax_only: bool) -> ExitCode {
+const POLICY_REJECTED: u8 = 2;
+
+fn load_aegis_policy(path: Option<&Path>, json: bool) -> Result<Option<AegisPolicy>, ExitCode> {
+    path.map(AegisPolicy::load_file)
+        .transpose()
+        .map_err(|err: PolicyInputError| {
+            if json {
+                let _ = print_json_report(&serde_json::json!({"error": err}), "Aegis Guard");
+            } else {
+                eprintln!("Aegis Guard policy FAILED ({err})");
+            }
+            ExitCode::FAILURE
+        })
+}
+
+fn config_command_error(
+    label: &str,
+    err: &gateaegis_core::Error,
+    guarded: bool,
+    json: bool,
+) -> ExitCode {
+    if json {
+        let _ = print_json_report(&serde_json::json!({"error": err.log_code()}), label);
+    } else if guarded {
+        eprintln!("{label} FAILED ({})", err.log_code());
+    } else {
+        eprintln!("{label} FAILED: {err}");
+    }
+    ExitCode::FAILURE
+}
+
+fn print_policy_report(report: &PolicyReport) {
+    println!(
+        "Aegis Guard mode={:?} allowed={}",
+        report.mode, report.allowed
+    );
+    for finding in &report.findings {
+        println!(
+            "  {:?} {} scope={:?} listener={:?}",
+            finding.kind, finding.code, finding.scope, finding.listener
+        );
+    }
+}
+
+fn run_check(path: &Path, syntax_only: bool, policy_path: Option<&Path>, json: bool) -> ExitCode {
+    let policy = match load_aegis_policy(policy_path, json) {
+        Ok(policy) => policy,
+        Err(status) => return status,
+    };
     let cfg = match Config::load_file(path) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("configuration check FAILED: {err}");
-            return ExitCode::FAILURE;
+            return config_command_error("configuration check", &err, policy.is_some(), json);
         }
     };
+    let policy_report = policy.as_ref().map(|policy| policy.evaluate(&cfg));
+    if let Some(report) = &policy_report {
+        if !json {
+            print_policy_report(report);
+        }
+        if !report.allowed {
+            if json {
+                let _ = print_json_report(
+                    &serde_json::json!({"status": "rejected", "aegis_guard": report}),
+                    "check",
+                );
+            }
+            return ExitCode::from(POLICY_REJECTED);
+        }
+    }
 
+    let preflight = if syntax_only {
+        None
+    } else {
+        match cfg.preflight_check() {
+            Ok(report) => Some(report),
+            Err(err) => {
+                return config_command_error("preflight check", &err, policy.is_some(), json);
+            }
+        }
+    };
+    if json {
+        return print_json_report(
+            &serde_json::json!({
+                "status": "ok", "syntax_only": syntax_only, "aegis_guard": policy_report,
+            }),
+            "check",
+        );
+    }
+    // Guard evaluations use only fixed codes and indexes. The legacy check may show file paths.
+    if policy.is_some() {
+        println!("configuration check OK");
+        return ExitCode::SUCCESS;
+    }
     if syntax_only {
         print_inspection_diagnostics(&cfg);
         println!(
@@ -1430,14 +1574,6 @@ fn run_check(path: &Path, syntax_only: bool) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let report = match cfg.preflight_check() {
-        Ok(report) => report,
-        Err(err) => {
-            eprintln!("preflight check FAILED: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     println!(
         "configuration OK: {} listener(s), {} tls profile(s), {} certificate(s), {} route(s)",
         cfg.listeners.len(),
@@ -1448,7 +1584,7 @@ fn run_check(path: &Path, syntax_only: bool) -> ExitCode {
     print_inspection_diagnostics(&cfg);
     let budget = cfg.capacity_diagnostic();
     println!("  [INFO] [{}] {}", budget.code, budget.message);
-    for diag in &report.diagnostics {
+    for diag in preflight.iter().flat_map(|report| &report.diagnostics) {
         let level = match diag.severity {
             DiagnosticSeverity::Info => "INFO",
             DiagnosticSeverity::Warning => "WARN",
@@ -1479,9 +1615,13 @@ fn print_inspection_diagnostics(config: &Config) {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn run_server(path: &Path) -> ExitCode {
+async fn run_server(path: &Path, policy_path: Option<&Path>) -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let policy = match load_aegis_policy(policy_path, false) {
+        Ok(policy) => policy,
+        Err(status) => return status,
+    };
 
     let cfg = match Config::load_file(path) {
         Ok(cfg) => cfg,
@@ -1491,34 +1631,39 @@ async fn run_server(path: &Path) -> ExitCode {
         }
     };
 
-    match cfg.preflight_check() {
-        Ok(report) => {
-            let budget = cfg.capacity_diagnostic();
-            tracing::info!(code = budget.code, "{}", budget.message);
-            for diag in &report.diagnostics {
-                match diag.severity {
-                    DiagnosticSeverity::Warning => {
-                        tracing::warn!(code = diag.code, "{}", diag.message);
-                    }
-                    DiagnosticSeverity::Info => {
-                        tracing::info!(code = diag.code, "{}", diag.message);
-                    }
-                }
-            }
-        }
+    let budget = cfg.capacity_diagnostic();
+    let guarded = policy.is_some();
+    let builder = ServerBuilder::new(cfg).with_config_path(path);
+    let builder = if let Some(policy) = policy {
+        builder.with_aegis_policy(policy)
+    } else {
+        builder
+    };
+    let (server, preflight) = match builder.build_with_preflight() {
+        Ok(startup) => startup,
         Err(err) => {
-            tracing::error!(reason = err.log_code(), "startup preflight check failed");
-            return ExitCode::FAILURE;
-        }
-    }
-
-    let server = match ServerBuilder::new(cfg).with_config_path(path).build() {
-        Ok(server) => server,
-        Err(err) => {
-            tracing::error!(reason = err.log_code(), "failed to build GateAegis server");
-            return ExitCode::FAILURE;
+            tracing::error!(
+                reason = err.log_code(),
+                "failed to prepare GateAegis server"
+            );
+            return if matches!(err, gateaegis_core::Error::AegisPolicy(_)) {
+                ExitCode::from(POLICY_REJECTED)
+            } else {
+                ExitCode::FAILURE
+            };
         }
     };
+    tracing::info!(code = budget.code, "{}", budget.message);
+    for diag in preflight.diagnostics.iter().filter(|_| !guarded) {
+        match diag.severity {
+            DiagnosticSeverity::Warning => {
+                tracing::warn!(code = diag.code, "{}", diag.message);
+            }
+            DiagnosticSeverity::Info => {
+                tracing::info!(code = diag.code, "{}", diag.message);
+            }
+        }
+    }
 
     let handle = match server.start().await {
         Ok(handle) => handle,

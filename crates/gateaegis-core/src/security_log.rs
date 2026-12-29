@@ -347,6 +347,10 @@ pub(crate) struct SecurityContext<'a> {
 }
 
 impl SecurityContext<'_> {
+    pub(crate) fn policy(self, action: &'static str, reason: &'static str) {
+        self.emit(action, reason, None, None);
+    }
+
     pub(crate) fn deny(self, reason: &'static str) {
         self.emit("denied", reason, None, None);
     }

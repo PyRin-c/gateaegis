@@ -179,6 +179,9 @@ pub struct ConfigDiffReport {
     pub summary: ReplaySummary,
     /// Changes observed for replayed requests.
     pub replay: Vec<ReplayDifference>,
+    /// Optional Aegis Guard before/after assessment for this comparison.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aegis_guard: Option<crate::aegis_guard::PolicyDiff>,
 }
 
 /// Aggregate impact categories for replayed requests.
@@ -540,6 +543,7 @@ pub fn diff_configurations(
         diagnostics,
         summary,
         replay: replay_diffs,
+        aegis_guard: None,
     })
 }
 
@@ -1001,6 +1005,18 @@ fn append_dynamic_controls(route: &RouteConfig, dynamic: &mut Vec<String>) {
 }
 
 fn collect_changes(old: &Value, new: &Value, path: &str, out: &mut Vec<ConfigChange>) {
+    if path.ends_with(".auth_basic.users") {
+        if old != new {
+            out.push(ConfigChange {
+                path: path.to_owned(),
+                category: diff_category(path).into(),
+                old: Value::String("[REDACTED]".into()),
+                new: Value::String("[REDACTED]".into()),
+                redacted: true,
+            });
+        }
+        return;
+    }
     match (old, new) {
         (Value::Object(old), Value::Object(new)) => {
             let keys: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
@@ -1046,7 +1062,8 @@ fn collect_changes(old: &Value, new: &Value, path: &str, out: &mut Vec<ConfigCha
 }
 
 fn redact_value(value: &Value, path: &str) -> (Value, bool) {
-    if path.split(['.', '[', ']']).any(is_sensitive_segment) {
+    if path.ends_with(".auth_basic.users") || path.split(['.', '[', ']']).any(is_sensitive_segment)
+    {
         return (Value::String("[REDACTED]".into()), true);
     }
     match value {
@@ -1142,6 +1159,7 @@ fn is_sensitive_segment(segment: &str) -> bool {
         || segment.contains("replacement")
         || segment.contains("certificate")
         || segment.contains("trust_bundle")
+        || segment == "htpasswd_file"
         || segment.contains("disk_dir")
         || segment == "headers"
         || segment == "body"

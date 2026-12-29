@@ -1,0 +1,51 @@
+# Application configuration paired with aegis-policy.toml.
+# aegis-policy.toml と組み合わせる通常設定です。
+# Set local paths and provision the referenced files before full preflight or startup.
+# 完全な事前検証や起動前に、運用環境のパスと参照ファイルを用意してください。
+
+[server.audit_log]
+path = "/var/lib/gateaegis/audit/management.jsonl"
+key_file = "/etc/gateaegis/audit.key"
+
+[server.security_log]
+path = "/var/log/gateaegis/security.jsonl"
+
+[server.access_log]
+redact_path = true
+
+[tls_profiles.edge]
+policy = "compatible"
+min_version = "1.3"
+
+[[certificates]]
+id = "server"
+server_names = ["api.example.net"]
+source = { type = "files", certificate = "/etc/gateaegis/edge.pem", private_key = "/etc/gateaegis/edge.key" }
+
+[[listeners]]
+id = "edge"
+bind = "127.0.0.1:8443"
+protocol = "https"
+tls_profile = "edge"
+client_auth_trust_bundle = "/etc/gateaegis/client-ca.pem"
+
+[[upstreams]]
+id = "application"
+scheme = "https"
+tls_profile = "edge"
+sni_server_name = "origin.example.net"
+trust_bundle = "/etc/gateaegis/origin-ca.pem"
+endpoints = [{ addr = "origin.example.net:443" }]
+
+[[routes]]
+id = "private-api"
+listener = "edge"
+host = "api.example.net"
+path_prefix = "/private/"
+auth_basic = { htpasswd_file = "/etc/gateaegis/private-users.htpasswd" }
+access_rules = [
+    { action = "allow", cidr = "192.0.2.0/24" },
+    { action = "allow", cidr = "2001:db8:42::/48" },
+    { action = "deny", cidr = "all" },
+]
+action = { type = "proxy", upstream = "application" }

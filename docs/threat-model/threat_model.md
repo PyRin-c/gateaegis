@@ -26,6 +26,12 @@ GateAegis is a 100% Pure-Rust reverse proxy, web server, load balancer, and hier
 
 ## 2. Trust Boundaries & Mitigations
 
+### Configuration publication
+
+Aegis Guard treats an ordinary configuration editor or Fleet publisher as a separate role from the administrator who controls the service launch definition and policy. This limits configuration changes that remove route authentication, weaken TLS or upstream verification, broaden an ordered ACL beyond its approved client or proxy ranges, or remove required audit, security events, or path masking. The same gate checks startup and serialized reloads before publication. Enforcement retains the last good generation on policy rejection.
+
+The trust boundary includes the policy's file and directory permissions, the service manager, and the integrity of referenced trust roots, authentication data and log material. Scope selection identifies entry points by listener, normalized host and path. Backend aliases, external authentication decisions, and L4 stream listeners are outside this assessment. Strict mode rejects unknowns when rewrites or other dynamic behavior prevents a static conclusion. [Aegis Guard operations](../aegis-guard.md)
+
 ```text
   [Untrusted Internet]
           │  (Boundary 1: Listener / TLS / QUIC / HTTP Parser)
