@@ -199,7 +199,7 @@ verification = "cargo-tests"
 id = "SEC-013"
 title = "Security assessment during nginx migration"
 status = "implemented"
-control = "Validate the serialized candidate against independent Aegis Guard policy before output, compare effective HTTP protections against a trusted baseline, and report source uncertainty with fixed diagnostic codes. Rejected candidates preserve the destination."
+control = "Validate the serialized candidate against independent Aegis Guard policy before output and compare effective HTTP protections, including inherited path masking, against a trusted baseline. Fixed diagnostic codes report source uncertainty. Rejection preserves the destination, and migration protects the named inputs from replacement."
 implementation = [
   "crates/gateaegis/src/migration_security.rs",
   "crates/gateaegis-core/src/aegis_guard/migration_diff.rs",
@@ -209,9 +209,16 @@ implementation = [
 tests = [
   "crates/gateaegis/tests/nginx_security_cli.rs::nginx_security_cli_policy_modes_and_atomic_output",
   "crates/gateaegis/tests/nginx_security_cli.rs::nginx_security_cli_errors_and_manual_actions_keep_destination",
+  "crates/gateaegis/tests/nginx_security_cli.rs::nginx_security_cli_refuses_to_replace_any_input_file",
+  "crates/gateaegis/tests/nginx_security_cli.rs::nginx_security_cli_keeps_candidate_stdout_separate_from_diagnostics",
+  "crates/gateaegis/tests/nginx_security_cli.rs::nginx_security_cli_reports_policy_scope_and_preserves_strict_precedence",
+  "crates/gateaegis/tests/nginx_security_cli.rs::bundled_nginx_security_example_reports_weaker_masking",
   "crates/gateaegis/tests/nginx_security_cli.rs::nginx_security_cli_diff_uses_effective_protections_and_masks_values",
   "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_policy_matches_router_and_preserves_generation_until_recovery",
-  "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_route_access_log_override_replaces_global_masking",
+  "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_route_access_log_override_inherits_global_masking",
+  "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_security_diff_flags_global_error_page_transitions",
+  "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_security_diff_compares_effective_method_sets_and_root_matchers",
+  "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_security_coverage_flags_log_destinations_and_location_boundaries",
   "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_security_diff_flags_incomplete_upstream_verification_and_analysis_limits",
   "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_policy_distinguishes_nonempty_and_empty_carbon_listener_client_ca",
 ]

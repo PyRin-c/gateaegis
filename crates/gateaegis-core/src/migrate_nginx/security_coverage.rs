@@ -16,6 +16,16 @@ pub struct SourceSecurityUnknown {
 pub(super) fn collect(statements: &[Statement], unknowns: &mut Vec<SourceSecurityUnknown>) {
     for statement in statements {
         let args = &statement.args;
+        if statement.name == "access_log"
+            && args
+                .first()
+                .is_some_and(|arg| arg.contains('$') || arg.starts_with("syslog:"))
+        {
+            unknowns.push(SourceSecurityUnknown {
+                line: statement.line,
+                code: "nginx_access_log_destination",
+            });
+        }
         let code = match statement.name.as_str() {
             "include" => "nginx_included_configuration",
             "listen"
@@ -38,6 +48,12 @@ pub(super) fn collect(statements: &[Statement], unknowns: &mut Vec<SourceSecurit
                     .is_some_and(|arg| matches!(arg.as_str(), "~" | "~*")) =>
             {
                 "nginx_regex_location"
+            }
+            "location"
+                if location_prefix(args)
+                    .is_some_and(|path| path.starts_with('/') && !path.ends_with('/')) =>
+            {
+                "nginx_location_prefix_boundary"
             }
             "ssl_verify_client" | "ssl_client_certificate" => "nginx_client_certificate_policy",
             "auth_request" | "satisfy" | "limit_except" => "nginx_conditional_access_policy",
@@ -75,5 +91,13 @@ pub(super) fn collect(statements: &[Statement], unknowns: &mut Vec<SourceSecurit
         if let Some(children) = &statement.block {
             collect(children, unknowns);
         }
+    }
+}
+
+fn location_prefix(args: &[String]) -> Option<&str> {
+    match args {
+        [path] => Some(path),
+        [modifier, path] if modifier == "^~" => Some(path),
+        _ => None,
     }
 }

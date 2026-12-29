@@ -4,15 +4,18 @@
 
 use std::fs;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gateaegis_core::Error;
+use gateaegis_core::access_log::{AccessLogConfig, AccessLogSink};
+use gateaegis_core::acl::ErrorPageTarget;
 use gateaegis_core::acme::local::{Authority, Purpose};
 use gateaegis_core::aegis_guard::migration_diff::{ChangeKind, compare};
 use gateaegis_core::aegis_guard::{AegisPolicy, FindingKind};
 use gateaegis_core::config::{Config, RouteAction};
-use gateaegis_core::migrate_nginx::migrate_nginx_conf;
+use gateaegis_core::migrate_nginx::{migrate_nginx_conf, migrate_nginx_with_security_coverage};
 use gateaegis_core::router::RouteTable;
 use gateaegis_core::server::ServerBuilder;
 use gateaegis_tls::{build_tcp_client_config, load_client_identity_from_der};
@@ -200,35 +203,201 @@ async fn nginx_policy_matches_router_and_preserves_generation_until_recovery() {
     server.shutdown_gracefully().await.expect("shutdown");
 }
 
-#[test]
-fn nginx_route_access_log_override_replaces_global_masking() {
+#[tokio::test]
+async fn nginx_route_access_log_override_inherits_global_masking() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let log_path = dir.path().join("access.jsonl");
     let mut before = converted(
         r"
-        http { server { listen 127.0.0.1:18443; server_name api.example.test;
+        http { server { listen 127.0.0.1:0; server_name api.example.test;
             location / { return 200 ok; } } }
     ",
     );
-    before.server.access_log = Some(toml::from_str("redact_path = true").expect("masked logger"));
-    let mut after = before.clone();
-    after.routes[0].access_log =
-        Some(toml::from_str("redact_path = false").expect("unmasked override"));
-    let guard = policy("enforce", "path_exact = '/'\nrequire_path_masking = true");
+    before.server.access_log = Some(AccessLogConfig {
+        redact_path: true,
+        ..AccessLogConfig::default()
+    });
+    let mut inherited = before.clone();
+    inherited.routes[0].access_log = Some(AccessLogConfig {
+        enabled: true,
+        sink: AccessLogSink::File {
+            path: log_path.clone(),
+            max_bytes: None,
+            max_backups: 0,
+        },
+        ..AccessLogConfig::default()
+    });
+    let guard = policy("enforce", "path_prefix = '/'\nrequire_path_masking = true");
     assert!(guard.evaluate(&before).allowed);
+    assert!(guard.evaluate(&inherited).allowed);
+    let diff = compare(&before, &inherited).expect("security comparison");
+    assert!(
+        diff.changes
+            .iter()
+            .all(|change| change.control != "access_path_masking")
+    );
+    assert!(
+        diff.changes
+            .iter()
+            .any(|change| change.control == "access_log"
+                && change.kind == ChangeKind::Added
+                && change.location.after_route == Some(0))
+    );
+
+    let mut exposed = inherited.clone();
+    exposed
+        .server
+        .access_log
+        .as_mut()
+        .expect("global logger")
+        .redact_path = false;
     assert!(
         guard
-            .evaluate(&after)
+            .evaluate(&exposed)
             .findings
             .iter()
             .any(|finding| finding.code == "route_access_path_unmasked")
     );
-    let diff = compare(&before, &after).expect("security comparison");
+    for (old, new, direction) in [
+        (&inherited, &exposed, ChangeKind::Weakened),
+        (&exposed, &inherited, ChangeKind::Improved),
+    ] {
+        let diff = compare(old, new).expect("security comparison");
+        assert!(
+            diff.changes
+                .iter()
+                .any(|change| change.control == "access_path_masking"
+                    && change.kind == direction
+                    && change.location.after_route == Some(0))
+        );
+    }
+    exposed.routes[0]
+        .access_log
+        .as_mut()
+        .expect("route logger")
+        .redact_path = true;
+    assert!(guard.evaluate(&exposed).allowed);
+    assert!(
+        compare(&inherited, &exposed)
+            .expect("security comparison")
+            .changes
+            .iter()
+            .all(|change| change.control != "access_path_masking")
+    );
+
+    check_inherited_access_log(inherited, guard, &log_path).await;
+}
+
+async fn check_inherited_access_log(config: Config, guard: AegisPolicy, log_path: &Path) {
+    let server = ServerBuilder::new(config)
+        .with_aegis_policy(guard)
+        .build()
+        .expect("guard permits inherited masking")
+        .start()
+        .await
+        .expect("start loopback");
+    let address = server.bound_listeners()[0].local_addr;
+    assert!(
+        request(address, "api.example.test", "/fixture-mask-probe", false)
+            .await
+            .starts_with("HTTP/1.1 200 ")
+    );
+    server.shutdown_gracefully().await.expect("shutdown");
+    let log: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(log_path).expect("route access log"))
+            .expect("one JSON log record");
+    assert_eq!(log["uri"], "-");
+    assert_eq!(log["request_uri"], "-");
+}
+
+#[test]
+fn nginx_security_diff_flags_global_error_page_transitions() {
+    let before =
+        converted("http { server { listen 127.0.0.1:18443; location / { return 200 ok; } } }");
+    let mut after = before.clone();
+    after.server.error_pages.insert(
+        "404".into(),
+        ErrorPageTarget::InternalUri {
+            uri: "/fixture-error".into(),
+            status_override: None,
+        },
+    );
+    for (old, new) in [(&before, &after), (&after, &before), (&after, &after)] {
+        let diff = compare(old, new).expect("security comparison");
+        assert!(
+            diff.changes
+                .iter()
+                .any(|change| change.control == "dynamic_request_handling"
+                    && change.kind == ChangeKind::Unknown
+                    && change.location.after_route.is_none())
+        );
+    }
+}
+
+#[test]
+fn nginx_security_diff_compares_effective_method_sets_and_root_matchers() {
+    let source = "http { server { listen 127.0.0.1:18443; location / { limit_except GET { deny all; } return 200 ok; } } }";
+    let restricted = converted(source);
+    assert_eq!(restricted.routes[0].allowed_methods, ["GET", "HEAD"]);
+    let mut open = converted(&source.replace("limit_except GET { deny all; }", ""));
+    open.routes[0].path_prefix = None;
+    let mut mixed = restricted.clone();
+    mixed.routes[0].allowed_methods = vec!["GET".into(), "POST".into()];
+    for (old, new, expected) in [
+        (&restricted, &open, &[ChangeKind::Weakened][..]),
+        (&open, &restricted, &[ChangeKind::Improved]),
+        (
+            &restricted,
+            &mixed,
+            &[ChangeKind::Weakened, ChangeKind::Improved],
+        ),
+    ] {
+        let diff = compare(old, new).expect("security comparison");
+        assert!(
+            diff.changes
+                .iter()
+                .all(|change| change.control != "winning_route_matcher")
+        );
+        let changes: Vec<_> = diff
+            .changes
+            .iter()
+            .filter(|change| change.control == "route_allowed_methods")
+            .map(|change| change.kind)
+            .collect();
+        assert_eq!(changes, expected);
+    }
+    mixed.routes[0].allowed_methods = vec![" HEAD ".into(), "GET".into(), "GET".into()];
+    let diff = compare(&restricted, &mixed).expect("security comparison");
     assert!(
         diff.changes
             .iter()
-            .any(|change| change.control == "access_path_masking"
-                && change.kind == ChangeKind::Weakened
-                && change.location.after_route == Some(0))
+            .all(|change| change.control != "route_allowed_methods")
     );
+}
+
+#[test]
+fn nginx_security_coverage_flags_log_destinations_and_location_boundaries() {
+    let source = r"http {
+        access_log /var/log/fixture-$host.log combined if=$enabled;
+        server { listen 127.0.0.1:18443;
+            access_log syslog:server=127.0.0.1 combined;
+            location /private { return 200 ok; }
+            location ^~ /protected { return 200 ok; }
+            location = /exact { return 200 ok; }
+            location /prefix/ { return 200 ok; }
+        }
+    }";
+    let (_, unknowns) = migrate_nginx_with_security_coverage(source).expect("nginx coverage");
+    let lines = |code| {
+        unknowns
+            .iter()
+            .filter(|item| item.code == code)
+            .map(|item| item.line)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines("nginx_access_log_destination"), [2, 4]);
+    assert_eq!(lines("nginx_access_log_conditions"), [2]);
+    assert_eq!(lines("nginx_location_prefix_boundary"), [5, 6]);
 }
 
 #[test]

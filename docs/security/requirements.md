@@ -15,7 +15,7 @@
 | SEC-007 | Release integrity and provenance | [Signed build and SBOM verification](release-verification.md) for a specific tag |
 | SEC-008 | Inference admission and stream lifetime | Model authorization, bounded generation, budget settlement, cancellation, first output deadlines, telemetry fallback, worker isolation through reloads and tenant-scoped KV estimates |
 | SEC-009 | Aegis Guard configuration gate | Effective route checks, ACL bounds, reload generation retention, Fleet rejection, and secret-free policy diagnostics |
-| SEC-013 | nginx migration security | Policy decisions on the serialized candidate, destination retention, effective protection diff, redacted output, and loopback publication parity |
+| SEC-013 | nginx migration security | Policy decisions on the serialized candidate, source and destination retention, effective protection diff, redacted output, and loopback publication and path-masking parity |
 
 ## Reproduce the CI checks
 

@@ -6,10 +6,10 @@ use std::net::SocketAddr;
 use gateaegis_tls::{MinTlsVersion, TlsPolicySpec, TlsProfileKind};
 use serde::Serialize;
 
-use super::{Host, MAX_MATCH_WORK, MAX_PROBES, Scope, acl_points, path_representatives};
+use super::{Host, MAX_MATCH_WORK, MAX_PROBES, Scope, acl_points, path_representatives, unmasked};
 use crate::Error;
 use crate::access_log::AccessLogConfig;
-use crate::acl::CompiledAccessList;
+use crate::acl::{CompiledAccessList, ErrorPageTarget};
 use crate::config::{Config, ListenerConfig, ListenerProtocol, RouteAction, RouteConfig};
 use crate::proxy::UpstreamScheme;
 use crate::router::RouteTable;
@@ -238,7 +238,19 @@ impl Compare<'_> {
                 ChangeKind::Unknown,
             );
         }
-        self.logging(location, old.access_log.as_ref(), new.access_log.as_ref());
+        self.logging(
+            location,
+            (old.access_log.as_ref(), None),
+            (new.access_log.as_ref(), None),
+        );
+        if old
+            .error_pages
+            .values()
+            .chain(new.error_pages.values())
+            .any(|target| matches!(target, ErrorPageTarget::InternalUri { .. }))
+        {
+            self.add(location, "dynamic_request_handling", ChangeKind::Unknown);
+        }
         if old.trusted_proxies != new.trusted_proxies {
             // Changing the trusted peers can alter which client address the ACL sees.
             self.add(location, "trusted_proxy_identity", ChangeKind::Unknown);
@@ -426,12 +438,13 @@ impl Compare<'_> {
         }
         self.authentication(location, old, new);
         self.client_acl(location, old, new);
+        self.methods(location, &old.allowed_methods, &new.allowed_methods);
         let old_global = self.before.config.server.access_log.as_ref();
         let new_global = self.after.config.server.access_log.as_ref();
         self.logging(
             location,
-            old.access_log.as_ref().or(old_global),
-            new.access_log.as_ref().or(new_global),
+            (old.access_log.as_ref().or(old_global), old_global),
+            (new.access_log.as_ref().or(new_global), new_global),
         );
         self.upstream_tls(location, old, new);
     }
@@ -511,11 +524,26 @@ impl Compare<'_> {
         }
     }
 
+    fn methods(&mut self, location: ChangeLocation, old: &[String], new: &[String]) {
+        if old == new {
+            return;
+        }
+        // Match the runtime's interpretation of validated methods. An empty list allows all.
+        let old: HashSet<_> = old.iter().map(|method| method.trim()).collect();
+        let new: HashSet<_> = new.iter().map(|method| method.trim()).collect();
+        if !old.is_empty() && (new.is_empty() || !new.is_subset(&old)) {
+            self.add(location, "route_allowed_methods", ChangeKind::Weakened);
+        }
+        if !new.is_empty() && (old.is_empty() || !old.is_subset(&new)) {
+            self.add(location, "route_allowed_methods", ChangeKind::Improved);
+        }
+    }
+
     fn logging(
         &mut self,
         location: ChangeLocation,
-        old: Option<&AccessLogConfig>,
-        new: Option<&AccessLogConfig>,
+        (old, old_global): (Option<&AccessLogConfig>, Option<&AccessLogConfig>),
+        (new, new_global): (Option<&AccessLogConfig>, Option<&AccessLogConfig>),
     ) {
         let old = old.filter(|l| l.enabled);
         let new = new.filter(|l| l.enabled);
@@ -525,8 +553,8 @@ impl Compare<'_> {
         self.stronger(
             location,
             "access_path_masking",
-            old.is_none_or(|l| l.redact_path),
-            new.is_none_or(|l| l.redact_path),
+            !unmasked(old, old_global),
+            !unmasked(new, new_global),
         );
         if old.zip(new).is_some_and(|(old, new)| {
             old.min_status != new.min_status
@@ -665,7 +693,7 @@ fn same_matcher(old: &RouteConfig, new: &RouteConfig) -> bool {
     Host::new(&old.host) == Host::new(&new.host)
         && old.path_exact == new.path_exact
         && old.path_prefix_priority == new.path_prefix_priority
-        && old.path_prefix == new.path_prefix
+        && old.path_prefix.as_deref().unwrap_or("/") == new.path_prefix.as_deref().unwrap_or("/")
         && old.path_suffix == new.path_suffix
         && old.path_regex == new.path_regex
         && old.path_regex_ci == new.path_regex_ci

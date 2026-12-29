@@ -9,6 +9,7 @@ use std::path::Path;
 use gateaegis_tls::MinTlsVersion;
 use serde::{Deserialize, Serialize};
 
+use crate::access_log::AccessLogConfig;
 use crate::acl::{CompiledAccessList, ErrorPageTarget, RewriteFlag};
 use crate::config::{Config, ListenerConfig, ListenerProtocol, RouteAction, RouteConfig};
 use crate::http_sec::{IpNet, validate_and_normalize_path};
@@ -629,7 +630,9 @@ impl Evaluation<'_> {
                 }
             }
         }
-        if requirements.require_path_masking && unmasked(self.config.server.access_log.as_ref()) {
+        if requirements.require_path_masking
+            && unmasked(self.config.server.access_log.as_ref(), None)
+        {
             reasons.insert((Violation, "global_access_path_unmasked"));
         }
     }
@@ -723,8 +726,12 @@ impl Evaluation<'_> {
                 Some(true) => {}
             }
         }
-        // An explicit route logger replaces the global logger for the routed response.
-        if requirements.require_path_masking && unmasked(route.access_log.as_ref()) {
+        if requirements.require_path_masking
+            && unmasked(
+                route.access_log.as_ref(),
+                self.config.server.access_log.as_ref(),
+            )
+        {
             reasons.insert((Violation, "route_access_path_unmasked"));
         }
         if requirements.require_verified_https {
@@ -853,8 +860,10 @@ fn check_auth(route: &RouteConfig, auth: Authentication, reasons: &mut BTreeSet<
     }
 }
 
-fn unmasked(log: Option<&crate::access_log::AccessLogConfig>) -> bool {
+fn unmasked(log: Option<&AccessLogConfig>, global: Option<&AccessLogConfig>) -> bool {
+    // The runtime inherits global redaction even when the global sink is disabled.
     log.is_some_and(|log| log.enabled && !log.redact_path)
+        && !global.is_some_and(|log| log.redact_path)
 }
 
 /// Ordered ACLs and CIDR unions can only change at the start/end of a CIDR interval.
