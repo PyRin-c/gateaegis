@@ -98,11 +98,7 @@ async fn confirmed_audit_503_restores_staged_file_and_preserves_generation() -> 
     let file = payload(&agent.store, 1, &agent.node);
     fs::create_dir_all(file.parent().expect("payload parent"))?;
     fs::write(file, &next)?;
-    let target = Target {
-        revision: 1,
-        sha256: digest(next.as_bytes()),
-        rollback: false,
-    };
+    let target = Target::new(1, false, next.as_bytes(), None);
     let reloads = Arc::new(AtomicUsize::new(0));
     let mock = tokio::spawn(refuse_reload(
         listener,
@@ -121,7 +117,8 @@ async fn confirmed_audit_503_restores_staged_file_and_preserves_generation() -> 
                 .contains("audit unavailable before configuration publication")
         );
         assert_eq!(fs::read_to_string(&agent.cfg)?, original);
-        assert_eq!(live(&Agent::client(original.as_bytes())?).await?, 17);
+        let observed = active(&Agent::client(original.as_bytes())?).await?;
+        assert_eq!(observed.generation, 17);
         let journal: Journal = load(&agent.journal)?;
         assert_eq!(journal.generation, 17);
         assert_eq!(journal.result, Some(false));
