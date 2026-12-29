@@ -174,7 +174,7 @@ async fn signed_fleet_refusal_restores_disk_and_reports_active_policy() -> io::R
         !fixture.agent.journal.exists(),
         "known mismatch is refused before staging"
     );
-    assert_staged_refusal_restores(&fixture, &client, &original, target).await?;
+    assert_staged_refusal_restores(&fixture, &client, &original, &target).await?;
 
     let target = fixture.target(2, fixture.identity.clone())?;
     assert_eq!(
@@ -204,7 +204,7 @@ async fn assert_staged_refusal_restores(
     fixture: &NodeFixture,
     client: &AdminClient,
     original: &Live,
-    target: Target,
+    target: &Target,
 ) -> io::Result<()> {
     let candidate = read(&payload(&fixture.agent.store, 1, &fixture.agent.node))?;
     atomic(&fixture.agent.cfg, &candidate)?;
