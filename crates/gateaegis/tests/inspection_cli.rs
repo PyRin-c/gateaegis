@@ -521,6 +521,171 @@ fn strict_nginx_requires_an_explicit_document_root_before_writing() -> io::Resul
     Ok(())
 }
 
+const REJECTED_TRAFFIC_EXPRESSIONS: &[(&str, &str, &str, &str)] = &[
+    (
+        "map $date_local $zone { default $date_local; }",
+        "",
+        "line 2: `map`",
+        "map input",
+    ),
+    (
+        "map prefix-${geoip_country_code} $zone { default JP; }",
+        "",
+        "line 2: `map`",
+        "$geoip_country_code",
+    ),
+    (
+        "map $host $zone {\ndefault ${host}-$missing;\n}",
+        "",
+        "line 2: `map`",
+        "map default value (line 3)",
+    ),
+    (
+        "map $host $zone {\nlocalhost ${host}-$missing;\n}",
+        "",
+        "line 2: `map`",
+        "map entry value (line 3)",
+    ),
+    (
+        "map $host $zone {\n~^(.+)$ $1-tail;\n}",
+        "",
+        "line 2: `map`",
+        "capture",
+    ),
+    (
+        "map $host $zone {\ndefault '${host}-$';\n}",
+        "",
+        "line 2: `map`",
+        "malformed variable",
+    ),
+    (
+        "map ${second} $first { default none; }\nmap $host $second { default yes; }",
+        "",
+        "line 2: `map`",
+        "not available",
+    ),
+    (
+        "split_clients $host $bucket { * stable; }\nmap $bucket $choice { default none; }",
+        "",
+        "line 3: `map`",
+        "not available",
+    ),
+    (
+        "geo $http_x_client_ip $zone { default anywhere; }",
+        "",
+        "line 2: `geo`",
+        "trusted-proxy checks",
+    ),
+    (
+        "map $host $zone {\nvolatile;\ndefault anywhere;\n}",
+        "",
+        "line 2: `map`",
+        "`volatile` (line 3)",
+    ),
+    (
+        "geo $zone {\nvolatile;\ndefault anywhere;\n}",
+        "",
+        "line 2: `geo`",
+        "`volatile` (line 3)",
+    ),
+    (
+        "map $host $zone {\nhostnames;\n~^test$ matched;\n}",
+        "",
+        "line 2: `map`",
+        "`~^test$` (line 4)",
+    ),
+    (
+        "map $host $zone {\n~^test$ matched;\nhostnames;\n}",
+        "",
+        "line 2: `map`",
+        "`~^test$` (line 3)",
+    ),
+    (
+        "# no tables",
+        "sub_filter 'text-${host}' replacement;",
+        "line 5: `sub_filter`",
+        "dynamic search pattern",
+    ),
+    (
+        "# no tables",
+        "sub_filter before 'prefix-$host-${date_gmt}';",
+        "line 5: `sub_filter`",
+        "$date_gmt",
+    ),
+];
+
+#[test]
+fn strict_nginx_guards_traffic_expressions_and_destination_files() -> io::Result<()> {
+    let dir =
+        TestDir(std::env::temp_dir().join(format!("ga-nginx-traffic-{}", std::process::id())));
+    fs::create_dir(&dir.0)?;
+    for &(table, rule, site, reason) in REJECTED_TRAFFIC_EXPRESSIONS {
+        for mixed in [false, true] {
+            let control = if mixed {
+                "server { server_name control.test; location / { return 200 preserved; } }\n"
+            } else {
+                ""
+            };
+            let source = format!(
+                "http {{\n{table}\nserver {{ root html;\nlocation / {{\n{rule}\n}}\n}}\n{control}}}"
+            );
+            let draft_toml = check_migration_rejection(&dir, &source, site, reason)?;
+            if mixed {
+                assert!(
+                    draft_toml.contains("control.test") && draft_toml.contains("preserved"),
+                    "{source}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_migration_rejection(
+    dir: &TestDir,
+    source: &str,
+    site: &str,
+    reason: &str,
+) -> io::Result<String> {
+    let strict = [
+        "migrate",
+        "nginx",
+        "nginx.conf",
+        "-o",
+        "strict.toml",
+        "--strict",
+    ];
+    let normal = ["migrate", "nginx", "nginx.conf", "-o", "draft.toml"];
+    let destination = dir.0.join("strict.toml");
+    fs::write(dir.0.join("nginx.conf"), source)?;
+    let draft = run(dir, &normal, false)?;
+    let new = run(dir, &strict, false)?;
+    assert!(
+        draft.status.success() && !new.status.success(),
+        "{source}: {draft:?} {new:?}"
+    );
+    assert!(!destination.exists(), "{source}");
+    fs::write(&destination, b"preserve existing bytes\r\n")?;
+    let existing = run(dir, &strict, false)?;
+    assert!(!existing.status.success(), "{source}: {existing:?}");
+    assert_eq!(fs::read(&destination)?, b"preserve existing bytes\r\n");
+    fs::remove_file(&destination)?;
+    let diagnostic = format!("[MANUAL] {site}");
+    for output in [draft, new, existing] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.contains(&diagnostic) && line.contains(reason)),
+            "{source}: {stderr}"
+        );
+    }
+    let path = dir.0.join("draft.toml");
+    let draft_toml = fs::read_to_string(&path)?;
+    fs::remove_file(path)?;
+    Ok(draft_toml)
+}
+
 #[test]
 fn strict_nginx_reports_untranslatable_http_policies_without_writing() -> io::Result<()> {
     let dir =
