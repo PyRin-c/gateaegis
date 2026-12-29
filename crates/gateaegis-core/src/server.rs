@@ -2457,6 +2457,7 @@ pub struct ReloadController {
     hc_shutdown_tx: Arc<Mutex<watch::Sender<bool>>>,
     reload_lock: Arc<tokio::sync::Mutex<()>>,
     disk_reader: Arc<tokio::sync::Mutex<()>>,
+    signal_reload: Arc<tokio::sync::Mutex<()>>,
     acme_sync_lock: tokio::sync::Mutex<()>,
 }
 
@@ -2613,10 +2614,16 @@ impl ReloadController {
         &self,
         path: &std::path::Path,
         force_ticket_rotation: bool,
+        audit: Option<&mut crate::audit_log::AuditEvent>,
     ) -> Result<ReloadOutcome, ReloadFailure> {
         let path = path.to_path_buf();
-        self.reload_with_reader(move || Config::load_file(&path), force_ticket_rotation)
-            .await
+        self.reload_checked(
+            None,
+            move || Config::load_file(&path),
+            force_ticket_rotation,
+            audit,
+        )
+        .await
     }
 
     /// The path always comes from the local server's startup arguments. Verify and parse
@@ -2627,6 +2634,7 @@ impl ReloadController {
         generation: u64,
         digest: String,
         force: bool,
+        audit: &mut crate::audit_log::AuditEvent,
     ) -> Result<ReloadOutcome, ReloadFailure> {
         use std::io::Read;
         let path = path.to_owned();
@@ -2654,16 +2662,18 @@ impl ReloadController {
                     .map_err(|_| Error::ConfigValidation("invalid fleet configuration".into()))
             },
             force,
+            Some(audit),
         )
         .await
     }
 
+    #[cfg(test)]
     async fn reload_with_reader(
         &self,
         read_validated: impl FnOnce() -> Result<Config, Error> + Send + 'static,
         force_ticket_rotation: bool,
     ) -> Result<ReloadOutcome, ReloadFailure> {
-        self.reload_checked(None, read_validated, force_ticket_rotation)
+        self.reload_checked(None, read_validated, force_ticket_rotation, None)
             .await
     }
 
@@ -2672,6 +2682,7 @@ impl ReloadController {
         generation: Option<u64>,
         read_validated: impl FnOnce() -> Result<Config, Error> + Send + 'static,
         force_ticket_rotation: bool,
+        audit: Option<&mut crate::audit_log::AuditEvent>,
     ) -> Result<ReloadOutcome, ReloadFailure> {
         // Only the reader permit follows non-interruptible filesystem work.
         // Cancellation releases the publication lock for in-memory and ACME updates.
@@ -2683,6 +2694,15 @@ impl ReloadController {
             active_generation,
             error,
         };
+        if let (Some(event), Some(log)) = (audit, &self.metrics.audit_log) {
+            event.generation = active_generation;
+            log.begin_mutation(event).await.map_err(|source| {
+                reject(Error::Io {
+                    context: "persisting reload audit intent".into(),
+                    source,
+                })
+            })?;
+        }
         if generation.is_some_and(|expected| expected != active_generation) {
             return Err(reject(Error::ConfigValidation(
                 "configuration generation changed".into(),
@@ -3840,7 +3860,7 @@ impl ServerHandle {
         force_ticket_rotation: bool,
     ) -> Result<ReloadOutcome, Error> {
         self.controller
-            .reload_from_file_detailed(path, force_ticket_rotation)
+            .reload_from_file_detailed(path, force_ticket_rotation, None)
             .await
             .map_err(|failure| failure.error)
     }
@@ -3848,42 +3868,61 @@ impl ServerHandle {
     /// Reloads the startup configuration in response to a local runtime signal.
     pub async fn reload_from_signal(&self, path: &std::path::Path) -> Result<ReloadOutcome, Error> {
         use crate::audit_log::{AuditActor, AuditEvent};
-        let Some(journal) = &self.controller.metrics.audit_log else {
+        let Some(journal) = self.controller.metrics.audit_log.clone() else {
             return self.reload_from_file(path, false).await;
         };
-        let mut event = AuditEvent {
-            actor: AuditActor {
-                transport: "os_signal",
-                peer: None,
-                unix_uid: None,
-            },
-            authentication: "os_signal",
-            endpoint: "signal_reload",
-            operation: "reload",
-            target: "configuration",
-            target_id: None,
-            result: "started",
-            reason: "authorized",
-            generation: self.current_generation(),
-            expected_generation: None,
-            intent_sequence: None,
-            http_status: None,
-        };
-        let unavailable = |_| {
-            Error::Admin("audit journal unavailable; verify operation state before retrying".into())
-        };
-        event.intent_sequence = Some(journal.append(event.clone()).await.map_err(unavailable)?);
-        let outcome = self.controller.reload_from_file_detailed(path, false).await;
-        match &outcome {
-            Ok(outcome) => {
-                event.generation = outcome.generation;
-                event.result = "succeeded";
-                event.reason = "completed";
-            }
-            Err(failure) => event.record_reload_failure(failure),
+        let controller = Arc::clone(&self.controller);
+        let permit = Arc::clone(&controller.signal_reload)
+            .try_lock_owned()
+            .map_err(|_| Error::Admin("another signal reload is in progress".into()))?;
+        if *controller.server_shutdown_rx.borrow() {
+            return Err(Error::Admin("server is shutting down".into()));
         }
-        journal.append(event).await.map_err(unavailable)?;
-        outcome.map_err(|failure| failure.error)
+        let path = path.to_owned();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let mut event = AuditEvent {
+                actor: AuditActor {
+                    transport: "os_signal",
+                    peer: None,
+                    unix_uid: None,
+                },
+                authentication: "os_signal",
+                endpoint: "signal_reload",
+                operation: "reload",
+                target: "configuration",
+                target_id: None,
+                result: "started",
+                reason: "authorized",
+                generation: 0,
+                expected_generation: None,
+                intent_sequence: None,
+                http_status: None,
+            };
+            let unavailable = |_| {
+                Error::Admin(
+                    "audit journal unavailable; verify operation state before retrying".into(),
+                )
+            };
+            let outcome = controller
+                .reload_from_file_detailed(&path, false, Some(&mut event))
+                .await;
+            match &outcome {
+                Ok(outcome) => {
+                    event.generation = outcome.generation;
+                    event.result = "succeeded";
+                    event.reason = "completed";
+                }
+                Err(_) if event.reason == "audit_unavailable" => {
+                    return outcome.map_err(|failure| failure.error);
+                }
+                Err(failure) => event.record_reload_failure(failure),
+            }
+            journal.append_mutation(event).await.map_err(unavailable)?;
+            outcome.map_err(|failure| failure.error)
+        })
+        .await
+        .map_err(|_| Error::Admin("signal reload task failed".into()))?
     }
 
     /// Detailed counterpart of [`Self::reload_config`] returning a lock-synchronized
@@ -3955,7 +3994,10 @@ impl ServerHandle {
     /// intact before forcing cancellation and aborting remaining tasks.
     pub async fn shutdown_gracefully(mut self) -> Result<(), Error> {
         let _ = self.shutdown_tx.send(true);
-        let drain = async { while self.tasks.join_next().await.is_some() {} };
+        let drain = async {
+            while self.tasks.join_next().await.is_some() {}
+            let _signal_drained = self.controller.signal_reload.lock().await;
+        };
         if tokio::time::timeout(self.shutdown_timeout, drain)
             .await
             .is_err()
@@ -3967,6 +4009,17 @@ impl ServerHandle {
             let _ = self.force_cancel_tx.send(true);
             self.tasks.abort_all();
             while self.tasks.join_next().await.is_some() {}
+            if self.controller.signal_reload.try_lock().is_err() {
+                if let Some(log) = &self.controller.metrics.security_log {
+                    log.drain().await;
+                }
+                return Err(Error::Admin(
+                    "audited signal reload exceeded the shutdown deadline".into(),
+                ));
+            }
+        }
+        if let Some(log) = &self.controller.metrics.security_log {
+            log.drain().await;
         }
         drop(self.handshake_pool.take());
         // A7: Offload clean L2 `.l2-active` sentinel removal & pending unlink retries onto a
@@ -4301,6 +4354,7 @@ impl Server {
             hc_shutdown_tx: Arc::new(Mutex::new(hc_tx)),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             disk_reader: Arc::new(tokio::sync::Mutex::new(())),
+            signal_reload: Arc::new(tokio::sync::Mutex::new(())),
             acme_sync_lock: tokio::sync::Mutex::new(()),
         });
 
@@ -4317,7 +4371,7 @@ impl Server {
                         match ctrl.sync_acme_certificates().await {
                             Ok(_) => true,
                             Err(err) => {
-                                tracing::warn!(error = %err, "background ACME issuance/renewal cycle failed; retrying with backoff");
+                                tracing::warn!(reason = err.log_code(), "background ACME issuance/renewal cycle failed; retrying with backoff");
                                 false
                             }
                         }
@@ -5000,7 +5054,7 @@ async fn handle_accepted_stream<S>(
 struct HttpConnection {
     info: ConnectionInfo,
     upgraded: AtomicBool,
-    framing_security: Option<(Arc<ConnRuntime>, u64)>,
+    framing_security: Option<Arc<ConnRuntime>>,
 }
 
 fn wants_http2(conn_info: &ConnectionInfo) -> Option<bool> {
@@ -5037,7 +5091,7 @@ async fn serve_http_io<I>(
 
     // Clone limits and listener HTTP/2 tuning in a narrow scope so retired `DataPlaneSnapshot`s
     // are never pinned across the full lifetime of long-lived H1 keep-alive / H2 connections.
-    let (limits, h2_tuning, generation) = {
+    let (limits, h2_tuning) = {
         let snap = runtime.snapshot.load();
         let h2 = snap
             .config
@@ -5046,14 +5100,14 @@ async fn serve_http_io<I>(
             .find(|l| l.id == runtime.listener_id)
             .map(|l| l.http2.clone())
             .unwrap_or_default();
-        (snap.config.limits.clone(), h2, snap.generation)
+        (snap.config.limits.clone(), h2)
     };
 
     let connection = Arc::new(HttpConnection {
         info: conn_info,
         upgraded: AtomicBool::new(false),
         framing_security: (!use_http2 && runtime.metrics.security_log.is_some())
-            .then(|| (Arc::clone(&runtime), generation)),
+            .then(|| Arc::clone(&runtime)),
     });
     if !use_http2 {
         io.framing = Some((Arc::clone(&connection), framing::Framing::default()));
@@ -5626,6 +5680,7 @@ pub(crate) async fn dispatch_http_request(
     let mut wasm_response_eligible = false;
     let mut publication_preview = false;
     let mut publication_method_denied = false;
+    let mut redact_access_path = false;
 
     let (mut resp, response_route) = 'dispatch: {
         for hop in 0..=MAX_INTERNAL_REDIRECTS {
@@ -5651,6 +5706,7 @@ pub(crate) async fn dispatch_http_request(
             final_args.push_str(parts.uri.query().unwrap_or(""));
 
             if let Some(route) = matched {
+                redact_access_path |= route.access_log.as_ref().is_some_and(|log| log.redact_path);
                 let mut role_header = None;
                 let m = crate::router::build_matched_route(route, &path_snapshot);
                 let publication_methods = snap.config.server.publication.get(m.id);
@@ -6101,6 +6157,7 @@ pub(crate) async fn dispatch_http_request(
                         );
                     }
                     if parts.headers.contains_key(http::header::UPGRADE) {
+                        security.http("api_upgrade_denied", Some(m.id), StatusCode::BAD_REQUEST);
                         break 'dispatch (
                             simple_text_response(
                                 StatusCode::BAD_REQUEST,
@@ -6158,7 +6215,9 @@ pub(crate) async fn dispatch_http_request(
                 if let Some(decision) = publication_decision {
                     let Some(decision) = decision else {
                         publication_method_denied = true;
-                        break 'dispatch (publication::method_denied(), Some(route));
+                        let response = publication::method_denied();
+                        security.http("publication_method_denied", Some(m.id), response.status());
+                        break 'dispatch (response, Some(route));
                     };
                     let admission = match decision {
                         Ok(admission) => admission,
@@ -6181,6 +6240,11 @@ pub(crate) async fn dispatch_http_request(
                         || uses_custom_handler
                         || parts.headers.contains_key(http::header::UPGRADE)
                     {
+                        security.http(
+                            "publication_dispatch_denied",
+                            Some(m.id),
+                            StatusCode::FORBIDDEN,
+                        );
                         break 'dispatch (
                             simple_text_response(
                                 StatusCode::FORBIDDEN,
@@ -6278,6 +6342,12 @@ pub(crate) async fn dispatch_http_request(
                             Ok(WasmPluginOutcome::Continue) => {}
                             Ok(WasmPluginOutcome::ShortCircuit(resp)) => {
                                 runtime.metrics.inc_wasm_short_circuit();
+                                let status = resp.status();
+                                if status == StatusCode::TOO_MANY_REQUESTS {
+                                    security.http_limit("wasm_request_limited", Some(m.id), status);
+                                } else if status.is_client_error() || status.is_server_error() {
+                                    security.http("wasm_request_denied", Some(m.id), status);
+                                }
                                 break 'dispatch (resp, Some(route));
                             }
                             Err(err) => {
@@ -6288,6 +6358,11 @@ pub(crate) async fn dispatch_http_request(
                                     "WASM plugin on_request trapped or saturated"
                                 );
                                 if !plugin.fail_open() {
+                                    security.http(
+                                        "wasm_request_fail_closed",
+                                        Some(m.id),
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                    );
                                     break 'dispatch (
                                         simple_text_response(
                                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -6583,6 +6658,11 @@ pub(crate) async fn dispatch_http_request(
                             && m.upstream_var.is_some()
                             && snap.inference_engines.contains(effective_upstream)
                         {
+                            security.http(
+                                "inference_protected_route_required",
+                                Some(m.id),
+                                StatusCode::FORBIDDEN,
+                            );
                             break 'dispatch (
                                 simple_text_response(
                                     StatusCode::FORBIDDEN,
@@ -6793,6 +6873,7 @@ pub(crate) async fn dispatch_http_request(
                                 snap.inference_routing
                                     .as_ref()
                                     .and_then(|telemetry| telemetry.pool(effective_upstream)),
+                                security,
                             ))
                             .await;
                             if resp.status().is_success()
@@ -6922,6 +7003,11 @@ pub(crate) async fn dispatch_http_request(
                                                         inv.mark_upstream_failed();
                                                     }
                                                     let message = if status == StatusCode::FORBIDDEN {
+                                                        security.http(
+                                                            "inference_protected_route_required",
+                                                            meta_ref.matched_route_id.as_deref(),
+                                                            status,
+                                                        );
                                                         "inference upstream requires a protected route"
                                                     } else {
                                                         "configured upstream not found"
@@ -8519,6 +8605,7 @@ pub(crate) async fn dispatch_http_request(
         req_started,
         conn_permit,
         cache_byte_metric,
+        redact_access_path,
     )
 }
 
@@ -10542,6 +10629,7 @@ fn attach_access_log_only(
         started_at,
         conn_permit,
         None,
+        false,
     )
 }
 
@@ -10627,6 +10715,7 @@ fn attach_access_log_with_trace(
     started_at: Instant,
     conn_permit: Option<ConnPermit>,
     cache_byte_metric: Option<(Arc<ServerMetrics>, CacheByteAccounting)>,
+    redact_access_path: bool,
 ) -> Response<GateBody> {
     let status = resp.status().as_u16();
     let Some(logger) = logger.filter(|l| l.accepts(status, uri)).cloned() else {
@@ -10647,8 +10736,13 @@ fn attach_access_log_with_trace(
     let listener = conn_info.listener_id.clone();
     let host_owned = host.to_string();
     let method_owned = method.as_str().to_string();
-    let uri_owned = uri.to_string();
-    let req_uri_owned = crate::access_log::log_path(request_uri).to_string();
+    let uri_owned = if redact_access_path { "-" } else { uri }.to_string();
+    let req_uri_owned = if redact_access_path {
+        "-"
+    } else {
+        crate::access_log::log_path(request_uri)
+    }
+    .to_string();
     let proto_owned = protocol.to_string();
     let ua_owned = user_agent.to_string();
     let ref_owned = crate::access_log::log_referer(referer).to_string();
@@ -10826,13 +10920,13 @@ impl<T: AsyncRead + Unpin> AsyncRead for IdleTimeoutIo<T> {
                         if conn.upgraded.load(Ordering::Acquire) {
                             self.framing = None;
                         } else if let Err(err) = guard.check(&buf.filled()[before..]) {
-                            if let Some((runtime, generation)) = &conn.framing_security {
+                            if let Some(runtime) = &conn.framing_security {
                                 runtime
                                     .metrics
                                     .security(
                                         "http",
                                         &runtime.listener_id,
-                                        *generation,
+                                        runtime.snapshot.load().generation,
                                         Some(conn.info.peer_addr.ip()),
                                     )
                                     .deny("h1_framing_rejected");
@@ -11064,6 +11158,68 @@ mod accept_tests {
         }
         std::fs::remove_file(path).expect("remove");
         handle.shutdown_gracefully().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_signal_reload_and_intent_uses_locked_generation() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().expect("directory");
+        let key = dir.path().join("audit.key");
+        let journal = dir.path().join("audit.jsonl");
+        let path = dir.path().join("config.toml");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        options
+            .open(&key)
+            .expect("key")
+            .write_all(&[42; 32])
+            .expect("write");
+        let input = format!(
+            "[[listeners]]\nid='http'\nbind='127.0.0.1:0'\nprotocol='http'\n[server.audit_log]\npath={}\nkey_file={}\n",
+            serde_json::to_string(&journal).expect("journal path"),
+            serde_json::to_string(&key).expect("key path"),
+        );
+        std::fs::write(&path, &input).expect("config");
+        let config = Config::load_file(&path).expect("config");
+        let handle = ServerBuilder::new(config.clone())
+            .build()
+            .expect("build")
+            .start()
+            .await
+            .expect("start");
+        let controller = &handle.controller;
+        let lock = super::Arc::clone(&controller.reload_lock)
+            .lock_owned()
+            .await;
+        // Model the CLI shutdown signal dropping its wait on a queued reload.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), handle.reload_from_signal(&path))
+                .await
+                .is_err()
+        );
+        assert!(controller.signal_reload.try_lock().is_err());
+        assert_eq!(std::fs::metadata(&journal).expect("journal").len(), 0);
+        controller
+            .publish_validated_config_detailed(config, false, lock, true)
+            .await
+            .expect("earlier reload");
+        handle.shutdown_gracefully().await.expect("shutdown");
+        let text = std::fs::read_to_string(&journal).expect("journal");
+        let rows: Vec<serde_json::Value> = text
+            .lines()
+            .map(|row| serde_json::from_str(row).expect("record"))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["record"]["generation"], 2);
+        assert_eq!(rows[0]["record"]["result"], "started");
+        assert_eq!(rows[1]["record"]["generation"], 3);
+        assert_eq!(rows[1]["record"]["result"], "succeeded");
+        assert_eq!(rows[1]["record"]["intent_sequence"], rows[0]["sequence"]);
     }
 
     #[tokio::test]

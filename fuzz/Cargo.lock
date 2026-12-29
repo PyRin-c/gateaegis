@@ -726,6 +726,7 @@ dependencies = [
  "rcgen",
  "regex",
  "rsa",
+ "rustix",
  "rustls-pki-types",
  "ruzstd",
  "serde",

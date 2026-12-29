@@ -734,7 +734,12 @@ async fn dispatch_and_audit(
                 _ => "operation_failed",
             };
         }
-        if log.append(event).await.is_err() && mutation {
+        let written = if mutation {
+            log.append_mutation(event).await
+        } else {
+            log.append(event).await
+        };
+        if written.is_err() && mutation {
             return audit_unavailable();
         }
     }
@@ -745,16 +750,7 @@ async fn audit_intent(ctx: &AdminContext, event: &mut AuditEvent) -> bool {
     let Some(log) = &ctx.metrics.audit_log else {
         return true;
     };
-    let mut intent = event.clone();
-    intent.result = "started";
-    intent.reason = "authorized";
-    if let Ok(sequence) = log.append(intent).await {
-        event.intent_sequence = Some(sequence);
-        true
-    } else {
-        event.reason = "audit_unavailable";
-        false
-    }
+    log.begin_mutation(event).await.is_ok()
 }
 
 fn receipt_no_store(response: &mut Response<Full<Bytes>>) {
@@ -864,18 +860,15 @@ async fn handle_admin_reload(
         event.operation = "conditional_reload";
     }
     event.expected_generation = parsed.expected_generation;
-    if !audit_intent(ctx, event).await {
-        return audit_unavailable();
-    }
     let result = match (parsed.expected_generation, parsed.expected_config_sha256) {
         (Some(generation), Some(hash)) => {
             ctx.controller
-                .reload_if_current(cfg_path, generation, hash, force)
+                .reload_if_current(cfg_path, generation, hash, force, event)
                 .await
         }
         _ => {
             ctx.controller
-                .reload_from_file_detailed(cfg_path, force)
+                .reload_from_file_detailed(cfg_path, force, Some(event))
                 .await
         }
     };
@@ -885,6 +878,7 @@ async fn handle_admin_reload(
             let body = serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".to_string());
             admin_json_response(StatusCode::OK, body)
         }
+        Err(_) if event.reason == "audit_unavailable" => audit_unavailable(),
         Err(failure) => {
             event.record_reload_failure(&failure);
             let body = serde_json::json!({ "error": failure.error.to_string() }).to_string();

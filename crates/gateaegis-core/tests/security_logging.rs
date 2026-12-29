@@ -13,7 +13,7 @@ use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 async fn request(
@@ -290,6 +290,20 @@ host = "*"
 path_exact = "/auth"
 auth_basic = {{users = {{test_user = "plain:SYNTH_PASSWORD"}}}}
 action = {{type = "fixed_response", status = 200, body = "ok"}}
+[[routes]]
+id = "masked-before-redirect"
+listener = "public"
+host = "*"
+path_prefix = "/private/"
+rewrites = [{{pattern = "^/private/.*$", replacement = "/landing", flag = "last"}}]
+access_log = {{redact_path = true}}
+action = {{type = "fixed_response", status = 201, body = "before redirect"}}
+[[routes]]
+id = "landing"
+listener = "public"
+host = "*"
+path_exact = "/landing"
+action = {{type = "fixed_response", status = 202, body = "after redirect"}}
 [[stream_upstreams]]
 id = "tcp-backend"
 allow_private_ips = true
@@ -354,22 +368,23 @@ access_rules = [{{action = "deny", cidr = "127.0.0.1/32"}}]
         request(addr, "GET", "/auth?token=SYNTH_AUTH_QUERY", &headers, "").await,
         StatusCode::UNAUTHORIZED
     );
+    assert_eq!(
+        request(addr, "GET", "/private/SYNTH_REWRITE_PATH", &headers, "").await,
+        StatusCode::ACCEPTED
+    );
     let mut stream = TcpStream::connect(handle.bound_stream_listeners()[0].local_addr)
         .await
         .expect("stream");
     assert_eq!(stream.read(&mut [0u8; 1]).await.expect("closed"), 0);
-    let events = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let contents = std::fs::read_to_string(&security).expect("security");
-            if contents.lines().count() >= 5 && contents.ends_with('\n') {
-                break contents;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("security records");
+    // Metrics readers may outlive shutdown, but must not keep the writer running.
+    let metrics = handle.metrics();
     handle.shutdown_gracefully().await.expect("shutdown");
+    let events = std::fs::read_to_string(&security).expect("security");
+    assert!(
+        metrics
+            .render_prometheus()
+            .contains("gateaegis_security_log_dropped_total 0")
+    );
 
     for log in [&access, &combined, &custom, &security] {
         let text = std::fs::read_to_string(log).expect("log");
@@ -387,6 +402,13 @@ access_rules = [{{action = "deny", cidr = "127.0.0.1/32"}}]
         std::fs::read_to_string(&custom)
             .expect("custom")
             .contains("403 - - [redacted]")
+    );
+    assert!(
+        json_lines(&std::fs::read_to_string(&access).expect("access"))
+            .iter()
+            .any(|row| row["route_id"] == "landing"
+                && row["uri"] == "-"
+                && row["request_uri"] == "-")
     );
     let events = json_lines(&events);
     for (reason, plane, result) in [
@@ -442,4 +464,254 @@ protocol = "http"
     );
     handle.shutdown_gracefully().await.expect("shutdown");
     assert_eq!(std::fs::metadata(security).expect("log").len(), 0);
+}
+
+#[test]
+fn preflight_checks_audit_keys_journals_and_security_destinations() {
+    let dir = tempfile::tempdir().expect("directory");
+    let key = dir.path().join("audit.key");
+    let journal = dir.path().join("audit.jsonl");
+    let security = dir.path().join("security.jsonl");
+    let input = format!(
+        r#"
+[server.audit_log]
+path = {}
+key_file = {}
+[server.security_log]
+path = {}
+[[listeners]]
+id = "public"
+bind = "127.0.0.1:0"
+protocol = "http"
+"#,
+        path_value(&journal),
+        path_value(&key),
+        path_value(&security)
+    );
+    let cfg = Config::from_toml_str(&input).expect("config");
+    assert!(cfg.preflight_check().is_err(), "missing key");
+    create_key(&key);
+    assert!(cfg.preflight_check().is_ok());
+    assert!(
+        !journal.exists() && !security.exists(),
+        "preflight is read-only"
+    );
+    std::fs::write(&key, [0u8; 33]).expect("wrong key length");
+    assert!(cfg.preflight_check().is_err());
+    std::fs::write(&key, [42u8; 32]).expect("valid length");
+    std::fs::create_dir(&security).expect("path occupied by directory");
+    assert!(cfg.preflight_check().is_err());
+    std::fs::remove_dir(&security).expect("remove test directory");
+    create_key(&journal);
+    assert!(cfg.preflight_check().is_err(), "invalid journal");
+}
+
+#[test]
+fn protected_log_destinations_cannot_overlap_writers_or_backups() {
+    let dir = tempfile::tempdir().expect("directory");
+    let base = dir.path().join("security.jsonl");
+    let input = format!(
+        r#"
+[server.security_log]
+path = {}
+max_bytes = 1024
+max_backups = 2
+[[listeners]]
+id = "public"
+bind = "127.0.0.1:0"
+protocol = "http"
+"#,
+        path_value(&base)
+    );
+    let mut conflicts = vec![base.clone(), dir.path().join("security.jsonl.1")];
+    if cfg!(any(windows, target_os = "macos")) {
+        conflicts.extend([
+            dir.path().join("Security.JSONL"),
+            dir.path().join("SECURITY.jsonl.2"),
+        ]);
+    }
+    for conflict in conflicts {
+        let cfg = format!(
+            r#"{input}
+[admin]
+type = "loopback_token"
+bind = "127.0.0.1:0"
+token_file = {}
+"#,
+            path_value(&conflict)
+        );
+        assert!(
+            Config::from_toml_str(&cfg).is_err(),
+            "conflict at {conflict:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reload_keeps_startup_log_destinations() {
+    let dir = tempfile::tempdir().expect("directory");
+    let log = dir.path().join("security.jsonl");
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[server.security_log]
+path = {}
+[[listeners]]
+id = "public"
+bind = "127.0.0.1:0"
+protocol = "http"
+"#,
+        path_value(&log)
+    ))
+    .expect("config");
+    let handle = ServerBuilder::new(cfg.clone())
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let mut changed = cfg;
+    changed.server.security_log.as_mut().expect("security").path =
+        dir.path().join("replacement.jsonl");
+    let error = handle
+        .reload_config(changed, false)
+        .await
+        .expect_err("restart required");
+    assert!(error.to_string().contains("restart required"));
+    assert_eq!(handle.current_generation(), 1);
+    handle.shutdown_gracefully().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn framing_rejection_on_existing_connection_uses_current_generation() {
+    let dir = tempfile::tempdir().expect("directory");
+    let log = dir.path().join("security.jsonl");
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[server.security_log]
+path = {}
+[[listeners]]
+id = "public"
+bind = "127.0.0.1:0"
+protocol = "http"
+[[routes]]
+listener = "public"
+host = "*"
+path_exact = "/"
+action = {{type = "fixed_response", status = 204, body = ""}}
+"#,
+        path_value(&log)
+    ))
+    .expect("config");
+    let handle = ServerBuilder::new(cfg.clone())
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let mut conn = TcpStream::connect(handle.bound_listeners()[0].local_addr)
+        .await
+        .expect("connection");
+    conn.write_all(b"GET / HTTP/1.1\r\nHost: test.example\r\n\r\n")
+        .await
+        .expect("valid request");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut response = Vec::new();
+        while !response.ends_with(b"\r\n\r\n") {
+            assert_ne!(
+                conn.read_buf(&mut response).await.expect("response bytes"),
+                0
+            );
+        }
+        assert!(response.starts_with(b"HTTP/1.1 204"));
+    })
+    .await
+    .expect("valid response");
+    assert_eq!(
+        handle
+            .reload_config(cfg, false)
+            .await
+            .expect("reload")
+            .generation,
+        2
+    );
+    conn.write_all(b"POST / HTTP/1.1\r\nHost: test.example\r\nContent-Length: invalid\r\n\r\n")
+        .await
+        .expect("invalid request");
+    tokio::time::timeout(Duration::from_secs(3), conn.read_to_end(&mut Vec::new()))
+        .await
+        .expect("closed")
+        .expect("read");
+    handle.shutdown_gracefully().await.expect("shutdown");
+    let events = json_lines(&std::fs::read_to_string(log).expect("events"));
+    assert!(
+        events
+            .iter()
+            .any(|event| event["reason"] == "h1_framing_rejected" && event["generation"] == 2)
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn native_admin_transport_audits_the_observed_actor() {
+    let dir = tempfile::tempdir().expect("directory");
+    let journal = dir.path().join("audit.jsonl");
+    let key = dir.path().join("audit.key");
+    create_key(&key);
+    let mut cfg = Config::from_toml_str(&format!(
+        r#"
+[server.audit_log]
+path = {}
+key_file = {}
+[[listeners]]
+id = "public"
+bind = "127.0.0.1:0"
+protocol = "http"
+"#,
+        path_value(&journal),
+        path_value(&key)
+    ))
+    .expect("config");
+    #[cfg(unix)]
+    let endpoint = AdminEndpoint::UnixSocket {
+        path: dir.path().join("ctl.sock"),
+    };
+    #[cfg(windows)]
+    let endpoint = AdminEndpoint::WindowsNamedPipe {
+        name: format!(
+            r"\\.\pipe\ga-audit-{}-{}",
+            std::process::id(),
+            gateaegis_core::telemetry::now_unix_nanos()
+        ),
+    };
+    cfg.admin = Some(endpoint.clone());
+    let handle = ServerBuilder::new(cfg)
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    assert_eq!(
+        AdminClient::new(endpoint)
+            .expect("client")
+            .healthz()
+            .await
+            .expect("health")
+            .generation,
+        1
+    );
+    handle.shutdown_gracefully().await.expect("shutdown");
+    let entries = json_lines(&std::fs::read_to_string(&journal).expect("journal"));
+    let actor = &entries[0]["record"]["actor"];
+    assert_eq!(entries[0]["record"]["authentication"], "os_endpoint");
+    assert!(actor.get("peer").is_none());
+    #[cfg(unix)]
+    {
+        assert_eq!(actor["transport"], "unix_socket");
+        assert!(actor["unix_uid"].is_u64());
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(actor["transport"], "windows_named_pipe");
+        assert!(actor.get("unix_uid").is_none());
+    }
 }

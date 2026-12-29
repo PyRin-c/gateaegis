@@ -175,6 +175,7 @@ impl Drop for QueueTiming<'_> {
 struct Failure {
     code: StatusCode,
     outcome: Outcome,
+    security_reason: Option<&'static str>,
 }
 
 impl Failure {
@@ -182,18 +183,21 @@ impl Failure {
         Self {
             code,
             outcome: Outcome::Rejected,
+            security_reason: None,
         }
     }
     const fn upstream(code: StatusCode) -> Self {
         Self {
             code,
             outcome: Outcome::UpstreamError,
+            security_reason: None,
         }
     }
     const fn timeout(code: StatusCode) -> Self {
         Self {
             code,
             outcome: Outcome::Timeout,
+            security_reason: None,
         }
     }
 
@@ -210,7 +214,24 @@ impl Failure {
         Self {
             code: StatusCode::SERVICE_UNAVAILABLE,
             outcome: Outcome::Cancelled,
+            security_reason: None,
         }
+    }
+
+    const fn policy_rejection(code: StatusCode, reason: &'static str) -> Self {
+        Self {
+            security_reason: Some(reason),
+            ..Self::reject(code)
+        }
+    }
+
+    const fn request_policy(code: StatusCode) -> Self {
+        let reason = if matches!(code, StatusCode::FORBIDDEN) {
+            "inference_model_denied"
+        } else {
+            "inference_request_policy"
+        };
+        Self::policy_rejection(code, reason)
     }
 
     fn response(self) -> Response<GateBody> {
@@ -259,6 +280,7 @@ pub(crate) async fn run(
     metrics: &Arc<ServerMetrics>,
     mut shutdown: watch::Receiver<bool>,
     routing: Option<&Arc<RoutingPool>>,
+    security: crate::security_log::SecurityContext<'_>,
 ) -> Response<GateBody> {
     let Some(gateway) = metrics.inference_gateway.as_ref() else {
         return Failure::busy().response();
@@ -327,6 +349,14 @@ pub(crate) async fn run(
         ),
         Err(failure) => {
             completion.finish(failure.outcome, None);
+            if let Some(reason) = failure.security_reason {
+                let route = meta.matched_route_id.as_deref();
+                if failure.code == StatusCode::TOO_MANY_REQUESTS {
+                    security.http_limit(reason, route, failure.code);
+                } else {
+                    security.http(reason, route, failure.code);
+                }
+            }
             let mut response = failure.response();
             if !completion.received_headers {
                 response
@@ -376,7 +406,7 @@ impl Preflight<'_> {
             },
             None,
         )
-        .map_err(Failure::reject)?;
+        .map_err(Failure::request_policy)?;
         if (!self.profile.models.is_empty() && !self.profile.models.contains(&checked.model))
             || self
                 .profile
@@ -384,7 +414,7 @@ impl Preflight<'_> {
                 .as_ref()
                 .is_some_and(|routing| routing.model != checked.model)
         {
-            return Err(Failure::reject(StatusCode::FORBIDDEN));
+            return Err(Failure::request_policy(StatusCode::FORBIDDEN));
         }
         let (input_tokens, hints) = self
             .token_count(
@@ -554,7 +584,7 @@ impl Preflight<'_> {
             Failure::timeout(StatusCode::GATEWAY_TIMEOUT),
         )
         .await?
-        .map_err(Failure::reject)
+        .map_err(|code| Failure::policy_rejection(code, "inference_quota_denied"))
     }
 
     async fn token_count(
@@ -657,7 +687,7 @@ fn tenant<'a>(
     profile: &InferenceRoute,
     headers: &HeaderMap,
 ) -> Result<(&'a str, &'a Tenant), Failure> {
-    let denied = || Failure::reject(StatusCode::FORBIDDEN);
+    let denied = || Failure::policy_rejection(StatusCode::FORBIDDEN, "inference_tenant_denied");
     let tenant = if let Some(fixed) = &profile.fixed_tenant {
         fixed.as_str()
     } else {

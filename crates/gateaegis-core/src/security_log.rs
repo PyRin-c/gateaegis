@@ -1,5 +1,7 @@
 //! Bounded JSON Lines logging for locally enforced security decisions.
 
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
@@ -36,6 +38,20 @@ pub(crate) fn validate_destinations(config: &crate::config::Config) -> Result<()
     if let Some(gateaegis_platform::AdminEndpoint::UnixSocket { path }) = &config.admin {
         other.push((path.as_path(), 0));
     }
+    other.extend(
+        config
+            .listeners
+            .iter()
+            .filter_map(|listener| listener.unix_bind.as_deref().map(|path| (path, 0))),
+    );
+    if let Some(path) = config
+        .server
+        .inference
+        .as_ref()
+        .and_then(|config| config.ledger_path.as_deref())
+    {
+        other.push((path, 0));
+    }
     for log in config
         .server
         .access_log
@@ -64,7 +80,7 @@ pub(crate) fn validate_destinations(config: &crate::config::Config) -> Result<()
             ));
         }
         resolved_path(path)
-            .map(|path| (path, backups))
+            .map(|path| (comparison_path(path), backups))
             .map_err(|source| Error::Io {
                 context: "resolving log destination".into(),
                 source,
@@ -104,6 +120,115 @@ fn resolved_path(path: &Path) -> std::io::Result<PathBuf> {
         }
     }
     Ok(resolved)
+}
+
+fn comparison_path(path: PathBuf) -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) {
+        return PathBuf::from(path.to_string_lossy().to_lowercase());
+    }
+    path
+}
+
+/// Opens the final component directly and verifies it before any write or truncation.
+pub(crate) fn open_protected_file(path: &Path, mut options: OpenOptions) -> io::Result<File> {
+    match protected_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits())
+            .map_err(io::Error::other)?;
+        options.mode(0o600).custom_flags(flags);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    let named = protected_metadata(path)?;
+    check_protected_metadata(&opened)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if opened.dev() != named.dev() || opened.ino() != named.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "log file changed during open",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = named;
+    Ok(file)
+}
+
+fn protected_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    check_protected_metadata(&metadata)?;
+    Ok(metadata)
+}
+
+fn check_protected_metadata(metadata: &std::fs::Metadata) -> io::Result<()> {
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a direct regular log or key file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "log or key file must be owner-only",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_log_parent(path: &Path, allow_missing: bool) -> io::Result<()> {
+    let absolute = std::path::absolute(path)?;
+    for parent in absolute.ancestors().skip(1) {
+        match std::fs::metadata(parent) {
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "log parent must be a directory",
+                ));
+            }
+            Ok(metadata) if metadata.permissions().readonly() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "log directory is read-only",
+                ));
+            }
+            Ok(_) => {
+                #[cfg(unix)]
+                rustix::fs::accessat(
+                    rustix::fs::CWD,
+                    parent,
+                    rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+                    rustix::fs::AtFlags::EACCESS,
+                )?;
+                return Ok(());
+            }
+            Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "log directory unavailable",
+    ))
 }
 
 /// Startup-only destination and queue settings for security events.
@@ -156,6 +281,17 @@ pub(crate) fn tls_rejection(error: &std::io::Error) -> &'static str {
 }
 
 impl SecurityLogConfig {
+    pub(crate) fn preflight(&self) -> io::Result<()> {
+        check_log_parent(&self.path, true)?;
+        let mut options = OpenOptions::new();
+        options.append(true);
+        match open_protected_file(&self.path, options) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn sink(&self) -> AccessLogSink {
         AccessLogSink::AsyncFile {
             path: self.path.clone(),
@@ -181,6 +317,10 @@ impl SecurityLog {
 
     pub(crate) fn loss_counts(&self) -> (u64, u64) {
         self.0.loss_counts()
+    }
+
+    pub(crate) async fn drain(&self) {
+        self.0.drain_exclusive().await;
     }
 }
 

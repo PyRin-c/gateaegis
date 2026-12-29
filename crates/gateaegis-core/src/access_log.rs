@@ -259,28 +259,20 @@ pub(crate) enum FileLogKind {
 fn open_log_file(path: &Path, kind: FileLogKind, truncate: bool) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true);
+    if kind == FileLogKind::Security {
+        if truncate {
+            options.write(true);
+            let file = crate::security_log::open_protected_file(path, options)?;
+            file.set_len(0)?;
+            return Ok(file);
+        }
+        options.append(true);
+        return crate::security_log::open_protected_file(path, options);
+    }
     if truncate {
         options.write(true).truncate(true);
     } else {
         options.append(true);
-    }
-    if kind == FileLogKind::Security {
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) if !meta.is_file() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "security log requires a direct regular file",
-                ));
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
     }
     options.open(path)
 }
@@ -420,6 +412,7 @@ fn log_files() -> std::sync::MutexGuard<'static, LogFiles> {
 struct SyncFile {
     key: (PathBuf, usize),
     writer: Mutex<RotatingFileWriter>,
+    failures: std::sync::atomic::AtomicU64,
 }
 
 impl SyncFile {
@@ -449,6 +442,7 @@ impl SyncFile {
         Ok(Self {
             key,
             writer: Mutex::new(file),
+            failures: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -493,6 +487,7 @@ struct LogQueue {
     rejected: u64,
     write_failures: u64,
     clients: usize,
+    closing: bool,
     done: bool,
 }
 
@@ -533,14 +528,17 @@ impl AsyncFile {
                 path.display()
             )));
         }
-        registry.workers.retain(|entry| entry.strong_count() > 0);
+        registry
+            .workers
+            .retain(|entry| entry.upgrade().is_some_and(|worker| !worker.lock().done));
         for worker in registry.workers.iter().filter_map(Weak::upgrade) {
             if worker.overlaps(&path, backups) {
                 let mut state = worker.lock();
                 if state.done {
                     continue;
                 }
-                if worker.path != path
+                if kind == FileLogKind::Security
+                    || worker.path != path
                     || worker.kind != kind
                     || state.clients == 0
                     || &worker.sink != sink
@@ -604,6 +602,20 @@ impl AsyncFile {
         let state = self.0.lock();
         (state.rejected, state.write_failures)
     }
+
+    pub(crate) async fn drain_exclusive(&self) {
+        debug_assert_eq!(self.0.kind, FileLogKind::Security);
+        let worker = Arc::clone(&self.0);
+        {
+            let mut state = worker.lock();
+            state.closing = true;
+            worker.changed.notify_all();
+        }
+        let started = std::time::Instant::now();
+        let timeout = worker.drain;
+        let wait = tokio::task::spawn_blocking(move || worker.wait_for_drain(started));
+        let _ = tokio::time::timeout(timeout, wait).await;
+    }
 }
 
 // Check both directions without looping through every possible backup.
@@ -640,6 +652,12 @@ impl LogWorker {
 
     fn enqueue(&self, line: Option<Box<str>>) {
         let mut state = self.lock();
+        if state.closing {
+            if line.is_some() {
+                self.reject(state);
+            }
+            return;
+        }
         if let Some(value) = &line {
             let bytes = value.len() + 1;
             if state.records >= self.records || bytes > self.bytes - state.bytes {
@@ -680,7 +698,7 @@ impl LogWorker {
                     file.reopen();
                     state = self.lock();
                 }
-            } else if state.clients == 0 {
+            } else if state.clients == 0 || state.closing {
                 drop(state);
                 drop(file);
                 self.lock().done = true;
@@ -701,7 +719,7 @@ impl Drop for AsyncFile {
         let worker = &self.0;
         let mut state = worker.lock();
         state.clients -= 1;
-        if state.clients == 0 {
+        if state.clients == 0 && !state.closing {
             worker.changed.notify_one();
             drop(state);
             // Last Arc can be released by a response observer on a Tokio thread.
@@ -842,7 +860,13 @@ impl AccessLogger {
                     && let Ok(mut writer) = mtx.writer.lock()
                     && let Err(err) = writer.write_line(&line)
                 {
-                    report_write_failure(FileLogKind::Access, &err, 1);
+                    let failures = mtx
+                        .failures
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    if failures.is_power_of_two() {
+                        report_write_failure(FileLogKind::Access, &err, failures);
+                    }
                 }
             }
         }

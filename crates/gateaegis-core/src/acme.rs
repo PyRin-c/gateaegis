@@ -1265,7 +1265,7 @@ impl AcmeHttpClient {
                 .await
                 .map_err(|_| Error::ConfigValidation("ACME TLS handshake timed out".into()))?
                 .map_err(|source| Error::Io {
-                    context: format!("ACME TLS handshake with '{url}'"),
+                    context: format!("ACME TLS handshake with '{redacted}'"),
                     source,
                 })?;
             send_h1_request(TokioIo::new(tls_stream), req).await?

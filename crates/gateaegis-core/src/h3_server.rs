@@ -32,7 +32,7 @@ use tokio::task::JoinSet;
 use crate::body::{BodyError, RequestBody};
 use crate::handler::{ConnectionInfo, ErasedProxyHandler};
 use crate::metrics::ServerMetrics;
-use crate::moq::{MoqRelay, handle_moq_quic_connection};
+use crate::moq::{MoqRelay, handle_moq_quic_connection_with_security};
 use crate::proxy::EarlyHintsLinks;
 use crate::server::{ConnRuntime, DataPlaneSnapshot, dispatch_http_request, wait_shutdown};
 
@@ -221,14 +221,20 @@ async fn handle_h3_connection(
     };
 
     if tls_info.alpn.as_deref() == Some("moq-00") {
-        let live_tls = runtime
-            .snapshot
-            .load()
+        let snap = runtime.snapshot.load();
+        let live_tls = snap
             .listener_tls
             .get(&runtime.listener_id)
+            .filter(|tls| tls.moq_alpn)
             .cloned();
-        let Some(live_tls) = live_tls.filter(|t| t.moq_alpn) else {
+        let security = crate::security_log::SecurityContext {
+            generation: snap.generation,
+            ..security
+        };
+        drop(snap);
+        let Some(live_tls) = live_tls else {
             runtime.metrics.inc_handshake_failed();
+            security.deny("moq_disabled");
             conn.close(0x010au32.into(), b"moq-00 disabled on listener");
             return;
         };
@@ -236,11 +242,11 @@ async fn handle_h3_connection(
         // N4 & H10: Immediately verify `moq_drain` is not signaled AND that the current snapshot's
         // `moq_alpn`, `moq_policy`, AND `moq_trust_fingerprint` (client CAs, CRLs, TLS/PQC policy)
         // still match the trust context under which this handshake was authenticated!
+        let snap = runtime.snapshot.load();
+        let generation = snap.generation;
         let still_valid = !*moq_drain.borrow()
             && live_tls.moq_trust_fingerprint == accepted_moq_trust_fp
-            && runtime
-                .snapshot
-                .load()
+            && snap
                 .listener_tls
                 .get(&runtime.listener_id)
                 .is_some_and(|cur| {
@@ -248,8 +254,14 @@ async fn handle_h3_connection(
                         && cur.moq_policy == live_tls.moq_policy
                         && cur.moq_trust_fingerprint == accepted_moq_trust_fp
                 });
+        drop(snap);
         if !still_valid {
             runtime.metrics.inc_handshake_failed();
+            crate::security_log::SecurityContext {
+                generation,
+                ..security
+            }
+            .deny("moq_tls_policy_changed");
             conn.close(
                 0x010au32.into(),
                 b"moq-00 policy or trust revoked during reload",
@@ -262,7 +274,7 @@ async fn handle_h3_connection(
         runtime.metrics.record_handshake_success(&tls_info);
         let has_client_cert = tls_info.peer_chain_posture != gateaegis_tls::PeerChainPosture::None;
         let peer_spiffe_id = tls_info.peer_spiffe_id.clone();
-        handle_moq_quic_connection(
+        handle_moq_quic_connection_with_security(
             conn,
             runtime.listener_id.clone(),
             live_tls.moq_policy.clone(),
@@ -271,6 +283,7 @@ async fn handle_h3_connection(
             moq_relay,
             shutdown,
             moq_drain,
+            Some((Arc::clone(&runtime.metrics), generation)),
         )
         .await;
         return;
@@ -421,7 +434,9 @@ async fn handle_h3_request_stream(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string();
-            let referer = if req_head.headers().contains_key(http::header::REFERER) {
+            let referer = if snap.config.server.inference.is_none()
+                && req_head.headers().contains_key(http::header::REFERER)
+            {
                 "[redacted]".into()
             } else {
                 String::new()
@@ -446,7 +461,7 @@ async fn handle_h3_request_stream(
                 remote_addr: conn_info.peer_addr.ip().to_string(),
                 listener: conn_info.listener_id.clone(),
                 route_id: None,
-                host: req_head.uri().host().unwrap_or("").to_string(),
+                host: String::new(),
                 method: req_head.method().as_str().to_string(),
                 uri: req_head.uri().path().to_string(),
                 request_uri: req_uri,

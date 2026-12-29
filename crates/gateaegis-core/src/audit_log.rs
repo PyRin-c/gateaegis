@@ -27,6 +27,42 @@ pub struct AuditLogConfig {
     pub key_file: PathBuf,
 }
 
+impl AuditLogConfig {
+    pub(crate) fn preflight(&self) -> io::Result<()> {
+        let key = read_key(&self.key_file)?;
+        crate::security_log::check_log_parent(&self.path, false)?;
+        match open_journal(&self.path, false) {
+            Ok(mut file) => scan(&mut file, &key, None).map(|_| ()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            // A running server verifies its own journal. Reading its changing tail
+            // during a live preflight would race a concurrent append.
+            #[cfg(unix)]
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                Ok(())
+            }
+            #[cfg(windows)]
+            Err(error) if error.raw_os_error() == Some(32) => Ok(()), // ERROR_SHARING_VIOLATION
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn open_journal(path: &Path, create: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).append(true).create(create);
+    // Windows sharing rules enforce a single writer and disallow deletion while open.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    let file = crate::security_log::open_protected_file(path, options)?;
+    #[cfg(not(windows))]
+    fs2::FileExt::try_lock_exclusive(&file)?;
+    Ok(file)
+}
+
 #[derive(Clone, Copy, Serialize)]
 pub(crate) struct AuditActor {
     pub(crate) transport: &'static str,
@@ -149,27 +185,7 @@ impl AuditLog {
         gateaegis_tls::fill_os_random(&mut nonce)
             .map_err(|_| io::Error::other("audit session ID unavailable"))?;
         let session_id = format!("{:032x}", u128::from_be_bytes(nonce));
-        if config.path.is_symlink() {
-            return Err(invalid_data("audit destination must be a regular file"));
-        }
-        let mut options = OpenOptions::new();
-        options.read(true).append(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        // Windows sharing rules enforce a single writer and disallow deletion while open.
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            const FILE_SHARE_READ: u32 = 1;
-            options.share_mode(FILE_SHARE_READ);
-        }
-        let mut file = options.open(&config.path)?;
-        restricted_file(&file)?;
-        #[cfg(not(windows))]
-        fs2::FileExt::try_lock_exclusive(&file)?;
+        let mut file = open_journal(&config.path, true)?;
         let head = scan(&mut file, &key, None)?;
         let length = file.seek(io::SeekFrom::End(0))?;
         // Persist a newly created file's directory entry before admitting operations.
@@ -209,6 +225,36 @@ impl AuditLog {
             self.report_failure(&error);
             return Err(error);
         };
+        self.write_async(event, Some(permit)).await
+    }
+
+    // The caller holds a mutation permit for the whole operation, including its final write.
+    // Read-only requests and authentication failures cannot consume that capacity.
+    pub(crate) async fn append_mutation(self: &Arc<Self>, event: AuditEvent) -> io::Result<u64> {
+        self.write_async(event, None).await
+    }
+
+    pub(crate) async fn begin_mutation(self: &Arc<Self>, event: &mut AuditEvent) -> io::Result<()> {
+        let mut intent = event.clone();
+        intent.result = "started";
+        intent.reason = "authorized";
+        match self.append_mutation(intent).await {
+            Ok(sequence) => {
+                event.intent_sequence = Some(sequence);
+                Ok(())
+            }
+            Err(error) => {
+                event.reason = "audit_unavailable";
+                Err(error)
+            }
+        }
+    }
+
+    async fn write_async(
+        self: &Arc<Self>,
+        event: AuditEvent,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> io::Result<u64> {
         let timestamp_ms = crate::telemetry::now_unix_nanos() / 1_000_000;
         let logger = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
@@ -383,32 +429,15 @@ fn mac(
 }
 
 fn read_key(path: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
-    if path.is_symlink() {
-        return Err(invalid_data("audit key must be a regular file"));
-    }
-    let mut file = File::open(path)?;
-    restricted_file(&file)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    let mut file = crate::security_log::open_protected_file(path, options)?;
     if file.metadata()?.len() != 32 {
         return Err(invalid_data("audit key file must contain exactly 32 bytes"));
     }
     let mut key = Zeroizing::new(GENESIS);
     file.read_exact(key.as_mut())?;
     Ok(key)
-}
-
-fn restricted_file(file: &File) -> io::Result<()> {
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(invalid_data("audit key and journal must be regular files"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(invalid_data("audit key and journal must be owner-only"));
-        }
-    }
-    Ok(())
 }
 
 fn encode_tag(tag: &[u8; 32]) -> String {
@@ -484,16 +513,58 @@ mod tests {
             intent_sequence: None,
             http_status: None,
         };
-        log.append(event.clone()).await.expect("intent persisted");
+        let all_reads = log
+            .pending
+            .try_acquire_many(
+                log.pending
+                    .available_permits()
+                    .try_into()
+                    .expect("capacity"),
+            )
+            .expect("saturate reads");
+        assert!(log.append(event.clone()).await.is_err(), "read queue full");
+        log.append_mutation(event.clone())
+            .await
+            .expect("intent persisted despite saturation");
+        log.append_mutation(event.clone())
+            .await
+            .expect("completion capacity survives saturation");
+        drop(all_reads);
         {
             let mut journal = log.journal.lock().expect("journal lock");
             journal.file = File::open(&config.path).expect("read-only file");
         }
-        assert!(log.append(event.clone()).await.is_err());
-        assert!(log.append(event).await.is_err());
-        assert_eq!(log.failures(), 2);
+        assert!(log.append_mutation(event.clone()).await.is_err());
+        assert!(log.journal.lock().expect("journal").failed);
+        assert!(log.append_mutation(event).await.is_err());
+        assert_eq!(log.failures(), 3);
         let head = verify(&config.path, &config.key_file, None).expect("intact prefix");
-        assert!(head.starts_with("1:"));
+        assert!(head.starts_with("2:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_rejects_insecure_modes_and_file_aliases() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().expect("directory");
+        let cfg = test_config(dir.path());
+        std::fs::set_permissions(&cfg.key_file, std::fs::Permissions::from_mode(0o644))
+            .expect("insecure mode");
+        assert!(AuditLog::open(&cfg).is_err());
+        std::fs::set_permissions(&cfg.key_file, std::fs::Permissions::from_mode(0o600))
+            .expect("secure mode");
+        let alias = dir.path().join("link");
+        symlink(&cfg.key_file, &alias).expect("key symlink");
+        assert!(
+            AuditLog::open(&AuditLogConfig {
+                key_file: alias,
+                ..cfg.clone()
+            })
+            .is_err()
+        );
+        symlink(&cfg.key_file, &cfg.path).expect("journal symlink");
+        assert!(AuditLog::open(&cfg).is_err());
+        assert_eq!(std::fs::metadata(&cfg.key_file).expect("key").len(), 32);
     }
 
     #[tokio::test]

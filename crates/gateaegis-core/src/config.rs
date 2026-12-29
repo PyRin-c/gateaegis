@@ -3219,6 +3219,18 @@ impl Config {
     #[allow(clippy::too_many_lines)]
     pub fn preflight_check(&self) -> Result<PreflightReport, Error> {
         self.validate()?;
+        if let Some(config) = &self.server.audit_log {
+            config.preflight().map_err(|source| Error::Io {
+                context: "checking audit journal and key".into(),
+                source,
+            })?;
+        }
+        if let Some(config) = &self.server.security_log {
+            config.preflight().map_err(|source| Error::Io {
+                context: "checking security log destination".into(),
+                source,
+            })?;
+        }
         let mut diagnostics = Vec::new();
 
         for listener in &self.listeners {
