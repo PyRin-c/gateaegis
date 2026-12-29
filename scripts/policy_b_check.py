@@ -27,9 +27,8 @@ def check_tree(tree: str, banned: set[str]) -> tuple[int, list[str]]:
         packages.add(package)
         if name in banned:
             violations.add(f"banned crate: {package}")
-        if name == "rsa" or name.startswith("quantaegis-"):
-            if "hazmat" in features.split(","):
-                violations.add(f"forbidden feature: {package} / hazmat")
+        if (name == "rsa" or name.startswith("quantaegis-")) and "hazmat" in features.split(","):
+            violations.add(f"forbidden feature: {package} / hazmat")
     if not packages:
         raise ValueError("empty cargo tree")
     return len(packages), sorted(violations)
@@ -43,18 +42,28 @@ def check_target(target: str | None, banned: set[str], *, release: bool) -> bool
     ]
     if target:
         cmd += ["--target", target]
+    manifests = ["Cargo.toml"]
     if release:
         cmd += ["-p", "gateaegis", "--edges", "normal,build"]
     else:
         cmd += ["--workspace", "--all-features"]
-    tree = subprocess.check_output(cmd, cwd=ROOT, encoding="utf-8")
-    count, violations = check_tree(tree, banned)
+        # The extension resolves its own lockfile outside the CLI workspace.
+        manifests.append("python/Cargo.toml")
     label = target or "host"
-    for violation in violations:
-        print(f"{label}: {violation}", file=sys.stderr)
-    if not violations:
-        print(f"Policy B passed for {label} ({count} packages)")
-    return not violations
+    counts = []
+    passed = True
+    for manifest in manifests:
+        tree = subprocess.check_output(
+            [*cmd, "--manifest-path", manifest], cwd=ROOT, encoding="utf-8"
+        )
+        count, violations = check_tree(tree, banned)
+        counts.append(f"{manifest}: {count} packages")
+        for violation in violations:
+            print(f"{label} ({manifest}): {violation}", file=sys.stderr)
+            passed = False
+    if passed:
+        print(f"Policy B passed for {label} ({', '.join(counts)})")
+    return passed
 
 
 def main() -> int:

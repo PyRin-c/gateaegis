@@ -9,7 +9,7 @@ requires-python = ">=3.11"
 description = "GateAegis standalone CLI and in-process Python reverse proxy"
 readme = "python/README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "crates/gateaegis/LICENSE-webpki-roots"]
 
 [tool.setuptools]
 package-dir = {"" = "python"}

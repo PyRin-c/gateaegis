@@ -6,6 +6,7 @@ import os
 import weakref
 from collections.abc import Callable
 from concurrent.futures import Future
+from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
 from threading import Lock, Thread, get_ident
@@ -21,21 +22,31 @@ RequestHook = Callable[[Request], Response | Upstream | None]
 
 
 def _validate_hook(hook: RequestHook) -> None:
-    target = hook
-    while isinstance(target, partial):
-        target = target.func
-    if not callable(hook) or any(
-        inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn)
-        for fn in (target, type(target).__call__)
-    ):
-        raise TypeError("on_request must be a synchronous callable")
+    target: object = hook
+    seen: set[int] = set()
+    while callable(target) and id(target) not in seen:
+        seen.add(id(target))
+        if inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target):
+            break
+        if isinstance(target, partial):
+            target = target.func
+        elif inspect.isroutine(target):
+            return
+        else:
+            # __call__ can itself be a callable instance, including a cycle.
+            target = type(target).__call__
+    raise TypeError("on_request must be a synchronous callable")
 
 
 class _Hook:
     """The Python side owns the callable. Rust receives only a weak proxy."""
 
-    def __init__(self, callback: RequestHook) -> None:
+    def __init__(
+        self, callback: RequestHook, origin: ContextVar[object | None]
+    ) -> None:
         self.callback = callback
+        self.origin = origin
+        self.run_id = object()
         self.lock = Lock()
         self.threads: set[int] = set()
 
@@ -43,6 +54,7 @@ class _Hook:
         thread = get_ident()
         with self.lock:
             self.threads.add(thread)
+        token = self.origin.set(self.run_id)
         try:
             result = self.callback(request)
             # A sync wrapper can still return a native coroutine. Close it
@@ -52,6 +64,7 @@ class _Hook:
                 raise TypeError("on_request returned a coroutine")
             return result
         finally:
+            self.origin.reset(token)
             with self.lock:
                 self.threads.remove(thread)
 
@@ -71,6 +84,7 @@ class _Drain:
         self.addresses = server.addresses
         self.generation = server.generation
         self.done: Future[None] = Future()
+        self.has_waiter = False
 
 
 def proxy_config(upstream_port: int, *, bind: str = "127.0.0.1:8080") -> Config:
@@ -117,6 +131,11 @@ class Server:
         self._on_request = on_request
         self._server = NativeServer()
         self._lock = Lock()
+        # A hook may outlive its runtime. Only carry an opaque token into
+        # copied contexts so they cannot keep the server or callback alive.
+        self._origin: ContextVar[object | None] = ContextVar(
+            "gateaegis_run", default=None
+        )
         self._hook: _Hook | None = None
         self._drain: _Drain | None = None
 
@@ -125,13 +144,25 @@ class Server:
             return self._config
         return json.dumps(self._config, allow_nan=False)
 
+    def _check_origin(self) -> None:
+        origin = self._origin.get()
+        if origin is not None and (
+            self._hook is None or origin is not self._hook.run_id
+        ):
+            raise RuntimeError("request hook belongs to a previous server run")
+
     def start(self) -> Self:
         """Bind listeners and return once the server is ready."""
         source = self._source()
         with self._lock:
+            self._check_origin()
             if self._drain is not None:
                 raise RuntimeError("server is stopping")
-            hook = _Hook(self._on_request) if self._on_request is not None else None
+            hook = (
+                _Hook(self._on_request, self._origin)
+                if self._on_request is not None
+                else None
+            )
             self._server.start(
                 source, weakref.proxy(hook) if hook is not None else None
             )
@@ -142,6 +173,7 @@ class Server:
         """Re-read the file or current dict and return the published generation."""
         source = self._source()
         with self._lock:
+            self._check_origin()
             if self._drain is not None:
                 raise RuntimeError("server is stopping")
             return self._server.reload(source)
@@ -153,6 +185,7 @@ class Server:
         independent of the hooks can call stop(wait=True) to join the drain.
         """
         with self._lock:
+            self._check_origin()
             if self._hook is not None:
                 wait = self._hook.should_wait(wait)
             drain = self._drain
@@ -170,9 +203,11 @@ class Server:
                         self._drain = None
                         raise
                     return
+            if wait is not False:
+                drain.has_waiter = True
         if begin:
             self._finish_stop(drain)
-        elif wait is not False:
+        if wait is not False:
             drain.done.result()
 
     def _finish_stop(self, drain: _Drain) -> None:
@@ -187,8 +222,12 @@ class Server:
                         self._hook = None
         except BaseException as exc:
             drain.done.set_exception(exc)
-            raise
-        drain.done.set_result(None)
+            # A caller waiting on the Future will receive the error. Only an
+            # unattended background failure needs threading.excepthook.
+            if not drain.has_waiter:
+                raise
+        else:
+            drain.done.set_result(None)
 
     @property
     def running(self) -> bool:

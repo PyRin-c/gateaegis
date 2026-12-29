@@ -49,6 +49,26 @@ class PolicyBCheckTests(unittest.TestCase):
         self.assertIn(target, cmd)
         self.assertIn("normal,build", cmd)
         self.assertNotIn("--all-features", cmd)
+        cargo.assert_called_once()
+        self.assertNotIn("python/Cargo.toml", cmd)
+
+    @patch("policy_b_check.subprocess.check_output")
+    def test_python_lockfile_is_checked_for_each_target(self, cargo):
+        target = "x86_64-unknown-linux-gnu"
+        cargo.side_effect = ["gateaegis v1.0.0|", "ring v0.17.0|"]
+        with (
+            redirect_stdout(io.StringIO()) as output,
+            redirect_stderr(io.StringIO()) as errors,
+        ):
+            self.assertFalse(check_target(target, {"ring"}, release=False))
+        self.assertNotIn("Policy B passed", output.getvalue())
+        self.assertIn("python/Cargo.toml", errors.getvalue())
+        self.assertIn("banned crate: ring", errors.getvalue())
+        cmd = cargo.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--manifest-path") + 1], "python/Cargo.toml")
+        self.assertIn("--locked", cmd)
+        self.assertIn("--all-features", cmd)
+        self.assertIn(target, cmd)
 
     @patch("sys.argv", ["policy_b_check.py", "--release-target", "unsupported"])
     def test_missing_release_policy_fails(self):

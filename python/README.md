@@ -58,13 +58,15 @@ You can also use `Server("examples/gateaegis.python.toml", on_request=dispatch)`
 - `stop()` stops accepting new connections and gives in-flight requests the configured grace period to finish. By default the caller waits for shutdown, except when a Python hook is executing. In that case shutdown continues in the background so the hook can finish even if it is waiting for the caller.
 - Use `stop(wait=False)` to request shutdown from inside a hook. Calling `stop()` or `stop(wait=True)` directly in a hook raises `RuntimeError`. To wait for shutdown, use `with Server(...)` or call `stop(wait=True)` from a thread the hook does not depend on. Both also wait for a shutdown already in progress.
 - During shutdown, `running` is false. The last `addresses` and `generation` remain readable until shutdown finishes. Wait for completion before calling `start()` again. Both `start()` and `reload()` raise `RuntimeError` while the server is stopping.
+- If shutdown fails, callers waiting for it receive the exception. A background failure with no waiting caller is reported via `threading.excepthook`.
 - In an asyncio app, use `await asyncio.to_thread(server.start)` at startup and `await asyncio.to_thread(server.stop, wait=True)` at shutdown. Avoid binding the same port in multiple app workers.
 
 ### Request hooks
 
 With no hook, the data path stays in Rust. Supply a short, thread-safe synchronous `on_request` callback. Up to 16 callbacks may run concurrently per instance. Already running Python code can outlive the shutdown deadline.
 
-- `Server` rejects async functions, async generators and objects with an async `__call__` at registration, including those wrapped in `functools.partial`. If a synchronous hook returns a coroutine, the server closes it and reports an invalid return.
+- After a restart, a hook from the previous run cannot call `start()`, `reload()` or `stop()` on that server. These calls raise `RuntimeError`. If you delegate lifecycle calls to a thread pool, use `pool.submit(copy_context().run, server.stop)` with `copy_context` from `contextvars` to preserve this check. A worker without the hook's context acts as an independent caller.
+- `Server` checks nested `__call__` objects and `functools.partial` wrappers at registration. Async functions, async generator functions and circular chains of callables raise `TypeError`. If a synchronous hook returns a coroutine, the server closes it and reports an invalid return.
 - Inspect `request.method`, `host`, normalized `path`, `query`, `route_id` and `headers`. Headers are a list of lowercase name and byte value pairs. Request bodies stay in Rust.
 - Return `None` to continue, `Response(status, body)` for a UTF-8 text reply or, on proxy routes, `Upstream("id")` to choose a configured upstream.
 - Exceptions and invalid returns are reported to `sys.unraisablehook`. The proxy sends a generic HTTP 500 and skips forwarding.

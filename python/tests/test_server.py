@@ -14,10 +14,12 @@ import time
 import unittest
 import warnings
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
 from functools import partial
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.metadata import distribution
 from pathlib import Path
 from unittest.mock import patch
 
@@ -68,6 +70,22 @@ class ServerTests(unittest.TestCase):
     def setUp(self):
         self.origin = self.app()
         self.config = proxy_config(self.origin.server_port, bind="127.0.0.1:0")
+
+    def test_installed_wheel_includes_cli_notices(self):
+        package = distribution("gateaegis")
+        for name in ("LICENSE", "crates/gateaegis/LICENSE-webpki-roots"):
+            with self.subTest(name=name):
+                self.assertIn(name, package.metadata.get_all("License-File", []))
+                notice = next(
+                    p
+                    for p in package.files
+                    if str(p).endswith(f".dist-info/licenses/{name}")
+                )
+                original = Path(__file__).resolve().parents[2] / name
+                self.assertEqual(
+                    notice.read_text(encoding="utf-8"),
+                    original.read_text(encoding="utf-8"),
+                )
 
     def test_installed_cli_and_python_share_toml(self):
         """Exercise the executable installed by pip, even when cargo is on PATH."""
@@ -243,13 +261,32 @@ class ServerTests(unittest.TestCase):
             async def __call__(self, req):
                 return None
 
-        for hook in (function, generator, AsyncHook()):
+        class Nested:
+            __call__ = AsyncHook()
+
+        class Cyclic:
+            pass
+
+        cycle = Cyclic()
+        Cyclic.__call__ = cycle
+        for hook in (function, generator, AsyncHook(), Nested(), cycle):
             for candidate in (hook, partial(hook)):
                 with (
                     self.subTest(hook=candidate),
                     self.assertRaisesRegex(TypeError, "synchronous"),
                 ):
                     Server(self.config, on_request=candidate)
+
+    def test_nested_sync_hook_still_runs(self):
+        class Inner:
+            def __call__(self, req):
+                return Response(200, "nested")
+
+        class Outer:
+            __call__ = Inner()
+
+        with Server(self.config, on_request=partial(Outer())) as server:
+            self.assertEqual(request(server.addresses["http"]), (200, b"nested"))
 
     def test_coroutine_from_sync_hook_is_closed_and_reported(self):
         async def function(req):
@@ -325,10 +362,116 @@ class ServerTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=1) as pool:
             for path in ("/delegated", "/direct"):
                 with self.subTest(path=path), server:
+                    server.reload()
                     self.assertEqual(
                         request(server.addresses["http"], path), (200, b"done")
                     )
                     self.assertFalse(server.running)
+
+    def test_expired_hook_cannot_stop_a_restarted_server(self):
+        old_entered, new_entered = threading.Event(), threading.Event()
+        resume_old, resume_new = threading.Event(), threading.Event()
+        finished = threading.Event()
+        rejected = []
+
+        def dispatch(req):
+            if req.path == "/old":
+                old_entered.set()
+                try:
+                    if resume_old.wait(5):
+                        for options in ({"wait": False}, {}, {"wait": True}):
+                            try:
+                                server.stop(**options)
+                            except RuntimeError as exc:
+                                rejected.append(str(exc))
+                finally:
+                    finished.set()
+            if req.path == "/new":
+                new_entered.set()
+                resume_new.wait(5)
+            return Response(200, "ok")
+
+        self.config["server"] = {"graceful_shutdown_timeout_ms": 150}
+        with (
+            Server(self.config, on_request=dispatch) as server,
+            ThreadPoolExecutor(2) as pool,
+        ):
+            try:
+                old = pool.submit(request, server.addresses["http"], "/old")
+                self.assertTrue(old_entered.wait(5))
+                server.stop(wait=True)
+                with self.assertRaises(OSError):
+                    old.result(timeout=3)
+                server.start()
+                address = server.addresses["http"]
+                new = pool.submit(request, address, "/new")
+                self.assertTrue(new_entered.wait(5))
+                resume_old.set()
+                self.assertTrue(finished.wait(5))
+                self.assertEqual(len(rejected), 3)
+                self.assertTrue(all("previous server run" in msg for msg in rejected))
+                self.assertTrue(server.running)
+            finally:
+                resume_old.set()
+                resume_new.set()
+            self.assertEqual(new.result(timeout=5), (200, b"ok"))
+            self.assertEqual(request(address), (200, b"ok"))
+
+    def test_copied_hook_context_expires_only_on_restart(self):
+        contexts = []
+
+        def dispatch(req):
+            contexts.append(copy_context())
+            return Response(200, "ok")
+
+        with Server(self.config, on_request=dispatch) as server:
+            self.assertEqual(request(server.addresses["http"]), (200, b"ok"))
+            server.reload()
+            contexts[0].run(server.stop, wait=True)
+            server.start()
+            for operation in (server.start, server.reload, server.stop):
+                with self.assertRaisesRegex(RuntimeError, "previous server run"):
+                    contexts[0].run(operation)
+            self.assertTrue(server.running)
+
+    def test_stop_failure_reaches_only_the_waiter_or_thread_excepthook(self):
+        joined = threading.Event()
+
+        class JoinFuture(Future):
+            def result(self, timeout=None):
+                joined.set()
+                return super().result(timeout=5)
+
+        def fail():
+            worker.set_result(threading.current_thread())
+            if wait:
+                self.assertTrue(joined.wait(5))
+            raise failure
+
+        for wait in (True, False):
+            worker = Future()
+            failure = RuntimeError("stop failed")
+            with (
+                self.subTest(wait=wait),
+                patch("gateaegis.NativeServer") as native,
+                patch("gateaegis.Future", JoinFuture),
+                patch.object(threading, "excepthook") as report,
+            ):
+                native.return_value.stop.side_effect = fail
+                server = Server(self.config).start()
+                server.stop(wait=False)
+                thread = worker.result(timeout=5)
+                if wait:
+                    with self.assertRaises(RuntimeError) as raised:
+                        server.stop(wait=True)
+                    self.assertIs(raised.exception, failure)
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+                if wait:
+                    report.assert_not_called()
+                else:
+                    report.assert_called_once()
+                    self.assertIs(report.call_args.args[0].exc_value, failure)
 
     def test_hook_can_read_state_during_blocking_shutdown(self):
         entered = threading.Event()
