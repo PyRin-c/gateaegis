@@ -38,6 +38,8 @@ Signed-policy mode checks Ed25519 signatures and binds the raw policy bytes to a
 
 Managed audit journals detect missing, reordered, or altered segments and check the verified tail against an independent checkpoint. A required intent is persisted on both stores before publishing its management change. The operator investigates an unmatched intent after a crash or unavailable completion write. Keep checkpoint history outside the authority of the local journal writer. HMAC signing keys and trusted checkpoint state together define the integrity boundary. Storage denial can prevent administrative updates and startup, so the operations guide covers a separate recovery role and checks before resuming. [Audit journal operations](../audit-lifecycle.md)
 
+Signed migration and preflight inspect the revision floor before evaluating the candidate. Activation commits the approved revision before serving. The strict preset requires both logs. Use separate destinations for durable audit records and bounded security events, and retain the independent audit pins outside the policy deployer's control. [Combined deployment workflow](../guard-deployment.md)
+
 ```text
   [Untrusted Internet]
           │  (Boundary 1: Listener / TLS / QUIC / HTTP Parser)

@@ -201,7 +201,7 @@ async fn nginx_policy_matches_router_and_preserves_generation_until_recovery() {
 }
 
 #[test]
-fn nginx_route_access_log_override_replaces_global_masking() {
+fn nginx_route_access_log_override_inherits_global_masking() {
     let mut before = converted(
         r"
         http { server { listen 127.0.0.1:18443; server_name api.example.test;
@@ -214,6 +214,20 @@ fn nginx_route_access_log_override_replaces_global_masking() {
         Some(toml::from_str("redact_path = false").expect("unmasked override"));
     let guard = policy("enforce", "path_exact = '/'\nrequire_path_masking = true");
     assert!(guard.evaluate(&before).allowed);
+    assert!(guard.evaluate(&after).allowed);
+    assert!(
+        compare(&before, &after)
+            .expect("security comparison")
+            .changes
+            .iter()
+            .all(|change| change.control != "access_path_masking")
+    );
+    after
+        .server
+        .access_log
+        .as_mut()
+        .expect("global logger")
+        .redact_path = false;
     assert!(
         guard
             .evaluate(&after)
@@ -229,6 +243,162 @@ fn nginx_route_access_log_override_replaces_global_masking() {
                 && change.kind == ChangeKind::Weakened
                 && change.location.after_route == Some(0))
     );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn nginx_default_server_slash_redirect_agrees_with_guard_and_security_diff() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let auth = dir.path().join("users");
+    fs::write(&auth, "fixture:plain:fixture\n").expect("fixture user");
+    let source = r"
+        http {
+            server {
+                listen 127.0.0.1:0;
+                server_name first.test;
+                location = /private { return 200 first; }
+            }
+            server {
+                listen 127.0.0.1:0 default_server;
+                server_name fallback.test;
+                location / { return 200 fallback; }
+                EXTRA_LOCATION
+            }
+        }
+    ";
+    let before = converted(&source.replace("EXTRA_LOCATION", ""));
+    let location = format!(
+        r#"location /private/ {{
+            auth_basic fixture;
+            auth_basic_user_file "{}";
+            proxy_pass http://127.0.0.1:9;
+        }}"#,
+        auth.to_string_lossy().replace('\\', "/")
+    );
+    let after = converted(&source.replace("EXTRA_LOCATION", &location));
+    let guard = || {
+        AegisPolicy::from_toml_str(
+            "version=1\nmode='strict'\n[[scopes]]\nhost='unlisted.test'\npath_exact='/private'\nrequired_auth='basic'",
+        )
+        .expect("independent policy")
+    };
+    assert!(
+        guard()
+            .evaluate(&before)
+            .findings
+            .iter()
+            .any(|finding| finding.code == "route_authentication_required")
+    );
+    assert!(guard().evaluate(&after).allowed);
+
+    let original = before
+        .routes
+        .iter()
+        .position(|route| {
+            route.host == "fallback.test" && route.path_prefix.as_deref() == Some("/")
+        })
+        .expect("old default location");
+    let redirect = after
+        .routes
+        .iter()
+        .position(|route| route.path_prefix.as_deref() == Some("/private/"))
+        .expect("new slash redirect location");
+    let diff = compare(&before, &after).expect("security comparison");
+    for (control, kind) in [
+        ("local_authentication", ChangeKind::Improved),
+        ("nginx_slash_redirect", ChangeKind::Unknown),
+    ] {
+        assert!(diff.changes.iter().any(|change| {
+            change.control == control
+                && change.kind == kind
+                && change.location.before_route == Some(original)
+                && change.location.after_route == Some(redirect)
+        }));
+    }
+    assert!(matches!(
+        ServerBuilder::new(before.clone())
+            .with_aegis_policy(guard())
+            .build(),
+        Err(Error::AegisPolicy(_))
+    ));
+    let old = ServerBuilder::new(before)
+        .build()
+        .expect("build baseline")
+        .start()
+        .await
+        .expect("start baseline");
+    assert!(
+        request(
+            old.bound_listeners()[0].local_addr,
+            "unlisted.test",
+            "/private",
+            false
+        )
+        .await
+        .ends_with("fallback")
+    );
+    old.shutdown_gracefully().await.expect("stop baseline");
+    let new = ServerBuilder::new(after)
+        .with_aegis_policy(guard())
+        .build()
+        .expect("build guarded candidate")
+        .start()
+        .await
+        .expect("start candidate");
+    let address = new.bound_listeners()[0].local_addr;
+    assert!(
+        request(address, "first.test", "/private", false)
+            .await
+            .ends_with("first")
+    );
+    assert!(
+        request(address, "unlisted.test", "/private", false)
+            .await
+            .starts_with("HTTP/1.1 401 ")
+    );
+    let response = request(address, "unlisted.test", "/private?keep=1", true).await;
+    assert!(response.starts_with("HTTP/1.1 301 "), "{response}");
+    assert!(
+        response.contains(&format!(
+            "location: http://unlisted.test:{}/private/?keep=1\r\n",
+            address.port()
+        )),
+        "{response}"
+    );
+    new.shutdown_gracefully().await.expect("stop candidate");
+}
+
+#[test]
+fn nginx_security_diff_covers_multi_label_wildcard_against_native_baseline() {
+    let mut after = converted(
+        r"
+        server { listen 127.0.0.1:18443 default_server; server_name fallback.test;
+            return 200 fallback; }
+        server { listen 127.0.0.1:18443; server_name *.example.test;
+            return 200 wildcard; }
+        ",
+    );
+    let wildcard = after
+        .routes
+        .iter()
+        .position(|route| route.host == "*.example.test")
+        .expect("nginx wildcard route");
+    after.routes[wildcard].auth_basic =
+        Some(toml::from_str("users = {fixture = 'plain:fixture'}").expect("fixture auth"));
+    let mut before = after.clone();
+    for route in &mut before.routes {
+        route.nginx = None;
+        if route.host == "fallback.test" {
+            route.host = "*".into();
+        }
+    }
+    let diff = compare(&before, &after).expect("security comparison");
+    assert!(diff.changes.iter().any(|change| {
+        change.control == "local_authentication"
+            && change.kind == ChangeKind::Improved
+            && change.location.before_route == Some(0)
+            && change.location.after_route == Some(wildcard)
+    }));
 }
 
 #[test]

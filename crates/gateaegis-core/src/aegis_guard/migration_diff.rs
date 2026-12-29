@@ -6,7 +6,10 @@ use std::net::SocketAddr;
 use gateaegis_tls::{MinTlsVersion, TlsPolicySpec, TlsProfileKind};
 use serde::Serialize;
 
-use super::{Host, MAX_MATCH_WORK, MAX_PROBES, Scope, acl_points, path_representatives};
+use super::{
+    Host, MAX_MATCH_WORK, MAX_PROBES, RouteCandidate, Scope, acl_points, path_representatives,
+    route_candidates, route_hosts, unmasked,
+};
 use crate::Error;
 use crate::access_log::AccessLogConfig;
 use crate::acl::CompiledAccessList;
@@ -104,10 +107,32 @@ impl<'a> Snapshot<'a> {
             .map_or(&[], Vec::as_slice)
     }
 
-    fn winner(&self, listener: Option<&ListenerConfig>, host: &str, path: &str) -> Option<usize> {
+    fn candidates(&self, listener: Option<&ListenerConfig>, host: &str) -> Vec<RouteCandidate<'_>> {
+        let Some(listener) = listener else {
+            return Vec::new();
+        };
+        route_candidates(
+            self.config,
+            &self.router,
+            &listener.id,
+            host,
+            self.listener_routes(Some(listener)),
+        )
+    }
+
+    fn nginx(&self, listener: Option<&ListenerConfig>) -> bool {
+        listener.is_some_and(|listener| self.router.is_nginx_listener(&listener.id))
+    }
+
+    fn winner(
+        &self,
+        listener: Option<&ListenerConfig>,
+        host: &str,
+        path: &str,
+    ) -> Option<(usize, bool)> {
         self.router
             .match_compiled(&listener?.id, host, path)
-            .map(|route| route.config_index)
+            .map(|route| (route.config_index, route.nginx_slash_redirect(path)))
     }
 }
 
@@ -238,7 +263,11 @@ impl Compare<'_> {
                 ChangeKind::Unknown,
             );
         }
-        self.logging(location, old.access_log.as_ref(), new.access_log.as_ref());
+        self.logging(
+            location,
+            (old.access_log.as_ref(), None),
+            (new.access_log.as_ref(), None),
+        );
         if old.trusted_proxies != new.trusted_proxies {
             // Changing the trusted peers can alter which client address the ACL sees.
             self.add(location, "trusted_proxy_identity", ChangeKind::Unknown);
@@ -362,17 +391,25 @@ impl Compare<'_> {
             .chain(new_routes)
             .map(|(i, r, h)| (*i, *r, h.clone()))
             .collect();
-        let hosts = Host::Any.representatives(&union);
+        let old_nginx = self.before.nginx(old);
+        let new_nginx = self.after.nginx(new);
+        let hosts = route_hosts(
+            &Host::Any,
+            &union,
+            old_nginx || new_nginx,
+            old.is_some() && new.is_some() && old_nginx != new_nginx,
+        );
         let scope = all_paths();
         let mut pairs = HashSet::new();
         for host in hosts {
             if !self.spend(count) {
                 return false;
             }
-            let applicable: Vec<_> = union
+            let mut applicable = self.before.candidates(old, &host);
+            applicable.extend(self.after.candidates(new, &host));
+            let has_regex = applicable
                 .iter()
-                .filter_map(|(i, r, h)| h.rank(&host).map(|rank| (*i, *r, rank)))
-                .collect();
+                .any(|r| r.config.path_regex.is_some() || r.config.path_regex_ci.is_some());
             let cost = applicable.len().max(1);
             let Ok(probes) =
                 path_representatives(&scope, &applicable, (self.budget / cost).min(MAX_PROBES))
@@ -386,22 +423,25 @@ impl Compare<'_> {
             if !probes.complete {
                 self.add(location, "path_partition", ChangeKind::Unknown);
             }
-            if applicable
-                .iter()
-                .any(|(_, r, _)| r.path_regex.is_some() || r.path_regex_ci.is_some())
-            {
+            if has_regex {
                 // Concrete witnesses remain valid. The probes do not cover arbitrary regex intersections.
                 self.add(location, "regex_route_coverage", ChangeKind::Unknown);
             }
             for (path, _) in probes.paths {
                 let before_route = self.before.winner(old, &host, &path);
                 let after_route = self.after.winner(new, &host, &path);
-                if pairs.insert((before_route, after_route)) {
-                    self.route_pair(ChangeLocation {
-                        before_route,
-                        after_route,
-                        ..location
-                    });
+                let at = ChangeLocation {
+                    before_route: before_route.map(|(index, _)| index),
+                    after_route: after_route.map(|(index, _)| index),
+                    ..location
+                };
+                if before_route.is_some_and(|(_, redirect)| redirect)
+                    != after_route.is_some_and(|(_, redirect)| redirect)
+                {
+                    self.add(at, "nginx_slash_redirect", ChangeKind::Unknown);
+                }
+                if pairs.insert((at.before_route, at.after_route)) {
+                    self.route_pair(at);
                 }
             }
         }
@@ -430,8 +470,8 @@ impl Compare<'_> {
         let new_global = self.after.config.server.access_log.as_ref();
         self.logging(
             location,
-            old.access_log.as_ref().or(old_global),
-            new.access_log.as_ref().or(new_global),
+            (old.access_log.as_ref().or(old_global), old_global),
+            (new.access_log.as_ref().or(new_global), new_global),
         );
         self.upstream_tls(location, old, new);
     }
@@ -514,8 +554,8 @@ impl Compare<'_> {
     fn logging(
         &mut self,
         location: ChangeLocation,
-        old: Option<&AccessLogConfig>,
-        new: Option<&AccessLogConfig>,
+        (old, old_global): (Option<&AccessLogConfig>, Option<&AccessLogConfig>),
+        (new, new_global): (Option<&AccessLogConfig>, Option<&AccessLogConfig>),
     ) {
         let old = old.filter(|l| l.enabled);
         let new = new.filter(|l| l.enabled);
@@ -525,8 +565,8 @@ impl Compare<'_> {
         self.stronger(
             location,
             "access_path_masking",
-            old.is_none_or(|l| l.redact_path),
-            new.is_none_or(|l| l.redact_path),
+            !unmasked(old, old_global),
+            !unmasked(new, new_global),
         );
         if old.zip(new).is_some_and(|(old, new)| {
             old.min_status != new.min_status

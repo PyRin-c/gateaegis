@@ -12,11 +12,12 @@ use gateaegis_core::migrate_nginx::{
 };
 use serde::Serialize;
 
+use crate::policy::{LoadError, LoadedPolicy, PolicyArgs};
+
 #[derive(Args, Debug)]
 pub(crate) struct Options {
-    /// Independently managed Aegis Guard policy applied to the generated configuration.
-    #[arg(long)]
-    aegis_policy: Option<PathBuf>,
+    #[command(flatten)]
+    policy: PolicyArgs,
     /// Trusted GateAegis TOML baseline representing protections before migration.
     #[arg(long, visible_alias = "security-baseline")]
     baseline: Option<PathBuf>,
@@ -27,7 +28,7 @@ pub(crate) struct Options {
 
 impl Options {
     pub(crate) const fn enabled(&self) -> bool {
-        self.json || self.aegis_policy.is_some() || self.baseline.is_some()
+        self.json || self.policy.is_configured() || self.baseline.is_some()
     }
 }
 
@@ -113,6 +114,12 @@ impl Report {
             eprintln!("  line {} [Unknown] {}", unknown.line, unknown.code);
         }
         if let Some(policy) = &self.aegis_guard {
+            if let Some(identity) = &policy.verified {
+                eprintln!(
+                    "Aegis Guard signature verified id={} revision={} key_id={} sha256={}",
+                    identity.id, identity.revision, identity.key_id, identity.sha256
+                );
+            }
             eprintln!(
                 "Aegis Guard mode={:?} allowed={}",
                 policy.mode, policy.allowed
@@ -173,15 +180,14 @@ fn prepare(
     options: &Options,
     report: &mut Report,
 ) -> Result<ExitCode, &'static str> {
-    let policy = options
-        .aegis_policy
-        .as_deref()
-        .map(AegisPolicy::load_file)
-        .transpose()
-        .map_err(|err| {
+    let policy = options.policy.try_load().map_err(|err| match err {
+        LoadError::Unsigned(err) => {
             report.policy_scope = err.scope;
             err.code
-        })?;
+        }
+        LoadError::Signed(err) => err.code,
+        LoadError::MissingSignatureInputs => "policy_signature_inputs_required",
+    })?;
     let baseline = options
         .baseline
         .as_deref()
@@ -192,7 +198,11 @@ fn prepare(
     let (migration, unknowns) =
         migrate_nginx_with_security_coverage(&source).map_err(|_| "nginx_conversion_failed")?;
     report.nginx_unknowns = unknowns;
-    report.assess(&migration, policy.as_ref(), baseline.as_ref())?;
+    report.assess(
+        &migration,
+        policy.as_ref().map(LoadedPolicy::policy),
+        baseline.as_ref(),
+    )?;
     if strict && migration.has_manual_actions() {
         return Err("migration_manual_action_required");
     }
@@ -205,19 +215,17 @@ fn prepare(
         return Ok(ExitCode::from(super::POLICY_REJECTED));
     }
     if let Some(path) = output {
-        if let Ok(destination) = path.canonicalize()
-            && [
-                Some(input),
-                options.aegis_policy.as_deref(),
-                options.baseline.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|source| {
-                source
-                    .canonicalize()
-                    .is_ok_and(|source| destination == source)
-            })
+        if options.policy.is_output_conflict(path)
+            || (path.canonicalize().is_ok_and(|destination| {
+                [Some(input), options.baseline.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|source| {
+                        source
+                            .canonicalize()
+                            .is_ok_and(|source| destination == source)
+                    })
+            }))
         {
             return Err("migration_output_conflicts_with_input");
         }

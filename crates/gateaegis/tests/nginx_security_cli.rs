@@ -229,6 +229,10 @@ protocol = "https"
 tls_profile = "baseline"
 certificates = ["old"]
 client_auth_trust_bundle = "fixture-sensitive-4741.client.pem"
+[[listeners]]
+id = "retired-listener"
+bind = "127.0.0.1:18444"
+protocol = "http"
 [tls_profiles.baseline]
 [[certificates]]
 id = "old"
@@ -252,6 +256,11 @@ action = {type = "proxy", upstream = "origin"}
 listener = "old"
 host = "api.example.test"
 path_exact = "/retired"
+action = {type = "fixed_response", status = 200, body = "fixture-sensitive-4741"}
+[[routes]]
+listener = "retired-listener"
+host = "*"
+path_prefix = "/"
 action = {type = "fixed_response", status = 200, body = "fixture-sensitive-4741"}
 "#;
 const CANDIDATE: &str = r"
@@ -318,6 +327,14 @@ fn nginx_security_cli_diff_uses_effective_protections_and_masks_values() -> io::
             .any(|change| change["control"] == "local_authentication"
                 && change["before_route"] == 0
                 && change["after_route"] == 1)
+    );
+    assert!(
+        changes.iter().any(|change| {
+            change["control"] == "winning_route_matcher"
+                && change["before_route"] == 1
+                && change["after_route"] == 3
+        }),
+        "the old exact route now selects the nginx server fallback"
     );
     let human = migrate(
         path,

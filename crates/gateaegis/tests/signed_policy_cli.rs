@@ -243,6 +243,90 @@ fn signed_cli_management_check_and_diff_never_advance_revision() {
     assert!(!cli.0.path().join("invalid.sig").exists());
 }
 
+#[test]
+fn signed_nginx_migration_gates_output_without_advancing_revision() {
+    let cli = Cli::new();
+    cli.write(
+        "policy.toml",
+        b"version=1\nmode='strict'\n[[scopes]]\nhost='unlisted.test'\npath_exact='/private'\nrequired_auth='basic'\n",
+    );
+    cli.write(
+        "nginx.conf",
+        br"http { server {
+            listen 127.0.0.1:18080 default_server;
+            server_name fallback.test;
+            location = /private {
+                auth_basic fixture; auth_basic_user_file users; return 200 test;
+            }
+        } }",
+    );
+    let identity = cli.sign("policy.sig", "42");
+    let state = cli.read("state/revisions.jsonl");
+    let args = ["migrate", "nginx", "nginx.conf", "--json"];
+    let migrate = |destination| [args.as_slice(), SIGNED, &["--output", destination]].concat();
+    let generated = cli.ok(&migrate("candidate.toml"));
+    assert_eq!(generated["aegis_guard"]["verified"], identity);
+    let checked = cli.ok(&[
+        &[
+            "check",
+            "--config",
+            "candidate.toml",
+            "--syntax-only",
+            "--json",
+        ][..],
+        SIGNED,
+    ]
+    .concat());
+    assert_eq!(checked["aegis_guard"], generated["aegis_guard"]);
+    let candidate = cli.read("candidate.toml");
+    let signature = cli.read("policy.sig");
+    for destination in [
+        "policy.sig",
+        "state/unexpected.toml",
+        "trust/unexpected.toml",
+    ] {
+        let conflict = cli.run(&migrate(destination));
+        assert_eq!(conflict.status.code(), Some(1));
+        let report: Value = serde_json::from_slice(&conflict.stdout).expect("conflict JSON");
+        assert_eq!(report["error"], "migration_output_conflicts_with_input");
+    }
+    assert_eq!(cli.read("policy.sig"), signature);
+    assert!(!cli.0.path().join("state/unexpected.toml").exists());
+    assert!(!cli.0.path().join("trust/unexpected.toml").exists());
+
+    let policy = cli.read("policy.toml");
+    cli.write(
+        "policy.toml",
+        &[&policy[..], b"# changed after signing\n"].concat(),
+    );
+    let invalid = cli.run(&migrate("candidate.toml"));
+    assert_eq!(invalid.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&invalid.stdout).expect("signature JSON");
+    assert_eq!(report["status"], "error");
+    assert!(
+        report["error"]
+            .as_str()
+            .expect("signature error")
+            .starts_with("policy_signature_")
+    );
+    assert_eq!(cli.read("candidate.toml"), candidate);
+
+    cli.write("policy.toml", &policy);
+    let raw = String::from_utf8(cli.read("nginx.conf")).expect("synthetic nginx source");
+    cli.write(
+        "nginx.conf",
+        raw.replace("auth_basic fixture; auth_basic_user_file users; ", "")
+            .as_bytes(),
+    );
+    let rejected = cli.run(&migrate("candidate.toml"));
+    assert_eq!(rejected.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&rejected.stdout).expect("refusal JSON");
+    assert_eq!(report["aegis_guard"]["verified"], identity);
+    assert_eq!(report["aegis_guard"]["allowed"], false);
+    assert_eq!(cli.read("candidate.toml"), candidate);
+    assert_eq!(cli.read("state/revisions.jsonl"), state);
+}
+
 struct Running(Child);
 
 impl Drop for Running {

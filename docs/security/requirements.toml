@@ -206,6 +206,7 @@ implementation = [
   "crates/gateaegis-core/src/server.rs",
   "crates/gateaegis-core/src/admin.rs",
   "crates/gateaegis/src/policy.rs",
+  "crates/gateaegis/src/migration_security.rs",
   "crates/gateaegis/src/fleet.rs",
 ]
 tests = [
@@ -217,6 +218,8 @@ tests = [
   "crates/gateaegis-core/tests/signed_policy.rs::key_rotation_revocation_and_forward_rollback_keep_revision_floor",
   "crates/gateaegis/tests/signed_policy_cli.rs::signed_cli_management_check_and_diff_never_advance_revision",
   "crates/gateaegis/tests/signed_policy_cli.rs::signed_cli_run_activation_advances_state_and_survives_restart",
+  "crates/gateaegis/tests/signed_policy_cli.rs::signed_nginx_migration_gates_output_without_advancing_revision",
+  "crates/gateaegis/tests/preset_cli.rs::signed_strict_preset_audits_conditional_refusals_across_segments",
   "crates/gateaegis/src/fleet_signed_policy_tests.rs::fleet::signed_policy_tests::signed_fleet_refusal_restores_disk_and_reports_active_policy",
   "crates/gateaegis/src/fleet_signed_policy_tests.rs::fleet::signed_policy_tests::signed_fleet_does_not_resume_an_ambiguous_switch_after_restart",
 ]
@@ -242,6 +245,7 @@ tests = [
   "crates/gateaegis/tests/preset_cli.rs::preset_preflight_refuses_invalid_resources_and_recovers",
   "crates/gateaegis/tests/preset_cli.rs::inference_preset_detects_missing_admission_and_weaker_entitlements",
   "crates/gateaegis/tests/preset_cli.rs::preset_matrix_runs_with_tls_and_enforces_controls_on_loopback",
+  "crates/gateaegis/tests/preset_cli.rs::signed_strict_preset_audits_conditional_refusals_across_segments",
 ]
 evidence = "cargo test --workspace --all-targets --locked"
 scope = "Local preset generation, configured ingress selectors and synthetic HTTPS, JWT, mTLS and inference traffic. Production trust material, network reachability and alternate ingress require deployment verification."
@@ -269,6 +273,7 @@ tests = [
   "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::managed_checkpoint_failure_refuses_admin_mutation",
   "crates/gateaegis/tests/audit_lifecycle_cli.rs::legacy_and_managed_cli_verify_export_rotate_archive_restore",
   "crates/gateaegis/src/fleet_audit_tests.rs::fleet::audit_tests::confirmed_audit_503_restores_staged_file_and_preserves_generation",
+  "crates/gateaegis/tests/preset_cli.rs::signed_strict_preset_audits_conditional_refusals_across_segments",
 ]
 evidence = "cargo test --workspace --all-targets --locked"
 scope = "Synthetic audit keys, temporary storage, loopback Admin API, and a controlled clock. Independent storage permissions, durability and snapshot policy require deployment controls."
@@ -290,9 +295,12 @@ tests = [
   "crates/gateaegis/tests/nginx_security_cli.rs::nginx_security_cli_errors_and_manual_actions_keep_destination",
   "crates/gateaegis/tests/nginx_security_cli.rs::nginx_security_cli_diff_uses_effective_protections_and_masks_values",
   "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_policy_matches_router_and_preserves_generation_until_recovery",
-  "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_route_access_log_override_replaces_global_masking",
+  "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_route_access_log_override_inherits_global_masking",
   "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_security_diff_flags_incomplete_upstream_verification_and_analysis_limits",
   "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_policy_distinguishes_nonempty_and_empty_carbon_listener_client_ca",
+  "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_default_server_slash_redirect_agrees_with_guard_and_security_diff",
+  "crates/gateaegis-core/tests/nginx_policy_migration.rs::nginx_security_diff_covers_multi_label_wildcard_against_native_baseline",
+  "crates/gateaegis/tests/signed_policy_cli.rs::signed_nginx_migration_gates_output_without_advancing_revision",
 ]
 evidence = "cargo test --workspace --all-targets --locked"
 scope = "NG-2 through NG-4. Declarative HTTP settings and local loopback evidence. Operators verify source nginx behavior and protect the baseline, policy and provisioned assets."

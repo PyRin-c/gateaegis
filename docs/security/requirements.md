@@ -22,6 +22,8 @@
 
 ## Reproduce the CI checks
 
+The combined SEC-010 through SEC-013 checks cover signed nginx migration, default-server routing and slash redirects, and conditional reload refusals under a signed strict preset across audit rotation. [Combined deployment workflow](../guard-deployment.md)
+
 Run from a clean checkout with Rust, Git and Python 3.11 or newer.
 
 ```sh

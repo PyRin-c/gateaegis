@@ -12,9 +12,15 @@ use std::time::Duration;
 use base64ct::{Base64UrlUnpadded, Encoding as _};
 use bytes::Bytes;
 use gateaegis_core::acme::local::{Authority, Purpose};
+use gateaegis_core::admin::{AdminClient, config_digest};
 use gateaegis_core::aegis_guard::AegisPolicy;
+use gateaegis_core::audit_log::AuditLifecycleConfig;
 use gateaegis_core::config::Config;
 use gateaegis_core::server::{ServerBuilder, ServerHandle};
+use gateaegis_core::signed_policy::{
+    PolicyPrecondition, RevisionState, TrustStore, VerifiedPolicy,
+};
+use gateaegis_platform::AdminEndpoint;
 use gateaegis_tls::{
     LoadedCertificate, TlsPolicySpec, build_tcp_client_config, load_certificate_from_files,
     load_client_identity_from_files, load_trust_roots_from_pem_file, parse_sni_server_name,
@@ -715,4 +721,231 @@ async fn preset_matrix_runs_with_tls_and_enforces_controls_on_loopback() {
         gateway.shutdown_gracefully().await.unwrap();
     }
     origin.shutdown_gracefully().await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn signed_strict_preset_audits_conditional_refusals_across_segments() {
+    let fixture = Fixture::new();
+    let origin = fixture.origin().await;
+    fixture.generate("strict", origin.bound_listeners()[0].local_addr);
+    for name in ["journal", "pins", "trust", "state"] {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(fixture.path(name)).unwrap();
+    }
+    let policy_path = "strict/aegis-policy.toml";
+    fixture.cli(&["policy", "trust", "--trust", "trust", "init"], 0);
+    fixture.cli(
+        &["policy", "init-state", "--state", "state", "--id", "edge"],
+        0,
+    );
+    fixture.cli(
+        &[
+            "policy",
+            "keygen",
+            "--private-key",
+            "private",
+            "--public-key",
+            "public",
+        ],
+        0,
+    );
+    fixture.cli(
+        &[
+            "policy",
+            "trust",
+            "--trust",
+            "trust",
+            "add",
+            "--public-key",
+            "public",
+        ],
+        0,
+    );
+    let signed = fixture.cli(
+        &[
+            "policy",
+            "sign",
+            "--policy",
+            policy_path,
+            "--private-key",
+            "private",
+            "--signature",
+            "policy.sig",
+            "--id",
+            "edge",
+            "--revision",
+            "7",
+        ],
+        0,
+    );
+    let identity: Value = serde_json::from_slice(&signed.stdout).unwrap();
+    let flags = [
+        "--require-signed-policy",
+        "--aegis-policy",
+        policy_path,
+        "--aegis-policy-signature",
+        "policy.sig",
+        "--aegis-policy-trust",
+        "trust",
+        "--aegis-policy-state",
+        "state",
+    ];
+
+    let mut config = Config::load_file(&fixture.path("strict/gateaegis.toml")).unwrap();
+    let token_file = fixture.path("admin.token");
+    config.admin = Some(AdminEndpoint::LoopbackToken {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        token_file: token_file.clone(),
+    });
+    let audit = config.server.audit_log.as_mut().unwrap();
+    audit.path = fixture.path("journal/audit.jsonl");
+    audit.lifecycle = Some(Box::new(AuditLifecycleConfig {
+        max_segment_bytes: 8_704,
+        max_age_seconds: 3_600,
+        checkpoint_file: fixture.path("pins/current"),
+        archive_directory: None,
+        retain_seconds: None,
+        key_history: Vec::new(),
+    }));
+    let config_path = "strict/gateaegis.toml";
+    let config_bytes = toml::to_string_pretty(&config).unwrap();
+    fixture.write(config_path, &config_bytes);
+    let pin = fixture.cli(&["audit", "--config", config_path, "initialize"], 0);
+    let pin = String::from_utf8(pin.stdout).unwrap();
+    let check = ["check", "--config", config_path];
+    let preflight = fixture.json(&[check.as_slice(), &flags].concat(), 0);
+    assert_eq!(preflight["aegis_guard"]["verified"], identity);
+
+    let mut weaker = config.clone();
+    weaker.server.audit_log = None;
+    let weaker = toml::to_string_pretty(&weaker).unwrap();
+    fixture.write("weaker.toml", &weaker);
+    let checked = fixture.json(
+        &[&["check", "--config", "weaker.toml"][..], &flags].concat(),
+        2,
+    );
+    assert!(
+        checked["aegis_guard"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["code"] == "audit_log_required")
+    );
+    fixture.cli(
+        &[&["run", "--config", "weaker.toml"][..], &flags].concat(),
+        2,
+    );
+
+    let verified = VerifiedPolicy::load(
+        &fixture.path(policy_path),
+        &fixture.path("policy.sig"),
+        TrustStore::new(fixture.path("trust")),
+        RevisionState::new(fixture.path("state")),
+    )
+    .unwrap();
+    let gateway = ServerBuilder::new(config)
+        .with_config_path(fixture.path(config_path))
+        .with_signed_aegis_policy(verified)
+        .build_with_preflight()
+        .unwrap()
+        .0
+        .start()
+        .await
+        .unwrap();
+    let client = AdminClient::new(AdminEndpoint::LoopbackToken {
+        bind: gateway.bound_admin().unwrap().local_addr.unwrap(),
+        token_file,
+    })
+    .unwrap();
+    let live = client.healthz().await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&live.verified_policy).unwrap(),
+        identity
+    );
+    let policy = live.verified_policy.clone().unwrap();
+    let expected = PolicyPrecondition {
+        identity: policy.clone(),
+        instance: live.policy_instance.clone(),
+    };
+    let mut mismatch = expected.clone();
+    mismatch.identity.revision += 1;
+    let digest = config_digest(config_bytes.as_bytes());
+    for _ in 0..12 {
+        let refusal = client
+            .reload_if_current_with_policy(live.generation, digest.clone(), mismatch.clone())
+            .await;
+        assert!(
+            matches!(refusal, Err(gateaegis_core::Error::PolicyIdentityChanged { active_generation }) if active_generation == live.generation)
+        );
+    }
+    fixture.write(config_path, &weaker);
+    let refusal = client
+        .reload_if_current_with_policy(live.generation, config_digest(weaker.as_bytes()), expected)
+        .await;
+    assert!(
+        matches!(refusal, Err(gateaegis_core::Error::AdminPolicyRejected { active_generation }) if active_generation == live.generation)
+    );
+    assert_eq!(client.healthz().await.unwrap(), live);
+    let token = fixture.jwt("test-team", AUDIENCE);
+    assert_eq!(
+        fixture.request(&gateway, true, Some(&token), "/", "").await,
+        Some(StatusCode::OK)
+    );
+    fixture.write(config_path, config_bytes);
+    gateway.shutdown_gracefully().await.unwrap();
+    origin.shutdown_gracefully().await.unwrap();
+
+    let inspected = fixture.cli(&["audit", "--config", config_path, "inspect"], 0);
+    let inspection: Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    assert_eq!(inspection["checkpoint_status"], "matched");
+    assert_eq!(inspection["incomplete_intents"], 0);
+    assert!(inspection["sealed_segments"].as_u64().unwrap() > 0);
+    let checked = fixture.cli(
+        &[
+            "verify-audit",
+            "--config",
+            config_path,
+            "--checkpoint",
+            pin.trim(),
+        ],
+        0,
+    );
+    assert_eq!(
+        String::from_utf8(checked.stdout).unwrap().trim(),
+        inspection["head"]
+    );
+
+    let label = format!("{}@{}:{}", policy.id, policy.revision, policy.key_id);
+    let mut audit_records = Vec::new();
+    for entry in fs::read_dir(fixture.path("journal")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "jsonl") {
+            let text = fs::read_to_string(path).unwrap();
+            audit_records.extend(
+                text.lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap()),
+            );
+        }
+    }
+    for reason in [
+        "aegis_policy_passed",
+        "aegis_policy_identity_changed",
+        "aegis_policy_rejected",
+    ] {
+        assert!(
+            audit_records.iter().any(|record| {
+                record["record"]["reason"] == reason && record["record"]["target_id"] == label
+            }),
+            "missing audited {reason}"
+        );
+    }
+    let security = fs::read_to_string(fixture.path("security.jsonl")).unwrap();
+    assert!(security.contains("aegis_policy_identity_changed"));
+    assert!(security.contains("aegis_policy_rejected"));
 }

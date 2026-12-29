@@ -1,10 +1,10 @@
 //! CLI for independently administered Aegis Guard policy signing and verification.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
-use gateaegis_core::aegis_guard::AegisPolicy;
+use gateaegis_core::aegis_guard::{AegisPolicy, PolicyInputError};
 use gateaegis_core::server::ServerBuilder;
 use gateaegis_core::signed_policy::{
     RevisionState, SignedPolicyError, TrustStore, VerifiedPolicy, export_public_key,
@@ -38,6 +38,12 @@ pub(super) enum LoadedPolicy {
     Signed(Box<VerifiedPolicy>),
 }
 
+pub(super) enum LoadError {
+    Unsigned(PolicyInputError),
+    Signed(SignedPolicyError),
+    MissingSignatureInputs,
+}
+
 impl LoadedPolicy {
     pub(super) fn policy(&self) -> &AegisPolicy {
         match self {
@@ -55,7 +61,57 @@ impl LoadedPolicy {
 }
 
 impl PolicyArgs {
+    pub(super) const fn is_configured(&self) -> bool {
+        self.aegis_policy.is_some() || self.require_signed_policy
+    }
+
+    pub(super) fn is_output_conflict(&self, path: &Path) -> bool {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let resolved_parent = parent.canonicalize().ok();
+        let destination = path.canonicalize().ok();
+        [&self.aegis_policy, &self.aegis_policy_signature]
+            .into_iter()
+            .flatten()
+            .any(|source| {
+                source
+                    .canonicalize()
+                    .is_ok_and(|source| destination.as_ref() == Some(&source))
+            })
+            || [&self.aegis_policy_trust, &self.aegis_policy_state]
+                .into_iter()
+                .flatten()
+                .any(|dir| {
+                    dir.canonicalize().is_ok_and(|dir| {
+                        resolved_parent
+                            .as_ref()
+                            .is_some_and(|p| p.starts_with(&dir))
+                            || destination.as_ref().is_some_and(|p| p.starts_with(&dir))
+                    })
+                })
+    }
+
     pub(super) fn load(&self, json: bool) -> Result<Option<LoadedPolicy>, ExitCode> {
+        self.try_load().map_err(|err| match err {
+            LoadError::Unsigned(err) => {
+                if json {
+                    let _ = print_json_report(&json!({"error": err}), "Aegis Guard");
+                } else {
+                    eprintln!("Aegis Guard policy FAILED ({err})");
+                }
+                ExitCode::FAILURE
+            }
+            LoadError::Signed(err) => signed_error(&err, json),
+            LoadError::MissingSignatureInputs => {
+                eprintln!("Aegis Guard policy FAILED (policy_signature_inputs_required)");
+                ExitCode::FAILURE
+            }
+        })
+    }
+
+    pub(super) fn try_load(&self) -> Result<Option<LoadedPolicy>, LoadError> {
         if self.require_signed_policy {
             let (Some(path), Some(signature), Some(trust), Some(state)) = (
                 &self.aegis_policy,
@@ -63,8 +119,7 @@ impl PolicyArgs {
                 &self.aegis_policy_trust,
                 &self.aegis_policy_state,
             ) else {
-                eprintln!("Aegis Guard policy FAILED (policy_signature_inputs_required)");
-                return Err(ExitCode::FAILURE);
+                return Err(LoadError::MissingSignatureInputs);
             };
             return VerifiedPolicy::load(
                 path,
@@ -73,21 +128,14 @@ impl PolicyArgs {
                 RevisionState::new(state),
             )
             .map(|policy| Some(LoadedPolicy::Signed(Box::new(policy))))
-            .map_err(|err| signed_error(&err, json));
+            .map_err(LoadError::Signed);
         }
         let Some(path) = &self.aegis_policy else {
             return Ok(None);
         };
         AegisPolicy::load_file(path)
             .map(|policy| Some(LoadedPolicy::Unsigned(policy)))
-            .map_err(|err| {
-                if json {
-                    let _ = print_json_report(&json!({"error": err}), "Aegis Guard");
-                } else {
-                    eprintln!("Aegis Guard policy FAILED ({err})");
-                }
-                ExitCode::FAILURE
-            })
+            .map_err(LoadError::Unsigned)
     }
 }
 

@@ -9,6 +9,7 @@ use std::path::Path;
 use gateaegis_tls::MinTlsVersion;
 use serde::{Deserialize, Serialize};
 
+use crate::access_log::AccessLogConfig;
 use crate::acl::{CompiledAccessList, ErrorPageTarget, RewriteFlag};
 use crate::config::{Config, ListenerConfig, ListenerProtocol, RouteAction, RouteConfig};
 use crate::http_sec::{IpNet, validate_and_normalize_path};
@@ -114,7 +115,11 @@ impl Host {
         }
     }
 
-    fn representatives(&self, routes: &[(usize, &RouteConfig, Host)]) -> BTreeSet<String> {
+    fn representatives(
+        &self,
+        routes: &[(usize, &RouteConfig, Host)],
+        mixed_host_matching: bool,
+    ) -> BTreeSet<String> {
         if let Self::Exact(host) = self {
             return BTreeSet::from([host.clone()]);
         }
@@ -137,7 +142,7 @@ impl Host {
             // A bare DNS label has no wildcard parent.
             parents.insert("");
         }
-        for parent in parents {
+        for &parent in &parents {
             let capacity = if parent.is_empty() {
                 63
             } else {
@@ -154,6 +159,20 @@ impl Host {
                 }
                 if exact.insert(host) {
                     break;
+                }
+            }
+            if mixed_host_matching && !parent.is_empty() {
+                // nginx wildcards also match multiple labels. Probe that part of the
+                // bucket independently of the native single-label wildcard.
+                for index in 0..=exact.len() + parents.len() {
+                    let label = dns_label(index);
+                    if label.len() + 2 > capacity {
+                        break;
+                    }
+                    let suffix = format!("{label}.{parent}");
+                    if !parents.contains(suffix.as_str()) && exact.insert(format!("a.{suffix}")) {
+                        break;
+                    }
                 }
             }
         }
@@ -646,7 +665,9 @@ impl Evaluation<'_> {
                 }
             }
         }
-        if requirements.require_path_masking && unmasked(self.config.server.access_log.as_ref()) {
+        if requirements.require_path_masking
+            && unmasked(self.config.server.access_log.as_ref(), None)
+        {
             reasons.insert((Violation, "global_access_path_unmasked"));
         }
     }
@@ -672,39 +693,14 @@ impl Evaluation<'_> {
         }
         let mut checked = HashSet::new();
         let mut budget = MAX_MATCH_WORK;
-        let nginx = self.router.is_nginx_listener(&listener.id);
-        let mut hosts = scope.host.representatives(&routes);
-        if nginx && scope.host == Host::Any && routes.iter().any(|(_, _, host)| *host == Host::Any)
-        {
-            // An HTTP/1.0 request without a Host can select its own nginx server.
-            hosts.insert(String::new());
-        }
-        for host in hosts {
-            let applicable: Vec<_> = if nginx {
-                self.router
-                    .nginx_host_routes(&listener.id, &host)
-                    .into_iter()
-                    .flatten()
-                    .map(|compiled| RouteCandidate {
-                        index: compiled.config_index,
-                        config: &self.config.routes[compiled.config_index],
-                        host_rank: 0,
-                        slash_redirect: compiled.nginx_slash_redirect_path(),
-                    })
-                    .collect()
-            } else {
-                routes
-                    .iter()
-                    .filter_map(|(index, route, matcher)| {
-                        matcher.rank(&host).map(|host_rank| RouteCandidate {
-                            index: *index,
-                            config: route,
-                            host_rank,
-                            slash_redirect: None,
-                        })
-                    })
-                    .collect()
-            };
+        for host in route_hosts(
+            &scope.host,
+            &routes,
+            self.router.is_nginx_listener(&listener.id),
+            false,
+        ) {
+            let applicable =
+                route_candidates(self.config, &self.router, &listener.id, &host, &routes);
             let match_cost = applicable.len().max(1);
             let Ok(probes) = path_representatives(
                 &scope.scope,
@@ -766,8 +762,12 @@ impl Evaluation<'_> {
                 Some(true) => {}
             }
         }
-        // An explicit route logger replaces the global logger for the routed response.
-        if requirements.require_path_masking && unmasked(route.access_log.as_ref()) {
+        if requirements.require_path_masking
+            && unmasked(
+                route.access_log.as_ref(),
+                self.config.server.access_log.as_ref(),
+            )
+        {
             reasons.insert((Violation, "route_access_path_unmasked"));
         }
         if requirements.require_verified_https {
@@ -896,8 +896,10 @@ fn check_auth(route: &RouteConfig, auth: Authentication, reasons: &mut BTreeSet<
     }
 }
 
-fn unmasked(log: Option<&crate::access_log::AccessLogConfig>) -> bool {
+fn unmasked(log: Option<&AccessLogConfig>, global: Option<&AccessLogConfig>) -> bool {
+    // Runtime route loggers inherit global redaction even if the global sink is disabled.
     log.is_some_and(|log| log.enabled && !log.redact_path)
+        && !global.is_some_and(|log| log.redact_path)
 }
 
 /// Ordered ACLs and CIDR unions can only change at the start/end of a CIDR interval.
@@ -969,6 +971,53 @@ struct RouteCandidate<'a> {
     config: &'a RouteConfig,
     host_rank: u8,
     slash_redirect: Option<&'a str>,
+}
+
+fn route_hosts(
+    scope: &Host,
+    routes: &[(usize, &RouteConfig, Host)],
+    nginx: bool,
+    mixed_host_matching: bool,
+) -> BTreeSet<String> {
+    let mut hosts = scope.representatives(routes, mixed_host_matching);
+    if nginx && *scope == Host::Any && routes.iter().any(|(_, _, host)| *host == Host::Any) {
+        // An HTTP/1.0 request without a Host can select its own nginx server.
+        hosts.insert(String::new());
+    }
+    hosts
+}
+
+fn route_candidates<'a>(
+    config: &'a Config,
+    router: &'a RouteTable,
+    listener: &str,
+    host: &str,
+    routes: &[(usize, &'a RouteConfig, Host)],
+) -> Vec<RouteCandidate<'a>> {
+    if router.is_nginx_listener(listener) {
+        return router
+            .nginx_host_routes(listener, host)
+            .into_iter()
+            .flatten()
+            .map(|compiled| RouteCandidate {
+                index: compiled.config_index,
+                config: &config.routes[compiled.config_index],
+                host_rank: 0,
+                slash_redirect: compiled.nginx_slash_redirect_path(),
+            })
+            .collect();
+    }
+    routes
+        .iter()
+        .filter_map(|(index, route, matcher)| {
+            matcher.rank(host).map(|host_rank| RouteCandidate {
+                index: *index,
+                config: route,
+                host_rank,
+                slash_redirect: None,
+            })
+        })
+        .collect()
 }
 
 fn path_representatives(
