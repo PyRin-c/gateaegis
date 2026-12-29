@@ -147,8 +147,7 @@ jobs:
         with:
           manifest-path: python/Cargo.toml
           command: check
-          arguments: --locked
-          command-arguments: --config deny.toml
+          arguments: --locked --config deny.toml
 
   conformance-soak:
     name: External h2spec (Strict) & Multi-Protocol Soak Smoke
