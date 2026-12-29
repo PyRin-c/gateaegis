@@ -10,7 +10,7 @@ gateaegis --version
 gateaegis check --config examples/gateaegis.python.toml
 ```
 
-The wheel installs the standalone Rust CLI and an importable extension backed by the same GateAegis core. Neither requires nginx.
+The wheel installs the standalone Rust CLI and a Python extension. Both use the same GateAegis core.
 
 ## Run the CLI
 
@@ -20,7 +20,7 @@ With an HTTP app on `127.0.0.1:8000`, start the proxy in the foreground.
 gateaegis run --config examples/gateaegis.python.toml
 ```
 
-Requests to `http://127.0.0.1:8080/` now reach the app. Press Ctrl+C to stop. To migrate nginx configuration, review the diagnostics from `gateaegis migrate nginx nginx.conf -o gateaegis.toml` and validate the converted configuration.
+Requests to `http://127.0.0.1:8080/` now reach the app. Press Ctrl+C to stop.
 
 ## Embed the proxy
 

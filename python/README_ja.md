@@ -10,7 +10,7 @@ gateaegis --version
 gateaegis check --config examples/gateaegis.python.toml
 ```
 
-1 回のインストールで、仮想環境に Rust 製の `gateaegis` コマンドと Python の `gateaegis` モジュールが入ります。どちらも同じ Rust コアを使います。nginx のインストールは不要です。
+1 回のインストールで、仮想環境に Rust 製の `gateaegis` コマンドと Python の `gateaegis` モジュールが入ります。どちらも同じ GateAegis コアを使います。
 
 ## 単独で起動
 
@@ -20,7 +20,7 @@ gateaegis check --config examples/gateaegis.python.toml
 gateaegis run --config examples/gateaegis.python.toml
 ```
 
-`http://127.0.0.1:8080/` へのリクエストがアプリに届きます。Ctrl+C で停止します。既存の nginx 設定を移行する場合は `gateaegis migrate nginx nginx.conf -o gateaegis.toml` の診断を確認し、変換後の設定を検証してください。
+`http://127.0.0.1:8080/` へのリクエストがアプリに届きます。Ctrl+C で停止します。
 
 ## Python プロセスに組み込む
 
