@@ -623,6 +623,15 @@ pub fn sanitize_incoming_headers(
     peer_ip: IpAddr,
     trusted_proxies: &[IpNet],
 ) -> bool {
+    sanitize_route_headers(headers, peer_ip, trusted_proxies, false)
+}
+
+pub(crate) fn sanitize_route_headers(
+    headers: &mut HeaderMap,
+    peer_ip: IpAddr,
+    trusted_proxies: &[IpNet],
+    nginx: bool,
+) -> bool {
     // 1. Apply client-nominated `Connection` header deletions over raw bytes (so obs-text bytes
     //    never fail open), while protecting framing/WebSocket/internal headers.
     if headers.contains_key(http::header::CONNECTION) {
@@ -652,7 +661,9 @@ pub fn sanitize_incoming_headers(
     let mut stripped = Vec::new();
     for name in headers.keys() {
         if is_sec_gateaegis_header(name.as_str())
-            || (!is_trusted_proxy && is_forwarding_header_folded(name.as_str()))
+            || (!is_trusted_proxy
+                && (is_forwarding_header_folded(name.as_str())
+                    || nginx && is_x_forwarded_family(name.as_str())))
         {
             stripped.push(name.clone());
         }
@@ -662,6 +673,15 @@ pub fn sanitize_incoming_headers(
     }
     mark_sensitive_headers(headers);
     is_trusted_proxy
+}
+
+fn is_x_forwarded_family(name: &str) -> bool {
+    name.as_bytes().get(..12).is_some_and(|prefix| {
+        prefix
+            .iter()
+            .zip(b"x-forwarded-")
+            .all(|(&byte, &expected)| byte == expected || expected == b'-' && byte == b'_')
+    })
 }
 
 /// Returns `true` if `lower` begins with `sec-gateaegis-` under any `-`/`_` separator permutation.

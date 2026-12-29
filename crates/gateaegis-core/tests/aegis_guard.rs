@@ -431,6 +431,117 @@ fn precedence_exact_longer_prefix_wildcard_reorder_and_fallthrough() {
 }
 
 #[test]
+fn guard_checks_the_migrated_default_server_for_an_unmatched_host() {
+    let migration = gateaegis_core::migrate_nginx_conf(
+        r"
+        server { listen 8080; server_name named.test; return 200 named; }
+        server { listen 8080 default_server; server_name default.test; return 200 fallback; }
+        ",
+    )
+    .expect("migrate virtual hosts");
+    assert!(
+        !migration.has_manual_actions(),
+        "{:?}",
+        migration.diagnostics
+    );
+    let mut migrated = config(&migration.toml);
+    let scope = policy(
+        "enforce",
+        "host = 'api.example.test'\npath_exact = '/private'",
+        AUTH,
+    );
+    let auth = config(EDGE).routes.remove(0).auth_basic;
+    for route in &mut migrated.routes {
+        if route.host == "named.test" {
+            route.auth_basic.clone_from(&auth);
+        }
+    }
+
+    let routes = gateaegis_core::router::RouteTable::compile(&migrated.routes);
+    let selected = routes
+        .match_request(&migrated.listeners[0].id, "api.example.test", "/private")
+        .expect("select migrated default route");
+    assert!(
+        matches!(selected.action, RouteAction::FixedResponse { body, .. } if body == "fallback")
+    );
+    let report = scope.evaluate(&migrated);
+    assert!(!report.allowed);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|reason| reason.code == "route_authentication_required")
+    );
+
+    migrated
+        .routes
+        .iter_mut()
+        .find(|route| route.host == "default.test")
+        .expect("migrated default server route")
+        .auth_basic = auth;
+    assert!(scope.evaluate(&migrated).allowed);
+}
+
+#[test]
+fn guard_checks_location_boundaries_in_the_selected_nginx_server() {
+    let migration = gateaegis_core::migrate_nginx_conf(
+        r"
+        server { listen 8080; server_name named.test; return 200 named; }
+        server {
+            listen 8080 default_server;
+            server_name default.test;
+            root /synthetic;
+            location /private { return 200 fallback; }
+            location = /private/special { return 200 exact; }
+        }
+        ",
+    )
+    .expect("migrate virtual hosts");
+    assert!(
+        !migration.has_manual_actions(),
+        "{:?}",
+        migration.diagnostics
+    );
+    let mut migrated = config(&migration.toml);
+    let auth = config(EDGE).routes.remove(0).auth_basic;
+    for route in &mut migrated.routes {
+        if route.path_exact.as_deref() != Some("/private/special") {
+            route.auth_basic.clone_from(&auth);
+        }
+    }
+    let routes = gateaegis_core::router::RouteTable::compile(&migrated.routes);
+    for (host, body) in [
+        ("named.test", "named"),
+        ("default.test", "exact"),
+        ("unmatched.test", "exact"),
+    ] {
+        let selected = routes
+            .match_request(&migrated.listeners[0].id, host, "/private/special")
+            .expect("select migrated route");
+        assert!(
+            matches!(selected.action, RouteAction::FixedResponse { body: actual, .. } if actual == body)
+        );
+        let selector = format!("host = '{host}'\npath_prefix = '/private'");
+        for mode in ["observe", "enforce", "strict"] {
+            let report = policy(mode, &selector, AUTH).evaluate(&migrated);
+            assert_eq!(
+                report.allowed,
+                body == "named" || mode == "observe",
+                "{host}/{mode}"
+            );
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .any(|reason| reason.code == "route_authentication_required"),
+                body == "exact",
+                "{host}/{mode}"
+            );
+        }
+    }
+}
+
+#[test]
 fn acl_uses_ordered_intersection_defaults_and_both_address_families() {
     let scope = policy(
         "strict",

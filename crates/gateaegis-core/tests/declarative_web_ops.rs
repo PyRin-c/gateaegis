@@ -963,6 +963,7 @@ http {
         }
 
         location /old {
+            root /var/www/app;
             rewrite ^/old/(.*)$ /new/$1 permanent;
         }
 

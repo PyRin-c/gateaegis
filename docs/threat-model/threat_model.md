@@ -70,6 +70,13 @@ The trust boundary includes the policy's file and directory permissions, the ser
 | Spoofed Forwarding & PQC Headers | Untrusted client sending `X-Forwarded-For`, `Forwarded`, `Sec-GateAegis-PQC-KX`, or mixed `-`/`_` variants (`Sec-GateAegis_Pqc-Kx`, `X-Forwarded_For`) | `sanitize_incoming_headers` unconditionally strips all external `Sec-GateAegis-*` headers across all `-`/`_` separator permutations and strips forwarding headers (all `-`/`_` variants) outside validated `server.trusted_proxies` CIDRs (with IPv4-mapped IPv6 canonicalization). |
 | Route-Level Abuse & Memory Exhaustion in Rate Limiter | High-cardinality spoofed headers/IPs causing unbounded state or lock failure | Fixed 32-byte SHA-256 keys, IPv6 `/64` prefix canonicalization, `max_entries` cap (`>= 64`) with non-resetting overflow bucket, O(1)-amortized ring expiration, and fail-closed rejection on poisoned lock in GCRA `RateLimiter`. |
 
+Migrated nginx routes apply the same trusted-proxy checks before forwarding
+client-supplied headers. Access rules, authentication and request hooks run
+before a route's local slash redirect. Internal error-page targets apply their
+own access checks. The global body limit still applies to migrated locations,
+and internal routing can tighten the limit. The bounded HTTP buffers share a
+process-wide budget of 128 MiB and 32 slots, with at most 64 MiB per buffer.
+
 ### Boundary 3: GateAegis → Upstreams, Application/Cache Gateways & ACME CA
 
 | Threat | Attack Vector | GateAegis Mitigation |

@@ -1,0 +1,63 @@
+Unrestricted process affinity: 0-3
+
+running 1 test
+test server_reload_durability_and_vary_regressions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.05s
+
+
+running 1 test
+test server_reload_reject_refill_regressions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.03s
+
+
+running 1 test
+test cache_l2_hot_vary_refresh_regressions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.04s
+
+
+running 1 test
+test quiescent_l2_shutdown_reconcile_preflight_and_reload_regressions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.07s
+
+
+running 1 test
+test server_reload_same_dir_refill_regressions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.37s
+
+
+Single-CPU affinity: 0
+Cpus_allowed_list:	0
+
+running 1 test
+test server_reload_durability_and_vary_regressions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.05s
+
+
+running 1 test
+test server_reload_reject_refill_regressions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.04s
+
+
+running 1 test
+test cache_l2_hot_vary_refresh_regressions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.02s
+
+
+running 1 test
+test quiescent_l2_shutdown_reconcile_preflight_and_reload_regressions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.09s
+
+
+running 1 test
+test server_reload_same_dir_refill_regressions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.36s

@@ -917,6 +917,772 @@ http {{
 }
 
 #[tokio::test]
+async fn migrated_nginx_index_redirect_headers_and_error_pages_follow_the_selected_vhost() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().to_string_lossy().replace('\\', "/");
+    std::fs::create_dir(tmp.path().join("folder")).expect("mkdir");
+    std::fs::create_dir(tmp.path().join("empty")).expect("mkdir");
+    std::fs::write(tmp.path().join("folder/fallback.html"), b"on disk").expect("index");
+    std::fs::write(tmp.path().join("error.html"), b"local error").expect("error page");
+
+    let upstream = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin = upstream.local_addr().expect("origin address");
+    let origin_task = tokio::spawn(async move {
+        while let Ok((socket, _)) = upstream.accept().await {
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<hyper::body::Incoming>| async move {
+                    let mut response = Response::new(Full::new(Bytes::new()));
+                    match req.uri().path() {
+                        "/busy" => {
+                            *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                            *response.body_mut() =
+                                Full::new(Bytes::from_static(b"{\"error\":\"busy\"}"));
+                            response.headers_mut().insert(
+                                "content-type",
+                                HeaderValue::from_static("application/json"),
+                            );
+                        }
+                        "/jump" => {
+                            *response.status_mut() = StatusCode::FOUND;
+                            response.headers_mut().insert(
+                                "location",
+                                HeaderValue::from_str(&format!("http://{origin}/next?q=two"))
+                                    .expect("location"),
+                            );
+                        }
+                        _ => {
+                            let header = |name: &str| {
+                                req.headers()
+                                    .get(name)
+                                    .map_or("-", |value| value.to_str().expect("ASCII header"))
+                            };
+                            *response.body_mut() = Full::new(Bytes::from(format!(
+                                "{}|{}|{}|{}|{}|{}",
+                                req.uri(),
+                                header("host"),
+                                header("x-forwarded-for"),
+                                header("x-forwarded-proto"),
+                                header("x-forwarded-host"),
+                                header("x-original")
+                            )));
+                        }
+                    }
+                    for (request_header, observed_header) in [
+                        ("forwarded", "x-observed-forwarded"),
+                        ("x-forwarded-for", "x-observed-xff"),
+                        ("x-forwarded-host", "x-observed-xfh"),
+                        ("x-forwarded-proto", "x-observed-xfp"),
+                        ("x-forwarded-port", "x-observed-xfport"),
+                        ("x-real-ip", "x-observed-real-ip"),
+                        ("x-forwarded-client-cert", "x-observed-client-cert"),
+                        ("x-explicit-forwarded", "x-observed-explicit"),
+                    ] {
+                        if let Some(value) = req.headers().get(request_header) {
+                            response
+                                .headers_mut()
+                                .insert(observed_header, value.clone());
+                        }
+                    }
+                    Ok::<_, std::convert::Infallible>(response)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await;
+            });
+        }
+    });
+
+    let source = format!(
+        r#"
+        http {{
+            root "{root}";
+            index index.html fallback.html;
+            server {{
+                listen 127.0.0.1:0 default_server; server_name site.test;
+                error_page 404 503 /error.html;
+                location = /folder/fallback.html {{
+                    add_header X-Query $arg_q;
+                    return 200 "$host$request_uri";
+                }}
+                location = /relative {{ return 302 /elsewhere; }}
+                location /old/ {{ rewrite ^/old/(.*)$ /new/$1 permanent; }}
+                location /api/ {{ proxy_pass http://{origin}/; }}
+                location /override/ {{
+                    proxy_pass http://{origin}/;
+                    proxy_intercept_errors on;
+                    proxy_set_header Host $host;
+                    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                    proxy_set_header X-Forwarded-Proto $scheme;
+                    proxy_set_header X-Original $request_uri;
+                    proxy_set_header X-Explicit-Forwarded $http_x_forwarded_for;
+                }}
+            }}
+            server {{ listen 127.0.0.1:0; server_name moved.test;
+                return https://new.test/;
+                location = /specific {{ return 200 ignored; }}
+            }}
+        }}
+    "#
+    );
+    let report = migrate_nginx_conf(&source).expect("migrate");
+    assert!(!report.has_manual_actions(), "{:?}", report.diagnostics);
+    let mut config = Config::from_toml_str(&report.toml).expect("reparse");
+    let server = ServerBuilder::new(config.clone())
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = server.bound_listeners()[0].local_addr;
+    let public = format!("http://site.test:{}", addr.port());
+    for (path, location, status) in [
+        (
+            "/folder?q=one",
+            format!("{public}/folder/?q=one"),
+            StatusCode::MOVED_PERMANENTLY,
+        ),
+        (
+            "/api?q=one",
+            format!("{public}/api/?q=one"),
+            StatusCode::MOVED_PERMANENTLY,
+        ),
+        (
+            "/old/file?q=one",
+            format!("{public}/new/file?q=one"),
+            StatusCode::MOVED_PERMANENTLY,
+        ),
+        (
+            "/relative",
+            format!("{public}/elsewhere"),
+            StatusCode::FOUND,
+        ),
+        (
+            "/api/jump",
+            format!("{public}/api/next?q=two"),
+            StatusCode::FOUND,
+        ),
+    ] {
+        let response = send_h1_get(addr, "site.test", path).await;
+        assert_eq!(response.status(), status, "{path}");
+        assert_eq!(response.headers()["location"], location, "{path}");
+    }
+    let moved = send_h1_get(addr, "moved.test", "/specific").await;
+    assert_eq!(moved.status(), StatusCode::FOUND);
+    assert_eq!(moved.headers()["location"], "https://new.test/");
+
+    let index = send_h1_get(addr, "unlisted.test", "/folder/?Q=one%20two&Q=three").await;
+    assert_eq!(index.status(), StatusCode::OK);
+    assert_eq!(index.headers()["x-query"], "one%20two");
+    assert_eq!(
+        index.body().as_ref(),
+        b"unlisted.test/folder/?Q=one%20two&Q=three"
+    );
+    let no_query = send_h1_get(addr, "site.test", "/folder/").await;
+    assert!(!no_query.headers().contains_key("x-query"));
+    assert_eq!(
+        send_h1_get(addr, "site.test", "/empty/").await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let default_proxy = send_h1_get(addr, "site.test", "/api/check?q=one").await;
+    assert_eq!(
+        default_proxy.body().as_ref(),
+        format!("/check?q=one|{origin}|-|-|-|-").as_bytes()
+    );
+    let forwarded = [
+        ("forwarded", "for=192.0.2.50"),
+        ("x-forwarded-for", "192.0.2.50"),
+        ("x-forwarded-proto", "https"),
+        ("x-forwarded-host", "incoming.example"),
+        ("x-forwarded-port", "443"),
+        ("x-real-ip", "192.0.2.50"),
+        ("x-forwarded-client-cert", "fixture"),
+    ];
+    let untrusted = send_h1_get_with_headers(addr, "site.test", "/api/check", &forwarded).await;
+    for name in untrusted.headers().keys() {
+        assert!(!name.as_str().starts_with("x-observed-"), "{name}");
+    }
+    let explicit =
+        send_h1_get_with_headers(addr, "site.test", "/override/check?q=one", &forwarded).await;
+    assert_eq!(
+        explicit.body().as_ref(),
+        b"/check?q=one|site.test|127.0.0.1|http|-|/override/check?q=one"
+    );
+    assert!(!explicit.headers().contains_key("x-observed-explicit"));
+
+    for (path, status, content_type, body) in [
+        (
+            "/api/busy",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application/json",
+            "{\"error\":\"busy\"}",
+        ),
+        (
+            "/override/busy",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/html",
+            "local error",
+        ),
+        (
+            "/missing",
+            StatusCode::NOT_FOUND,
+            "text/html",
+            "local error",
+        ),
+    ] {
+        let response = send_h1_get(addr, "site.test", path).await;
+        assert_eq!(response.status(), status, "{path}");
+        assert_eq!(response.headers()["content-type"], content_type, "{path}");
+        assert_eq!(response.body().as_ref(), body.as_bytes(), "{path}");
+    }
+    config.server.trusted_proxies = vec!["127.0.0.1/32".into()];
+    server
+        .reload_config(config.clone(), false)
+        .await
+        .expect("trusted proxy reload");
+    let trusted = send_h1_get_with_headers(addr, "site.test", "/api/check", &forwarded).await;
+    assert_eq!(
+        trusted.body().as_ref(),
+        format!("/check|{origin}|192.0.2.50|https|incoming.example|-").as_bytes()
+    );
+    for (name, value) in [
+        ("x-observed-forwarded", "for=192.0.2.50"),
+        ("x-observed-xfport", "443"),
+        ("x-observed-real-ip", "192.0.2.50"),
+        ("x-observed-client-cert", "fixture"),
+    ] {
+        assert_eq!(trusted.headers()[name], value);
+    }
+    let explicit = send_h1_get_with_headers(addr, "site.test", "/override/check", &forwarded).await;
+    assert_eq!(explicit.headers()["x-observed-explicit"], "192.0.2.50");
+
+    config.server.trusted_proxies.clear();
+    for route in &mut config.routes {
+        route.nginx = None;
+    }
+    server
+        .reload_config(config, false)
+        .await
+        .expect("native proxy reload");
+    let native = send_h1_get_with_headers(addr, "site.test", "/api/check", &forwarded).await;
+    assert_eq!(
+        native.body().as_ref(),
+        b"/check|site.test|127.0.0.1|http|site.test|-"
+    );
+    assert!(!native.headers().contains_key("x-observed-real-ip"));
+    assert!(
+        !native.headers()["x-observed-forwarded"]
+            .to_str()
+            .expect("Forwarded")
+            .contains("192.0.2.50")
+    );
+
+    server.shutdown_gracefully().await.expect("shutdown");
+    origin_task.abort();
+}
+
+#[tokio::test]
+async fn migrated_nginx_slash_redirect_obeys_route_security_and_local_hooks() {
+    use gateaegis_core::wasm_plugin::{WasmCapability, WasmPluginConfig};
+
+    struct RedirectHook;
+    impl ProxyHandler for RedirectHook {
+        type Ctx = bool;
+
+        fn new_ctx(&self) -> Self::Ctx {
+            false
+        }
+
+        fn early_request_filter<'a>(
+            &'a self,
+            _: &'a ConnectionInfo,
+            meta: &'a RequestMeta,
+            checked: &'a mut Self::Ctx,
+            _: &'a mut Request<RequestBody>,
+        ) -> gateaegis_core::handler::BoxFuture<'a, Option<Response<GateBody>>> {
+            assert!(!*checked, "early hook should run once");
+            *checked = true;
+            Box::pin(async move {
+                let code = match meta.normalized_path.as_str() {
+                    "/hook" => Some(StatusCode::FORBIDDEN),
+                    "/source-hook" => Some(StatusCode::NOT_FOUND),
+                    _ => None,
+                };
+                code.map(|status| {
+                    let mut response = Response::new(GateBody::empty());
+                    *response.status_mut() = status;
+                    response
+                })
+            })
+        }
+
+        fn handle_request<'a>(
+            &'a self,
+            _: &'a ConnectionInfo,
+            _: &'a RequestMeta,
+            _: &'a mut Self::Ctx,
+            _: Request<RequestBody>,
+        ) -> gateaegis_core::handler::BoxFuture<'a, Response<GateBody>> {
+            Box::pin(async {
+                let mut response = Response::new(GateBody::empty());
+                *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                response
+            })
+        }
+
+        fn response_filter<'a>(
+            &'a self,
+            _: &'a ConnectionInfo,
+            _: &'a RequestMeta,
+            checked: &'a mut Self::Ctx,
+            response: &'a mut Response<GateBody>,
+        ) -> gateaegis_core::handler::BoxFuture<'a, ()> {
+            Box::pin(async move {
+                assert!(*checked);
+                response
+                    .headers_mut()
+                    .append("x-local-hook", HeaderValue::from_static("checked"));
+            })
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().to_string_lossy().replace('\\', "/");
+    for name in ["folder", "private-folder"] {
+        std::fs::create_dir(temp.path().join(name)).expect("directory");
+    }
+    let password_file = temp.path().join("users");
+    std::fs::write(&password_file, "demo:plain:secret\n").expect("password fixture");
+    let upstream = TcpListener::bind("127.0.0.1:0").await.expect("origin bind");
+    let origin = upstream.local_addr().expect("origin address");
+    let backend = tokio::spawn(async move {
+        upstream.accept().await.expect("listen");
+    });
+    let source = format!(
+        r#"server {{
+            listen 127.0.0.1:0; server_name site.test; root "{root}";
+            location /private-folder {{ deny all; }}
+            location /deny/ {{ deny all; proxy_pass http://{origin}/; }}
+            location /auth/ {{
+                auth_basic migration;
+                auth_basic_user_file "{root}/users";
+                proxy_pass http://{origin}/;
+            }}
+            location /public/ {{
+                proxy_pass http://{origin}/;
+                add_header X-Redirect-Context "$uri|$args|$request_uri" always;
+            }}
+            location /hook/ {{ proxy_pass http://{origin}/; }}
+            location /wasm-block/ {{ proxy_pass http://{origin}/; }}
+            location = /source-missing {{ error_page 404 /public; }}
+            location = /source-query {{ error_page 404 /public?picked=a%2Fb; }}
+            location = /source-status {{ error_page 404 =418 /public?picked=chosen; }}
+            location = /source-deny {{ deny all; error_page 403 /public; }}
+            location = /source-hook {{ error_page 404 /public; }}
+            location = /source-auth {{
+                auth_basic migration;
+                auth_basic_user_file "{root}/users";
+                error_page 401 404 /public;
+            }}
+            location = /internal-deny {{ error_page 404 /deny; }}
+            location = /internal-auth {{ error_page 404 /auth?from=target; }}
+            location = /internal-hook {{ error_page 404 /hook; }}
+            location = /internal-wasm {{ error_page 404 /wasm-block; }}
+            location = /normal-error {{ error_page 404 /body; }}
+            location = /body {{ return 200 custom; }}
+        }}"#
+    );
+    let report = migrate_nginx_conf(&source).expect("migrate");
+    assert!(!report.has_manual_actions(), "{:?}", report.diagnostics);
+    let mut config = Config::from_toml_str(&report.toml).expect("reparse");
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (import "env" "short_circuit" (func $abort (param i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "blocked")
+          (func (export "on_request") (result i32)
+            (drop (call $abort (i32.const 403) (i32.const 0) (i32.const 7)))
+            (i32.const 1)))
+    "#,
+    )
+    .expect("WASM policy");
+    config.wasm_plugins.insert(
+        "deny".into(),
+        WasmPluginConfig {
+            module_path: None,
+            plugin_store: None,
+            plugin_trust_store: None,
+            max_fuel: 50_000,
+            max_memory_bytes: 256 * 1024,
+            max_concurrent_invocations: 16,
+            allowed_capabilities: vec![WasmCapability::ShortCircuitResponse],
+            fail_open: false,
+            cache_pure: false,
+        },
+    );
+    config
+        .routes
+        .iter_mut()
+        .find(|route| route.path_prefix.as_deref() == Some("/wasm-block/"))
+        .expect("WASM route")
+        .wasm_plugins
+        .push("deny".into());
+    let server = ServerBuilder::new(config)
+        .with_in_memory_wasm_module("deny", wasm)
+        .with_handler(RedirectHook)
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = server.bound_listeners()[0].local_addr;
+    for (path, code, via_hook) in [
+        ("/deny", StatusCode::FORBIDDEN, false),
+        ("/auth", StatusCode::UNAUTHORIZED, false),
+        ("/hook", StatusCode::FORBIDDEN, true),
+        ("/private-folder", StatusCode::FORBIDDEN, false),
+        ("/source-deny", StatusCode::FORBIDDEN, false),
+        ("/source-auth", StatusCode::UNAUTHORIZED, false),
+        ("/source-hook", StatusCode::NOT_FOUND, true),
+        ("/internal-deny", StatusCode::FORBIDDEN, false),
+        ("/internal-auth", StatusCode::UNAUTHORIZED, false),
+        ("/internal-hook", StatusCode::FORBIDDEN, true),
+        ("/internal-wasm", StatusCode::FORBIDDEN, false),
+        ("/wasm-block", StatusCode::FORBIDDEN, false),
+    ] {
+        let response = send_h1_get(addr, "site.test", path).await;
+        assert_eq!(response.status(), code, "{path}");
+        assert!(!response.headers().contains_key("location"), "{path}");
+        if code == StatusCode::UNAUTHORIZED {
+            assert!(
+                response.headers().contains_key("www-authenticate"),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            response.headers().contains_key("x-local-hook"),
+            via_hook,
+            "{path}"
+        );
+    }
+    for (base, headers) in [
+        ("/auth", &[("authorization", "Basic ZGVtbzpzZWNyZXQ=")][..]),
+        ("/public", &[][..]),
+        ("/folder", &[][..]),
+    ] {
+        let response =
+            send_h1_get_with_headers(addr, "site.test", &format!("{base}?a=1"), headers).await;
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY, "{base}");
+        assert_eq!(
+            response.headers()["location"],
+            format!("http://site.test:{}{base}/?a=1", addr.port())
+        );
+        assert_eq!(response.headers().get_all("x-local-hook").iter().count(), 1);
+    }
+    for (path, query, location) in [
+        ("/source-missing", "", "/public/"),
+        ("/source-query", "picked=a%2Fb", "/public/?picked=a%2Fb"),
+        ("/source-status", "picked=chosen", "/public/?picked=chosen"),
+    ] {
+        let original = format!("{path}?from=original");
+        let response = send_h1_get(addr, "site.test", &original).await;
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY, "{path}");
+        assert_eq!(
+            response.headers()["location"],
+            format!("http://site.test:{}{location}", addr.port())
+        );
+        assert_eq!(
+            response.headers()["x-redirect-context"],
+            format!("/public|{query}|{original}")
+        );
+        assert_eq!(response.headers().get_all("x-local-hook").iter().count(), 1);
+    }
+    for (path, target) in [
+        ("/source-auth", "/public/"),
+        ("/internal-auth", "/auth/?from=target"),
+    ] {
+        let response = send_h1_get_with_headers(
+            addr,
+            "site.test",
+            path,
+            &[("authorization", "Basic ZGVtbzpzZWNyZXQ=")],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY, "{path}");
+        assert_eq!(
+            response.headers()["location"],
+            format!("http://site.test:{}{target}", addr.port())
+        );
+    }
+    let normal_error = send_h1_get(addr, "site.test", "/normal-error").await;
+    assert_eq!(normal_error.status(), StatusCode::NOT_FOUND);
+    assert_eq!(normal_error.body().as_ref(), b"custom");
+    assert!(!normal_error.headers().contains_key("location"));
+    assert!(!backend.is_finished(), "slash redirects must be local");
+    server.shutdown_gracefully().await.expect("shutdown");
+    backend.abort();
+}
+
+#[tokio::test]
+async fn migrated_nginx_error_page_uses_target_headers_and_final_status() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().to_string_lossy().replace('\\', "/");
+    std::fs::write(tmp.path().join("page.html"), b"installed file").expect("write static file");
+    let source = format!(
+        r#"
+        server {{
+            listen 127.0.0.1:0; server_name site.test; root "{root}";
+            add_header X-Scope server always;
+            add_header X-Server-Normal server-success;
+            location / {{
+                add_header X-Scope source always;
+                add_header X-Source source always;
+                error_page 404 /custom?q=error;
+            }}
+            location /recover/ {{
+                add_header X-Scope source always;
+                error_page 404 =200 /inherited;
+            }}
+            location /retain/ {{
+                error_page 404 /inherited;
+            }}
+            location /alternate/ {{
+                error_page 404 /gone;
+            }}
+            location = /custom {{
+                add_header X-Scope target always;
+                add_header X-Scope duplicate always;
+                add_header X-Normal success;
+                add_header X-Query $arg_q always;
+                add_header X-Context "$uri|$request_uri" always;
+                return 200 custom;
+            }}
+            location = /inherited {{ return 200 inherited; }}
+            location = /gone {{ add_header X-Scope alternate always; return 410 alternate; }}
+        }}
+    "#
+    );
+    let report = migrate_nginx_conf(&source).expect("migrate");
+    assert!(!report.has_manual_actions(), "{:?}", report.diagnostics);
+    let server = ServerBuilder::new(Config::from_toml_str(&report.toml).expect("reparse"))
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = server.bound_listeners()[0].local_addr;
+
+    let file = send_h1_get(addr, "site.test", "/page.html").await;
+    assert_eq!(file.status(), StatusCode::OK);
+    assert_eq!(file.body().as_ref(), b"installed file");
+
+    for (path, status, query, success) in [
+        ("/missing?q=original", StatusCode::NOT_FOUND, "error", false),
+        ("/custom?q=direct", StatusCode::OK, "direct", true),
+    ] {
+        let response = send_h1_get(addr, "site.test", path).await;
+        assert_eq!(response.status(), status, "{path}");
+        assert_eq!(response.body().as_ref(), b"custom");
+        assert_eq!(response.headers()["x-query"], query);
+        assert_eq!(response.headers()["x-context"], format!("/custom|{path}"));
+        assert!(response.headers()["content-type"] == "text/plain");
+        let scope: Vec<_> = response
+            .headers()
+            .get_all("x-scope")
+            .iter()
+            .map(|value| value.to_str().expect("ASCII header"))
+            .collect();
+        assert_eq!(scope, ["target", "duplicate"]);
+        assert!(!response.headers().contains_key("x-source"));
+        assert!(!response.headers().contains_key("x-server-normal"));
+        assert_eq!(response.headers().contains_key("x-normal"), success);
+    }
+    for (path, status, body, scope, success) in [
+        (
+            "/recover/missing",
+            StatusCode::OK,
+            "inherited",
+            "server",
+            true,
+        ),
+        (
+            "/retain/missing",
+            StatusCode::NOT_FOUND,
+            "inherited",
+            "server",
+            false,
+        ),
+        (
+            "/alternate/missing",
+            StatusCode::NOT_FOUND,
+            "alternate",
+            "alternate",
+            false,
+        ),
+    ] {
+        let response = send_h1_get(addr, "site.test", path).await;
+        assert_eq!(response.status(), status, "{path}");
+        assert_eq!(response.body().as_ref(), body.as_bytes());
+        assert_eq!(response.headers()["x-scope"], scope);
+        assert_eq!(response.headers().get_all("x-scope").iter().count(), 1);
+        assert_eq!(response.headers().contains_key("x-server-normal"), success);
+    }
+    server.shutdown_gracefully().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn migrated_nginx_error_page_keeps_target_redirect_status_and_location() {
+    use std::fmt::Write as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().to_string_lossy().replace('\\', "/");
+    let mut source =
+        format!(r#"server {{ listen 127.0.0.1:0; server_name site.test; root "{root}";"#);
+    let statuses = [301, 302, 303, 307, 308];
+    let overrides = ["", "=200", "=307", "=418"];
+    for code in statuses {
+        let location = if matches!(code, 302 | 307) {
+            "https://external.test/landing/$arg_from"
+        } else {
+            "/landing/$arg_from"
+        };
+        for (case, status_override) in overrides.iter().enumerate() {
+            write!(
+                source,
+                r"
+                location = /source-{code}-{case} {{
+                    error_page 404 {status_override} /target-{code}?from=internal;
+                    add_header X-Source source always;
+                    return 404;
+                }}"
+            )
+            .expect("write source location");
+        }
+        write!(
+            source,
+            r"
+                location = /target-{code} {{
+                    add_header X-Query $arg_from always;
+                    add_header X-Redirect final;
+                    return {code} {location};
+                }}"
+        )
+        .expect("write target location");
+    }
+    source.push_str(
+        r"
+        location = /source-https { error_page 404 =307 /target-https?from=target; return 404; }
+        location = /target-https { return 301 https://$host$request_uri; }
+        location = /source-relative { error_page 404 =418 /target-relative?from=target; return 404; }
+        location = /target-relative { absolute_redirect off; return 308 /relative; }
+    }",
+    );
+
+    let report = migrate_nginx_conf(&source).expect("migrate");
+    assert!(!report.has_manual_actions(), "{:?}", report.diagnostics);
+    let server = ServerBuilder::new(Config::from_toml_str(&report.toml).expect("reparse"))
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = server.bound_listeners()[0].local_addr;
+    for code in statuses {
+        let status = StatusCode::from_u16(code).expect("valid status");
+        let authority = if matches!(code, 302 | 307) {
+            "https://external.test".to_owned()
+        } else {
+            format!("http://site.test:{}", addr.port())
+        };
+        for (path, args) in std::iter::once((format!("/target-{code}?from=direct"), "direct"))
+            .chain(
+                overrides
+                    .iter()
+                    .enumerate()
+                    .map(|(case, _)| (format!("/source-{code}-{case}?from=original"), "internal")),
+            )
+        {
+            let response = send_h1_get(addr, "site.test", &path).await;
+            assert_eq!(response.status(), status, "{path}");
+            assert_eq!(
+                response.headers()["location"],
+                format!("{authority}/landing/{args}"),
+                "{path}"
+            );
+            assert_eq!(response.headers()["x-query"], args, "{path}");
+            assert_eq!(response.headers()["x-redirect"], "final", "{path}");
+            assert!(!response.headers().contains_key("x-source"), "{path}");
+        }
+    }
+    let https = send_h1_get(addr, "site.test", "/source-https?from=original").await;
+    assert_eq!(https.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        https.headers()["location"],
+        "https://site.test/source-https?from=original"
+    );
+    let relative = send_h1_get(addr, "site.test", "/source-relative").await;
+    assert_eq!(relative.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(relative.headers()["location"], "/relative");
+    server.shutdown_gracefully().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn native_routes_keep_query_template_and_internal_error_page_contracts() {
+    let source = r#"
+[[listeners]]
+id = "native"
+bind = "127.0.0.1:0"
+protocol = "http"
+
+[[routes]]
+listener = "native"
+host = "*"
+path_exact = "/legacy"
+error_pages."404" = {type = "internal_uri", uri = "/render?q=old"}
+action = {type = "fixed_response", status = 404, body = "fallback"}
+
+[[routes]]
+listener = "native"
+host = "*"
+path_exact = "/render"
+action = {type = "fixed_response", status = 200, body = "path only"}
+
+[[routes]]
+listener = "native"
+host = "*"
+path_exact = "/render?q=old"
+action = {type = "fixed_response", status = 200, body = "legacy target"}
+
+[[routes]]
+listener = "native"
+host = "*"
+path_exact = "/rewrite"
+rewrites = [{pattern = "^/rewrite$", replacement = "/target?q=with space", flag = "break"}]
+add_headers = [{name = "X-Template", value = "$arg_q|$is_args|$args"}]
+action = {type = "fixed_response", status = 200, body = "native rewrite"}
+"#;
+    let server = ServerBuilder::new(Config::from_toml_str(source).expect("native config"))
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = server.bound_listeners()[0].local_addr;
+    let error = send_h1_get(addr, "site.test", "/legacy").await;
+    assert_eq!(error.status(), StatusCode::NOT_FOUND);
+    assert_eq!(error.body().as_ref(), b"legacy target");
+    let rewritten = send_h1_get(addr, "site.test", "/rewrite?q=original").await;
+    assert_eq!(rewritten.status(), StatusCode::OK);
+    assert_eq!(
+        rewritten.headers()["x-template"],
+        "$arg_q|$is_args|q=original"
+    );
+    assert_eq!(rewritten.body().as_ref(), b"native rewrite");
+    server.shutdown_gracefully().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn admin_client_cross_platform_and_production_config_validation() {
     use gateaegis_core::admin::AdminClient;
     use gateaegis_core::cache::PurgeMode;
@@ -1704,6 +2470,15 @@ async fn audit_hardening_drain_reload_cache_retry_head_range_and_resumption() {
 }
 
 async fn send_h1_get(addr: SocketAddr, host: &str, path: &str) -> Response<Bytes> {
+    send_h1_get_with_headers(addr, host, path, &[]).await
+}
+
+async fn send_h1_get_with_headers(
+    addr: SocketAddr,
+    host: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Response<Bytes> {
     let tcp = TcpStream::connect(addr).await.expect("tcp");
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
         .await
@@ -1711,14 +2486,12 @@ async fn send_h1_get(addr: SocketAddr, host: &str, path: &str) -> Response<Bytes
     tokio::spawn(async move {
         let _ = conn.await;
     });
+    let mut request = Request::builder().uri(path).header("host", host);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
     let resp = sender
-        .send_request(
-            Request::builder()
-                .uri(path)
-                .header("host", host)
-                .body(Full::new(Bytes::new()))
-                .expect("req"),
-        )
+        .send_request(request.body(Full::new(Bytes::new())).expect("req"))
         .await
         .expect("resp");
     let (parts, body) = resp.into_parts();

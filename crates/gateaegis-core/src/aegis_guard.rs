@@ -648,13 +648,39 @@ impl Evaluation<'_> {
         }
         let mut checked = HashSet::new();
         let mut budget = MAX_MATCH_WORK;
-        for host in scope.host.representatives(&routes) {
-            let applicable: Vec<_> = routes
-                .iter()
-                .filter_map(|(index, route, matcher)| {
-                    matcher.rank(&host).map(|rank| (*index, *route, rank))
-                })
-                .collect();
+        let nginx = self.router.is_nginx_listener(&listener.id);
+        let mut hosts = scope.host.representatives(&routes);
+        if nginx && scope.host == Host::Any && routes.iter().any(|(_, _, host)| *host == Host::Any)
+        {
+            // An HTTP/1.0 request without a Host can select its own nginx server.
+            hosts.insert(String::new());
+        }
+        for host in hosts {
+            let applicable: Vec<_> = if nginx {
+                self.router
+                    .nginx_host_routes(&listener.id, &host)
+                    .into_iter()
+                    .flatten()
+                    .map(|compiled| RouteCandidate {
+                        index: compiled.config_index,
+                        config: &self.config.routes[compiled.config_index],
+                        host_rank: 0,
+                        slash_redirect: compiled.nginx_slash_redirect_path(),
+                    })
+                    .collect()
+            } else {
+                routes
+                    .iter()
+                    .filter_map(|(index, route, matcher)| {
+                        matcher.rank(&host).map(|host_rank| RouteCandidate {
+                            index: *index,
+                            config: route,
+                            host_rank,
+                            slash_redirect: None,
+                        })
+                    })
+                    .collect()
+            };
             let match_cost = applicable.len().max(1);
             let Ok(probes) = path_representatives(
                 &scope.scope,
@@ -917,9 +943,16 @@ struct PathProbes {
     complete: bool,
 }
 
+struct RouteCandidate<'a> {
+    index: usize,
+    config: &'a RouteConfig,
+    host_rank: u8,
+    slash_redirect: Option<&'a str>,
+}
+
 fn path_representatives(
     scope: &Scope,
-    routes: &[(usize, &RouteConfig, u8)],
+    routes: &[RouteCandidate<'_>],
     max_paths: usize,
 ) -> Result<PathProbes, ()> {
     if let Some(path) = &scope.path_exact {
@@ -934,7 +967,8 @@ fn path_representatives(
     let mut roots = BTreeSet::from([descendant_prefix(prefix)]);
     let mut boundaries = BTreeSet::from([prefix.to_owned()]);
     let mut suffixes = BTreeSet::new();
-    for (_, route, _) in routes {
+    for candidate in routes {
+        let route = candidate.config;
         if let Some(path) = &route.path_exact
             && path_prefix_matches(prefix, path)
         {
@@ -948,6 +982,11 @@ fn path_representatives(
         {
             roots.insert(descendant_prefix(path));
             boundaries.insert(path.clone());
+        }
+        if let Some(path) = candidate.slash_redirect
+            && path_prefix_matches(prefix, path)
+        {
+            boundaries.insert(path.to_owned());
         }
         if let Some(suffix) = route.path_suffix.as_deref().and_then(normalize_suffix) {
             suffixes.insert(suffix);
@@ -1037,15 +1076,17 @@ fn descendant_prefix(path: &str) -> String {
     }
 }
 
-fn regex_path_possible(routes: &[(usize, &RouteConfig, u8)], matched_index: Option<usize>) -> bool {
+fn regex_path_possible(routes: &[RouteCandidate<'_>], matched_index: Option<usize>) -> bool {
     let winner = routes
         .iter()
-        .find(|(index, _, _)| Some(*index) == matched_index);
-    routes.iter().any(|(_, route, rank)| {
+        .find(|candidate| Some(candidate.index) == matched_index);
+    routes.iter().any(|candidate| {
+        let route = candidate.config;
         (route.path_regex.is_some() || route.path_regex_ci.is_some())
-            && winner.is_none_or(|(_, selected, winning_rank)| {
-                rank > winning_rank
-                    || (rank == winning_rank && selected.path_prefix_priority.is_none())
+            && winner.is_none_or(|selected| {
+                candidate.host_rank > selected.host_rank
+                    || (candidate.host_rank == selected.host_rank
+                        && selected.config.path_prefix_priority.is_none())
             })
     })
 }

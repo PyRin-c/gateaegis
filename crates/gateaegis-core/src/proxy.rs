@@ -39,6 +39,34 @@ use crate::adaptive::{
     AdaptiveController, AdaptivePermit, AdaptiveRejectReason, AdaptiveStatus, AdaptiveTrafficConfig,
 };
 use crate::body::{BodyError, GateBody, RequestBody};
+
+pub(crate) fn request_buffer_status(err: &crate::body::BufferError) -> StatusCode {
+    use crate::body::BufferError;
+    match err {
+        BufferError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        BufferError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        BufferError::Timeout => StatusCode::REQUEST_TIMEOUT,
+        BufferError::Stream => StatusCode::BAD_REQUEST,
+    }
+}
+
+fn upload_limit_failure(err: &hyper::Error) -> Option<AttemptError> {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(err) = source {
+        if matches!(
+            err.downcast_ref::<BodyError>(),
+            Some(BodyError::BodyTooLarge { .. })
+        ) {
+            return Some(AttemptError {
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+                reason: "client request body exceeds configured limit",
+                retryable_failure: false,
+            });
+        }
+        source = err.source();
+    }
+    None
+}
 use crate::cache::{
     CaptureFinalRequestHeaders, DoNotCacheResponse, PostFilterRequestSnapshot, RouteAuthenticated,
 };
@@ -67,6 +95,11 @@ pub(crate) struct PreferredEndpointOverride(pub String);
 /// route rules take precedence over default `Host` / `X-Forwarded-*` synthesis.
 #[derive(Clone, Debug)]
 pub(crate) struct ProxyHeaderOverrides(pub Vec<(HeaderName, Option<HeaderValue>)>);
+
+/// Default upstream authority for a migrated proxy. It forwards the already
+/// sanitized request headers without generating additional forwarding fields.
+#[derive(Clone, Debug)]
+pub(crate) struct NginxProxyHost(pub String);
 
 /// Per-request upstream response header timeout override attached via `Request::extensions`
 /// (supports per-route LL-HLS blocking playlist reload wait windows).
@@ -1128,19 +1161,66 @@ impl UpstreamRuntime {
         self: &Arc<Self>,
         conn_info: &ConnectionInfo,
         meta: &RequestMeta,
-        req: Request<RequestBody>,
+        mut req: Request<RequestBody>,
         metrics: &ServerMetrics,
-        shutdown: watch::Receiver<bool>,
+        mut shutdown: watch::Receiver<bool>,
     ) -> Result<Response<GateBody>, (StatusCode, Response<GateBody>)> {
         let is_grpc = is_grpc_request(req.headers());
-        self.proxy_request_inner(conn_info, meta, req, metrics, shutdown, false)
+        let policy = req
+            .extensions_mut()
+            .remove::<crate::config::ProxyBufferPolicy>();
+        let policy = policy.filter(|_| {
+            !is_grpc
+                && req.method() != Method::CONNECT
+                && !req.headers().contains_key(http::header::UPGRADE)
+        });
+        let error = |status, message| (status, proxy_error_response(status, message, is_grpc));
+        if let Some(limit) = policy.as_ref().and_then(|policy| policy.request)
+            && !req.body().is_known_empty()
+        {
+            let (parts, body) = req.into_parts();
+            let max = limit.max_bytes.min(body.max_bytes());
+            let result = tokio::select! {
+                buffered = crate::body::buffer_http_body(body, max, Duration::from_millis(limit.timeout_ms)) =>
+                    buffered.map_err(|err| request_buffer_status(&err)),
+                () = wait_shutdown(&mut shutdown) => Err(StatusCode::SERVICE_UNAVAILABLE),
+            };
+            let body = result.map_err(|status| error(status, "request buffering failed"))?;
+            req = Request::from_parts(parts, RequestBody::from_body(body, max));
+        }
+        let mut response = self
+            .proxy_request_inner(conn_info, meta, req, metrics, shutdown.clone(), false)
             .await
-            .map_err(|status| {
-                (
-                    status,
-                    proxy_error_response(status, "upstream request failed", is_grpc),
-                )
-            })
+            .map_err(|status| error(status, "upstream request failed"))?;
+        if let Some(limit) = policy.and_then(|policy| policy.response)
+            && !response.body().is_end_stream()
+            && response.status() != StatusCode::SWITCHING_PROTOCOLS
+            && !response
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| {
+                    let media_type = value.split(';').next().unwrap_or_default().trim();
+                    media_type.eq_ignore_ascii_case("text/event-stream")
+                        || media_type
+                            .to_ascii_lowercase()
+                            .starts_with("application/grpc")
+                })
+        {
+            let (parts, body) = response.into_parts();
+            let result = tokio::select! {
+                buffered = crate::body::buffer_http_body(body, limit.max_bytes, Duration::from_millis(limit.timeout_ms)) =>
+                    buffered.map_err(|err| match err {
+                        crate::body::BufferError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+                        crate::body::BufferError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+                        _ => StatusCode::BAD_GATEWAY,
+                    }),
+                () = wait_shutdown(&mut shutdown) => Err(StatusCode::SERVICE_UNAVAILABLE),
+            };
+            let body = result.map_err(|status| error(status, "response buffering failed"))?;
+            response = Response::from_parts(parts, body);
+        }
+        Ok(response)
     }
 
     /// Proxies an incoming HTTP/1.1, HTTP/2, SSE, gRPC, or WebSocket request to a healthy upstream
@@ -2520,11 +2600,11 @@ impl UpstreamRuntime {
             })?
             .map_err(|err| {
                 tracing::debug!(upstream = %self.id, error = %err, "upstream HTTP/1.1 request failed");
-                AttemptError {
+                upload_limit_failure(&err).unwrap_or(AttemptError {
                     status: StatusCode::BAD_GATEWAY,
                     reason: "upstream HTTP/1.1 connection error",
                     retryable_failure: true,
-                }
+                })
             })?;
         if let Some(hints) = &captured_hints {
             attach_captured_early_hints(&mut resp, hints);
@@ -2567,11 +2647,11 @@ impl UpstreamRuntime {
             })?
             .map_err(|err| {
                 tracing::debug!(upstream = %self.id, error = %err, is_grpc, "upstream HTTP/2 stream failed");
-                AttemptError {
+                upload_limit_failure(&err).unwrap_or(AttemptError {
                     status: StatusCode::BAD_GATEWAY,
                     reason: "upstream HTTP/2 stream error",
                     retryable_failure: true,
-                }
+                })
             })?;
         if let Some(hints) = &captured_hints {
             attach_captured_early_hints(&mut resp, hints);
@@ -3826,8 +3906,11 @@ fn build_upstream_request(
                 .find(|(k, _)| *k == HOST)
                 .and_then(|(_, v)| v.as_ref().and_then(|hv| hv.to_str().ok()))
         });
+    let nginx = orig.extensions.get::<NginxProxyHost>();
     let authority = if let Some(override_host) = explicit_host_override {
         override_host
+    } else if let Some(nginx) = nginx {
+        &nginx.0
     } else if let Some(sni) = tls_authority {
         sni
     } else if !meta.host.is_empty() {
@@ -3904,7 +3987,9 @@ fn build_upstream_request(
         req.headers_mut().remove(HOST);
     }
 
-    append_forwarding_headers(req.headers_mut(), conn_info, meta);
+    if nginx.is_none() {
+        append_forwarding_headers(req.headers_mut(), conn_info, meta);
+    }
     if let Some(overrides) = orig.extensions.get::<ProxyHeaderOverrides>() {
         for (name, val_opt) in &overrides.0 {
             if *name == HOST && proto != NegotiatedHttpProto::Http1 {

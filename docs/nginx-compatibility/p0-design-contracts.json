@@ -1,0 +1,620 @@
+{
+  "forwarding": {
+    "nginx": {
+      "/check?q=one": {
+        "status": 200,
+        "body": "{\"origin_status\": 200}",
+        "upstream": [
+          {
+            "uri": "/check?q=one",
+            "host": [
+              "127.0.0.1:ORIGIN"
+            ],
+            "connection": null,
+            "x-forwarded-for": [
+              "192.0.2.50"
+            ],
+            "x-forwarded-host": [
+              "edge.test"
+            ],
+            "x-forwarded-proto": [
+              "https"
+            ],
+            "x-real-ip": [
+              "192.0.2.50"
+            ],
+            "x-request": null,
+            "x-custom": null
+          }
+        ]
+      },
+      "/explicit?q=one": {
+        "status": 200,
+        "body": "{\"origin_status\": 200}",
+        "upstream": [
+          {
+            "uri": "/explicit?q=one",
+            "host": [
+              "127.0.0.1:ORIGIN"
+            ],
+            "connection": null,
+            "x-forwarded-for": [
+              "192.0.2.50, 127.0.0.1"
+            ],
+            "x-forwarded-host": [
+              "edge.test"
+            ],
+            "x-forwarded-proto": [
+              "https"
+            ],
+            "x-real-ip": [
+              "192.0.2.50"
+            ],
+            "x-request": [
+              "192.0.2.50"
+            ],
+            "x-custom": null
+          }
+        ]
+      }
+    },
+    "nginx-trusted-real-ip": {
+      "/check?q=one": {
+        "status": 200,
+        "body": "{\"origin_status\": 200}",
+        "upstream": [
+          {
+            "uri": "/check?q=one",
+            "host": [
+              "127.0.0.1:ORIGIN"
+            ],
+            "connection": null,
+            "x-forwarded-for": [
+              "192.0.2.50"
+            ],
+            "x-forwarded-host": [
+              "edge.test"
+            ],
+            "x-forwarded-proto": [
+              "https"
+            ],
+            "x-real-ip": [
+              "192.0.2.50"
+            ],
+            "x-request": null,
+            "x-custom": null
+          }
+        ]
+      },
+      "/explicit?q=one": {
+        "status": 200,
+        "body": "{\"origin_status\": 200}",
+        "upstream": [
+          {
+            "uri": "/explicit?q=one",
+            "host": [
+              "127.0.0.1:ORIGIN"
+            ],
+            "connection": null,
+            "x-forwarded-for": [
+              "192.0.2.50, 192.0.2.50"
+            ],
+            "x-forwarded-host": [
+              "edge.test"
+            ],
+            "x-forwarded-proto": [
+              "https"
+            ],
+            "x-real-ip": [
+              "192.0.2.50"
+            ],
+            "x-request": [
+              "192.0.2.50"
+            ],
+            "x-custom": null
+          }
+        ]
+      }
+    },
+    "migrated-untrusted": {
+      "/check?q=one": {
+        "status": 200,
+        "body": "{\"origin_status\": 200}",
+        "upstream": [
+          {
+            "uri": "/check?q=one",
+            "host": [
+              "127.0.0.1:ORIGIN"
+            ],
+            "connection": null,
+            "x-forwarded-for": null,
+            "x-forwarded-host": null,
+            "x-forwarded-proto": null,
+            "x-real-ip": null,
+            "x-request": null,
+            "x-custom": null
+          }
+        ]
+      },
+      "/explicit?q=one": {
+        "status": 200,
+        "body": "{\"origin_status\": 200}",
+        "upstream": [
+          {
+            "uri": "/explicit?q=one",
+            "host": [
+              "127.0.0.1:ORIGIN"
+            ],
+            "connection": null,
+            "x-forwarded-for": [
+              "127.0.0.1"
+            ],
+            "x-forwarded-host": null,
+            "x-forwarded-proto": null,
+            "x-real-ip": null,
+            "x-request": null,
+            "x-custom": null
+          }
+        ]
+      }
+    },
+    "migrated-trusted": {
+      "/check?q=one": {
+        "status": 200,
+        "body": "{\"origin_status\": 200}",
+        "upstream": [
+          {
+            "uri": "/check?q=one",
+            "host": [
+              "127.0.0.1:ORIGIN"
+            ],
+            "connection": null,
+            "x-forwarded-for": [
+              "192.0.2.50"
+            ],
+            "x-forwarded-host": [
+              "edge.test"
+            ],
+            "x-forwarded-proto": [
+              "https"
+            ],
+            "x-real-ip": [
+              "192.0.2.50"
+            ],
+            "x-request": null,
+            "x-custom": null
+          }
+        ]
+      },
+      "/explicit?q=one": {
+        "status": 200,
+        "body": "{\"origin_status\": 200}",
+        "upstream": [
+          {
+            "uri": "/explicit?q=one",
+            "host": [
+              "127.0.0.1:ORIGIN"
+            ],
+            "connection": null,
+            "x-forwarded-for": [
+              "192.0.2.50, 192.0.2.50"
+            ],
+            "x-forwarded-host": [
+              "edge.test"
+            ],
+            "x-forwarded-proto": [
+              "https"
+            ],
+            "x-real-ip": [
+              "192.0.2.50"
+            ],
+            "x-request": [
+              "192.0.2.50"
+            ],
+            "x-custom": null
+          }
+        ]
+      }
+    },
+    "native-untrusted": {
+      "/check?q=one": {
+        "status": 200,
+        "body": "{\"origin_status\": 200}",
+        "upstream": [
+          {
+            "uri": "/check?q=one",
+            "host": [
+              "app.test"
+            ],
+            "connection": null,
+            "x-forwarded-for": [
+              "127.0.0.1"
+            ],
+            "x-forwarded-host": [
+              "app.test"
+            ],
+            "x-forwarded-proto": [
+              "http"
+            ],
+            "x-real-ip": null,
+            "x-request": null,
+            "x-custom": null
+          }
+        ]
+      },
+      "/explicit?q=one": {
+        "status": 200,
+        "body": "{\"origin_status\": 200}",
+        "upstream": [
+          {
+            "uri": "/explicit?q=one",
+            "host": [
+              "app.test"
+            ],
+            "connection": null,
+            "x-forwarded-for": [
+              "127.0.0.1"
+            ],
+            "x-forwarded-host": [
+              "app.test"
+            ],
+            "x-forwarded-proto": [
+              "http"
+            ],
+            "x-real-ip": null,
+            "x-request": null,
+            "x-custom": null
+          }
+        ]
+      }
+    },
+    "native-trusted": {
+      "/check?q=one": {
+        "status": 200,
+        "body": "{\"origin_status\": 200}",
+        "upstream": [
+          {
+            "uri": "/check?q=one",
+            "host": [
+              "app.test"
+            ],
+            "connection": null,
+            "x-forwarded-for": [
+              "192.0.2.50, 127.0.0.1"
+            ],
+            "x-forwarded-host": [
+              "edge.test"
+            ],
+            "x-forwarded-proto": [
+              "https"
+            ],
+            "x-real-ip": [
+              "192.0.2.50"
+            ],
+            "x-request": null,
+            "x-custom": null
+          }
+        ]
+      },
+      "/explicit?q=one": {
+        "status": 200,
+        "body": "{\"origin_status\": 200}",
+        "upstream": [
+          {
+            "uri": "/explicit?q=one",
+            "host": [
+              "app.test"
+            ],
+            "connection": null,
+            "x-forwarded-for": [
+              "192.0.2.50, 127.0.0.1"
+            ],
+            "x-forwarded-host": [
+              "edge.test"
+            ],
+            "x-forwarded-proto": [
+              "https"
+            ],
+            "x-real-ip": [
+              "192.0.2.50"
+            ],
+            "x-request": null,
+            "x-custom": null
+          }
+        ]
+      }
+    }
+  },
+  "certificate": {
+    "underscore-only": {
+      "source": "events {}\nhttp {\nserver {\n            listen 127.0.0.1:PORT ssl;\n            server_name _;\n            ssl_certificate cert.pem;\n            ssl_certificate_key cert.key;\n            return 200 named;\n        }\n}\n",
+      "nginx_t": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <CASE_DIR>/nginx.conf syntax is ok\nnginx: configuration file <CASE_DIR>/nginx.conf test is successful\n"
+      },
+      "strict": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\n  [MANUAL] line 5: `server_name` — HTTPS server has no explicit TLS name; declare a DNS server_name (or a supported leading wildcard) covered by its certificate before migration\nmigration aborted due to manual-action items (--strict enabled)\n"
+      },
+      "destination_created": false,
+      "nginx_live": null,
+      "gateaegis_live": null,
+      "checks": null,
+      "rejection": {
+        "second_exit": 1,
+        "destination_retained": true,
+        "targeted_diagnostics": []
+      },
+      "compared": null,
+      "verdict": "rejected"
+    },
+    "invalid-dns-label-only": {
+      "source": "events {}\nhttp {\nserver {\n            listen 127.0.0.1:PORT ssl;\n            server_name bad_label.test;\n            ssl_certificate cert.pem;\n            ssl_certificate_key cert.key;\n            return 200 named;\n        }\n}\n",
+      "nginx_t": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <CASE_DIR>/nginx.conf syntax is ok\nnginx: configuration file <CASE_DIR>/nginx.conf test is successful\n"
+      },
+      "strict": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\n  [MANUAL] line 5: `server_name` — HTTPS server has no explicit TLS name; declare a DNS server_name (or a supported leading wildcard) covered by its certificate before migration\nmigration aborted due to manual-action items (--strict enabled)\n"
+      },
+      "destination_created": false,
+      "nginx_live": null,
+      "gateaegis_live": null,
+      "checks": null,
+      "rejection": {
+        "second_exit": 1,
+        "destination_retained": true,
+        "targeted_diagnostics": []
+      },
+      "compared": null,
+      "verdict": "rejected"
+    },
+    "omitted": {
+      "source": "events {}\nhttp {\nserver {\n            listen 127.0.0.1:PORT ssl;\n            \n            ssl_certificate cert.pem;\n            ssl_certificate_key cert.key;\n            return 200 named;\n        }\n}\n",
+      "nginx_t": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <CASE_DIR>/nginx.conf syntax is ok\nnginx: configuration file <CASE_DIR>/nginx.conf test is successful\n"
+      },
+      "strict": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\n  [MANUAL] line 3: `server_name` — HTTPS server has no explicit TLS name; declare a DNS server_name (or a supported leading wildcard) covered by its certificate before migration\nmigration aborted due to manual-action items (--strict enabled)\n"
+      },
+      "destination_created": false,
+      "nginx_live": null,
+      "gateaegis_live": null,
+      "checks": null,
+      "rejection": {
+        "second_exit": 1,
+        "destination_retained": true,
+        "targeted_diagnostics": []
+      },
+      "compared": null,
+      "verdict": "rejected"
+    },
+    "mixed-http-and-tls-names": {
+      "source": "events {}\nhttp { server { listen 127.0.0.1:PORT default_server; server_name default.test; return 200 default; } server {\n            listen 127.0.0.1:TLS_PORT ssl; listen 127.0.0.1:PORT;\n            server_name _ bad_label.test cert.test;\n            ssl_certificate cert.pem;\n            ssl_certificate_key cert.key;\n            return 200 named;\n        } }\n",
+      "nginx_t": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "nginx: the configuration file <CASE_DIR>/nginx.conf syntax is ok\nnginx: configuration file <CASE_DIR>/nginx.conf test is successful\n"
+      },
+      "strict": {
+        "exit": 0,
+        "stdout": "",
+        "stderr": "  [INFO] line 1: `events` — Tokio async runtime manages event loops automatically; verify [limits] in gateaegis.toml\n  [INFO] line 2: `ssl_certificate` — Migrated TLS certificate with `allow_rsa_signing = true` for zero-friction Nginx cutover; run `gateaegis check` to verify key type, pairwise signing, and IW10 flight size\nwrote migrated configuration to 'new.toml'\n"
+      },
+      "destination_created": true,
+      "nginx_live": {
+        "literal": {
+          "status": 200,
+          "body": "named",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": null
+        },
+        "underscore-label": {
+          "status": 200,
+          "body": "named",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": null
+        },
+        "dns": {
+          "status": 200,
+          "body": "named",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": null
+        },
+        "default": {
+          "status": 200,
+          "body": "default",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": null
+        }
+      },
+      "gateaegis_live": {
+        "literal": {
+          "status": 200,
+          "body": "named",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": null
+        },
+        "underscore-label": {
+          "status": 200,
+          "body": "named",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": null
+        },
+        "dns": {
+          "status": 200,
+          "body": "named",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": null
+        },
+        "default": {
+          "status": 200,
+          "body": "default",
+          "upstream": [],
+          "upstream-uri": [],
+          "content-type": "text/plain",
+          "location": null,
+          "x-query": null
+        }
+      },
+      "checks": {
+        "syntax": {
+          "exit": 0,
+          "stdout": "configuration syntax & semantics OK (skipped disk preflight): 2 listener(s), 1 tls profile(s), 1 certificate(s), 7 route(s)\n",
+          "stderr": ""
+        },
+        "normal": {
+          "exit": 0,
+          "stdout": "configuration OK: 2 listener(s), 1 tls profile(s), 1 certificate(s), 7 route(s)\n  [INFO] [CONFIGURED_CAPACITY] configured limits, not reserved memory or RSS: 10000 connections, 256 handshakes, 1280000 potential H2 streams, 20971520000 bytes if every H2 stream reaches the header limit, 0 bytes for concurrent JA4 prefixes\n",
+          "stderr": ""
+        }
+      },
+      "rejection": null,
+      "compared": {
+        "literal": {
+          "status": true,
+          "body": true
+        },
+        "underscore-label": {
+          "status": true,
+          "body": true
+        },
+        "dns": {
+          "status": true,
+          "body": true
+        },
+        "default": {
+          "status": true,
+          "body": true
+        }
+      },
+      "generated_toml": "# Generated by `gateaegis migrate nginx` — review all migration diagnostics before production cutover.\n\ninclude = []\nupstreams = []\nfastcgi_upstreams = []\nuwsgi_upstreams = []\nscgi_upstreams = []\nmemcached_upstreams = []\nstream_upstreams = []\nstream_listeners = []\n\n[server]\ngraceful_shutdown_timeout_ms = 30000\ntrusted_proxies = []\naccess_rules = []\nadd_headers = []\n\n[server.error_pages]\n\n[server.compression]\nenabled = false\nmin_length = 256\nmax_length = 4194304\nalgorithms = [\n    \"zstd\",\n    \"br\",\n    \"gzip\",\n]\nmime_types = []\n\n[server.mime_types]\n\n[telemetry]\nenabled = false\nservice_name = \"gateaegis\"\nallow_private_ips = false\nsample_permille = 1000\nmax_queue_size = 4096\n\n[limits]\nmax_connections = 10000\nmax_handshakes = 256\nhandshake_pool_threads = 0\ntls_handshake_timeout_ms = 5000\nheader_read_timeout_ms = 10000\nidle_timeout_ms = 60000\nmax_header_bytes = 16384\nmax_body_bytes = 10485760\nh2_max_concurrent_streams = 128\n\n[tls_profiles.nginx_compat]\npolicy = \"compatible\"\nmin_version = \"1.3\"\nallow_rsa_signing = true\n\n[acme]\n\n[[listeners]]\nid = \"http_PORT\"\nbind = \"127.0.0.1:PORT\"\nprotocol = \"http\"\nstrict_sni = true\ncertificates = []\nclient_auth_crl_files = []\nenable_http3 = false\nquic_require_retry = false\nproxy_protocol = false\nenable_ja4 = false\n\n[listeners.socket_options]\nreuseport = false\ntcp_nodelay = true\n\n[listeners.http2]\nadaptive_window = false\n\n[listeners.quic]\ncongestion_control = \"cubic\"\nenable_mtu_discovery = true\nmoq_alpn = false\nmoq_publish_namespaces = []\nmoq_subscribe_namespaces = []\nmoq_require_mtls_for_publish = false\nmoq_publish_spiffe_ids = []\n\n[[listeners]]\nid = \"https_38441\"\nbind = \"127.0.0.1:TLS_PORT\"\nprotocol = \"https\"\ntls_profile = \"nginx_compat\"\nstrict_sni = true\ncertificates = []\nclient_auth_crl_files = []\nenable_http3 = false\nquic_require_retry = false\nproxy_protocol = false\nenable_ja4 = false\n\n[listeners.socket_options]\nreuseport = false\ntcp_nodelay = true\n\n[listeners.http2]\nadaptive_window = false\n\n[listeners.quic]\ncongestion_control = \"cubic\"\nenable_mtu_discovery = true\nmoq_alpn = false\nmoq_publish_namespaces = []\nmoq_subscribe_namespaces = []\nmoq_require_mtls_for_publish = false\nmoq_publish_spiffe_ids = []\n\n[[certificates]]\nid = \"nginx_cert_1\"\nserver_names = [\"cert.test\"]\n\n[certificates.source]\ntype = \"files\"\ncertificate = \"cert.pem\"\nprivate_key = \"cert.key\"\n\n[caches]\n\n[rate_limits]\n\n[conn_limits]\n\n[maps]\n\n[geos]\n\n[split_clients]\n\n[wasm_plugins]\n\n[[routes]]\nlistener = \"http_PORT\"\nhost = \"default.test\"\npath_prefix = \"/\"\nalias = false\ntry_files = []\nrewrites = []\npropagate_pqc_headers = false\naccess_rules = []\nallowed_methods = []\nlimit_rate_after_bytes = 0\nadd_headers = []\nadd_trailers = []\nproxy_hide_headers = []\nproxy_redirect = []\nproxy_cookie_domain = []\nproxy_cookie_path = []\nproxy_cookie_flags = []\nallowed_spiffe_trust_domains = []\nallowed_spiffe_ids = []\nearly_hints = []\nwasm_plugins = []\n\n[routes.nginx]\nserver = \"nginx_server_1\"\nserver_name = \"default.test\"\ndefault_server = true\nfallback = true\nserver_return = true\nproxy_intercept_errors = false\nrelative_redirects = false\nomit_redirect_port = false\nserver_name_in_redirect = false\n\n[routes.proxy_set_headers]\n\n[routes.error_pages]\n\n[routes.cache_rules]\nstreaming_fill = false\nbypass_headers = []\nno_cache_headers = []\nignore_query_params = []\nkeep_query_params = []\n\n[routes.cache_rules.valid_statuses]\n\n[routes.media]\ncmcd_enabled = false\ncmcd_allow_starvation_bypass_limit_rate = false\ncmcd_min_pacing_bytes_per_sec = 0\ncmcd_prefetch_next_object = false\ncmsd_enabled = false\nrfc9218_priority = false\nmp4_pseudo_streaming = false\n\n[routes.sub_filter]\nrules = []\ntypes = []\nmax_body_bytes = 0\n\n[routes.action]\ntype = \"fixed_response\"\nstatus = 200\nbody = \"default\"\ncontent_type = \"text/plain\"\n\n[[routes]]\nlistener = \"https_38441\"\nhost = \"_\"\npath_prefix = \"/\"\nalias = false\ntry_files = []\nrewrites = []\npropagate_pqc_headers = false\naccess_rules = []\nallowed_methods = []\nlimit_rate_after_bytes = 0\nadd_headers = []\nadd_trailers = []\nproxy_hide_headers = []\nproxy_redirect = []\nproxy_cookie_domain = []\nproxy_cookie_path = []\nproxy_cookie_flags = []\nallowed_spiffe_trust_domains = []\nallowed_spiffe_ids = []\nearly_hints = []\nwasm_plugins = []\n\n[routes.nginx]\nserver = \"nginx_server_2\"\nserver_name = \"_\"\ndefault_server = false\nfallback = true\nserver_return = true\nproxy_intercept_errors = false\nrelative_redirects = false\nomit_redirect_port = false\nserver_name_in_redirect = false\n\n[routes.proxy_set_headers]\n\n[routes.error_pages]\n\n[routes.cache_rules]\nstreaming_fill = false\nbypass_headers = []\nno_cache_headers = []\nignore_query_params = []\nkeep_query_params = []\n\n[routes.cache_rules.valid_statuses]\n\n[routes.media]\ncmcd_enabled = false\ncmcd_allow_starvation_bypass_limit_rate = false\ncmcd_min_pacing_bytes_per_sec = 0\ncmcd_prefetch_next_object = false\ncmsd_enabled = false\nrfc9218_priority = false\nmp4_pseudo_streaming = false\n\n[routes.sub_filter]\nrules = []\ntypes = []\nmax_body_bytes = 0\n\n[routes.action]\ntype = \"fixed_response\"\nstatus = 200\nbody = \"named\"\ncontent_type = \"text/plain\"\n\n[[routes]]\nlistener = \"https_38441\"\nhost = \"bad_label.test\"\npath_prefix = \"/\"\nalias = false\ntry_files = []\nrewrites = []\npropagate_pqc_headers = false\naccess_rules = []\nallowed_methods = []\nlimit_rate_after_bytes = 0\nadd_headers = []\nadd_trailers = []\nproxy_hide_headers = []\nproxy_redirect = []\nproxy_cookie_domain = []\nproxy_cookie_path = []\nproxy_cookie_flags = []\nallowed_spiffe_trust_domains = []\nallowed_spiffe_ids = []\nearly_hints = []\nwasm_plugins = []\n\n[routes.nginx]\nserver = \"nginx_server_2\"\nserver_name = \"_\"\ndefault_server = false\nfallback = true\nserver_return = true\nproxy_intercept_errors = false\nrelative_redirects = false\nomit_redirect_port = false\nserver_name_in_redirect = false\n\n[routes.proxy_set_headers]\n\n[routes.error_pages]\n\n[routes.cache_rules]\nstreaming_fill = false\nbypass_headers = []\nno_cache_headers = []\nignore_query_params = []\nkeep_query_params = []\n\n[routes.cache_rules.valid_statuses]\n\n[routes.media]\ncmcd_enabled = false\ncmcd_allow_starvation_bypass_limit_rate = false\ncmcd_min_pacing_bytes_per_sec = 0\ncmcd_prefetch_next_object = false\ncmsd_enabled = false\nrfc9218_priority = false\nmp4_pseudo_streaming = false\n\n[routes.sub_filter]\nrules = []\ntypes = []\nmax_body_bytes = 0\n\n[routes.action]\ntype = \"fixed_response\"\nstatus = 200\nbody = \"named\"\ncontent_type = \"text/plain\"\n\n[[routes]]\nlistener = \"https_38441\"\nhost = \"cert.test\"\npath_prefix = \"/\"\nalias = false\ntry_files = []\nrewrites = []\npropagate_pqc_headers = false\naccess_rules = []\nallowed_methods = []\nlimit_rate_after_bytes = 0\nadd_headers = []\nadd_trailers = []\nproxy_hide_headers = []\nproxy_redirect = []\nproxy_cookie_domain = []\nproxy_cookie_path = []\nproxy_cookie_flags = []\nallowed_spiffe_trust_domains = []\nallowed_spiffe_ids = []\nearly_hints = []\nwasm_plugins = []\n\n[routes.nginx]\nserver = \"nginx_server_2\"\nserver_name = \"_\"\ndefault_server = false\nfallback = true\nserver_return = true\nproxy_intercept_errors = false\nrelative_redirects = false\nomit_redirect_port = false\nserver_name_in_redirect = false\n\n[routes.proxy_set_headers]\n\n[routes.error_pages]\n\n[routes.cache_rules]\nstreaming_fill = false\nbypass_headers = []\nno_cache_headers = []\nignore_query_params = []\nkeep_query_params = []\n\n[routes.cache_rules.valid_statuses]\n\n[routes.media]\ncmcd_enabled = false\ncmcd_allow_starvation_bypass_limit_rate = false\ncmcd_min_pacing_bytes_per_sec = 0\ncmcd_prefetch_next_object = false\ncmsd_enabled = false\nrfc9218_priority = false\nmp4_pseudo_streaming = false\n\n[routes.sub_filter]\nrules = []\ntypes = []\nmax_body_bytes = 0\n\n[routes.action]\ntype = \"fixed_response\"\nstatus = 200\nbody = \"named\"\ncontent_type = \"text/plain\"\n\n[[routes]]\nlistener = \"http_PORT\"\nhost = \"_\"\npath_prefix = \"/\"\nalias = false\ntry_files = []\nrewrites = []\npropagate_pqc_headers = false\naccess_rules = []\nallowed_methods = []\nlimit_rate_after_bytes = 0\nadd_headers = []\nadd_trailers = []\nproxy_hide_headers = []\nproxy_redirect = []\nproxy_cookie_domain = []\nproxy_cookie_path = []\nproxy_cookie_flags = []\nallowed_spiffe_trust_domains = []\nallowed_spiffe_ids = []\nearly_hints = []\nwasm_plugins = []\n\n[routes.nginx]\nserver = \"nginx_server_2\"\nserver_name = \"_\"\ndefault_server = false\nfallback = true\nserver_return = true\nproxy_intercept_errors = false\nrelative_redirects = false\nomit_redirect_port = false\nserver_name_in_redirect = false\n\n[routes.proxy_set_headers]\n\n[routes.error_pages]\n\n[routes.cache_rules]\nstreaming_fill = false\nbypass_headers = []\nno_cache_headers = []\nignore_query_params = []\nkeep_query_params = []\n\n[routes.cache_rules.valid_statuses]\n\n[routes.media]\ncmcd_enabled = false\ncmcd_allow_starvation_bypass_limit_rate = false\ncmcd_min_pacing_bytes_per_sec = 0\ncmcd_prefetch_next_object = false\ncmsd_enabled = false\nrfc9218_priority = false\nmp4_pseudo_streaming = false\n\n[routes.sub_filter]\nrules = []\ntypes = []\nmax_body_bytes = 0\n\n[routes.action]\ntype = \"fixed_response\"\nstatus = 200\nbody = \"named\"\ncontent_type = \"text/plain\"\n\n[[routes]]\nlistener = \"http_PORT\"\nhost = \"bad_label.test\"\npath_prefix = \"/\"\nalias = false\ntry_files = []\nrewrites = []\npropagate_pqc_headers = false\naccess_rules = []\nallowed_methods = []\nlimit_rate_after_bytes = 0\nadd_headers = []\nadd_trailers = []\nproxy_hide_headers = []\nproxy_redirect = []\nproxy_cookie_domain = []\nproxy_cookie_path = []\nproxy_cookie_flags = []\nallowed_spiffe_trust_domains = []\nallowed_spiffe_ids = []\nearly_hints = []\nwasm_plugins = []\n\n[routes.nginx]\nserver = \"nginx_server_2\"\nserver_name = \"_\"\ndefault_server = false\nfallback = true\nserver_return = true\nproxy_intercept_errors = false\nrelative_redirects = false\nomit_redirect_port = false\nserver_name_in_redirect = false\n\n[routes.proxy_set_headers]\n\n[routes.error_pages]\n\n[routes.cache_rules]\nstreaming_fill = false\nbypass_headers = []\nno_cache_headers = []\nignore_query_params = []\nkeep_query_params = []\n\n[routes.cache_rules.valid_statuses]\n\n[routes.media]\ncmcd_enabled = false\ncmcd_allow_starvation_bypass_limit_rate = false\ncmcd_min_pacing_bytes_per_sec = 0\ncmcd_prefetch_next_object = false\ncmsd_enabled = false\nrfc9218_priority = false\nmp4_pseudo_streaming = false\n\n[routes.sub_filter]\nrules = []\ntypes = []\nmax_body_bytes = 0\n\n[routes.action]\ntype = \"fixed_response\"\nstatus = 200\nbody = \"named\"\ncontent_type = \"text/plain\"\n\n[[routes]]\nlistener = \"http_PORT\"\nhost = \"cert.test\"\npath_prefix = \"/\"\nalias = false\ntry_files = []\nrewrites = []\npropagate_pqc_headers = false\naccess_rules = []\nallowed_methods = []\nlimit_rate_after_bytes = 0\nadd_headers = []\nadd_trailers = []\nproxy_hide_headers = []\nproxy_redirect = []\nproxy_cookie_domain = []\nproxy_cookie_path = []\nproxy_cookie_flags = []\nallowed_spiffe_trust_domains = []\nallowed_spiffe_ids = []\nearly_hints = []\nwasm_plugins = []\n\n[routes.nginx]\nserver = \"nginx_server_2\"\nserver_name = \"_\"\ndefault_server = false\nfallback = true\nserver_return = true\nproxy_intercept_errors = false\nrelative_redirects = false\nomit_redirect_port = false\nserver_name_in_redirect = false\n\n[routes.proxy_set_headers]\n\n[routes.error_pages]\n\n[routes.cache_rules]\nstreaming_fill = false\nbypass_headers = []\nno_cache_headers = []\nignore_query_params = []\nkeep_query_params = []\n\n[routes.cache_rules.valid_statuses]\n\n[routes.media]\ncmcd_enabled = false\ncmcd_allow_starvation_bypass_limit_rate = false\ncmcd_min_pacing_bytes_per_sec = 0\ncmcd_prefetch_next_object = false\ncmsd_enabled = false\nrfc9218_priority = false\nmp4_pseudo_streaming = false\n\n[routes.sub_filter]\nrules = []\ntypes = []\nmax_body_bytes = 0\n\n[routes.action]\ntype = \"fixed_response\"\nstatus = 200\nbody = \"named\"\ncontent_type = \"text/plain\"\n",
+      "verdict": "live-agreement",
+      "generated_certificate_names": [
+        [
+          "cert.test"
+        ]
+      ],
+      "tls": {
+        "nginx": {
+          "verified_sni": "cert.test",
+          "status": 200,
+          "body": "named"
+        },
+        "gateaegis": {
+          "verified_sni": "cert.test",
+          "status": 200,
+          "body": "named"
+        }
+      }
+    }
+  },
+  "slash": {
+    "nginx": {
+      "blocked": {
+        "status": 301,
+        "location": "http://app.test:PORT/blocked/?q=one",
+        "www-authenticate": null,
+        "upstream": []
+      },
+      "without-credentials": {
+        "status": 301,
+        "location": "http://app.test:PORT/protected/?q=one",
+        "www-authenticate": null,
+        "upstream": []
+      },
+      "with-credentials": {
+        "status": 301,
+        "location": "http://app.test:PORT/protected/?q=one",
+        "www-authenticate": null,
+        "upstream": []
+      },
+      "public": {
+        "status": 301,
+        "location": "http://app.test:PORT/public/?q=one",
+        "www-authenticate": null,
+        "upstream": []
+      },
+      "static-blocked": {
+        "status": 403,
+        "location": null,
+        "www-authenticate": null,
+        "upstream": []
+      },
+      "error-page-target-slash": {
+        "status": 301,
+        "location": "http://app.test:PORT/public/",
+        "www-authenticate": null,
+        "upstream": []
+      }
+    },
+    "gateaegis": {
+      "blocked": {
+        "status": 403,
+        "location": null,
+        "www-authenticate": null,
+        "upstream": []
+      },
+      "without-credentials": {
+        "status": 401,
+        "location": null,
+        "www-authenticate": "Basic realm=\"local\", charset=\"UTF-8\"",
+        "upstream": []
+      },
+      "with-credentials": {
+        "status": 301,
+        "location": "http://app.test:PORT/protected/?q=one",
+        "www-authenticate": null,
+        "upstream": []
+      },
+      "public": {
+        "status": 301,
+        "location": "http://app.test:PORT/public/?q=one",
+        "www-authenticate": null,
+        "upstream": []
+      },
+      "static-blocked": {
+        "status": 403,
+        "location": null,
+        "www-authenticate": null,
+        "upstream": []
+      },
+      "error-page-target-slash": {
+        "status": 404,
+        "location": null,
+        "www-authenticate": null,
+        "upstream": []
+      }
+    }
+  }
+}

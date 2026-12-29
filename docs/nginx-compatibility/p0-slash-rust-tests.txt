@@ -1,0 +1,104 @@
+   Compiling const-oid v0.10.3
+   Compiling inout v0.2.6
+   Compiling tokio v1.55.0
+   Compiling tracing-core v0.1.37
+   Compiling digest v0.11.3
+   Compiling der v0.8.3
+   Compiling cipher v0.5.3
+   Compiling tracing v0.1.45
+   Compiling signature v3.0.0
+   Compiling chacha20 v0.10.2
+   Compiling hmac v0.13.0
+   Compiling sha2 v0.11.3
+   Compiling rfc6979 v0.6.0
+   Compiling curve25519-dalek v5.1.0
+   Compiling spki v0.8.1
+   Compiling pkcs8 v0.11.0
+   Compiling sec1 v0.8.1
+   Compiling rand v0.10.5
+   Compiling elliptic-curve v0.14.3
+   Compiling aead v0.6.1
+   Compiling quinn-udp v0.5.16
+   Compiling ecdsa v0.17.1
+   Compiling primeorder v0.14.0
+   Compiling quinn-proto v0.11.19
+   Compiling ed25519 v3.0.0
+   Compiling pkcs1 v0.8.0
+   Compiling ctr v0.10.1
+   Compiling aes v0.9.2
+   Compiling crc32fast v1.5.6
+   Compiling aes-gcm v0.11.1
+   Compiling rsa v0.10.0
+   Compiling chacha20poly1305 v0.11.0
+   Compiling ed25519-dalek v3.0.0
+   Compiling p256 v0.14.0
+   Compiling tokio-util v0.7.20
+   Compiling quinn v0.11.12
+   Compiling h2 v0.4.21
+   Compiling p384 v0.14.0
+   Compiling x25519-dalek v3.0.0
+   Compiling leb128fmt v0.1.0
+   Compiling simd-adler32 v0.3.10
+   Compiling miniz_oxide v0.9.1
+   Compiling regex-automata v0.4.19
+   Compiling wasm-encoder v0.264.0
+   Compiling quantaegis-rustls v0.1.0-alpha.3
+   Compiling hyper v1.13.1
+   Compiling h3 v0.0.9
+   Compiling unicode-width v0.2.3
+   Compiling bumpalo v3.20.4
+   Compiling hyper-util v0.1.22
+   Compiling flate2 v1.1.11
+   Compiling wast v264.0.0
+   Compiling h3-quinn v0.0.12
+   Compiling gateaegis-tls v0.1.0-alpha.1 ($HOME/gateaegis-p0-weakfish/slash/crates/gateaegis-tls)
+   Compiling regex v1.13.2
+   Compiling tokio-rustls v0.26.6
+   Compiling gateaegis-platform v0.1.0-alpha.1 ($HOME/gateaegis-p0-weakfish/slash/crates/gateaegis-platform)
+   Compiling gateaegis-core v0.1.0-alpha.1 ($HOME/gateaegis-p0-weakfish/slash/crates/gateaegis-core)
+   Compiling wat v1.264.0
+    Finished `test` profile [unoptimized] target(s) in 24.20s
+     Running tests/conformance_harness.rs (../target-slash/debug/build/gateaegis-core/9c74ea37fcf69dca/out/conformance_harness-9c74ea37fcf69dca)
+
+running 5 tests
+test migrated_nginx_error_page_uses_target_headers_and_final_status ... ok
+test migrated_nginx_error_page_keeps_target_redirect_status_and_location ... ok
+test migrated_nginx_index_redirect_headers_and_error_pages_follow_the_selected_vhost ... ok
+test migrated_nginx_conf_runs_live_and_survives_concurrent_hot_reloads ... ok
+test migrated_nginx_slash_redirect_obeys_route_security_and_local_hooks ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.07s
+
+    Finished `test` profile [unoptimized] target(s) in 0.05s
+     Running tests/conformance_harness.rs (../target-slash/debug/build/gateaegis-core/9c74ea37fcf69dca/out/conformance_harness-9c74ea37fcf69dca)
+
+running 1 test
+test native_routes_keep_query_template_and_internal_error_page_contracts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s
+
+   Compiling gateaegis-core v0.1.0-alpha.1 ($HOME/gateaegis-p0-weakfish/slash/crates/gateaegis-core)
+    Finished `test` profile [unoptimized] target(s) in 25.10s
+     Running unittests src/lib.rs (../target-slash/debug/build/gateaegis-core/ded298233c6e43f0/out/gateaegis_core-ded298233c6e43f0)
+
+running 5 tests
+test acl::tests::ip_acl_follows_first_match_nginx_semantics ... ok
+test acl::nginx_query_variables_are_route_scoped ... ok
+test router::tests::nginx_priority_prefix_suppresses_regex_and_case_modes_work ... ok
+test migrate_nginx::tests::migrates_wordpress_and_spa_api_nginx_conf_with_loud_diagnostics ... ok
+test migrate_nginx::tests::nginx_http_names_and_certificate_names_are_distinct ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 362 filtered out; finished in 0.01s
+
+   Compiling gateaegis v0.1.0-alpha.1 ($HOME/gateaegis-p0-weakfish/slash/crates/gateaegis)
+    Finished `test` profile [unoptimized] target(s) in 0.32s
+     Running tests/inspection_cli.rs (../target-slash/debug/build/gateaegis/2ac61e3845c9443f/out/inspection_cli-2ac61e3845c9443f)
+
+running 5 tests
+test tls_commands_report_missing_material_without_disclosing_paths ... ok
+test verify_nginx_reports_source_diagnostics_when_generated_config_cannot_replay ... ok
+test strict_nginx_requires_an_explicit_document_root_before_writing ... ok
+test replay_gates_exit_status_and_omits_query_and_body ... ok
+test strict_nginx_preserves_destinations_and_validates_serialized_routes ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s

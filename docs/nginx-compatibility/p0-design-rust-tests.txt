@@ -1,0 +1,43 @@
+    Finished `test` profile [unoptimized] target(s) in 0.50s
+     Running tests/conformance_harness.rs (../target-design/debug/build/gateaegis-core/9c74ea37fcf69dca/out/conformance_harness-9c74ea37fcf69dca)
+
+running 5 tests
+test migrated_nginx_error_page_uses_target_headers_and_final_status ... ok
+test migrated_nginx_index_redirect_headers_and_error_pages_follow_the_selected_vhost ... ok
+test migrated_nginx_error_page_keeps_target_redirect_status_and_location ... ok
+test migrated_nginx_slash_redirect_obeys_route_security_and_local_hooks ... ok
+test migrated_nginx_conf_runs_live_and_survives_concurrent_hot_reloads ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.04s
+
+    Finished `test` profile [unoptimized] target(s) in 0.05s
+     Running tests/conformance_harness.rs (../target-design/debug/build/gateaegis-core/9c74ea37fcf69dca/out/conformance_harness-9c74ea37fcf69dca)
+
+running 1 test
+test native_routes_keep_query_template_and_internal_error_page_contracts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized] target(s) in 0.06s
+     Running unittests src/lib.rs (../target-design/debug/build/gateaegis-core/ded298233c6e43f0/out/gateaegis_core-ded298233c6e43f0)
+
+running 5 tests
+test acl::tests::ip_acl_follows_first_match_nginx_semantics ... ok
+test acl::nginx_query_variables_are_route_scoped ... ok
+test router::tests::nginx_priority_prefix_suppresses_regex_and_case_modes_work ... ok
+test migrate_nginx::tests::migrates_wordpress_and_spa_api_nginx_conf_with_loud_diagnostics ... ok
+test migrate_nginx::tests::nginx_http_names_and_certificate_names_are_distinct ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 362 filtered out; finished in 0.01s
+
+    Finished `test` profile [unoptimized] target(s) in 0.14s
+     Running tests/inspection_cli.rs (../target-design/debug/build/gateaegis/2ac61e3845c9443f/out/inspection_cli-2ac61e3845c9443f)
+
+running 5 tests
+test tls_commands_report_missing_material_without_disclosing_paths ... ok
+test verify_nginx_reports_source_diagnostics_when_generated_config_cannot_replay ... ok
+test strict_nginx_requires_an_explicit_document_root_before_writing ... ok
+test replay_gates_exit_status_and_omits_query_and_body ... ok
+test strict_nginx_preserves_destinations_and_validates_serialized_routes ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s

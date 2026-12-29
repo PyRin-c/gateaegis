@@ -7,6 +7,7 @@
 use core::fmt;
 use core::pin::Pin;
 use core::task::{Context, Poll};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,7 +15,101 @@ use http::HeaderMap;
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, Sleep};
+
+pub(crate) const MAX_HTTP_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+const HTTP_BUFFER_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+const MAX_IN_FLIGHT_HTTP_BUFFERS: usize = 32;
+
+#[derive(Debug)]
+pub(crate) enum BufferError {
+    Busy,
+    TooLarge,
+    Timeout,
+    Stream,
+}
+
+struct BudgetedHttpBytes {
+    data: Vec<u8>,
+    _bytes: OwnedSemaphorePermit,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for BudgetedHttpBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+/// Buffer before handing the body to the next peer. Charge the full allocation
+/// and keep the permits attached to DATA even if the transport slices it.
+pub(crate) async fn buffer_http_body(
+    mut body: impl Body<Data = Bytes, Error = BodyError> + Unpin,
+    max_bytes: usize,
+    total_timeout: Duration,
+) -> Result<GateBody, BufferError> {
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    static BUDGET: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    let max = u32::try_from(max_bytes).map_err(|_| BufferError::TooLarge)?;
+    if max_bytes > MAX_HTTP_BUFFER_BYTES || body.size_hint().lower() > u64::from(max) {
+        return Err(BufferError::TooLarge);
+    }
+    if body.is_end_stream() {
+        return Ok(GateBody::empty());
+    }
+    let slot =
+        Arc::clone(SLOTS.get_or_init(|| Arc::new(Semaphore::new(MAX_IN_FLIGHT_HTTP_BUFFERS))))
+            .try_acquire_owned()
+            .map_err(|_| BufferError::Busy)?;
+    let bytes =
+        Arc::clone(BUDGET.get_or_init(|| Arc::new(Semaphore::new(HTTP_BUFFER_BUDGET_BYTES))))
+            .try_acquire_many_owned(max)
+            .map_err(|_| BufferError::Busy)?;
+    let mut data = Vec::with_capacity(max_bytes);
+    let mut trailers = HeaderMap::new();
+    tokio::time::timeout(total_timeout, async {
+        let mut trailer_bytes = 0usize;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|err| match err {
+                BodyError::BodyTooLarge { .. } => BufferError::TooLarge,
+                BodyError::Timeout => BufferError::Timeout,
+                _ => BufferError::Stream,
+            })?;
+            match frame.into_data() {
+                Ok(chunk) => {
+                    if chunk.len() > max_bytes - data.len() {
+                        return Err(BufferError::TooLarge);
+                    }
+                    data.extend_from_slice(&chunk);
+                }
+                Err(frame) => {
+                    if let Ok(fields) = frame.into_trailers() {
+                        for (name, value) in &fields {
+                            trailer_bytes =
+                                trailer_bytes.saturating_add(name.as_str().len() + value.len() + 4);
+                            if trailer_bytes > 16 * 1024 {
+                                return Err(BufferError::TooLarge);
+                            }
+                            trailers.append(name.clone(), value.clone());
+                        }
+                    }
+                }
+            }
+            // Allow the total deadline and cancellation to run even for an always-ready source.
+            tokio::task::consume_budget().await;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| BufferError::Timeout)??;
+    let data = Bytes::from_owner(BudgetedHttpBytes {
+        data,
+        _bytes: bytes,
+        _slot: slot,
+    });
+    Ok(GateBody::full(data).with_trailers(trailers))
+}
 
 /// Error produced while reading a [`RequestBody`] or streaming a [`GateBody`].
 #[derive(Debug)]
@@ -147,6 +242,29 @@ impl RequestBody {
     /// Returns the configured byte limit enforced on this stream.
     pub const fn max_bytes(&self) -> usize {
         self.limit
+    }
+
+    /// A route transfer can lower the limit but cannot raise any previous limit.
+    pub(crate) fn tighten(self, max_bytes: usize) -> Self {
+        if max_bytes >= self.limit {
+            return self;
+        }
+        match self.inner {
+            RequestBodyInner::Empty => Self::empty(max_bytes),
+            RequestBodyInner::Rejected => Self {
+                inner: self.inner,
+                limit: max_bytes,
+            },
+            RequestBodyInner::Full(data) => Self::from_bytes(data.unwrap_or_default(), max_bytes),
+            RequestBodyInner::Incoming { inner, remaining } => Self {
+                inner: RequestBodyInner::Incoming {
+                    inner,
+                    remaining: max_bytes.saturating_sub(self.limit - remaining),
+                },
+                limit: max_bytes,
+            },
+            RequestBodyInner::Boxed(_) => Self::from_body(self, max_bytes),
+        }
     }
 
     /// Returns `true` if the underlying stream is statically known to have no remaining data.

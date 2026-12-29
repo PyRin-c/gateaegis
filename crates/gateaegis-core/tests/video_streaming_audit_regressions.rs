@@ -4,10 +4,13 @@
 #![allow(clippy::expect_used, clippy::too_many_lines, clippy::similar_names)]
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -41,6 +44,89 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+
+async fn by_deadline<T>(stage: &str, future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(3), future)
+        .await
+        .expect(stage)
+}
+
+// These reloads run on dedicated current-thread runtimes with one blocking
+// worker. A held worker makes each blocking phase yield before the next poll.
+async fn hold_blocking_worker() -> tokio::sync::oneshot::Sender<()> {
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, hold) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        if entered.send(()).is_ok() {
+            let _ = hold.blocking_recv();
+        }
+    });
+    by_deadline("blocking worker did not reach test gate", started)
+        .await
+        .expect("blocking worker gate");
+    release
+}
+
+async fn hold_reload_phase(
+    mut reload: Pin<&mut impl Future>,
+    stage: &str,
+) -> tokio::sync::oneshot::Sender<()> {
+    let release = hold_blocking_worker().await;
+    assert!(
+        reload
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending(),
+        "reload finished while {stage} was held"
+    );
+    release
+}
+
+async fn finish_blocking_work(stage: &str) {
+    // On the single-worker pool the fence is behind the queued blocking work.
+    by_deadline(stage, tokio::task::spawn_blocking(|| ()))
+        .await
+        .expect("blocking work fence");
+}
+
+async fn park_after_preflight(mut reload: Pin<&mut impl Future>) {
+    for stage in ["configuration", "L2 preflight"] {
+        hold_reload_phase(reload.as_mut(), stage)
+            .await
+            .send(())
+            .expect("release preparation");
+        finish_blocking_work(stage).await;
+    }
+    // Preflight is complete; the reload has yet to be polled into its commit.
+}
+
+async fn wait_for_l2_files(dir: &Path, committed: impl Fn(&[PathBuf]) -> bool) -> Vec<PathBuf> {
+    let read_files = || {
+        std::fs::read_dir(dir)
+            .expect("read L2 directory")
+            .map(|entry| entry.expect("L2 directory entry").path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "cache") && path.is_file())
+            .collect::<Vec<_>>()
+    };
+    by_deadline(
+        &format!("L2 write/retirement did not finish in {}", dir.display()),
+        async {
+            loop {
+                if committed(&read_files()) {
+                    // A rename may be visible before the writer installs the L2
+                    // index entry. Drain that blocking write before probing a hit.
+                    finish_blocking_work("finish L2 index publication").await;
+                    let files = read_files();
+                    if committed(&files) {
+                        return files;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        },
+    )
+    .await
+}
 
 fn mp4_big_test_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -13511,10 +13597,6 @@ async fn cache_invalidation_and_mp4_bounds_regressions() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn server_reload_durability_and_vary_regressions() {
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::task::{Context, Poll, Waker};
-
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -13673,10 +13755,10 @@ fn server_reload_durability_and_vary_regressions() {
             };
             let (_, b0) = send_h1(addr1, mk_get()).await;
             assert_eq!(b0.as_ref(), b"V60-SMALL");
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            let prior_dir = dir.join("a1_prior");
+            wait_for_l2_files(&prior_dir, |files| files.len() == 1).await;
             h1.shutdown_gracefully().await.expect("sd1");
 
-            let prior_dir = dir.join("a1_prior");
             assert!(!prior_dir.join(".l2-active").exists());
 
             let h2 = ServerBuilder::new(make_single_cfg("a1_live", false))
@@ -13687,41 +13769,27 @@ fn server_reload_durability_and_vary_regressions() {
                 .expect("s2");
             let mut reload_fut =
                 Box::pin(h2.reload_config(make_single_cfg("a1_prior", true), false));
-            let waker = Waker::noop();
-            let mut cx = Context::from_waker(waker);
-            // Poll 1: starts blocking validation + build_data_plane_snapshot.
-            assert!(matches!(
-                Pin::as_mut(&mut reload_fut).poll(&mut cx),
-                Poll::Pending
-            ));
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            // Poll 2: starts blocking Stage 1 (`prepare_l2_activation`).
-            assert!(matches!(
-                Pin::as_mut(&mut reload_fut).poll(&mut cx),
-                Poll::Pending
-            ));
-            // Execute Exact purge while Stage 1 is in progress!
+            hold_reload_phase(reload_fut.as_mut(), "configuration")
+                .await
+                .send(())
+                .expect("release configuration");
+            finish_blocking_work("finish configuration").await;
+            let preflight = hold_reload_phase(reload_fut.as_mut(), "L2 preflight").await;
+            // The snapshot has been built and Stage 1 is queued. Purge before
+            // it completes so the subsequent commit must replay the purge.
             let _ = h2.purge_cache(
                 "c1",
                 &PurgeMode::Exact,
                 "http://a1.example:8080/obj.bin",
             );
-            tokio::time::sleep(Duration::from_millis(80)).await;
-
-            // Occupy the single blocking thread BEFORE Poll 3 spawns the commit task!
-            let (blk_tx, blk_rx) = std::sync::mpsc::channel::<()>();
-            let blocker = tokio::task::spawn_blocking(move || {
-                let _ = blk_rx.recv();
-            });
-            tokio::time::sleep(Duration::from_millis(30)).await;
-
-            // Poll 3: spawns commit task -> blocks on `spawn_blocking` BEFORE `snapshot.store`!
-            assert!(matches!(
-                Pin::as_mut(&mut reload_fut).poll(&mut cx),
-                Poll::Pending
-            ));
-            tokio::task::yield_now().await;
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            preflight.send(()).expect("release preflight");
+            finish_blocking_work("finish L2 preflight").await;
+            let commit = hold_reload_phase(reload_fut.as_mut(), "L2 commit").await;
+            // The current-thread scheduler runs this fence after the commit
+            // task has been enqueued, with the blocking worker still held.
+            by_deadline("schedule L2 commit", tokio::spawn(async {}))
+                .await
+                .expect("reload task fence");
 
             assert!(
                 h2.purge_cache("probe", &PurgeMode::Exact, "http://p")
@@ -13730,9 +13798,8 @@ fn server_reload_durability_and_vary_regressions() {
             );
 
             // Release the blocking worker and let reload complete.
-            let _ = blk_tx.send(());
-            let _ = blocker.await;
-            reload_fut.await.expect("reload ok");
+            commit.send(()).expect("release L2 commit");
+            by_deadline("finish L2 commit", reload_fut).await.expect("reload ok");
             assert!(
                 prior_dir.join(".l2-active").exists(),
                 "A1: `.l2-active` MUST already exist on disk once `probe` / `next_snap` is published"
@@ -13905,9 +13972,8 @@ fn server_reload_durability_and_vary_regressions() {
                     .expect("req"),
             )
             .await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
-
             let old_dir = dir.join("a4_old");
+            wait_for_l2_files(&old_dir, |files| files.len() == 1).await;
             let _ = std::fs::remove_file(old_dir.join(".l2-invalidation.json"));
             std::fs::create_dir_all(old_dir.join(".l2-invalidation.json"))
                 .expect("block main checkpoint");
@@ -15296,10 +15362,6 @@ async fn cache_active_temp_and_scan_regressions() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn server_reload_reject_refill_regressions() {
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::task::{Context, Poll, Waker};
-
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -15415,12 +15477,12 @@ fn server_reload_reject_refill_regressions() {
                     .expect("req")
             };
             let _ = send_h1(addr_seed, mk_get()).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            let prior_dir = dir.join("a1_rr_prior");
+            wait_for_l2_files(&prior_dir, |files| files.len() == 1).await;
             h_seed.shutdown_gracefully().await.expect("sd");
 
             ver.store(7, Ordering::Release);
             let live_dir = dir.join("a1_rr_live");
-            let prior_dir = dir.join("a1_rr_prior");
             let h_live = ServerBuilder::new(make_cfg("a1_rr_live", 4 * 1024 * 1024))
                 .build()
                 .expect("b")
@@ -15435,17 +15497,7 @@ fn server_reload_reject_refill_regressions() {
                 make_cfg("a1_rr_prior", 4 * 1024 * 1024),
                 false,
             ));
-            let waker = Waker::noop();
-            let mut cx = Context::from_waker(waker);
-            assert!(matches!(
-                Pin::as_mut(&mut reload_fut).poll(&mut cx),
-                Poll::Pending
-            ));
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            assert!(matches!(
-                Pin::as_mut(&mut reload_fut).poll(&mut cx),
-                Poll::Pending
-            ));
+            park_after_preflight(reload_fut.as_mut()).await;
 
             // Purge `/obj.bin` on `live`, then refill `/obj.bin` with fresh `V7-FRESH` on `live`!
             assert_eq!(
@@ -15460,7 +15512,7 @@ fn server_reload_reject_refill_regressions() {
                 Some("MISS")
             );
             assert_eq!(b_fill.as_ref(), b"V7-FRESH");
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            wait_for_l2_files(&live_dir, |files| files.len() == 1).await;
             let (p_hit1, _) = send_h1(addr_live, mk_get()).await;
             assert_eq!(
                 p_hit1.headers.get("x-cache").and_then(|v| v.to_str().ok()),
@@ -15469,7 +15521,7 @@ fn server_reload_reject_refill_regressions() {
 
             // Block `prior/.l2-active` so Stage 2 fails AFTER replaying missed purges onto `prior`!
             std::fs::create_dir_all(prior_dir.join(".l2-active")).expect("block sentinel");
-            let failure = reload_fut
+            let failure = by_deadline("reject blocked prior", reload_fut)
                 .await
                 .expect_err("A1 (`reject-refill`): reload to blocked prior MUST fail");
             assert!(!failure.published);
@@ -15594,12 +15646,12 @@ fn server_reload_reject_refill_regressions() {
                     .expect("req")
             };
             let _ = send_h1(addr1, mk_get("/obj1")).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            let prior_dir = dir.join("a6_vf_prior");
+            wait_for_l2_files(&prior_dir, |files| files.len() == 1).await;
             let _ = send_h1(addr1, mk_get("/obj2")).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            wait_for_l2_files(&prior_dir, |files| files.len() == 2).await;
             h1.shutdown_gracefully().await.expect("sd1");
 
-            let prior_dir = dir.join("a6_vf_prior");
             let mut cache_files: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(&prior_dir)
                 .expect("rd prior")
                 .flatten()
@@ -16019,31 +16071,6 @@ fn server_reload_same_dir_refill_regressions() {
     use std::pin::Pin;
     use std::sync::atomic::AtomicBool;
     use std::task::{Context, Poll, Waker};
-
-    // The runtime below has one blocking worker. Hold it while each poll queues its
-    // preparation job, then wait for a job queued behind it. This prevents a fast
-    // poll from crossing both stages and a slow disk from leaving preflight pending.
-    async fn park_after_preflight(mut reload: Pin<&mut impl Future>) {
-        for stage in ["configuration", "L2 preflight"] {
-            let (release, hold) = tokio::sync::oneshot::channel();
-            let blocker = tokio::task::spawn_blocking(move || hold.blocking_recv());
-            assert!(
-                reload
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending(),
-                "reload finished during {stage}"
-            );
-            release.send(()).expect("release blocking worker");
-            blocker
-                .await
-                .expect("join blocking worker")
-                .expect("released");
-            tokio::task::spawn_blocking(|| ())
-                .await
-                .expect("finish preparation");
-        }
-    }
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -17066,10 +17093,6 @@ fn cache_l2_fast_path_truncation_regressions() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn cache_l2_hot_vary_refresh_regressions() {
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::task::{Context, Poll, Waker};
-
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -17284,56 +17307,35 @@ fn cache_l2_hot_vary_refresh_regressions() {
                 b.body(Full::new(Bytes::new())).expect("req")
             };
             let (_, body_obj) = send_h1(addr, mk_get("/obj.bin", "en", false)).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            let first = wait_for_l2_files(&vdir, |files| files.len() == 1).await;
+            let obj = &first[0];
             let _ = send_h1(addr, mk_get("/two.bin", "en", false)).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
-
-            let mut files: Vec<(u64, std::path::PathBuf, u64)> = std::fs::read_dir(&vdir)
-                .expect("rd vr")
-                .flatten()
-                .filter_map(|e| {
-                    let p = e.path();
-                    let n = p.file_name()?.to_str()?;
-                    let g = n
-                        .strip_suffix(".cache")?
-                        .rsplit_once("-g")?
-                        .1
-                        .parse::<u64>()
-                        .ok()?;
-                    let len = e.metadata().ok()?.len();
-                    Some((g, p, len))
-                })
-                .collect();
-            files.sort_by_key(|(g, _, _)| *g);
-            assert_eq!(files.len(), 2);
-            let two_file_budget = files[0].2 + files[1].2 + 100;
+            let files = wait_for_l2_files(&vdir, |files| files.len() == 2 && files.contains(obj)).await;
+            let original_en = files.iter().find(|file| *file != obj).expect("original en");
+            let two_file_budget = files.iter()
+                .map(|file| file.metadata().expect("committed file metadata").len())
+                .sum::<u64>() + 100;
 
             // Refresh `/two.bin` (`en`) to a newer generation BEFORE reload scan + add `.tmp-*`.
             let _ = send_h1(addr, mk_get("/two.bin", "en", true)).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            let refreshed = wait_for_l2_files(&vdir, |files| {
+                files.len() == 2 && files.contains(obj) && !files.contains(original_en)
+            }).await;
+            let refreshed_en = refreshed.iter().find(|file| *file != obj).expect("refreshed en");
             std::fs::write(vdir.join(format!(".tmp-{}-1", "d".repeat(64))), b"").expect("tmp");
 
             let mut reload_fut =
                 Box::pin(h.reload_config(make_cfg(two_file_budget, 2), false));
-            let waker = Waker::noop();
-            let mut cx = Context::from_waker(waker);
-            assert!(matches!(
-                Pin::as_mut(&mut reload_fut).poll(&mut cx),
-                Poll::Pending
-            ));
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            assert!(matches!(
-                Pin::as_mut(&mut reload_fut).poll(&mut cx),
-                Poll::Pending
-            ));
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            park_after_preflight(reload_fut.as_mut()).await;
 
             // Evict refreshed `en` via `fr` under old `max_vary_variants = 1`!
             let _ = send_h1(addr, mk_get("/two.bin", "fr", false)).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            wait_for_l2_files(&vdir, |files| {
+                files.len() == 2 && files.contains(obj) && !files.contains(refreshed_en)
+            }).await;
 
             ver.store(7, Ordering::Release);
-            reload_fut.await.expect("hot reload ok");
+            by_deadline("finish hot Vary reload", reload_fut).await.expect("hot reload ok");
 
             let (p_obj, b_obj) = send_h1(addr, mk_get("/obj.bin", "en", false)).await;
             assert_eq!(
@@ -17616,10 +17618,6 @@ async fn quiescent_l2_reconcile_under_continuous_writes_and_purges() {
 ///   when `create_dir_all` fails before `activated = true`, so retained `dir_b` is NOT poisoned.
 #[tokio::test]
 async fn quiescent_l2_shutdown_reconcile_preflight_and_reload_regressions() {
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::task::{Context, Poll, Waker};
-
     let dir = unique_temp_dir("quiescent-l2-regressions");
     std::fs::create_dir_all(&dir).expect("mkdir");
 
@@ -17877,7 +17875,7 @@ async fn quiescent_l2_shutdown_reconcile_preflight_and_reload_regressions() {
     // --- Findings #3, #4, #5 via live Server hot reloads ---
     let dummy_origin = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let upstream_addr = dummy_origin.local_addr().expect("addr");
-    let make_server_cfg = |caches: BTreeMap<String, CacheConfig>| -> Config {
+    let make_server_cfg = move |caches: BTreeMap<String, CacheConfig>| -> Config {
         Config {
             listeners: vec![ListenerConfig {
                 id: "http".to_string(),
@@ -18005,9 +18003,9 @@ async fn quiescent_l2_shutdown_reconcile_preflight_and_reload_regressions() {
 
     // Finding #5: failed cold `create_dir_all` on historical `dir_a` MUST detach `coord_a` from
     // `historical_dirs` so retained healthy `dir_b` is NOT falsely poisoned!
-    {
-        let dir_a = dir.join("f5_dir_a");
-        let dir_b = dir.join("f5_dir_b");
+    let dir_a = dir.join("f5_dir_a");
+    let dir_b = dir.join("f5_dir_b");
+    let blocked_cold_dir = async move {
         let mut gen1 = BTreeMap::new();
         gen1.insert("c1".to_string(), mk_cache_cfg(Some(dir_a.clone())));
         let h = ServerBuilder::new(make_server_cfg(gen1))
@@ -18024,21 +18022,16 @@ async fn quiescent_l2_shutdown_reconcile_preflight_and_reload_regressions() {
             .await
             .expect("reload to dir_b");
 
-        // Remove `dir_a`, poll twice so BOTH config validation AND Stage 1 preflight complete
-        // before `commit_task` starts, then replace `dir_a` with a regular file so
+        // Remove `dir_a`, finish validation and Stage 1 preflight before the commit,
+        // then replace `dir_a` with a regular file so
         // `reconcile_l2_blocking(false)` fails at `create_dir_all` (before `activated = true`)!
         std::fs::remove_dir_all(&dir_a).expect("rm dir_a");
         let mut gen3 = BTreeMap::new();
         gen3.insert("c1".to_string(), mk_cache_cfg(Some(dir_a.clone())));
         let mut fut = Box::pin(h.reload_config_detailed(make_server_cfg(gen3), false));
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        assert!(matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending));
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert!(matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending));
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        park_after_preflight(fut.as_mut()).await;
         std::fs::write(&dir_a, b"blocker-file").expect("block dir_a");
-        let fail = fut
+        let fail = by_deadline("reject cold directory blocked after preflight", fut)
             .await
             .expect_err("Finding #5: blocked dir_a MUST reject reload before publication");
         assert!(!fail.published);
@@ -18058,7 +18051,19 @@ async fn quiescent_l2_shutdown_reconcile_preflight_and_reload_regressions() {
             "Finding #5: healthy retained dir_b MUST NOT be poisoned by aborted cold dir_a"
         );
         h.shutdown_gracefully().await.expect("sd f5");
-    }
+    };
+    // Only the phase-sensitive F5 scenario uses one blocking worker. Earlier
+    // scenarios keep their independent concurrent disk tasks.
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("F5 runtime")
+            .block_on(blocked_cold_dir);
+    })
+    .await
+    .expect("F5 scenario");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,0 +1,25 @@
+﻿case,input_or_path,strict_exit,manual_count,manual_directives,warning_directives,syntax_only_exit,selected_output_or_error,nginx_t_with_wrapper_exit
+nginx-sample,nginx-1.30.9/conf/nginx.conf,1,3,include default_type keepalive_timeout,,-,,
+inference,docs/benchmarks/inference-p1/nginx-loopback.conf,1,11,gzip client_max_body_size internal proxy_http_version proxy_pass_request_body proxy_pass auth_request proxy_http_version proxy_buffering proxy_request_buffering proxy_next_upstream,upstream upstream,-,,
+proxy-root,server { listen 127.0.0.1:38080; server_name app.test; location / { proxy_pass http://127.0.0.1:39000/; } },0,0,,proxy_pass,0,,0
+prefix-replace,server { listen 127.0.0.1:38080; server_name app.test; location / { proxy_pass http://127.0.0.1:39000/v1/; } },1,1,proxy_pass,proxy_pass,-,,0
+https,server { listen 127.0.0.1:38080; server_name app.test; location / { proxy_pass https://backend.test; } },1,1,proxy_pass,proxy_pass,-,,
+timeout,server { listen 127.0.0.1:38080; server_name app.test; location / { proxy_pass http://127.0.0.1:39000; proxy_read_timeout 60s; } },1,1,proxy_read_timeout,proxy_pass,-,,0
+grpc,server { listen 127.0.0.1:38080; server_name app.test; location / { grpc_pass grpc://127.0.0.1:39000; } },1,1,grpc_pass,,-,,0
+log-format,"http { log_format simple ""$request_time""; server { listen 127.0.0.1:38080; server_name app.test; access_log local.log simple; return 200 ok; } }",1,1,log_format,,-,,0
+spa,server { listen 127.0.0.1:38080; server_name app.test; root html; location / { try_files $uri $uri/ /index.html; } },0,0,,,0,,0
+named,server { listen 127.0.0.1:38080; server_name app.test; root html; location / { try_files $uri @app; } location @app { return 200 fallback; } },0,0,,,1,configuration check FAILED: configuration validation error: route[1].path_prefix must start with '/',0
+nested,server { listen 127.0.0.1:38080; server_name app.test; location / { location /nested { return 200 inner; } return 200 outer; } },1,1,location,,-,,0
+multi-index,server { listen 127.0.0.1:38080; server_name app.test; root html; index index.html fallback.html; },0,0,,,0,index.html,0
+regexp-host,server { listen 127.0.0.1:38080; server_name ~^api[0-9]+[.]test$; return 200 ok; },0,0,,,1,configuration check FAILED: configuration validation error: route[0] has invalid host: invalid TLS policy: invalid server_name '~^api[0-9]+[.]test$': illegal character in DNS label,0
+return-url,server { listen 127.0.0.1:38080; server_name app.test; return https://app.test/next; },0,0,,,0,no routes / GET /a nginx 302 https://app.test/next / GateAegis 200 default,0
+var-header,server { listen 127.0.0.1:38080; server_name app.test; location / { add_header X-Query $arg_q; return 200 found; } },0,0,,,0,"add_headers[0].value = ""$arg_q""",0
+variables,"server { listen 127.0.0.1:38080; server_name app.test; location / { return 200 ""$host$request_uri""; } }",0,0,,,0,"{'type': 'fixed_response', 'status': 200, 'body': '$host$request_uri', 'content_type': 'text/plain; charset=utf-8'}",0
+body-size,server { listen 127.0.0.1:38080; server_name app.test; location / { client_max_body_size 2m; return 200 ok; } },1,1,client_max_body_size,,-,,0
+rate,events {} http { limit_req_zone $host zone=demo:1m rate=6r/m; upstream pool { least_conn; server 127.0.0.1:39001; server 127.0.0.1:39002; keepalive 7; } server { listen 127.0.0.1:38080; server_name demo.test; location / { limit_req zone=demo burst=10 nodelay; proxy_pass http://pool; } } },0,0,,upstream,0,p2c_least_requests / client_ip / 1r/s / burst 2,0
+fcgi,server { listen 127.0.0.1:38080; server_name app.test; location / { root html; include fastcgi_params; fastcgi_pass 127.0.0.1:9000; } },1,1,include,fastcgi_pass,-,,
+stream,stream { upstream tcp { server 127.0.0.1:39000; } server { listen 127.0.0.1:38080; proxy_pass tcp; } },0,0,,stream.upstream,0,,0
+mail,mail { server { listen 127.0.0.1:38143; protocol imap; } },1,1,mail,,-,,
+proxy-cache-key,"server { listen 127.0.0.1:38080; server_name app.test; location / { proxy_cache_key ""$scheme$host$request_uri""; proxy_pass http://127.0.0.1:39000; } }",1,1,proxy_cache_key,proxy_pass,-,,0
+cache-path,http { proxy_cache_path local_cache keys_zone=edge:1m max_size=100m; server { listen 127.0.0.1:38080; server_name app.test; location / { proxy_pass http://127.0.0.1:39000; proxy_cache edge; } } },0,0,,proxy_pass,0,,0
+auth-request,server { listen 127.0.0.1:38080; server_name app.test; location / { auth_request /check; proxy_pass http://127.0.0.1:39000; } },1,1,auth_request,proxy_pass,-,,0
