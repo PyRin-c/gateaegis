@@ -14,7 +14,6 @@ pub(crate) fn validate_destinations(config: &crate::config::Config) -> Result<()
     use crate::access_log::is_backup;
 
     let mut protected = Vec::new();
-    let mut other = Vec::new();
     if let Some(audit) = &config.server.audit_log {
         protected.push((audit.path.as_path(), 0));
         protected.push((audit.key_file.as_path(), 0));
@@ -39,6 +38,38 @@ pub(crate) fn validate_destinations(config: &crate::config::Config) -> Result<()
     if protected.is_empty() {
         return Ok(());
     }
+    let mut other = config_file_destinations(config);
+    let checked = |(path, backups): (&Path, usize)| {
+        if path.as_os_str().is_empty() {
+            return Err(Error::ConfigValidation(
+                "audit and security log paths must not be empty".into(),
+            ));
+        }
+        resolved_path(path)
+            .map(|path| (comparison_path(path), backups))
+            .map_err(|source| Error::Io {
+                context: "resolving log destination".into(),
+                source,
+            })
+    };
+    for entry in protected {
+        let (path, backups) = checked(entry)?;
+        for &entry in &other {
+            let (candidate, count) = checked(entry)?;
+            if path == candidate
+                || is_backup(&candidate, &path, backups)
+                || is_backup(&path, &candidate, count)
+            {
+                return Err(Error::ConfigValidation("audit, security and access log destinations, backups, audit key and admin endpoint paths must be distinct".into()));
+            }
+        }
+        other.push(entry);
+    }
+    Ok(())
+}
+
+pub(crate) fn config_file_destinations(config: &crate::config::Config) -> Vec<(&Path, usize)> {
+    let mut other = Vec::new();
     if let Some(gateaegis_platform::AdminEndpoint::LoopbackToken { token_file, .. }) = &config.admin
     {
         other.push((token_file.as_path(), 0));
@@ -81,33 +112,7 @@ pub(crate) fn validate_destinations(config: &crate::config::Config) -> Result<()
             other.push((path.as_path(), 0));
         }
     }
-    let checked = |(path, backups): (&Path, usize)| {
-        if path.as_os_str().is_empty() {
-            return Err(Error::ConfigValidation(
-                "audit and security log paths must not be empty".into(),
-            ));
-        }
-        resolved_path(path)
-            .map(|path| (comparison_path(path), backups))
-            .map_err(|source| Error::Io {
-                context: "resolving log destination".into(),
-                source,
-            })
-    };
-    for entry in protected {
-        let (path, backups) = checked(entry)?;
-        for &entry in &other {
-            let (candidate, count) = checked(entry)?;
-            if path == candidate
-                || is_backup(&candidate, &path, backups)
-                || is_backup(&path, &candidate, count)
-            {
-                return Err(Error::ConfigValidation("audit, security and access log destinations, backups, audit key and admin endpoint paths must be distinct".into()));
-            }
-        }
-        other.push(entry);
-    }
-    Ok(())
+    other
 }
 
 fn validate_audit_storage_dirs(
@@ -151,7 +156,7 @@ fn validate_audit_storage_dirs(
 }
 
 // Resolve existing ancestors even before a file or directory has been created.
-fn resolved_path(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn resolved_path(path: &Path) -> std::io::Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let mut resolved = PathBuf::new();
     for component in absolute.components() {
@@ -170,7 +175,7 @@ fn resolved_path(path: &Path) -> std::io::Result<PathBuf> {
     Ok(resolved)
 }
 
-fn comparison_path(path: PathBuf) -> PathBuf {
+pub(crate) fn comparison_path(path: PathBuf) -> PathBuf {
     if cfg!(any(windows, target_os = "macos")) {
         return PathBuf::from(path.to_string_lossy().to_lowercase());
     }

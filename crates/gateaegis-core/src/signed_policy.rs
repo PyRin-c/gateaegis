@@ -1,5 +1,6 @@
 //! Ed25519 signatures and local revision protection for Aegis Guard policies.
 
+pub(crate) mod paths;
 mod store;
 
 use std::path::Path;
@@ -141,6 +142,8 @@ impl VerifiedPolicy {
         state: RevisionState,
     ) -> Result<Self> {
         let bytes = store::read_policy(policy)?;
+        let protected = paths::PolicyPaths::new(&[policy, signature, trust.root(), state.root()])
+            .map_err(|_| SignedPolicyError::new("policy_protected_path_unavailable"))?;
         let envelope_bytes = store::read(signature, MAX_SIGNATURE_BYTES)
             .map_err(|_| SignedPolicyError::new("policy_signature_unreadable"))?;
         let envelope: Envelope = serde_json::from_slice(&envelope_bytes)
@@ -159,7 +162,8 @@ impl VerifiedPolicy {
         }
         let policy = parse_policy(&bytes)
             .map_err(|err| err.with_identity(&identity))?
-            .with_verified_identity(identity.clone());
+            .with_verified_identity(identity.clone())
+            .with_protected_paths(protected);
         state
             .check(&identity)
             .map_err(|err| err.with_identity(&identity))?;

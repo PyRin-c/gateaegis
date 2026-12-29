@@ -94,6 +94,18 @@ impl PolicyArgs {
     }
 
     pub(super) fn load(&self, json: bool) -> Result<Option<LoadedPolicy>, ExitCode> {
+        self.load_with_diagnostics(json, false)
+    }
+
+    pub(super) fn load_for_run(&self) -> Result<Option<LoadedPolicy>, ExitCode> {
+        self.load_with_diagnostics(false, true)
+    }
+
+    fn load_with_diagnostics(
+        &self,
+        json: bool,
+        startup: bool,
+    ) -> Result<Option<LoadedPolicy>, ExitCode> {
         self.try_load().map_err(|err| match err {
             LoadError::Unsigned(err) => {
                 if json {
@@ -101,6 +113,14 @@ impl PolicyArgs {
                 } else {
                     eprintln!("Aegis Guard policy FAILED ({err})");
                 }
+                ExitCode::FAILURE
+            }
+            LoadError::Signed(err) if startup => {
+                tracing::error!(
+                    reason = err.code,
+                    verified = ?err.verified,
+                    "Aegis Guard signature verification failed"
+                );
                 ExitCode::FAILURE
             }
             LoadError::Signed(err) => signed_error(&err, json),

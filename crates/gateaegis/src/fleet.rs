@@ -564,6 +564,66 @@ struct Live {
     policy: Option<PolicyPrecondition>,
 }
 
+fn continues_policy(journal: &Journal, observed: &Live) -> bool {
+    journal
+        .policy
+        .as_ref()
+        .zip(observed.policy.as_ref())
+        .is_some_and(|(previous, current)| {
+            previous.identity == current.identity
+                || (previous.identity.id == current.identity.id
+                    && current.identity.revision > previous.identity.revision)
+        })
+}
+
+fn same_policy_restart(journal: &Journal, observed: &Live) -> bool {
+    // Generation 1 and a fresh instance denote a startup from the verified
+    // on-disk configuration. A later live generation is an ambiguous change.
+    observed.generation == 1
+        && journal
+            .policy
+            .as_ref()
+            .zip(observed.policy.as_ref())
+            .is_some_and(|(previous, current)| {
+                previous.identity == current.identity
+                    && previous.instance.is_some()
+                    && current.instance.is_some()
+                    && previous.instance != current.instance
+            })
+}
+
+async fn confirm_policy_refusal(
+    client: &AdminClient,
+    observed: &Live,
+    expected: &PolicyIdentity,
+    digest: &str,
+) -> io::Error {
+    // Ask the same signed server to audit the mismatch without staging the candidate.
+    let Some(instance) = observed
+        .policy
+        .as_ref()
+        .and_then(|current| current.instance.clone())
+    else {
+        return io::Error::other(Refusal::PolicyIdentity);
+    };
+    let condition = PolicyPrecondition {
+        identity: expected.clone(),
+        instance: Some(instance),
+    };
+    match client
+        .reload_if_current_with_policy(observed.generation, digest.to_owned(), condition)
+        .await
+    {
+        Err(gateaegis_core::Error::PolicyIdentityChanged { .. }) => {
+            io::Error::other(Refusal::PolicyIdentity)
+        }
+        Err(gateaegis_core::Error::AegisAuditUnavailable { .. }) => {
+            io::Error::other(Refusal::AuditUnavailable)
+        }
+        _ => invalid("could not confirm the signed policy precondition"),
+    }
+}
+
 async fn active(client: &AdminClient) -> io::Result<Live> {
     let health = client
         .healthz()
@@ -711,12 +771,14 @@ impl Agent {
         }
         let observed = active(client).await?;
         let generation = observed.generation;
-        if observed.policy != j.policy {
+        let settled_restart = j.result.is_some() && same_policy_restart(j, &observed);
+        if !settled_restart && observed.policy != j.policy {
             return Err(invalid(
                 "refusing to roll back under a different signed policy or instance",
             ));
         }
-        if generation != j.generation
+        if !settled_restart
+            && generation != j.generation
             && (j.result.is_some() || generation != j.generation.saturating_add(1))
         {
             return Err(invalid("refusing to roll back an unexpected generation"));
@@ -800,7 +862,7 @@ impl Agent {
     async fn reconcile_observed(
         &self,
         t: &Target,
-        observation: &mut Option<(u64, PolicyIdentity)>,
+        observation: &mut Option<Live>,
     ) -> io::Result<u64> {
         let journal: Option<Journal> = optional(&self.journal)?;
         let existing = read(&self.cfg)?;
@@ -809,12 +871,10 @@ impl Agent {
         let result = self
             .apply_target(&client, &observed, &existing, t, journal)
             .await;
-        *observation = observed.policy.map(|policy| {
-            (
-                result.as_ref().copied().unwrap_or(observed.generation),
-                policy.identity,
-            )
-        });
+        if observed.policy.is_some() || t.expected_policy.is_some() {
+            // Compensation can advance the generation even when deployment failed.
+            *observation = active(&client).await.ok();
+        }
         result
     }
 
@@ -844,12 +904,17 @@ impl Agent {
                 if digest(existing) != hash {
                     return Err(invalid("configuration drift"));
                 }
-                if observed.policy != j.policy {
+                if observed.policy != j.policy && !continues_policy(&j, observed) {
                     return Err(invalid(
-                        "signed policy or server instance changed since acknowledgement",
+                        "signed policy changed outside the acknowledged policy stream",
                     ));
                 }
                 self.verify(client, observed).await?;
+                if same_policy_restart(&j, observed) {
+                    j.generation = observed.generation;
+                    j.policy.clone_from(&observed.policy);
+                    save(&self.journal, &j)?;
+                }
                 return Ok(Some(observed.generation));
             }
             if j.target == *t && j.result == Some(false) {
@@ -913,8 +978,13 @@ impl Agent {
             )?;
             return Ok(generation);
         }
-        if t.expected_policy.is_some() && observed.policy.is_none() {
-            return Err(io::Error::other(Refusal::PolicyIdentity));
+        if let Some(expected) = &t.expected_policy
+            && observed
+                .policy
+                .as_ref()
+                .is_none_or(|current| current.identity != *expected)
+        {
+            return Err(confirm_policy_refusal(client, observed, expected, digest_expected).await);
         }
         let candidate = read(&payload(&self.store, t.revision, &self.node))?;
         if digest(&candidate) != digest_expected {
@@ -982,8 +1052,9 @@ impl Agent {
                         target: t.clone(),
                         generation: result.as_ref().ok().copied(),
                         ok: result.is_ok(),
-                        observed_generation: observed.as_ref().map(|(generation, _)| *generation),
-                        verified_policy: observed.map(|(_, policy)| policy),
+                        observed_generation: observed.as_ref().map(|status| status.generation),
+                        verified_policy: observed
+                            .and_then(|status| status.policy.map(|p| p.identity)),
                         reason: result
                             .as_ref()
                             .err()
@@ -996,7 +1067,23 @@ impl Agent {
                                     .to_owned()
                             }),
                     };
-                    let write = save(&ack(&self.store, &self.node), &receipt);
+                    let ack_path = ack(&self.store, &self.node);
+                    let keep_ack = result.is_err()
+                        && optional::<Journal>(&self.journal)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|j| {
+                                j.target == t && j.result == Some(true) && j.policy.is_some()
+                            })
+                        && optional::<Receipt>(&ack_path)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|r| r.target == t && r.ok);
+                    let write = if keep_ack {
+                        Ok(())
+                    } else {
+                        save(&ack_path, &receipt)
+                    };
                     if once {
                         write?;
                         return result.map(|_| ());
@@ -1005,7 +1092,11 @@ impl Agent {
                         (Ok(()), Ok(_)) => seen = Some(t),
                         (Err(e), _) | (_, Err(e)) => {
                             eprintln!("node {} failed revision {} ({e})", self.node, t.revision);
-                            sleep(Duration::from_secs(2)).await;
+                            if keep_ack {
+                                seen = Some(t);
+                            } else {
+                                sleep(Duration::from_secs(2)).await;
+                            }
                         }
                     }
                 }
