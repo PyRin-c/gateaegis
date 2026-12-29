@@ -51,7 +51,7 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             version(self.root, None)
 
-    def wheel(self, platform, metadata=META, internal=None):
+    def wheel(self, platform, metadata=META, internal=None, extension=True):
         tag = (
             platform.replace("manylinux_", "manylinux_2_28_")
             .replace("musllinux_", "musllinux_1_2_")
@@ -67,6 +67,9 @@ class ReleaseTests(unittest.TestCase):
             )
             cli = "gateaegis.exe" if platform == "win_amd64" else "gateaegis"
             z.writestr(f"{BASE}.data/scripts/{cli}", b"cli")
+            if extension:
+                native = "_native.pyd" if platform == "win_amd64" else "_native.abi3.so"
+                z.writestr(f"gateaegis/{native}", b"extension")
         return file
 
     def packages(self):
@@ -115,6 +118,12 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_distribution(
                 self.wheel("win_amd64", internal="linux_x86_64"), "win_amd64", VER
+            )
+
+    def test_cli_only_wheel_is_not_a_python_release(self):
+        with self.assertRaisesRegex(ValueError, "_native"):
+            check_distribution(
+                self.wheel("win_amd64", extension=False), "win_amd64", VER
             )
 
 

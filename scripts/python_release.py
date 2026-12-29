@@ -95,9 +95,15 @@ def check_distribution(file: Path, target: str, ver: str) -> None:
             wheel = BytesParser().parsebytes(archive.read(f"{base}.dist-info/WHEEL"))
             if set(wheel.get_all("Tag", [])) != {f"cp311-abi3-{t}" for t in tags}:
                 raise ValueError(f"wheel tags disagree with {file.name}")
-            cli = "gateaegis.exe" if target == "win_amd64" else "gateaegis"
-            if not archive.getinfo(f"{base}.data/scripts/{cli}").file_size:
-                raise ValueError(f"empty CLI in {file.name}")
+            windows = target == "win_amd64"
+            cli = "gateaegis.exe" if windows else "gateaegis"
+            native = "_native.pyd" if windows else "_native.abi3.so"
+            for path in (f"{base}.data/scripts/{cli}", f"gateaegis/{native}"):
+                if (
+                    path not in archive.namelist()
+                    or not archive.getinfo(path).file_size
+                ):
+                    raise ValueError(f"missing or empty {path} in {file.name}")
     headers = BytesParser().parsebytes(metadata, headersonly=True)
     if headers["Name"] != "gateaegis" or headers["Version"] != ver:
         raise ValueError(f"distribution metadata mismatch: {file.name}")
