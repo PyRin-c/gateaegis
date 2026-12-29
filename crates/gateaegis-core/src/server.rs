@@ -159,7 +159,11 @@ impl InMemoryTlsOverrides {
         policy.evaluate_server(
             config,
             custom_handler,
-            |id| self.listener_client_cas.contains_key(id),
+            |id| {
+                self.listener_client_cas
+                    .get(id)
+                    .map(|roots| !roots.is_empty())
+            },
             |id| self.upstream_roots.get(id).map(|roots| !roots.is_empty()),
         )
     }

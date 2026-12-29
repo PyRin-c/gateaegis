@@ -46,6 +46,9 @@ use crate::traffic::{
     ValidReferersConfig,
 };
 
+mod security_coverage;
+pub use security_coverage::SourceSecurityUnknown;
+
 /// Severity of an Nginx migration diagnostic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,10 +107,32 @@ impl NginxMigrationReport {
 /// Parses an `nginx.conf` source document and converts it into a validated [`Config`] + TOML
 /// output + complete line-numbered [`MigrationDiagnostic`] report.
 pub fn migrate_nginx_conf(src: &str) -> Result<NginxMigrationReport, Error> {
-    let statements = NginxParser {
+    convert_statements(parse_nginx(src)?)
+}
+
+/// Convert nginx configuration and identify source semantics requiring independent review.
+/// These coverage notices do not change the converter's `--strict` diagnostic categories.
+///
+/// # Errors
+///
+/// Returns an error if the source cannot be parsed or the result cannot be serialized.
+pub fn migrate_nginx_with_security_coverage(
+    src: &str,
+) -> Result<(NginxMigrationReport, Vec<SourceSecurityUnknown>), Error> {
+    let statements = parse_nginx(src)?;
+    let mut unknowns = Vec::new();
+    security_coverage::collect(&statements, &mut unknowns);
+    Ok((convert_statements(statements)?, unknowns))
+}
+
+fn parse_nginx(src: &str) -> Result<Vec<Statement>, Error> {
+    NginxParser {
         tokens: tokenize_nginx(src)?.into_iter(),
     }
-    .parse_block(0)?;
+    .parse_block(0)
+}
+
+fn convert_statements(statements: Vec<Statement>) -> Result<NginxMigrationReport, Error> {
     let mut conv = NginxConverter::default();
     conv.convert_top_level(statements);
     let (config, diagnostics) = conv.finish();

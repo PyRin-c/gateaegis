@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod fleet;
+mod migration_security;
 mod receipt;
 mod site;
 
@@ -308,6 +309,8 @@ enum MigrateSource {
         /// Exit with non-zero status if any directive requires manual follow-up.
         #[arg(long)]
         strict: bool,
+        #[command(flatten)]
+        protection: migration_security::Options,
     },
     /// Verify migrated behavior against a JSONL expectation file and optional `nginx -t` check.
     #[command(name = "verify-nginx", visible_alias = "nginx-verify")]
@@ -577,7 +580,14 @@ async fn main() -> ExitCode {
                 input,
                 output,
                 strict,
-            } => run_migrate_nginx(&input, output.as_deref(), strict),
+                protection,
+            } => {
+                if protection.enabled() {
+                    migration_security::run(&input, output.as_deref(), strict, &protection)
+                } else {
+                    run_migrate_nginx(&input, output.as_deref(), strict)
+                }
+            }
             MigrateSource::VerifyNginx {
                 input,
                 config,

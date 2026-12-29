@@ -15,6 +15,8 @@ use crate::http_sec::{IpNet, validate_and_normalize_path};
 use crate::proxy::UpstreamScheme;
 use crate::router::{RouteTable, path_prefix_matches};
 
+pub mod migration_diff;
+
 const MAX_POLICY_BYTES: usize = 64 * 1024;
 const MAX_SCOPES: usize = 64;
 const MAX_NETWORKS: usize = 128;
@@ -75,7 +77,7 @@ struct Scope {
     trusted_proxy_cidrs: Vec<String>,
 }
 
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 enum Host {
     Any,
     Wildcard(String),
@@ -395,14 +397,14 @@ impl AegisPolicy {
 
     /// Evaluate an already validated, declarative configuration without opening its resources.
     pub fn evaluate(&self, config: &Config) -> PolicyReport {
-        self.evaluate_server(config, false, |_| false, |_| None)
+        self.evaluate_server(config, false, |_| None, |_| None)
     }
 
     pub(crate) fn evaluate_server(
         &self,
         config: &Config,
         custom_handler: bool,
-        has_client_ca_override: impl Fn(&str) -> bool,
+        client_ca_override: impl Fn(&str) -> Option<bool>,
         upstream_roots_override: impl Fn(&str) -> Option<bool>,
     ) -> PolicyReport {
         let mut findings = BTreeSet::new();
@@ -437,7 +439,7 @@ impl AegisPolicy {
                 upstream_roots_override: &upstream_roots_override,
             };
             for (index, scope) in self.scopes.iter().enumerate() {
-                evaluation.scope(scope, index, &has_client_ca_override, &mut findings);
+                evaluation.scope(scope, index, &client_ca_override, &mut findings);
             }
         }
         let allowed = match self.mode {
@@ -541,7 +543,7 @@ impl Evaluation<'_> {
         &self,
         scope: &ProtectedScope,
         index: usize,
-        has_client_ca_override: &impl Fn(&str) -> bool,
+        client_ca_override: &impl Fn(&str) -> Option<bool>,
         findings: &mut BTreeSet<PolicyFinding>,
     ) {
         let mut found_listener = false;
@@ -556,7 +558,7 @@ impl Evaluation<'_> {
             }
             found_listener = true;
             let mut reasons = BTreeSet::new();
-            self.listener_requirements(scope, listener, has_client_ca_override, &mut reasons);
+            self.listener_requirements(scope, listener, client_ca_override, &mut reasons);
             self.routes(scope, listener, &mut reasons);
             findings.extend(reasons.into_iter().map(|(kind, code)| PolicyFinding {
                 scope: Some(index),
@@ -579,7 +581,7 @@ impl Evaluation<'_> {
         &self,
         scope: &ProtectedScope,
         listener: &ListenerConfig,
-        has_client_ca_override: &impl Fn(&str) -> bool,
+        client_ca_override: &impl Fn(&str) -> Option<bool>,
         reasons: &mut BTreeSet<Reason>,
     ) {
         use FindingKind::{Unknown, Violation};
@@ -599,12 +601,17 @@ impl Evaluation<'_> {
                 reasons.insert((Unknown, "ingress_tls_profile_unknown"));
             }
         }
-        if requirements.require_mtls
-            && (listener.protocol != ListenerProtocol::Https
-                || (listener.client_auth_trust_bundle.is_none()
-                    && !has_client_ca_override(&listener.id)))
-        {
-            reasons.insert((Violation, "ingress_mtls_required"));
+        if requirements.require_mtls {
+            match (listener.protocol, client_ca_override(&listener.id)) {
+                (ListenerProtocol::Https, Some(true)) => {}
+                (ListenerProtocol::Https, Some(false)) => {
+                    reasons.insert((Unknown, "ingress_mtls_verification_undetermined"));
+                }
+                (ListenerProtocol::Https, None) if listener.client_auth_trust_bundle.is_some() => {}
+                _ => {
+                    reasons.insert((Violation, "ingress_mtls_required"));
+                }
+            }
         }
         if scope.allowed_clients.is_some() {
             let fits = self.trusted_proxies.as_ref().ok().and_then(|proxies| {
@@ -716,16 +723,8 @@ impl Evaluation<'_> {
                 Some(true) => {}
             }
         }
-        let global_path_mask = self
-            .config
-            .server
-            .access_log
-            .as_ref()
-            .is_some_and(|log| log.redact_path);
-        if requirements.require_path_masking
-            && !global_path_mask
-            && unmasked(route.access_log.as_ref())
-        {
+        // An explicit route logger replaces the global logger for the routed response.
+        if requirements.require_path_masking && unmasked(route.access_log.as_ref()) {
             reasons.insert((Violation, "route_access_path_unmasked"));
         }
         if requirements.require_verified_https {
@@ -865,10 +864,17 @@ fn acl_within(
     ceiling: &[IpNet],
     allowed: impl Fn(IpAddr) -> bool,
 ) -> Option<bool> {
+    Some(
+        acl_points(networks.chain(ceiling.iter().copied()))?
+            .all(|ip| !allowed(ip) || ceiling.iter().any(|net| net.contains(ip))),
+    )
+}
+
+fn acl_points(networks: impl Iterator<Item = IpNet>) -> Option<impl Iterator<Item = IpAddr>> {
     let mut v4 = BTreeSet::from([0]);
     let mapped = u128::from(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped());
     let mut v6 = BTreeSet::from([0, mapped, mapped + (1 << 32)]);
-    for (index, net) in networks.chain(ceiling.iter().copied()).enumerate() {
+    for (index, net) in networks.enumerate() {
         if index == MAX_PROBES {
             return None;
         }
@@ -883,7 +889,6 @@ fn acl_within(
             } => bounds(&mut v6, u128::from(network), u128::BITS, prefix_len),
         }
     }
-    let fits = |ip| !allowed(ip) || ceiling.iter().any(|net| net.contains(ip));
     Some(
         v4.into_iter()
             .map(|ip| IpAddr::V4(Ipv4Addr::from(ip)))
@@ -891,8 +896,7 @@ fn acl_within(
                 v6.into_iter()
                     .map(|ip| IpAddr::V6(Ipv6Addr::from(ip)))
                     .filter(|ip| *ip == ip.to_canonical()),
-            )
-            .all(fits),
+            ),
     )
 }
 
