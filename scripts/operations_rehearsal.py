@@ -380,27 +380,55 @@ def read_log(path):
     return path.read_text(encoding="utf-8", errors="replace")
 
 
-def fd_count(process):
-    return len(list(Path(f"/proc/{process.pid}/fd").iterdir()))
+def has_diagnostic(log, message, *, reason, generation=None):
+    return any(message in line and f'reason="{reason}"' in line.split()
+               and (generation is None or f"generation={generation}" in line.split())
+               for line in log.splitlines())
+
+
+def fd_snapshot(process, port):
+    proc = Path(f"/proc/{process.pid}")
+    descriptors = list((proc / "fd").iterdir())
+    socket_inodes = set()
+    for descriptor in descriptors:
+        try:
+            target = os.readlink(descriptor)
+        except FileNotFoundError:
+            continue  # A closing connection may disappear while /proc is being read.
+        if target.startswith("socket:["):
+            socket_inodes.add(target[8:-1])
+
+    clients = {}
+    with (proc / "net/tcp").open() as table:
+        next(table)
+        for line in table:
+            fields = line.split()
+            if fields[9] in socket_inodes and int(fields[1].split(":")[1], 16) == port and fields[3] != "0A":
+                clients[int(fields[2].split(":")[1], 16)] = fields[3]
+    return len(descriptors), clients
 
 
 def fd_recovery(process, edge, count=12):
-    before = fd_count(process)
+    def settled(limit=None):
+        current, clients = fd_snapshot(process, edge.port)
+        return (current,) if not clients and (limit is None or current <= limit) else None
+
+    # The last one-shot request can still own a closing server-side FD.
+    before, = eventually(settled, "previous client sockets did not drain before the FD probe")
     with ExitStack() as opened:
+        peers = set()
         for _ in range(count):
             connection, response = edge.request("health.test", "/healthz", keep_alive=True)
             opened.callback(connection.close)
             require(response.status == 200 and response.read(), "keep-alive probe failed")
             require(connection.sock is not None, "fixture closed a keep-alive connection")
-        held = fd_count(process)
-        require(held >= before + count, f"FD increase too small: {before} -> {held}")
+            peers.add(connection.sock.getsockname()[1])
+        held, clients = fd_snapshot(process, edge.port)
+        established = sum(clients.get(peer) == "01" for peer in peers)
+        require(established == count, f"server holds {established} of {count} established keep-alive sockets")
 
-    def settled():
-        current = fd_count(process)
-        return (current,) if current <= before else None
-
-    after, = eventually(settled, f"FDs did not return to baseline {before}")
-    return {"before": before, "held": held, "settled": after}
+    after, = eventually(lambda: settled(before), f"client sockets and FDs did not return to baseline {before}")
+    return {"before": before, "held": held, "settled": after, "held_established": established}
 
 
 CASES = (
@@ -746,16 +774,20 @@ def rehearse(args, root, report):
         atomic_write(config, startup_only)
         rejection = command([args.gateaegis, "reload", "--config", config.name], cwd,
                             expected_success=False)
-        require("restart required" in rejection and generation(args.gateaegis, cwd)[0] == candidate_generation,
-                "startup-only setting did not preserve the active generation")
+        expected = ("reload FAILED: admin error: admin API returned HTTP 422 "
+                    f"(reason=restart_required, active_generation={candidate_generation})")
+        require(expected in rejection.splitlines(), "missing startup-only reload refusal")
+        require(generation(args.gateaegis, cwd)[0] == candidate_generation and gate.poll() is None
+                and ga_edge.fetch("health.test", "/healthz")[2] == b"revision-b",
+                "startup-only reload changed the active revision")
         report["startup_only_reload"] = "rejected by Admin IPC"
 
         # Deliberately bypass check only inside this isolated run to exercise rejection.
         atomic_write(config, candidate + "\n[broken\n")
         gate.send_signal(signal.SIGHUP)
-        eventually(lambda: re.search(r"SIGHUP reload (?:rejected|did not complete successfully)\b",
-                                     read_log(gate_log)),
-                   "missing rejection diagnostic")
+        eventually(lambda: has_diagnostic(read_log(gate_log), "SIGHUP reload did not complete successfully",
+                                          reason="config_parse", generation=candidate_generation),
+                   "missing SIGHUP parse rejection diagnostic")
         rejected_generation, _ = generation(args.gateaegis, cwd)
         require(rejected_generation == candidate_generation and gate.poll() is None
                 and ga_edge.fetch("health.test", "/healthz")[2] == b"revision-b",
@@ -779,11 +811,14 @@ def rehearse(args, root, report):
         collision = original.replace('path = "./admin.sock"', 'path = "./collision.sock"')
         (cwd / "collision.toml").write_text(collision, encoding="utf-8")
         command([*check, "collision.toml"], cwd)
-        report["bind_collision"] = "rejected" if "Address already in use" in command(
+        collision_output = command(
             [args.gateaegis, "run", "--config", "collision.toml"], cwd, expected_success=False
-        ) else "unexpected failure"
-        require(report["bind_collision"] == "rejected", "missing bind-conflict diagnostic")
-        require(ga_edge.fetch("health.test", "/healthz")[2] == b"revision-a",
+        )
+        require(has_diagnostic(collision_output, "failed to start GateAegis listeners", reason="address_in_use"),
+                "missing bind-conflict diagnostic")
+        report["bind_collision"] = "rejected"
+        require(generation(args.gateaegis, cwd)[0] == rolled_back and gate.poll() is None
+                and ga_edge.fetch("health.test", "/healthz")[2] == b"revision-a",
                 "original listener did not survive bind collision")
 
         # Stop creating work before measuring client FD recovery.

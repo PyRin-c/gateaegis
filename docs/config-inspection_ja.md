@@ -68,10 +68,17 @@ GateAegis の宣言的な判定を検証します。ステータス、ヘッダ�
   GateAegis は入口で `server.trusted_proxies` を適用し、未信頼の転送ヘッダーを変数展開や
   上流への転送の前に除去します。信頼済みプロキシからの転送ヘッダーは上流に渡せます。
   ネイティブのプロキシルートでは、この信頼判定の後に転送ヘッダーを生成します。`proxy_set_header` でヘッダーを
-  明示的に設定・削除できます。既定の `proxy_redirect` は上流の `Location` の一致する先頭部分を
+  明示的に設定・削除できます。移行した WebSocket でも、HTTP/1.1 Upgrade と HTTP/2 Extended CONNECT に
+  同じ上流 Host と展開済みのヘッダー設定・削除を適用します。HTTP/2 では Host を `:authority` に反映します。
+  ハンドシェイク、フレーミング、ホップ単位のヘッダーは GateAegis が管理します。`proxy_set_header` 内の
+  ユーザー定義 `map` 変数など、未対応のカスタム変数には引き続き `MANUAL` が出て、strict は出力を保全します。
+  既定の `proxy_redirect` は上流の `Location` の一致する先頭部分を
   置換します。明示的な先頭一致置換と `off` にも対応します。上流エラーは既定でそのまま返し、
   `proxy_intercept_errors on` を指定すると設定済みのエラーページを適用します。
-  `error_page` の内部転送では、転送先の `add_header` とクエリを使います。
+  `error_page` の内部転送では、転送先の `add_header` とクエリを使います。転送先のリテラル
+  `index` 候補を順に調べ、対応する `try_files` のフォールバックをたどります。location を再選択した場合は、
+  最終 location の応答ヘッダーと本文フィルターを使い、転送元の本文フィルターは適用しません。
+  内部転送でも、アクセス制御、認証、該当するフック、パス検査が適用されます。
   `always` が必要かどうかは最終応答のステータスで決まります。
   転送先の `return` がリダイレクトを返す場合、そのステータスと `Location` が
   元のエラーや `error_page` の明示的なステータス指定に優先します。
@@ -98,6 +105,25 @@ GateAegis の宣言的な判定を検証します。ステータス、ヘッダ�
   nginx のレート制限、近似になるロードバランサー設定は手動移行が必要です。ネイティブ設定を
   ファイルに統合する場合は、移行した仮想サーバーとネイティブルートのリスナーを分けてください。
 
+### 切替前に個別の判断が必要な設定
+
+- nginx の `server` 直下の `rewrite` は、location 選択やアクセス制御に先行します。移行でその順序を保てない
+  場合と、location で `rewrite ... break` の後に `return` がある場合は、手動移行が必要です。書換後の処理先と
+  既定の応答を別の location に分け、各経路のアクセス制御を検証してください。
+- nginx の同一 `server` から自動移行できるのは、リテラルで指定した証明書と鍵の1組です。複数組を使う構成は
+  手動移行し、クライアントごとの証明書選択を確認してください。stream の TLS 終端はネイティブ設定で明示してください。
+- `stream` の単純な TCP・UDP 待受けや静的上流は変換できます。対応する TCP の `server` で
+  `proxy_protocol on` を指定すると、名前付き上流とアドレス直指定の上流に PROXY protocol v1 を送信します。
+  切替前に上流が v1 を受け付けることを確認してください。未対応の待受け・サーバー・上流の設定には
+  元行の `MANUAL` が出ます。上流 TLS、受信 PROXY protocol の信頼設定、UDP 上流への PROXY protocol 送信、
+  UDP 応答数、共有上流ゾーン、nginx のハッシュキーなどが該当します。
+  下書きの近似ロードバランサー設定は切替前に分配を確認してください。
+- `check` は起動前に固定 TCP ポートの待受けを検証します。同じ IP ファミリとポートで、全 IP と個別 IP の指定が
+  重なる場合は、対応 OS 上で両方が `reuseport` を明示した場合を除き拒否します。IPv4 と IPv6 は別々に検証するため、
+  混在構成ではデュアルスタックのソケット設定も確認してください。
+- FastCGI の CGI パラメーターは GateAegis が合成します。固定の `SCRIPT_FILENAME`、`SCRIPT_NAME`、`HTTPS on`
+  などを `fastcgi_param` で上書きする構成は手動移行し、実際のスクリプトとバックエンドが受信する値を確認してください。
+
 ### HTTP の変数式と応答本文の置換
 
 HTTP の `map` では入力、個別値、`default` の式を検査します。リテラルと `$name`、
@@ -106,6 +132,11 @@ HTTP の `map` では入力、個別値、`default` の式を検査します。�
 評価順は `geo`、変数名順の `map`、`split_clients` です。`map` から変換済みの `geo` や
 変数名順で先に評価する `map` を参照できます。nginx ファイル内の宣言順には依存しません。
 外部モジュール変数、正規表現のキャプチャ、`$arg_name`、`$is_args` などは、この文脈では展開できません。
+
+nginx の `split_clients` は、`split_clients $host $bucket { * stable; }` のように常に同じ値になる構成を
+移行できます。未対応の入力変数や、その評価時点で使えない変数には手動対応が必要です。バケットによって結果が
+異なる場合、nginx の MurmurHash2 による分配先を GateAegis の FNV-1a で保持できません。元の分配を残すか、
+利用者ごとの割当ての変化を検証してからネイティブの分配を設定してください。
 
 新規に移行した `map` はリテラルキーの ASCII 大小文字を区別しません。完全一致、先頭に `*` がある
 マスクの最長一致、末尾に `*` があるマスク（`mail.*` など）の最長一致、設定順で最初に一致する正規表現、`default` の順で
@@ -126,11 +157,19 @@ nginx は `map` と `geo` の変数を参照時に解決し、`volatile` を指�
 `MANUAL` を出し、strict では出力を保全します。削除できるのは、同じリクエスト内のすべての参照箇所で
 入力が変わらないと確認した場合です。[nginx map](https://nginx.org/en/docs/http/ngx_http_map_module.html#map) · [nginx geo](https://nginx.org/en/docs/http/ngx_http_geo_module.html#geo)
 
+移行した location の `rewrite ... break` の後は、書換後の `$uri` と `$args` で上流・応答テンプレート用の
+トラフィック変数を再評価します。確定済みのアクセス判定は引き続き適用し、`$request_uri` は元の値を保ちます。
+GateAegis は処理段階ごとに変数を評価するため、nginx での初回参照の時点や、書換えをまたぐキャッシュ値に
+依存する構成は実際の要求で確認してください。
+
 location の `sub_filter` は検索語がリテラルのとき、置換側で対応するリクエスト変数と変換済みの
 トラフィック変数を使えます。nginx の `sub_filter_types` で明示する型は `text/html` に追加されます。
 新規移行では `types` に元の明示リストを残し、HTML の補完が必要な場合に `include_html = true` を出力します。
 この項目のない既存設定では、空でない `types` が許可リスト全体を示す従来の挙動を保ちます。実際の応答の型、
-内容符号化、サイズを確認してください。[nginx sub_filter_types](https://nginx.org/en/docs/http/ngx_http_sub_module.html#sub_filter_types)
+内容符号化、サイズを確認してください。移行ルートで複数の規則がある場合、元の本文を一度走査し、
+先に挿入した文字列は後続の置換対象から外します。フィルター対象の HEAD は本文を読み取らず、
+`Content-Length`、`ETag`、`Last-Modified` を省略します。応答サイズと内容符号化の制限は引き続き適用します。
+[nginx sub_filter_types](https://nginx.org/en/docs/http/ngx_http_sub_module.html#sub_filter_types)
 
 未対応の変数式や動的な検索語には元のディレクティブ行で `MANUAL` が出ます。複数行の `map` は
 該当する個別値や既定値の行も示します。通常移行は下書きを書き出し、strict は既存出力がある場合も
@@ -143,6 +182,12 @@ location の `sub_filter` は検索語がリテラルのとき、置換側で対
 `routes.nginx.max_body_bytes` が省略されたルートには全体上限が適用されます。
 新規移行では nginx の静的配信設定と実効本文上限を個別に出力します。
 HTTP の事前条件の改善は既存の静的ルートにも適用します。ストリーミング中に本文上限を超えた場合は 413 を返せます。
+
+エラーの内部転送、書換後の変数評価、本文フィルター、WebSocket 転送の実行時の修正は、
+既存 TOML でもすでに nginx の移行設定を持つルートに適用します。WebSocket の転送には、そのルートの
+`routes.nginx.proxy_host` とヘッダー設定を使います。これらの機能はネイティブルートでは従来どおりです。
+旧生成 TOML の stream 上流に `proxy_protocol = "v2"` がある場合は、引き続き v2 を送信します。
+nginx と同じ v1 を使うには TCP stream の設定を再変換して、上流が受け付ける版を確認してください。
 
 既存の TOML を保持したまま、元の nginx 設定から候補を生成してください。
 設定差分を確認し、ファイルシステムと TLS の事前検査を実行します。

@@ -5,9 +5,21 @@ protocol = "http"
 
 [[routes]]
 listener = "demo"
+host = "health.test"
+path_exact = "/healthz"
+action = { type = "fixed_response", status = 200, body = "ready" }
+
+[[routes]]
+listener = "demo"
 host = "*"
-path_prefix = "/healthz"
+path_exact = "/release"
 action = { type = "fixed_response", status = 200, body = "release 1" }
+
+[[routes]]
+listener = "demo"
+host = "*"
+path_prefix = "/"
+action = { type = "fixed_response", status = 404, body = "not found" }
 
 [admin]
 type = "loopback_token"

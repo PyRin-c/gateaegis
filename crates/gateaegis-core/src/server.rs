@@ -70,7 +70,8 @@ use crate::cache::{
     RouteAuthenticated, RouteCacheRules, ServedStaleResponse,
 };
 use crate::compression::{
-    AcceptedEncodings, maybe_apply_sub_filter, parse_accepted_encodings, transform_with_shutdown,
+    AcceptedEncodings, maybe_apply_sub_filter, parse_accepted_encodings, prepare_nginx_sub_filter,
+    transform_with_shutdown,
 };
 use crate::config::{
     CacheConfig, CertificateSource, Config, ListenerConfig, ListenerProtocol, RouteAction,
@@ -3088,13 +3089,19 @@ impl ReloadController {
                     l.id
                 ))));
             }
-            if let Some(prev_l) = prev_snap.config.listeners.iter().find(|pl| pl.id == l.id)
-                && prev_l.socket_options != l.socket_options
-            {
-                return Err(reject(Error::ConfigValidation(format!(
-                    "hot reload cannot change listener '{}' socket_options in-place (restart required)",
-                    l.id
-                ))));
+            if let Some(prev_l) = prev_snap.config.listeners.iter().find(|pl| pl.id == l.id) {
+                if prev_l.socket_options != l.socket_options {
+                    return Err(reject(Error::ConfigValidation(format!(
+                        "hot reload cannot change listener '{}' socket_options in-place (restart required)",
+                        l.id
+                    ))));
+                }
+                if prev_l.unix_bind != l.unix_bind || prev_l.unix_mode != l.unix_mode {
+                    return Err(reject(Error::ConfigValidation(format!(
+                        "hot reload cannot change listener '{}' unix_bind or unix_mode (restart required)",
+                        l.id
+                    ))));
+                }
             }
         }
 
@@ -6002,6 +6009,7 @@ pub(crate) async fn dispatch_http_request(
                 from_trusted_proxy,
                 shutdown.clone(),
                 false,
+                MAX_INTERNAL_REDIRECTS,
             )
             .await;
             if resp
@@ -6103,9 +6111,11 @@ pub(crate) async fn dispatch_http_request(
     let mut publication_method_denied = false;
     let mut skip_migrated_error_page = false;
     let mut redact_access_path = false;
+    let mut dispatch_hop = 0;
 
     let (mut resp, response_route) = 'dispatch: {
         for hop in 0..=MAX_INTERNAL_REDIRECTS {
+            dispatch_hop = hop;
             // An ACL, CORS preflight, auth rejection, or no-match on a later hop can finish
             // before variables are evaluated. Never reuse post-auth or custom variables from
             // a previous hop (L9).
@@ -6574,8 +6584,8 @@ pub(crate) async fn dispatch_http_request(
                     };
                     snap.traffic_engine.evaluate(client_ip, &eval_vars)
                 };
-                for (k, v) in media_vars {
-                    custom_vars.entry(k).or_insert(v);
+                for (k, v) in &media_vars {
+                    custom_vars.entry(k.clone()).or_insert_with(|| v.clone());
                 }
                 if let Some(nginx) = nginx {
                     custom_vars.insert("server_name".into(), nginx.server_name.clone());
@@ -6848,10 +6858,41 @@ pub(crate) async fn dispatch_http_request(
                         }
                     }
                 }
+                let rewritten_vars = RequestVars {
+                    uri: rewrite_break_path.as_deref().unwrap_or(base_vars.uri),
+                    args: rewrite_break_args.as_deref().unwrap_or(base_vars.args),
+                    ..base_vars
+                };
+                if rewrite_break_path.is_some() && !snap.traffic_engine.is_empty() {
+                    // Keep the already evaluated authorization decisions. Re-evaluate
+                    // response/upstream variables against the committed migrated URI.
+                    let mut custom_vars = snap.traffic_engine.evaluate(
+                        client_ip,
+                        &RequestVars {
+                            custom_vars: (!media_vars.is_empty()).then_some(&media_vars),
+                            ..rewritten_vars
+                        },
+                    );
+                    for (key, value) in media_vars {
+                        custom_vars.entry(key).or_insert(value);
+                    }
+                    for key in [
+                        "server_name",
+                        "server_port",
+                        "request_method",
+                        "server_protocol",
+                        "proxy_host",
+                    ] {
+                        if let Some(value) = final_custom_vars.get(key) {
+                            custom_vars.insert(key.into(), value.clone());
+                        }
+                    }
+                    final_custom_vars = custom_vars;
+                }
+                let custom_vars = &final_custom_vars;
                 let vars = RequestVars {
-                    uri: rewrite_break_path.as_deref().unwrap_or(vars.uri),
-                    args: rewrite_break_args.as_deref().unwrap_or(vars.args),
-                    ..vars
+                    custom_vars: (!custom_vars.is_empty()).then_some(custom_vars),
+                    ..rewritten_vars
                 };
 
                 // 5e-2. Sandboxed Pure-Rust WASM plugins (`on_request`), running strictly AFTER
@@ -7128,15 +7169,11 @@ pub(crate) async fn dispatch_http_request(
                         if let Some(nginx) = nginx
                             && matches!(parts.method, Method::GET | Method::HEAD | Method::POST)
                         {
-                            let directory_path = if !m.alias {
-                                effective_static_path.clone()
-                            } else if effective_static_path.ends_with('/')
-                                && !current_path.ends_with('/')
-                            {
-                                format!("{current_path}/")
-                            } else {
-                                current_path.clone()
-                            };
+                            let directory_path = nginx_directory_path(
+                                &effective_static_path,
+                                &current_path,
+                                m.alias,
+                            );
                             match mount
                                 .resolve_nginx_directory(
                                     &effective_static_path,
@@ -8864,7 +8901,7 @@ pub(crate) async fn dispatch_http_request(
     });
     let route_add_trailers = response_route.map_or(&[][..], |r| r.add_trailers.as_slice());
     let route_early_hints = response_route.map_or(&[][..], |r| r.early_hints.as_slice());
-    let route_sub_filter = response_route
+    let mut route_sub_filter = response_route
         .map(|r| &r.sub_filter)
         .filter(|s| !s.is_empty());
     // Keep continuity's fixed body and control headers intact through response filters.
@@ -8930,6 +8967,9 @@ pub(crate) async fn dispatch_http_request(
             .and_then(|r| r.error_pages.get(&status_key))
             .or_else(|| snap.config.server.error_pages.get(&status_key));
         if let Some(ep_target) = target {
+            if final_nginx.is_some() && matches!(ep_target, ErrorPageTarget::InternalUri { .. }) {
+                route_sub_filter = None;
+            }
             let empty_hdrs = http::HeaderMap::new();
             let err_hdrs = error_page_headers_fallback.as_ref().unwrap_or(&empty_hdrs);
             resp = maybe_apply_error_page(
@@ -8946,6 +8986,7 @@ pub(crate) async fn dispatch_http_request(
                 from_trusted_proxy,
                 shutdown.clone(),
                 source_admitted,
+                MAX_INTERNAL_REDIRECTS.saturating_sub(dispatch_hop),
             )
             .await;
             // L8: If `error_page` substituted a rejected CORS preflight response, clear the
@@ -9062,6 +9103,12 @@ pub(crate) async fn dispatch_http_request(
     let transform = may_transform
         && !event_stream
         && !crate::inference::stream::is_event_stream(resp.headers());
+    if transform
+        && final_nginx.is_some()
+        && let Some(filter) = route_sub_filter
+    {
+        prepare_nginx_sub_filter(&mut resp, &req_method, filter);
+    }
     if transform && effective_compression.enabled && !served_by_static_mount {
         let pre_cl = resp.headers().get(http::header::CONTENT_LENGTH).cloned();
         let had_ce = resp.headers().contains_key(http::header::CONTENT_ENCODING);
@@ -10705,6 +10752,68 @@ fn attach_early_error_log(
 #[derive(Clone, Copy)]
 struct NginxErrorPageHeadersApplied;
 
+fn nginx_directory_path<'a>(
+    forwarded_path: &'a str,
+    request_path: &'a str,
+    alias: bool,
+) -> std::borrow::Cow<'a, str> {
+    if !alias {
+        std::borrow::Cow::Borrowed(forwarded_path)
+    } else if forwarded_path.ends_with('/') && !request_path.ends_with('/') {
+        std::borrow::Cow::Owned(format!("{request_path}/"))
+    } else {
+        std::borrow::Cow::Borrowed(request_path)
+    }
+}
+
+enum ErrorPageStaticResolution {
+    Serve(String),
+    SlashRedirect,
+    Status(StatusCode, &'static str),
+    InternalRedirect(String, Option<String>),
+}
+
+async fn resolve_nginx_error_page_static(
+    mount: &StaticFileMount,
+    m: &crate::router::MatchedRoute<'_>,
+    path: &str,
+    query: Option<&str>,
+    index_fallbacks: &[String],
+) -> ErrorPageStaticResolution {
+    use ErrorPageStaticResolution as Resolution;
+    let forwarded = if m.try_files.is_empty() {
+        m.forwarded_path.to_string()
+    } else {
+        match mount
+            .resolve_try_files_for_route(&m.forwarded_path, query, m.try_files, true)
+            .await
+        {
+            TryFilesResolution::ServeStatic(path) => path,
+            TryFilesResolution::Status(status) => {
+                return Resolution::Status(status, "try_files status");
+            }
+            TryFilesResolution::InternalRedirect { path, query } => {
+                return Resolution::InternalRedirect(path, query);
+            }
+        }
+    };
+    let directory_path = nginx_directory_path(&forwarded, path, m.alias);
+    match mount
+        .resolve_nginx_directory(&forwarded, directory_path.ends_with('/'), index_fallbacks)
+        .await
+    {
+        DirectoryResolution::Serve => Resolution::Serve(forwarded),
+        DirectoryResolution::Redirect => Resolution::SlashRedirect,
+        DirectoryResolution::Forbidden => {
+            Resolution::Status(StatusCode::FORBIDDEN, "directory index is forbidden")
+        }
+        DirectoryResolution::Index(index) => Resolution::InternalRedirect(
+            format!("{directory_path}{index}"),
+            query.map(str::to_owned),
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn maybe_apply_error_page(
     orig_resp: Response<GateBody>,
@@ -10720,6 +10829,7 @@ async fn maybe_apply_error_page(
     from_trusted_proxy: bool,
     shutdown: watch::Receiver<bool>,
     source_admitted: bool,
+    remaining_redirects: usize,
 ) -> Response<GateBody> {
     let orig_status = orig_resp.status();
     let status_key = orig_status.as_u16().to_string();
@@ -10800,6 +10910,12 @@ async fn maybe_apply_error_page(
             status_override,
         } => {
             let migrated = snap.route_table.is_nginx_listener(&conn_info.listener_id);
+            if migrated && remaining_redirects == 0 {
+                return simple_text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "error page internal redirect cycle detected",
+                );
+            }
             let parsed_target = if migrated {
                 let Ok(target) = uri.parse::<http::Uri>() else {
                     return orig_resp;
@@ -10818,14 +10934,13 @@ async fn maybe_apply_error_page(
             else {
                 return orig_resp;
             };
-            let slash_redirect = route.nginx_slash_redirect(&norm);
-            if slash_redirect
-                && (!source_admitted
-                    || orig_resp
-                        .extensions()
-                        .get::<crate::handler::EarlyRequestResponse>()
-                        .is_some())
-            {
+            let proxy_slash_redirect = route.nginx_slash_redirect(&norm);
+            let source_allows_slash_redirect = source_admitted
+                && orig_resp
+                    .extensions()
+                    .get::<crate::handler::EarlyRequestResponse>()
+                    .is_none();
+            if proxy_slash_redirect && !source_allows_slash_redirect {
                 return orig_resp;
             }
             let m = crate::router::build_matched_route(route, &norm);
@@ -11013,21 +11128,7 @@ async fn maybe_apply_error_page(
             } else {
                 String::new()
             };
-            let nginx_target_vars = nginx.map(|nginx| {
-                let mut custom = vars.custom_vars.cloned().unwrap_or_default();
-                custom.insert("server_name".into(), nginx.server_name.clone());
-                custom.insert(
-                    "server_port".into(),
-                    conn_info.local_addr.port().to_string(),
-                );
-                custom.insert("request_method".into(), effective_method.as_str().into());
-                custom.insert(
-                    "proxy_host".into(),
-                    nginx.proxy_host.clone().unwrap_or_default(),
-                );
-                custom
-            });
-            let target_vars = RequestVars {
+            let target_base_vars = RequestVars {
                 host: nginx
                     .filter(|_| host.is_empty())
                     .map_or(vars.host, |nginx| nginx.server_name.as_str()),
@@ -11044,8 +11145,32 @@ async fn maybe_apply_error_page(
                     &norm
                 },
                 req_headers: Some(&target_headers),
-                custom_vars: nginx_target_vars.as_ref().or(vars.custom_vars),
+                custom_vars: None,
                 ..*vars
+            };
+            let nginx_target_vars = nginx.map(|nginx| {
+                let mut custom = snap.traffic_engine.evaluate(client_ip, &target_base_vars);
+                if let Some(protocol) = vars
+                    .custom_vars
+                    .and_then(|values| values.get("server_protocol"))
+                {
+                    custom.insert("server_protocol".into(), protocol.clone());
+                }
+                custom.insert("server_name".into(), nginx.server_name.clone());
+                custom.insert(
+                    "server_port".into(),
+                    conn_info.local_addr.port().to_string(),
+                );
+                custom.insert("request_method".into(), effective_method.as_str().into());
+                custom.insert(
+                    "proxy_host".into(),
+                    nginx.proxy_host.clone().unwrap_or_default(),
+                );
+                custom
+            });
+            let target_vars = RequestVars {
+                custom_vars: nginx_target_vars.as_ref().or(vars.custom_vars),
+                ..target_base_vars
             };
             if let Some(sl_cfg) = m.secure_link {
                 if let Err(denied) = verify_secure_link(sl_cfg, parsed_uri.query(), &target_vars) {
@@ -11090,7 +11215,7 @@ async fn maybe_apply_error_page(
                 inject_pqc_telemetry_headers(&mut clean_headers, conn_info.tls.as_ref());
             }
 
-            let slash_conn_permit = if slash_redirect
+            let target_conn_permit = if nginx.is_some()
                 && let Some(limit) = m.conn_limit.and_then(|id| snap.conn_limiters.get(id))
             {
                 match limit.1.try_acquire(client_ip, &clean_headers) {
@@ -11107,26 +11232,114 @@ async fn maybe_apply_error_page(
             };
 
             let mut internal_req = Request::new(RequestBody::empty(0));
-            *internal_req.method_mut() = effective_method;
+            *internal_req.method_mut() = effective_method.clone();
             *internal_req.uri_mut() = parsed_uri;
             *internal_req.headers_mut() = clean_headers;
             if target_authenticated {
                 internal_req.extensions_mut().insert(RouteAuthenticated);
             }
 
-            let meta = RequestMeta {
+            if nginx.is_some()
+                && !proxy_slash_redirect
+                && let Some(response) = apply_wasm_request_hooks(
+                    snap,
+                    &runtime.metrics,
+                    security,
+                    m.id,
+                    m.wasm_plugins,
+                    &effective_method,
+                    &norm,
+                    internal_req.headers_mut(),
+                )
+                .await
+            {
+                return response;
+            }
+
+            let mut meta = RequestMeta {
                 request_id: runtime.next_request_id.fetch_add(1, Ordering::Relaxed),
                 host: host.to_string(),
                 normalized_path: norm.clone(),
-                forwarded_path: m.forwarded_path.into_owned(),
+                forwarded_path: m.forwarded_path.to_string(),
                 matched_route_id: Some(m.id.to_string()),
                 from_trusted_proxy,
                 started_at: Instant::now(),
             };
+            let mut directory_slash_redirect = false;
+            if let Some(nginx) = nginx
+                && matches!(m.action, RouteAction::StaticFiles { .. })
+                && let Some(mount) = snap.static_mounts.get(m.id)
+            {
+                match resolve_nginx_error_page_static(
+                    mount,
+                    &m,
+                    &norm,
+                    internal_req.uri().query(),
+                    &nginx.index_fallbacks,
+                )
+                .await
+                {
+                    ErrorPageStaticResolution::Serve(path) => meta.forwarded_path = path,
+                    ErrorPageStaticResolution::SlashRedirect if source_allows_slash_redirect => {
+                        directory_slash_redirect = true;
+                    }
+                    ErrorPageStaticResolution::SlashRedirect => return orig_resp,
+                    ErrorPageStaticResolution::Status(status, message) => {
+                        return simple_text_response(status, message);
+                    }
+                    ErrorPageStaticResolution::InternalRedirect(path, query) => {
+                        let Ok(path) = validate_and_normalize_path(&path) else {
+                            return simple_text_response(
+                                StatusCode::BAD_REQUEST,
+                                "invalid error page internal redirect path",
+                            );
+                        };
+                        let Ok(uri) = rebuild_uri_with_path_and_query(
+                            internal_req.uri(),
+                            &path,
+                            query.as_deref(),
+                        ) else {
+                            return simple_text_response(
+                                StatusCode::BAD_REQUEST,
+                                "invalid error page internal redirect URI",
+                            );
+                        };
+                        let target = ErrorPageTarget::InternalUri {
+                            uri: uri.to_string(),
+                            status_override: *status_override,
+                        };
+                        drop(target_conn_permit);
+                        // Re-select and admit the next route. Keep the original request
+                        // headers as the admission input, not the previous route's state.
+                        return Box::pin(maybe_apply_error_page(
+                            orig_resp,
+                            Some(&target),
+                            snap,
+                            conn_info,
+                            runtime,
+                            host,
+                            method,
+                            req_headers,
+                            client_ip,
+                            vars,
+                            from_trusted_proxy,
+                            shutdown,
+                            source_admitted,
+                            remaining_redirects - 1,
+                        ))
+                        .await;
+                    }
+                }
+            }
             let meta_ref = &meta;
+            let target_compression = m.compression.unwrap_or(&snap.config.server.compression);
+            let filter_shutdown = (target_compression.enabled
+                && !m.sub_filter.is_empty()
+                && !matches!(m.action, RouteAction::StaticFiles { .. }))
+            .then(|| shutdown.clone());
 
             let mut rendered = match m.action {
-                _ if slash_redirect => {
+                _ if proxy_slash_redirect => {
                     let method = internal_req.method().clone();
                     if let Some(response) = apply_wasm_request_hooks(
                         snap,
@@ -11173,6 +11386,16 @@ async fn maybe_apply_error_page(
                 }
                 RouteAction::Redirect { status, location } if nginx.is_some() => {
                     build_templated_redirect(*status, location, &target_vars, true)
+                }
+                _ if directory_slash_redirect => {
+                    meta.forwarded_path.clone_from(&norm);
+                    execute_nginx_slash_redirect(
+                        runtime.handler.as_deref(),
+                        conn_info,
+                        meta,
+                        internal_req,
+                    )
+                    .await
                 }
                 RouteAction::StaticFiles { .. } => {
                     let Some(mount) = snap.static_mounts.get(m.id).cloned() else {
@@ -11546,7 +11769,7 @@ async fn maybe_apply_error_page(
             // Use the error_page status for content responses. A configured redirect
             // commits its own status. Target backend or policy failures keep their status.
             let use_error_page_status = match m.action {
-                _ if slash_redirect => false,
+                _ if proxy_slash_redirect => false,
                 RouteAction::RedirectHttps { .. } | RouteAction::Redirect { .. } => false,
                 RouteAction::FixedResponse { body, .. } if nginx.is_some() && !body.is_empty() => {
                     true
@@ -11563,6 +11786,18 @@ async fn maybe_apply_error_page(
                 }
             }
             if let Some(nginx) = nginx {
+                if !proxy_slash_redirect {
+                    apply_wasm_response_hooks(
+                        snap,
+                        &runtime.metrics,
+                        m.wasm_plugins,
+                        &effective_method,
+                        &norm,
+                        &target_headers,
+                        &mut rendered,
+                    )
+                    .await;
+                }
                 if !crate::continuity::is_generated(&orig_resp)
                     && !crate::continuity::is_generated(&rendered)
                 {
@@ -11581,11 +11816,37 @@ async fn maybe_apply_error_page(
                     );
                     absolutize_nginx_location(rendered.headers_mut(), nginx, host, conn_info);
                 }
+                if !m.sub_filter.is_empty()
+                    && !crate::continuity::is_generated(&rendered)
+                    && !crate::inference::stream::is_event_stream(rendered.headers())
+                {
+                    prepare_nginx_sub_filter(&mut rendered, &effective_method, m.sub_filter);
+                    rendered = if let Some(shutdown) = filter_shutdown {
+                        transform_with_shutdown(
+                            rendered,
+                            &effective_method,
+                            parse_accepted_encodings(&target_headers),
+                            target_compression,
+                            Some((m.sub_filter, &target_vars)),
+                            Duration::from_millis(snap.config.limits.idle_timeout_ms),
+                            shutdown,
+                        )
+                        .await
+                    } else {
+                        maybe_apply_sub_filter(
+                            rendered,
+                            &effective_method,
+                            m.sub_filter,
+                            &target_vars,
+                        )
+                        .await
+                    };
+                }
                 rendered
                     .extensions_mut()
                     .insert(NginxErrorPageHeadersApplied);
             }
-            if let Some(permit) = slash_conn_permit {
+            if let Some(permit) = target_conn_permit {
                 return rendered.map(|body| body.with_observer(move |_| drop(permit)));
             }
             rendered

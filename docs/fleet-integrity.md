@@ -38,8 +38,10 @@ In a private local directory, copy the [node TOML](../examples/fleet-integrity.n
 
 ```sh
 gateaegis run --config node.toml
-gateaegis fleet watch --store store --node demo --config node.toml --probe 127.0.0.1:8080
+gateaegis fleet watch --store store --node demo --config node.toml --probe 127.0.0.1:8080 --probe-host health.test --probe-body ready
 gateaegis fleet deploy --store store --plan fleet-integrity.plan.toml
 gateaegis fleet status --store store
 gateaegis fleet rollback --store store --revision 1
 ```
+
+Both configurations expose an explicit `health.test` route on `/healthz` with the exact body `ready` and no newline. The watcher rejects the built-in diagnostic response. The separate `/release` route displays the baseline or candidate. [Readiness probe behavior](fleet-rollout.md)

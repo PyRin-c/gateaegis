@@ -38,8 +38,10 @@ Fleet は、稼働中の設定世代が承認済みの単一 TOML を使用し�
 
 ```sh
 gateaegis run --config node.toml
-gateaegis fleet watch --store store --node demo --config node.toml --probe 127.0.0.1:8080
+gateaegis fleet watch --store store --node demo --config node.toml --probe 127.0.0.1:8080 --probe-host health.test --probe-body ready
 gateaegis fleet deploy --store store --plan fleet-integrity.plan.toml
 gateaegis fleet status --store store
 gateaegis fleet rollback --store store --revision 1
 ```
+
+両方の設定で仮想ホスト `health.test` の `/healthz` が末尾改行なしの `ready` を返します。監視プロセスは組み込みの診断応答を拒否します。別の `/release` ルートで配布前と配布候補の応答を区別できます。[準備状態プローブの動作](fleet-rollout_ja.md)

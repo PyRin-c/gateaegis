@@ -1,0 +1,333 @@
+{
+  "audit_target": {
+    "pr": 21,
+    "commit": "b16a8766921dc6ee4eb9c5fdbe040150003728de",
+    "git_archive_tar_sha256": "f83caa36693fb3352060bf64d3c753885ddd707ae9cd630de7ec30b64e5508aa",
+    "git_archive_tar_bytes": 18104320,
+    "baseline_initial_commit": "4e58451a2769145b2e9f03eaa967aa78419332be",
+    "prior_evidence_lineage": {
+      "p0_final_snapshot": "ac02889d577fb5b46b6223d81c7c7837bed4f48a1ccd11a4eae9a0b54d462e47",
+      "p1_final_snapshot": "cf45063b43af659009b21f910355ff17367694adb02b5351d63cc70addc5859c",
+      "p2_100_acceptance_snapshot_from_4431972_worktree": "21dcf8d27ab9efa34c9053acc1df7c651494de684c420fd43123a30ab830710d",
+      "p2_late_hostnames_snapshot_from_4431972_worktree_committed_in_16f6475": "d355f809fe57124ba9d019e63d6172484ea55721b56221d732f696e5058beead"
+    }
+  },
+  "environment_and_binaries": {
+    "platform": "Ubuntu 24.04 x86_64 on WSL2 (loopback 127.0.0.1 / AF_UNIX only)",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "build_command": "CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo build --locked -p gateaegis -j 2",
+    "single_build_reused": true,
+    "gateaegis_version": "gateaegis 0.1.0-alpha.1",
+    "gateaegis_linux_sha256": "9739e960b2158b57b6bd783b3c095d23e40db371948c825a3b214c7d5fcaf9bf",
+    "nginx_version": "nginx/1.30.9",
+    "nginx_linux_sha256": "e531d16d9633f0fe7c8915d490a9c7cebc3521227d407d4eb1580ff39a4a3ae0",
+    "nginx_stream_modules": [
+      "--with-stream",
+      "--with-stream_realip_module",
+      "--with-stream_ssl_module",
+      "--with-stream_ssl_preread_module"
+    ]
+  },
+  "p0_and_p1_remeasurement": {
+    "frozen_48": {
+      "total_requests": 48,
+      "agreement": 46,
+      "intentional_rfc_difference": 2,
+      "unintended_difference": 0,
+      "intentional_cases": [
+        "head-range (nginx 206 bytes 1-3/10 len 3 vs GateAegis 200 len 10 per RFC 9110 14.2)",
+        "static-post (nginx 405 without Allow vs GateAegis 405 Allow: GET, HEAD per RFC 9110 15.5.6)"
+      ],
+      "csv_lf_sha256": "6bfccbc61e44a13bc0fc901175fc445e575f6bb451bf68cc8009ab047a22f7c9",
+      "byte_identical_to_p1_and_p2_final_lf_csv": true,
+      "sighup_update_malformed_bind_restore": "passed"
+    },
+    "p0_guard_checks": {
+      "passed": 8,
+      "total": 8,
+      "details": {
+        "guard-ran": true,
+        "untrusted-xff-removed": true,
+        "untrusted-xff-template-scrubbed": true,
+        "trusted-forwarding": true,
+        "native-forwarding": true,
+        "slash-acl": true,
+        "slash-auth": true,
+        "error-page-slash": true
+      }
+    },
+    "p1_contracts_and_suites": {
+      "contract_checks_passed": 91,
+      "contract_checks_total": 91,
+      "regressions_vs_p1_final": [],
+      "static_default_66": {
+        "agreement": 58,
+        "intentional_rfc_difference": 8
+      },
+      "static_types_66": {
+        "agreement": 58,
+        "intentional_rfc_difference": 8
+      },
+      "explicit_compression_66": {
+        "agreement": 58,
+        "intentional_rfc_difference": 8
+      },
+      "body_limits": {
+        "default_12": 12,
+        "explicit_global_6": 6,
+        "layered_12": 12
+      },
+      "transport_suite": {
+        "verdict": "strict-rejection",
+        "output_protected": true,
+        "counted_as_response_match": false
+      }
+    },
+    "p1_per_route_buffers": {
+      "native_checks_passed": 24,
+      "native_checks_total": 24,
+      "migrated_checks_passed": 28,
+      "migrated_checks_total": 28,
+      "total_passed": 52,
+      "total_checks": 52,
+      "p0_body_size_2mib_plus_1_chunked": {
+        "nginx_status": 200,
+        "gateaegis_status": 413,
+        "classification": "documented_design_difference_not_counted_as_match"
+      }
+    },
+    "p0_regression_suites": {
+      "p0_31_configs": {
+        "live_agreement": 11,
+        "documented_design_difference_untrusted_xff": 1,
+        "accepted_config_only_probed_in_supplements": 4,
+        "strict_rejected_and_protected": 15,
+        "diffs_vs_p1_final": 0
+      },
+      "p0_followup_11_configs": {
+        "live_agreement": 8,
+        "strict_rejected_and_protected": 3,
+        "diffs_vs_p1_final": 0
+      },
+      "p0_final_6_configs": {
+        "live_agreement": 4,
+        "targeted_strict_rejection_implicit_root": 2,
+        "diffs_vs_p1_final": 0
+      },
+      "p0_redirect_matrix_requests": {
+        "matched": 66,
+        "total": 66
+      },
+      "p0_error_page_slash_requests": {
+        "matched": 7,
+        "total": 7,
+        "origin_tcp_connections_and_requests": 0
+      }
+    },
+    "legacy_and_native_toml_preservation_on_b16a876": {
+      "preserved_p0_toml_from_p1_final": {
+        "check_exit": 0,
+        "bytes_retained": true,
+        "static_4_and_body_8_diffs_vs_p1_final": 0
+      },
+      "preserved_p2_native_toml": {
+        "check_exit": 0,
+        "bytes_retained": true,
+        "html_unfiltered": true,
+        "order_first_regex_preserved": true,
+        "case_sensitive_literal_preserved": true
+      }
+    }
+  },
+  "p2_102_configs_remeasurement": {
+    "totals": {
+      "configs_measured": 102,
+      "strict_accepted": 30,
+      "strict_refused_and_output_protected": 72,
+      "nginx_syntax_checked_and_passed": 46,
+      "live_response_matches_vs_nginx": 27,
+      "nginx_only_responses_on_refused_configs_excluded": 17,
+      "diffs_vs_prior_p2_snapshots_21dcf8d2_and_d355f809_recorded_in_16f6475": 0
+    },
+    "suites": {
+      "original_56": {
+        "configs": 56,
+        "strict_accepted": 8,
+        "strict_refused_and_protected": 48,
+        "native_mp4_check_exit": 0,
+        "live_responses_measured": 0
+      },
+      "supplement_20": {
+        "configs": 20,
+        "nginx_t_passed": 20,
+        "strict_accepted": 8,
+        "strict_refused_and_protected": 12,
+        "live_response_matches": 7,
+        "nginx_only_excluded": 10
+      },
+      "related_12": {
+        "configs": 12,
+        "nginx_t_passed": 12,
+        "strict_accepted": 4,
+        "strict_refused_and_protected": 8,
+        "live_response_matches": 3,
+        "nginx_only_excluded": 4
+      },
+      "semantics_12": {
+        "configs": 12,
+        "nginx_t_passed": 12,
+        "strict_accepted": 8,
+        "strict_refused_and_protected": 4,
+        "live_response_matches": 9,
+        "nginx_only_excluded": 3
+      },
+      "late_hostnames_2": {
+        "configs": 2,
+        "nginx_t_passed": 2,
+        "strict_accepted": 2,
+        "strict_refused_and_protected": 0,
+        "live_response_matches": 8,
+        "nginx_only_excluded": 0
+      }
+    },
+    "additional_hostnames_edge_probes": {
+      "escaped_dot_after_hostnames": "4/4 live agreement with nginx 1.30.9",
+      "dotted_literal_before_hostnames": "3/3 live agreement with nginx 1.30.9",
+      "trailing_mask_mail_star_with_dots": "5/5 live agreement with nginx 1.30.9",
+      "duplicate_normalized_server_names": "2/2 live agreement with nginx 1.30.9"
+    }
+  },
+  "operations_rehearsal_cutover_rollback": {
+    "unmodified_script_status": {
+      "http_exit": 1,
+      "https_exit": 1,
+      "requests_completed_before_stop_per_mode_combined": 1440,
+      "failure_site_1": "scripts/operations_rehearsal.py:749 expects 'restart required' in gateaegis reload stderr, actual 'reload FAILED: admin error: admin API returned HTTP 422'",
+      "failure_site_2": "scripts/operations_rehearsal.py:782-784 expects 'Address already in use' in gateaegis run collision output, actual 'failed to start GateAegis listeners reason=\"io\"'",
+      "specificity_note": "Generic HTTP 422 and reason=\"io\" reduce CLI-only root-cause specificity; active generation retention and raw Admin Unix socket 422 JSON were verified separately",
+      "underlying_generation_and_listener_preserved": true
+    },
+    "adapted_diagnostic_check_only": {
+      "combined_requests_across_http_and_https_both_products": 5760,
+      "combined_requests_breakdown": {
+        "gateaegis_total": 2160,
+        "nginx_total": 3600
+      },
+      "temporary_adjustments": [
+        {
+          "location": "scripts/operations_rehearsal.py:749",
+          "before": "\"restart required\" in rejection",
+          "after": "(\"restart required\" in rejection or \"HTTP 422\" in rejection)"
+        },
+        {
+          "location": "scripts/operations_rehearsal.py:782-784",
+          "before": "\"Address already in use\" in command([args.gateaegis, \"run\", \"--config\", \"collision.toml\"], cwd, expected_success=False)",
+          "after": "(\"Address already in use\" in col_out or \"failed to start GateAegis listeners\" in col_out)"
+        }
+      ],
+      "http": {
+        "result": "passed",
+        "requests_combined_both_products": 2880,
+        "requests_gateaegis": 1080,
+        "requests_nginx": 1800,
+        "contract_failures": 0,
+        "http_5xx": 0,
+        "generations": [1, 2, 2, 3],
+        "sse_in_flight": "completed across publication",
+        "fd_gateaegis": {"before": 22, "held": 34, "settled": 22},
+        "fd_nginx": {"before": 8, "held": 20, "settled": 8},
+        "phase_p99_ms": {
+          "baseline_nginx": 61.24,
+          "canary_gateaegis": 61.137,
+          "canary_nginx": 61.171,
+          "candidate_gateaegis": 60.897,
+          "rejected_gateaegis": 61.313,
+          "rejected_nginx": 61.412,
+          "traffic_rollback_nginx": 61.452,
+          "restored_gateaegis": 61.13,
+          "restored_nginx": 60.889
+        }
+      },
+      "https_tls13_mtls": {
+        "result": "passed",
+        "requests_combined_both_products": 2880,
+        "requests_gateaegis": 1080,
+        "requests_nginx": 1800,
+        "contract_failures": 0,
+        "http_5xx": 0,
+        "generations": [1, 2, 2, 3],
+        "sse_in_flight": "completed across publication",
+        "tls_rejections_verified": ["untrusted_ca", "missing_client_cert", "unknown_sni_or_host_mismatch"],
+        "fd_gateaegis": {"before": 20, "held": 32, "settled": 20},
+        "fd_nginx": {"before": 8, "held": 20, "settled": 8},
+        "phase_p99_ms": {
+          "baseline_nginx": 64.023,
+          "canary_gateaegis": 78.189,
+          "canary_nginx": 65.464,
+          "candidate_gateaegis": 79.628,
+          "rejected_gateaegis": 79.74,
+          "rejected_nginx": 68.966,
+          "traffic_rollback_nginx": 64.227,
+          "restored_gateaegis": 77.484,
+          "restored_nginx": 70.663
+        }
+      }
+    }
+  },
+  "empirical_findings": {
+    "RT-01_OP-01_stream_strict_overwrite": {
+      "status": "verified_cli_conversion_and_generated_toml",
+      "os_live_tls_and_udp_socket_traffic": "not_executed",
+      "nginx_t_exit": 0,
+      "strict_exit_on_server_mtls_proxy_ssl_udp": 0,
+      "strict_exit_on_upstream_hash_zone": 0,
+      "strict_exit_on_top_level_stream_directive": 1,
+      "existing_destination_overwritten_on_server_and_upstream_unknowns": true,
+      "omitted_from_generated_toml": ["ssl_verify_client", "ssl_client_certificate", "proxy_ssl", "proxy_responses", "hash_key_selector"]
+    },
+    "RT-02_OP-02_unix_bind_reload": {
+      "status": "verified_live",
+      "admin_reload_exit_on_path_and_mode_change": 0,
+      "generation_progression": [1, 2, 3],
+      "new_socket_created": false,
+      "added_socket_on_reload_created": false,
+      "old_socket_retained_mode": "0o660",
+      "old_socket_serves_new_generation_after_change_and_removal": true
+    },
+    "RT-03_OP-04_fleet_watch_probe": {
+      "status": "verified_live",
+      "captured_wire_request": "GET /healthz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n",
+      "service_toml_health_test_layout": {"deploy_exit": 1, "ack_ok": false, "localhost_status": 404},
+      "missing_wildcard_404_fallthrough": {"deploy_exit": 0, "ack_ok": true, "localhost_status": 200, "diagnostic_json_false_positive": true},
+      "explicit_localhost_plus_404_fallback": {"deploy_exit": 0, "ack_ok": true, "localhost_status": 200}
+    },
+    "RT-04_admin_reload_422_and_run_collision_diagnostics": {
+      "status": "verified_live",
+      "raw_admin_socket_422_reason_confirmed": "restart_required_startup_only_limits",
+      "cli_reload_stderr": "reload FAILED: admin error: admin API returned HTTP 422",
+      "cli_run_collision_log": "failed to start GateAegis listeners reason=\"io\"",
+      "recommended_remediation": "emit secret-free stable reason codes (e.g. restart_required, config_validation, io_address_in_use) without exposing raw Error strings"
+    },
+    "RT-05_split_clients_and_sub_filter_head": {
+      "status": "verified_live",
+      "split_clients_arg_uid": {
+        "nginx_t_exit": 0,
+        "strict_exit": 0,
+        "diagnostics_emitted": 0,
+        "nginx_12_users_distribution": {"canary": 6, "stable": 6},
+        "gateaegis_12_users_distribution": {"canary": 12, "stable": 0}
+      },
+      "sub_filter_head_vs_get": {
+        "nginx_get_and_head": {"content_length": null, "etag": null, "last_modified": null},
+        "gateaegis_get": {"content_length": "52", "etag": null, "last_modified": null},
+        "gateaegis_head": {"content_length": "18", "etag": "strong_unfiltered_etag_present", "last_modified": "present"}
+      }
+    },
+    "B16A876_aegis_guard_directory_index": {
+      "status": "verified_live_working_as_designed",
+      "enforce_mode_finding": "Unknown internal_route_transition",
+      "strict_mode_exit_code": 2
+    }
+  }
+}

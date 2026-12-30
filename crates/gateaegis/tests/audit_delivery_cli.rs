@@ -472,25 +472,24 @@ async fn fleet_status(root: &Path) -> Value {
     serde_json::from_str(&output).unwrap()
 }
 
+fn fleet_config(template: &str, audit: &str, public: SocketAddr, admin: SocketAddr) -> String {
+    let (_, audit) = audit.split_once("[server.audit_log]").unwrap();
+    let frontend = template
+        .replace("127.0.0.1:8080", &public.to_string())
+        .replace("127.0.0.1:9909", &admin.to_string())
+        .replace("fleet-demo-admin.token", "admin.token");
+    format!("{frontend}\n[server.audit_log]{audit}")
+}
+
 async fn deploy_and_detect_disk_only_restore(
     fixture: &Fixture,
     server: &Process,
     client: &AdminClient,
     public: SocketAddr,
+    candidate: &str,
 ) {
     let root = fixture.root.path();
-    let audit = fs::read_to_string(&fixture.config).unwrap();
-    let (_, audit) = audit.split_once("[server.audit_log]").unwrap();
-    let candidate_path = root.join("fleet-integrity.candidate.toml");
-    let candidate = include_str!("../../../examples/fleet-integrity.candidate.toml")
-        .replace("127.0.0.1:8080", &public.to_string())
-        .replace(
-            "127.0.0.1:9909",
-            &fixture_admin(&fixture.config).to_string(),
-        )
-        .replace("fleet-demo-admin.token", "admin.token");
-    let candidate = format!("{candidate}\n[server.audit_log]{audit}");
-    fs::write(candidate_path, &candidate).unwrap();
+    fs::write(root.join("fleet-integrity.candidate.toml"), candidate).unwrap();
     let plan = include_str!("../../../examples/fleet-integrity.plan.toml");
     fs::write(
         root.join("plan.toml"),
@@ -515,7 +514,14 @@ async fn deploy_and_detect_disk_only_restore(
             "0",
         ],
     );
-    watch.args(["--probe", &public.to_string()]);
+    watch.args([
+        "--probe",
+        &public.to_string(),
+        "--probe-host",
+        "health.test",
+        "--probe-body",
+        "ready",
+    ]);
     let watcher = Process::spawn(watch.stdout(Stdio::null()));
     let (status, _) = capture(&mut fleet(root, &["deploy", "--plan", "plan.toml"])).await;
     assert!(status.success(), "Fleet deploy exit status {status}");
@@ -530,7 +536,7 @@ async fn deploy_and_detect_disk_only_restore(
     assert!(outside != candidate);
     fs::write(&fixture.config, &outside).unwrap();
     assert!(reload_outside_fleet(server, client).await == config_digest(outside.as_bytes()));
-    fs::write(&fixture.config, &candidate).unwrap();
+    fs::write(&fixture.config, candidate).unwrap();
     assert_eq!(capture(watch.arg("--once")).await.0.code(), Some(1));
     let stopped = fleet_status(root).await;
     assert_eq!(stopped["accepted"].as_bool(), Some(false));
@@ -549,13 +555,6 @@ async fn deploy_and_detect_disk_only_restore(
     assert_eq!(fleet_status(root).await["revision"].as_u64(), Some(1));
     assert!(fs::read_to_string(&fixture.config).unwrap() == candidate);
     assert!(observe_generation(client, 3).await == config_digest(outside.as_bytes()));
-}
-
-fn fixture_admin(path: &Path) -> SocketAddr {
-    match Config::load_file(path).unwrap().admin.unwrap() {
-        AdminEndpoint::LoopbackToken { bind, .. } => bind,
-        _ => unreachable!("fixture uses token Admin"),
-    }
 }
 
 fn verify_delivered_history(vault: &Path, receiver: &Receiver, storage_sequence: u64) {
@@ -635,13 +634,19 @@ async fn fleet_drift_is_held_and_its_sealed_audit_is_delivered() {
     let public = public_port.local_addr().unwrap();
     let admin_port = PortReservation::bind("127.0.0.1:0").unwrap();
     let admin = admin_port.local_addr().unwrap();
-    let original = fs::read_to_string(&fixture.config).unwrap();
-    let (_, audit) = original.split_once("[server.audit_log]").unwrap();
-    let original = include_str!("../../../examples/fleet-integrity.node.toml")
-        .replace("127.0.0.1:8080", &public.to_string())
-        .replace("127.0.0.1:9909", &admin.to_string())
-        .replace("fleet-demo-admin.token", "admin.token");
-    let original = format!("{original}\n[server.audit_log]{audit}");
+    let audit = fs::read_to_string(&fixture.config).unwrap();
+    let original = fleet_config(
+        include_str!("../../../examples/fleet-integrity.node.toml"),
+        &audit,
+        public,
+        admin,
+    );
+    let candidate = fleet_config(
+        include_str!("../../../examples/fleet-integrity.candidate.toml"),
+        &audit,
+        public,
+        admin,
+    );
     fs::write(&fixture.config, &original).unwrap();
     let (url, receiver, task) = receiver(root).await;
     receiver.siem.store(204, Ordering::Relaxed);
@@ -662,7 +667,7 @@ async fn fleet_drift_is_held_and_its_sealed_audit_is_delivered() {
     })
     .unwrap();
     assert!(observe_generation(&client, 1).await == config_digest(original.as_bytes()));
-    deploy_and_detect_disk_only_restore(&fixture, &server, &client, public).await;
+    deploy_and_detect_disk_only_restore(&fixture, &server, &client, public, &candidate).await;
 
     // Advance the real managed writer far enough to seal the drift checkpoint.
     timeout(Duration::from_secs(15), async {

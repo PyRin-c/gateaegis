@@ -137,6 +137,64 @@ struct PublicationRefusal {
     active_generation: u64,
 }
 
+fn reload_failure_reason(failure: &ReloadFailure) -> &'static str {
+    if failure.published {
+        return "reload_published_degraded";
+    }
+    // Startup-only guards in reload_checked use this internal prefix. The message
+    // itself may include user-supplied configuration and must stay off the wire.
+    if matches!(&failure.error, Error::ConfigValidation(message) if message.starts_with("hot reload cannot "))
+    {
+        return "restart_required";
+    }
+    failure.error.log_code()
+}
+
+fn reload_response_error(status: StatusCode, body: &[u8]) -> Error {
+    if let Ok(refusal) = serde_json::from_slice::<PublicationRefusal>(body) {
+        match (status, refusal.error.as_str()) {
+            (StatusCode::UNPROCESSABLE_ENTITY, "aegis_policy_rejected") => {
+                return Error::AdminPolicyRejected {
+                    active_generation: refusal.active_generation,
+                };
+            }
+            (StatusCode::SERVICE_UNAVAILABLE, "audit_unavailable") => {
+                return Error::AegisAuditUnavailable {
+                    active_generation: Some(refusal.active_generation),
+                };
+            }
+            (StatusCode::UNPROCESSABLE_ENTITY, "aegis_policy_identity_changed") => {
+                return Error::PolicyIdentityChanged {
+                    active_generation: refusal.active_generation,
+                };
+            }
+            (StatusCode::UNPROCESSABLE_ENTITY, "active_config_changed") => {
+                return Error::ActiveConfigChanged {
+                    active_generation: refusal.active_generation,
+                };
+            }
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                reason @ ("restart_required"
+                | "config_parse"
+                | "config_validation"
+                | "io"
+                | "tls"
+                | "platform"
+                | "admin"
+                | "reload_published_degraded"),
+            ) => {
+                return Error::Admin(format!(
+                    "admin API returned HTTP 422 (reason={reason}, active_generation={})",
+                    refusal.active_generation
+                ));
+            }
+            _ => {}
+        }
+    }
+    Error::Admin(format!("admin API returned HTTP {}", status.as_u16()))
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PurgeRequestBody {
@@ -1147,28 +1205,22 @@ fn reload_response(
         Err(_) if event.reason == "audit_unavailable" => audit_unavailable(),
         Err(failure) => {
             event.record_reload_failure(&failure);
-            let body = match &failure.error {
-                Error::AegisPolicy(report) => serde_json::json!({
-                    "error": failure.error.log_code(),
-                    "active_generation": failure.active_generation,
-                    "policy": report,
-                }),
-                Error::PolicyIdentityChanged { .. } => serde_json::json!({
-                    "error": failure.error.log_code(),
-                    "active_generation": failure.active_generation,
-                    "verified_policy": ctx.controller.verified_policy(),
-                }),
-                Error::ActiveConfigChanged { .. } => serde_json::json!({
-                    "error": failure.error.log_code(),
-                    "active_generation": failure.active_generation,
-                }),
-                error if ctx.controller.has_aegis_policy() => {
-                    serde_json::json!({ "error": error.log_code() })
+            let mut body = serde_json::json!({
+                "error": reload_failure_reason(&failure),
+                "active_generation": failure.active_generation,
+                "published": failure.published,
+            });
+            match &failure.error {
+                Error::AegisPolicy(report) => {
+                    debug_assert!(ctx.controller.has_aegis_policy());
+                    body["policy"] = serde_json::json!(report);
                 }
-                error => serde_json::json!({ "error": error.to_string() }),
+                Error::PolicyIdentityChanged { .. } => {
+                    body["verified_policy"] = serde_json::json!(ctx.controller.verified_policy());
+                }
+                _ => {}
             }
-            .to_string();
-            admin_json_response(StatusCode::UNPROCESSABLE_ENTITY, body)
+            admin_json_response(StatusCode::UNPROCESSABLE_ENTITY, body.to_string())
         }
     }
 }
@@ -1611,35 +1663,7 @@ impl AdminClient {
             .send_request_raw(Method::POST, "/reload", Some(Bytes::from(payload)))
             .await?;
         if !status.is_success() {
-            if let Ok(refusal) = serde_json::from_slice::<PublicationRefusal>(&body) {
-                match (status, refusal.error.as_str()) {
-                    (StatusCode::UNPROCESSABLE_ENTITY, "aegis_policy_rejected") => {
-                        return Err(Error::AdminPolicyRejected {
-                            active_generation: refusal.active_generation,
-                        });
-                    }
-                    (StatusCode::SERVICE_UNAVAILABLE, "audit_unavailable") => {
-                        return Err(Error::AegisAuditUnavailable {
-                            active_generation: Some(refusal.active_generation),
-                        });
-                    }
-                    (StatusCode::UNPROCESSABLE_ENTITY, "aegis_policy_identity_changed") => {
-                        return Err(Error::PolicyIdentityChanged {
-                            active_generation: refusal.active_generation,
-                        });
-                    }
-                    (StatusCode::UNPROCESSABLE_ENTITY, "active_config_changed") => {
-                        return Err(Error::ActiveConfigChanged {
-                            active_generation: refusal.active_generation,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            return Err(Error::Admin(format!(
-                "admin API returned HTTP {}",
-                status.as_u16()
-            )));
+            return Err(reload_response_error(status, &body));
         }
         serde_json::from_slice(&body)
             .map_err(|err| Error::Admin(format!("decoding admin /reload response: {err}")))

@@ -23,7 +23,7 @@ candidate = "east-b.toml"
 ```
 
 ```sh
-gateaegis fleet watch --store /srv/rollouts --node east-a --config /etc/gateaegis/node.toml --probe 127.0.0.1:8080
+gateaegis fleet watch --store /srv/rollouts --node east-a --config /etc/gateaegis/node.toml --probe 127.0.0.1:8080 --probe-host health.test --probe-body ready
 gateaegis fleet deploy --store /srv/rollouts --plan plan.toml
 gateaegis fleet status --store /srv/rollouts
 gateaegis fleet rollback --store /srv/rollouts --revision 42
@@ -33,8 +33,13 @@ gateaegis fleet rollback --store /srv/rollouts --revision 42
 各ノードは事前検証後にファイルを原子的に置換し、管理 API がリロードのロック内で
 稼働中の起動インスタンス、世代、設定の識別子と候補のバイト列を照合します。
 正常性の観察期間は既定で 2 秒です。
-任意のループバックプローブでは /healthz の HTTP 200、完全なヘッダーと
-16 KiB 以内の応答を求めます。タイムアウトには配布、検証、反映、観察の時間を含めます。
+任意のプローブはループバックのリスナーへ平文 HTTP/1.1 の `GET /healthz` を送ります。
+`--probe-host` に対象の仮想ホストを指定します。既定は `localhost` です。その Host に
+明示的な `/healthz` ルートを用意し、未一致ルートは 404 を返すようにします。
+プローブは 3 秒以内、16 KiB 以下の完全な HTTP 200 応答を要求し、組込みの診断 JSON は
+拒否します。`--probe-body` を指定すると UTF-8 の本文を改行まで完全一致で照合します。
+上の例は末尾改行なしの `ready` を期待します。配布のタイムアウトには事前検査、反映、
+伝播、観察の時間を含めます。
 
 `[server.audit_log]` を有効にすると、Fleet のリロード要求は各ノードで
 `conditional_reload` として記録され、期待する世代と結果を確認できます。

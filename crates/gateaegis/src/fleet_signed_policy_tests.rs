@@ -9,6 +9,7 @@ use gateaegis_core::server::{ServerBuilder, ServerHandle};
 use gateaegis_core::signed_policy::{
     RevisionState, TrustStore, VerifiedPolicy, generate_keypair, sign_file,
 };
+use tokio::io::AsyncWriteExt;
 
 use super::*;
 
@@ -707,7 +708,11 @@ async fn signed_receipt_observes_the_generation_after_compensation() -> io::Resu
     let mut fixture = NodeFixture::new("edge", None)?;
     let server = fixture.start().await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    fixture.agent.probe = Some(listener.local_addr()?);
+    fixture.agent.probe = Some(ReadinessProbe {
+        addr: listener.local_addr()?,
+        host: Authority::from_static("localhost"),
+        expected_body: None,
+    });
     let readiness = tokio::spawn(async move {
         for status in ["503 Service Unavailable", "200 OK"] {
             let (mut conn, _) = listener.accept().await?;

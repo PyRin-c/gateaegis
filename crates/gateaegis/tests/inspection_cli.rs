@@ -112,6 +112,31 @@ fn aegis_check_and_diff_gate_cli_without_exposing_configuration_values() -> io::
 }
 
 #[test]
+fn check_rejects_wildcard_and_specific_tcp_listeners_on_the_same_fixed_port() -> io::Result<()> {
+    let dir = TestDir(std::env::temp_dir().join(format!("ga-tcp-overlap-{}", std::process::id())));
+    fs::create_dir(&dir.0)?;
+    let config = r#"
+[[listeners]]
+id = "all"
+bind = "0.0.0.0:8080"
+protocol = "http"
+[[listeners]]
+id = "loopback"
+bind = "127.0.0.1:8080"
+protocol = "http"
+"#;
+    let args = ["check", "--syntax-only", "--config", "target.toml"];
+    fs::write(dir.0.join("target.toml"), config)?;
+    let output = run(&dir, &args, false)?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("overlapping TCP listener binds"));
+
+    fs::write(dir.0.join("target.toml"), config.replace(":8080", ":0"))?;
+    assert_eq!(run(&dir, &args, false)?.status.code(), Some(0));
+    Ok(())
+}
+
+#[test]
 fn bundled_aegis_example_passes_the_strict_cli_check() -> io::Result<()> {
     let dir =
         TestDir(std::env::temp_dir().join(format!("ga-aegis-example-{}", std::process::id())));
@@ -684,6 +709,179 @@ fn check_migration_rejection(
     let draft_toml = fs::read_to_string(&path)?;
     fs::remove_file(path)?;
     Ok(draft_toml)
+}
+
+const AUDIT_MIGRATION_REJECTIONS: &[(&str, &str, &str)] = &[
+    (
+        "stream { server { listen 127.0.0.1:8080 ssl; ssl_certificate site.pem; ssl_certificate_key site.key;\nssl_verify_client on; proxy_pass 127.0.0.1:9000; } }",
+        "line 2: `ssl_verify_client`",
+        "not mapped automatically",
+    ),
+    (
+        "stream { server { listen 127.0.0.1:8080;\nproxy_ssl on; proxy_pass 127.0.0.1:9000; } }",
+        "line 2: `proxy_ssl`",
+        "not mapped automatically",
+    ),
+    (
+        "stream { server { listen 127.0.0.1:8080 udp;\nproxy_responses 1; proxy_pass 127.0.0.1:9000; } }",
+        "line 2: `proxy_responses`",
+        "not mapped automatically",
+    ),
+    (
+        "stream { upstream pool { server 127.0.0.1:9000;\nzone backend 64k; } server { listen 127.0.0.1:8080; proxy_pass pool; } }",
+        "line 2: `zone`",
+        "not mapped automatically",
+    ),
+    (
+        "stream { upstream pool { server 127.0.0.1:9000;\nhash $remote_addr consistent; } server { listen 127.0.0.1:8080; proxy_pass pool; } }",
+        "line 2: `hash`",
+        "not equivalent",
+    ),
+    (
+        "stream { upstream pool {\nserver 127.0.0.1:9000 max_fails=4; } server { listen 127.0.0.1:8080; proxy_pass pool; } }",
+        "line 2: `server`",
+        "max_fails=4",
+    ),
+    (
+        "stream { server {\nlisten unix:/tmp/listener.sock; proxy_pass 127.0.0.1:9000; } }",
+        "line 2: `listen`",
+        "unrecognized stream",
+    ),
+    (
+        "server { listen 127.0.0.1:8443 ssl; server_name app.test; ssl_certificate first.pem; ssl_certificate_key first.key;\nssl_certificate second.pem; ssl_certificate_key second.key; return 200 ok; }",
+        "line 2: `ssl_certificate`",
+        "only one literal certificate and key pair",
+    ),
+    (
+        "server { root html;\nrewrite ^/legacy/(.*)$ /current/$1 last; location /legacy/ { deny all; return 200 old; } location /current/ { return 200 ok; } }",
+        "line 2: `rewrite`",
+        "before location selection and authorization",
+    ),
+    (
+        "server { root html;\nrewrite ^/legacy/(.*)$ /current/$1 break; location /current/ { return 200 ok; } }",
+        "line 2: `rewrite`",
+        "before location selection and authorization",
+    ),
+    (
+        "server { root html; location /assets/ {\nrewrite ^/assets/current/(.*)$ /public/$1 break; return 404; } }",
+        "line 2: `rewrite`",
+        "skips the following return",
+    ),
+    (
+        "server { listen 38080; server_name global.test; return 200 ok; }\nserver { listen 127.0.0.1:38080; server_name local.test; return 200 ok; }",
+        "line 2: `listen`",
+        "overlapping TCP listener binds",
+    ),
+    (
+        "server { listen [::1]:38080; server_name local.test; return 200 ok; }\nserver { listen [::]:38080; server_name global.test; return 200 ok; }",
+        "line 2: `listen`",
+        "overlapping TCP listener binds",
+    ),
+    (
+        "server { root html; location / {\nfastcgi_param SCRIPT_FILENAME /app/index.php; fastcgi_pass 127.0.0.1:9000; } }",
+        "line 2: `fastcgi_param`",
+        "not preserved by the synthesized CGI parameters",
+    ),
+    (
+        "server { root html; location / {\nfastcgi_param HTTPS on; fastcgi_pass 127.0.0.1:9000; } }",
+        "line 2: `fastcgi_param`",
+        "not preserved by the synthesized CGI parameters",
+    ),
+    (
+        "http {\nsplit_clients $arg_id $variant { 50% canary; * stable; }\nserver { return 200 ok; } }",
+        "line 2: `split_clients`",
+        "unsupported or undefined variable `$arg_id`",
+    ),
+    (
+        "http {\nsplit_clients $host $variant { 50% canary; * stable; }\nserver { return 200 ok; } }",
+        "line 2: `split_clients`",
+        "MurmurHash2",
+    ),
+    (
+        "http { map $host $variant { default stable; } server { location / {\nproxy_set_header X-Variant $variant; proxy_pass http://127.0.0.1:8081; } } }",
+        "line 2: `proxy_set_header`",
+        "$variant",
+    ),
+];
+
+#[test]
+fn strict_nginx_guards_untranslatable_audit_cases_and_preserves_output() -> io::Result<()> {
+    let dir = TestDir(
+        std::env::temp_dir().join(format!("ga-nginx-audit-negative-{}", std::process::id())),
+    );
+    fs::create_dir(&dir.0)?;
+    for &(source, site, reason) in AUDIT_MIGRATION_REJECTIONS {
+        let draft = check_migration_rejection(&dir, source, site, reason)?;
+        if source.contains("second.pem") {
+            assert!(draft.contains("first.pem"));
+            assert!(!draft.contains("second.pem"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn strict_nginx_keeps_supported_audit_controls() -> io::Result<()> {
+    let dir = TestDir(
+        std::env::temp_dir().join(format!("ga-nginx-audit-positive-{}", std::process::id())),
+    );
+    fs::create_dir(&dir.0)?;
+    for (source, expected) in [
+        (
+            "stream { upstream pool { server 127.0.0.1:9000 weight=2; } server { listen 127.0.0.1:8080; proxy_pass pool; proxy_connect_timeout 5s; } }",
+            "connect_timeout_ms = 5000",
+        ),
+        (
+            "stream { server { listen 127.0.0.1:8080; proxy_pass 127.0.0.1:9000; proxy_protocol on; } }",
+            "proxy_protocol = \"v1\"",
+        ),
+        (
+            "server { listen 127.0.0.1:8443 ssl; server_name app.test; ssl_certificate site.pem; ssl_certificate_key site.key; return 200 ok; }",
+            "site.pem",
+        ),
+        (
+            "server { root html; location /assets/ { rewrite ^/assets/(.*)$ /public/$1 break; } }",
+            "break",
+        ),
+        (
+            "server { root html; location = /old { rewrite ^ /new last; return 404; } location = /new { return 200 ok; } }",
+            "last",
+        ),
+        (
+            "server { root html; location / { fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name; fastcgi_param HTTPS $https if_not_empty; fastcgi_param REQUEST_METHOD $request_method; fastcgi_pass 127.0.0.1:9000; } }",
+            "fast_cgi",
+        ),
+        (
+            "http { split_clients $host $variant { * stable; } server { return 200 ok; } }",
+            "stable",
+        ),
+        (
+            "server { listen 127.0.0.1:38080; server_name a.test; return 200 a; } server { listen 127.0.0.2:38080; server_name b.test; return 200 b; }",
+            "127.0.0.2:38080",
+        ),
+    ] {
+        let output = dir.0.join("target.toml");
+        fs::write(dir.0.join("nginx.conf"), source)?;
+        let strict = run(
+            &dir,
+            &[
+                "migrate",
+                "nginx",
+                "nginx.conf",
+                "--strict",
+                "-o",
+                "target.toml",
+            ],
+            false,
+        )?;
+        assert!(strict.status.success(), "{source}: {strict:?}");
+        let draft = fs::read_to_string(output)?;
+        assert!(
+            draft.contains(expected),
+            "{source}: expected {expected:?} in {draft}"
+        );
+    }
+    Ok(())
 }
 
 #[test]

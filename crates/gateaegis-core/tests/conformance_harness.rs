@@ -1425,6 +1425,226 @@ async fn migrated_nginx_slash_redirect_obeys_route_security_and_local_hooks() {
 }
 
 #[tokio::test]
+async fn migrated_nginx_rewrite_break_and_body_filters_use_the_committed_uri() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().to_string_lossy().replace('\\', "/");
+    std::fs::write(tmp.path().join("actual.html"), b"MARKER rewritten").expect("static file");
+    let source = format!(
+        r#"
+        map $uri $page_tag {{ /actual.html rewritten; default original; }}
+        server {{
+            listen 127.0.0.1:0; server_name site.test; root "{root}";
+            location /entry {{
+                rewrite ^/entry$ /actual.html break;
+                sub_filter 'MARKER' '$page_tag';
+                sub_filter 'rewritten' 'changed';
+            }}
+        }}
+        "#,
+    );
+    let report = migrate_nginx_conf(&source).expect("migrate");
+    assert!(!report.has_manual_actions(), "{:?}", report.diagnostics);
+    let server = ServerBuilder::new(Config::from_toml_str(&report.toml).expect("reparse"))
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = server.bound_listeners()[0].local_addr;
+
+    let get = send_h1_get(addr, "site.test", "/entry").await;
+    assert_eq!(get.status(), StatusCode::OK);
+    assert_eq!(get.body().as_ref(), b"rewritten changed");
+    let head = send_h1_method(addr, "site.test", "/entry", Method::HEAD, &[]).await;
+    assert_eq!(head.status(), get.status());
+    assert_eq!(
+        head.headers()["content-type"],
+        get.headers()["content-type"]
+    );
+    assert!(head.body().is_empty());
+    for header in ["content-length", "etag", "last-modified"] {
+        assert!(!head.headers().contains_key(header), "{header}");
+    }
+    let unfiltered = send_h1_method(addr, "site.test", "/actual.html", Method::HEAD, &[]).await;
+    assert_eq!(unfiltered.headers()["content-length"], "16");
+    assert!(unfiltered.headers().contains_key("etag"));
+    server.shutdown_gracefully().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn migrated_nginx_error_page_reselects_index_and_try_files_targets() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().to_string_lossy().replace('\\', "/");
+    std::fs::create_dir(tmp.path().join("errors")).expect("directory");
+    for (path, body) in [
+        ("errors/chosen.html", "ERR_HOST SRC_TOKEN"),
+        ("plain.html", "SRC_TOKEN"),
+        ("fallback.html", "SPA"),
+    ] {
+        std::fs::write(tmp.path().join(path), body).expect("static file");
+    }
+    let source = format!(
+        r#"
+        server {{
+            listen 127.0.0.1:0; server_name site.test; root "{root}";
+            index absent.html chosen.html;
+            location = /index-missing {{ error_page 404 /errors/; sub_filter 'SRC_TOKEN' 'leaked'; }}
+            location = /plain-missing {{ error_page 404 /plain.html; sub_filter 'SRC_TOKEN' 'leaked'; }}
+            location = /spa-missing {{ error_page 404 =200 /spa/no-file; }}
+            location = /blocked-missing {{ error_page 404 /blocked/no-file; }}
+            location = /cyclic-missing {{ error_page 404 /cycle/a; }}
+            location = /deny-entry {{ deny all; error_page 403 /errors; }}
+            location = /errors/chosen.html {{
+                add_header X-Selected $uri always;
+                sub_filter 'ERR_HOST' '$host';
+            }}
+            location /spa/ {{ try_files $uri /fallback.html; }}
+            location /blocked/ {{ try_files $uri /guarded; }}
+            location = /guarded {{ deny all; return 200 hidden; }}
+            location = /cycle/a {{ try_files $uri /cycle/b; }}
+            location = /cycle/b {{ try_files $uri /cycle/a; }}
+        }}
+        "#,
+    );
+    let report = migrate_nginx_conf(&source).expect("migrate");
+    assert!(!report.has_manual_actions(), "{:?}", report.diagnostics);
+    let server = ServerBuilder::new(Config::from_toml_str(&report.toml).expect("reparse"))
+        .build()
+        .expect("build")
+        .start()
+        .await
+        .expect("start");
+    let addr = server.bound_listeners()[0].local_addr;
+    for (path, status) in [
+        ("/errors/", StatusCode::OK),
+        ("/index-missing", StatusCode::NOT_FOUND),
+    ] {
+        let response = send_h1_get(addr, "site.test", path).await;
+        assert_eq!(response.status(), status, "{path}");
+        assert_eq!(response.headers()["x-selected"], "/errors/chosen.html");
+        assert_eq!(response.body().as_ref(), b"site.test SRC_TOKEN");
+    }
+    for (path, status, body) in [
+        ("/plain-missing", StatusCode::NOT_FOUND, "SRC_TOKEN"),
+        ("/spa-missing", StatusCode::OK, "SPA"),
+        ("/blocked-missing", StatusCode::FORBIDDEN, "access denied"),
+        (
+            "/cyclic-missing",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "error page internal redirect cycle detected",
+        ),
+    ] {
+        let response = send_h1_get(addr, "site.test", path).await;
+        assert_eq!(response.status(), status, "{path}");
+        assert_eq!(response.body().as_ref(), body.as_bytes(), "{path}");
+    }
+    let response = send_h1_get(addr, "site.test", "/errors").await;
+    assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+    let denied = send_h1_get(addr, "site.test", "/deny-entry").await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(!denied.headers().contains_key("location"));
+    server.shutdown_gracefully().await.expect("shutdown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_http_socket_topology_is_fixed_across_reload() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::net::UnixStream;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let original = tmp.path().join("old.sock");
+    let alternate = tmp.path().join("new.sock");
+    for starts_with_unix in [false, true] {
+        let mut config = Config::from_toml_str(
+            r#"
+            [[listeners]]
+            id = "local"
+            bind = "127.0.0.1:0"
+            protocol = "http"
+            [[routes]]
+            listener = "local"
+            host = "site.test"
+            path_prefix = "/"
+            [routes.action]
+            type = "fixed_response"
+            status = 200
+            body = "hello"
+            "#,
+        )
+        .expect("config");
+        if starts_with_unix {
+            config.listeners[0].unix_bind = Some(original.clone());
+            config.listeners[0].unix_mode = Some(0o660);
+        }
+        let server = ServerBuilder::new(config.clone())
+            .build()
+            .expect("build")
+            .start()
+            .await
+            .expect("start");
+        let first = server.current_generation();
+        server
+            .reload_config(config.clone(), false)
+            .await
+            .expect("same topology");
+        let active = server.current_generation();
+        assert!(active > first);
+        let attempted = if starts_with_unix {
+            vec![
+                (Some(alternate.clone()), Some(0o660)),
+                (Some(original.clone()), Some(0o600)),
+                (None, None),
+            ]
+        } else {
+            vec![(Some(alternate.clone()), Some(0o660))]
+        };
+        for (path, mode) in attempted {
+            let mut candidate = config.clone();
+            candidate.listeners[0].unix_bind = path;
+            candidate.listeners[0].unix_mode = mode;
+            let error = server
+                .reload_config(candidate, false)
+                .await
+                .expect_err("restart required");
+            assert!(error.to_string().contains("restart required"));
+            assert_eq!(server.current_generation(), active);
+            assert!(!alternate.exists());
+        }
+        let addr = server.bound_listeners()[0].local_addr;
+        assert_eq!(
+            send_h1_get(addr, "site.test", "/").await.body().as_ref(),
+            b"hello"
+        );
+        if starts_with_unix {
+            assert_eq!(
+                std::fs::metadata(&original)
+                    .expect("socket")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o660
+            );
+            let mut socket = UnixStream::connect(&original)
+                .await
+                .expect("retained socket");
+            socket
+                .write_all(b"GET / HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("request");
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut response))
+                .await
+                .expect("response deadline")
+                .expect("response");
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+            assert!(response.ends_with(b"hello"));
+        }
+        server.shutdown_gracefully().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
 async fn migrated_nginx_error_page_uses_target_headers_and_final_status() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path().to_string_lossy().replace('\\', "/");
@@ -2479,6 +2699,16 @@ async fn send_h1_get_with_headers(
     path: &str,
     headers: &[(&str, &str)],
 ) -> Response<Bytes> {
+    send_h1_method(addr, host, path, Method::GET, headers).await
+}
+
+async fn send_h1_method(
+    addr: SocketAddr,
+    host: &str,
+    path: &str,
+    method: Method,
+    headers: &[(&str, &str)],
+) -> Response<Bytes> {
     let tcp = TcpStream::connect(addr).await.expect("tcp");
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
         .await
@@ -2486,7 +2716,10 @@ async fn send_h1_get_with_headers(
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let mut request = Request::builder().uri(path).header("host", host);
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", host);
     for (name, value) in headers {
         request = request.header(*name, *value);
     }

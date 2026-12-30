@@ -3197,47 +3197,23 @@ impl UpstreamRuntime {
             );
         };
 
-        let authority = if let Some(tls) = &self.tls {
-            tls.authority_str.as_str()
-        } else if !meta.host.is_empty() {
-            meta.host.as_str()
-        } else {
-            selected.address()
+        let upstream_req = match build_websocket_h2_request(
+            &client_req,
+            conn_info,
+            meta,
+            effective_path,
+            self.scheme,
+            self.tls.as_ref().map(|tls| tls.authority_str.as_str()),
+            selected.address(),
+        ) {
+            Ok(request) => request,
+            Err(err) => {
+                selected
+                    .guard
+                    .record_outcome(attempt_start.elapsed(), false);
+                return proxy_error_response(err.status, err.reason, false);
+            }
         };
-        let scheme_str = match self.scheme {
-            UpstreamScheme::Http => "http",
-            UpstreamScheme::Https => "https",
-        };
-        let pq = match client_req.uri().query() {
-            Some(q) => format!("{effective_path}?{q}"),
-            None => effective_path.to_string(),
-        };
-        let Ok(uri) = Uri::builder()
-            .scheme(scheme_str)
-            .authority(authority)
-            .path_and_query(pq)
-            .build()
-        else {
-            selected
-                .guard
-                .record_outcome(attempt_start.elapsed(), false);
-            return proxy_error_response(
-                StatusCode::BAD_REQUEST,
-                "failed to build HTTP/2 Extended CONNECT URI",
-                false,
-            );
-        };
-
-        let mut upstream_req = Request::new(RequestBody::empty(0));
-        *upstream_req.method_mut() = Method::CONNECT;
-        *upstream_req.uri_mut() = uri;
-        *upstream_req.version_mut() = Version::HTTP_2;
-        upstream_req
-            .extensions_mut()
-            .insert(Protocol::from_static("websocket"));
-        copy_end_to_end_headers(client_req.headers(), upstream_req.headers_mut(), true);
-        upstream_req.headers_mut().remove(HOST);
-        append_forwarding_headers(upstream_req.headers_mut(), conn_info, meta);
 
         let Ok(Ok(mut upstream_resp)) = tokio::time::timeout(
             self.response_header_timeout,
@@ -3883,6 +3859,76 @@ async fn bridge_upgraded_streams(
     }
 }
 
+fn upstream_request_authority<'a>(
+    extensions: Option<&'a http::Extensions>,
+    meta: &'a RequestMeta,
+    tls_authority: Option<&'a str>,
+    endpoint_addr: &'a str,
+) -> &'a str {
+    let explicit_host_override = extensions
+        .and_then(|ext| ext.get::<ProxyHeaderOverrides>())
+        .and_then(|ov| {
+            ov.0.iter()
+                .rev()
+                .find(|(k, _)| *k == HOST)
+                .and_then(|(_, v)| v.as_ref().and_then(|hv| hv.to_str().ok()))
+        });
+    let nginx = extensions.and_then(|ext| ext.get::<NginxProxyHost>());
+    if let Some(override_host) = explicit_host_override {
+        override_host
+    } else if let Some(nginx) = nginx {
+        &nginx.0
+    } else if let Some(sni) = tls_authority {
+        sni
+    } else if !meta.host.is_empty() {
+        meta.host.as_str()
+    } else {
+        endpoint_addr
+    }
+}
+
+fn apply_upstream_request_headers(
+    headers: &mut HeaderMap,
+    conn_info: &ConnectionInfo,
+    meta: &RequestMeta,
+    extensions: Option<&http::Extensions>,
+    proto: NegotiatedHttpProto,
+    websocket: bool,
+) {
+    if extensions
+        .and_then(|ext| ext.get::<NginxProxyHost>())
+        .is_none()
+    {
+        append_forwarding_headers(headers, conn_info, meta);
+    }
+    if let Some(overrides) = extensions.and_then(|ext| ext.get::<ProxyHeaderOverrides>()) {
+        for (name, value) in &overrides.0 {
+            if *name == HOST && proto != NegotiatedHttpProto::Http1 {
+                // HTTP/2 and HTTP/3 carry the selected host in `:authority`.
+                continue;
+            }
+            if websocket
+                && (is_standard_hop_by_hop(name.as_str())
+                    || *name == CONTENT_LENGTH
+                    || *name == http::header::EXPECT
+                    || name.as_str().starts_with("sec-websocket-"))
+            {
+                // The tunnel owns handshake and framing headers. Applying a
+                // configured deletion or replacement could invalidate either end.
+                continue;
+            }
+            match value {
+                Some(value) => {
+                    headers.insert(name.clone(), value.clone());
+                }
+                None => {
+                    headers.remove(name);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)]
 fn build_upstream_request(
@@ -3897,27 +3943,8 @@ fn build_upstream_request(
     endpoint_addr: &str,
     grpc_remaining: Option<Duration>,
 ) -> Result<Request<RequestBody>, AttemptError> {
-    let explicit_host_override = orig
-        .extensions
-        .get::<ProxyHeaderOverrides>()
-        .and_then(|ov| {
-            ov.0.iter()
-                .rev()
-                .find(|(k, _)| *k == HOST)
-                .and_then(|(_, v)| v.as_ref().and_then(|hv| hv.to_str().ok()))
-        });
-    let nginx = orig.extensions.get::<NginxProxyHost>();
-    let authority = if let Some(override_host) = explicit_host_override {
-        override_host
-    } else if let Some(nginx) = nginx {
-        &nginx.0
-    } else if let Some(sni) = tls_authority {
-        sni
-    } else if !meta.host.is_empty() {
-        meta.host.as_str()
-    } else {
-        endpoint_addr
-    };
+    let authority =
+        upstream_request_authority(Some(&orig.extensions), meta, tls_authority, endpoint_addr);
 
     let uri = match proto {
         NegotiatedHttpProto::Http1 => {
@@ -3987,25 +4014,14 @@ fn build_upstream_request(
         req.headers_mut().remove(HOST);
     }
 
-    if nginx.is_none() {
-        append_forwarding_headers(req.headers_mut(), conn_info, meta);
-    }
-    if let Some(overrides) = orig.extensions.get::<ProxyHeaderOverrides>() {
-        for (name, val_opt) in &overrides.0 {
-            if *name == HOST && proto != NegotiatedHttpProto::Http1 {
-                // HTTP/2 and HTTP/3 carry the overridden authority in `:authority` above.
-                continue;
-            }
-            match val_opt {
-                Some(val) => {
-                    req.headers_mut().insert(name.clone(), val.clone());
-                }
-                None => {
-                    req.headers_mut().remove(name);
-                }
-            }
-        }
-    }
+    apply_upstream_request_headers(
+        req.headers_mut(),
+        conn_info,
+        meta,
+        Some(&orig.extensions),
+        proto,
+        false,
+    );
     if proto == NegotiatedHttpProto::Http3 {
         let accepts_trailers = req
             .headers()
@@ -4100,23 +4116,86 @@ fn build_websocket_h1_request(
     *req.uri_mut() = uri;
     *req.version_mut() = Version::HTTP_11;
 
+    let extensions = nginx_websocket_extensions(client_req);
     copy_end_to_end_headers(client_req.headers(), req.headers_mut(), false);
-    req.headers_mut()
-        .insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+    req.headers_mut().insert(
+        CONNECTION,
+        HeaderValue::from_static(if extensions.is_some() {
+            "upgrade"
+        } else {
+            "Upgrade"
+        }),
+    );
     req.headers_mut()
         .insert(UPGRADE, HeaderValue::from_static("websocket"));
 
-    let host = if let Some(sni) = tls_authority {
-        sni
-    } else if !meta.host.is_empty() {
-        meta.host.as_str()
-    } else {
-        endpoint_addr
-    };
+    let host = upstream_request_authority(extensions, meta, tls_authority, endpoint_addr);
     if let Ok(val) = HeaderValue::from_str(host) {
         req.headers_mut().insert(HOST, val);
     }
-    append_forwarding_headers(req.headers_mut(), conn_info, meta);
+    apply_upstream_request_headers(
+        req.headers_mut(),
+        conn_info,
+        meta,
+        extensions,
+        NegotiatedHttpProto::Http1,
+        true,
+    );
+    crate::http_sec::mark_sensitive_headers(req.headers_mut());
+    Ok(req)
+}
+
+fn nginx_websocket_extensions(client_req: &Request<RequestBody>) -> Option<&http::Extensions> {
+    let extensions = client_req.extensions();
+    extensions.get::<NginxProxyHost>().map(|_| extensions)
+}
+
+fn build_websocket_h2_request(
+    client_req: &Request<RequestBody>,
+    conn_info: &ConnectionInfo,
+    meta: &RequestMeta,
+    effective_path: &str,
+    scheme: UpstreamScheme,
+    tls_authority: Option<&str>,
+    endpoint_addr: &str,
+) -> Result<Request<RequestBody>, AttemptError> {
+    let extensions = nginx_websocket_extensions(client_req);
+    let authority = upstream_request_authority(extensions, meta, tls_authority, endpoint_addr);
+    let scheme = match scheme {
+        UpstreamScheme::Http => "http",
+        UpstreamScheme::Https => "https",
+    };
+    let path_and_query = match client_req.uri().query() {
+        Some(query) => format!("{effective_path}?{query}"),
+        None => effective_path.to_string(),
+    };
+    let uri = Uri::builder()
+        .scheme(scheme)
+        .authority(authority)
+        .path_and_query(path_and_query)
+        .build()
+        .map_err(|_| AttemptError {
+            status: StatusCode::BAD_REQUEST,
+            reason: "failed to build HTTP/2 Extended CONNECT URI",
+            retryable_failure: false,
+        })?;
+
+    let mut req = Request::new(RequestBody::empty(0));
+    *req.method_mut() = Method::CONNECT;
+    *req.uri_mut() = uri;
+    *req.version_mut() = Version::HTTP_2;
+    req.extensions_mut()
+        .insert(Protocol::from_static("websocket"));
+    copy_end_to_end_headers(client_req.headers(), req.headers_mut(), true);
+    req.headers_mut().remove(HOST);
+    apply_upstream_request_headers(
+        req.headers_mut(),
+        conn_info,
+        meta,
+        extensions,
+        NegotiatedHttpProto::Http2,
+        true,
+    );
     crate::http_sec::mark_sensitive_headers(req.headers_mut());
     Ok(req)
 }
@@ -5449,6 +5528,174 @@ mod tests {
             started_at: Instant::now(),
         };
         (conn, meta)
+    }
+
+    fn migrated_websocket_client() -> Request<RequestBody> {
+        let mut client = Request::builder()
+            .uri("/ws/chat?topic=one")
+            .header(HOST, "client.test")
+            .header(CONNECTION, "upgrade, x-client-hop")
+            .header(UPGRADE, "websocket")
+            .header("x-client-hop", "local")
+            .header("x-tier", "old")
+            .header("x-drop", "remove me")
+            .header("sec-websocket-key", "original")
+            .body(RequestBody::empty(0))
+            .expect("client request");
+        client
+            .extensions_mut()
+            .insert(NginxProxyHost("nginx-upstream.test:8080".into()));
+        client.extensions_mut().insert(ProxyHeaderOverrides(vec![
+            (
+                HeaderName::from_static("x-tier"),
+                Some(HeaderValue::from_static("enterprise")),
+            ),
+            (HeaderName::from_static("x-drop"), None),
+            (CONNECTION, Some(HeaderValue::from_static("close"))),
+            (UPGRADE, None),
+            (CONTENT_LENGTH, Some(HeaderValue::from_static("10"))),
+            (
+                HeaderName::from_static("sec-websocket-key"),
+                Some(HeaderValue::from_static("replacement")),
+            ),
+        ]));
+        client
+    }
+
+    fn build_migrated_websocket_requests(
+        client: &Request<RequestBody>,
+    ) -> (Request<RequestBody>, Request<RequestBody>) {
+        let (conn, meta) = forwarding_fixture();
+        let upgrade = build_websocket_h1_request(
+            client,
+            &conn,
+            &meta,
+            "/chat",
+            Some("tls.test"),
+            "127.0.0.1:8080",
+        )
+        .expect("H1 websocket");
+        let connect = build_websocket_h2_request(
+            client,
+            &conn,
+            &meta,
+            "/chat",
+            UpstreamScheme::Https,
+            Some("tls.test"),
+            "127.0.0.1:8080",
+        )
+        .expect("H2 websocket");
+        (upgrade, connect)
+    }
+
+    #[test]
+    fn migrated_websocket_requests_keep_protocol_handshakes() {
+        let (upgrade, connect) = build_migrated_websocket_requests(&migrated_websocket_client());
+        assert_eq!(upgrade.headers()[CONNECTION], "upgrade");
+        assert_eq!(upgrade.headers()[UPGRADE], "websocket");
+        assert_eq!(connect.uri().scheme_str(), Some("https"));
+        assert_eq!(connect.method(), Method::CONNECT);
+        assert_eq!(connect.version(), Version::HTTP_2);
+        assert_eq!(
+            connect
+                .extensions()
+                .get::<Protocol>()
+                .expect("protocol")
+                .as_str(),
+            "websocket"
+        );
+        for hop in [HOST, CONNECTION, UPGRADE] {
+            assert!(!connect.headers().contains_key(hop));
+        }
+        for upstream in [upgrade, connect] {
+            assert_eq!(upstream.headers()["sec-websocket-key"], "original");
+            assert!(!upstream.headers().contains_key(CONTENT_LENGTH));
+        }
+    }
+
+    #[test]
+    fn migrated_websocket_requests_apply_proxy_headers() {
+        let (upgrade, connect) = build_migrated_websocket_requests(&migrated_websocket_client());
+        for upstream in [upgrade, connect] {
+            assert_eq!(
+                upstream.uri().path_and_query().expect("path").as_str(),
+                "/chat?topic=one"
+            );
+            assert_eq!(upstream.headers()["x-tier"], "enterprise");
+            for name in [
+                "x-drop",
+                "x-client-hop",
+                "x-forwarded-for",
+                "x-forwarded-host",
+                "forwarded",
+            ] {
+                assert!(!upstream.headers().contains_key(name), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn migrated_websocket_requests_apply_host_overrides() {
+        let mut client = migrated_websocket_client();
+        let (upgrade, connect) = build_migrated_websocket_requests(&client);
+        assert_eq!(upgrade.headers()[HOST], "nginx-upstream.test:8080");
+        assert_eq!(
+            connect.uri().authority().expect("authority").as_str(),
+            "nginx-upstream.test:8080"
+        );
+        client.extensions_mut().insert(ProxyHeaderOverrides(vec![(
+            HOST,
+            Some(HeaderValue::from_static("chosen.test:9090")),
+        )]));
+        let (upgrade, connect) = build_migrated_websocket_requests(&client);
+        assert_eq!(upgrade.headers()[HOST], "chosen.test:9090");
+        assert_eq!(
+            connect.uri().authority().expect("authority").as_str(),
+            "chosen.test:9090"
+        );
+        client
+            .extensions_mut()
+            .insert(ProxyHeaderOverrides(vec![(HOST, None)]));
+        let (upgrade, connect) = build_migrated_websocket_requests(&client);
+        assert!(!upgrade.headers().contains_key(HOST));
+        // Extended CONNECT must still carry an authority.
+        assert_eq!(
+            connect.uri().authority().expect("authority").as_str(),
+            "nginx-upstream.test:8080"
+        );
+    }
+
+    #[test]
+    fn native_websocket_requests_keep_host_and_forwarding_defaults() {
+        let (conn, meta) = forwarding_fixture();
+        let mut client = Request::new(RequestBody::empty(0));
+        client
+            .extensions_mut()
+            .insert(ProxyHeaderOverrides(vec![(HOST, None)]));
+        let upgrade =
+            build_websocket_h1_request(&client, &conn, &meta, "/chat", None, "127.0.0.1:8080")
+                .expect("H1 websocket");
+        let connect = build_websocket_h2_request(
+            &client,
+            &conn,
+            &meta,
+            "/chat",
+            UpstreamScheme::Http,
+            None,
+            "127.0.0.1:8080",
+        )
+        .expect("H2 websocket");
+        assert_eq!(upgrade.headers()[HOST], "app.test");
+        assert_eq!(upgrade.headers()[CONNECTION], "Upgrade");
+        assert_eq!(
+            connect.uri().authority().expect("authority").as_str(),
+            "app.test"
+        );
+        assert!(!connect.headers().contains_key(HOST));
+        for upstream in [upgrade, connect] {
+            assert_eq!(upstream.headers()["x-forwarded-for"], "127.0.0.1");
+            assert_eq!(upstream.headers()["x-forwarded-host"], "app.test");
+        }
     }
 
     #[test]
