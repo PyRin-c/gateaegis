@@ -4,7 +4,7 @@ use bytes::Bytes;
 use gateaegis_tls::ProtocolVersion;
 use http::header::{self, HeaderName};
 use http::uri::{Authority, PathAndQuery};
-use http::{HeaderMap, HeaderValue, Method, Request, Uri};
+use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use http_body_util::Full;
 use rustls_pki_types::ServerName;
 use serde::{Deserialize, Serialize};
@@ -469,7 +469,7 @@ impl Case {
             }
         }
         if let (Ok(nginx), Ok(gateaegis)) = (nginx, gateaegis) {
-            compare_responses(&nginx, &gateaegis, &mut result);
+            compare_responses(&self.method, &nginx, &gateaegis, &mut result);
         }
         result
     }
@@ -559,14 +559,30 @@ impl Case {
     }
 }
 
-fn compare_responses(nginx: &Observation, gateaegis: &Observation, result: &mut CaseResult) {
+fn compare_responses(
+    method: &Method,
+    nginx: &Observation,
+    gateaegis: &Observation,
+    result: &mut CaseResult,
+) {
     if nginx.status != gateaegis.status {
         result.record(Side::Comparison, Issue::Status);
     }
     if nginx.body != gateaegis.body {
         result.record(Side::Comparison, Issue::Body);
     }
-    compare_headers(&nginx.headers, &gateaegis.headers, result);
+    // Both observations are complete. For body-bearing responses the byte comparison replaces
+    // framing length comparison. HEAD and 304 can carry representation length metadata.
+    let length_is_framing = method != Method::HEAD
+        && [nginx.status, gateaegis.status]
+            .into_iter()
+            .all(|status| !matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED));
+    compare_headers(
+        &nginx.headers,
+        &gateaegis.headers,
+        length_is_framing,
+        result,
+    );
     if let (Some(nginx), Some(gateaegis)) = (&nginx.tls, &gateaegis.tls) {
         if nginx.cipher != gateaegis.cipher {
             result.record(Side::Comparison, Issue::TlsCipher);
@@ -577,13 +593,19 @@ fn compare_responses(nginx: &Observation, gateaegis: &Observation, result: &mut 
     }
 }
 
-fn compare_headers(nginx: &HeaderMap, gateaegis: &HeaderMap, result: &mut CaseResult) {
+fn compare_headers(
+    nginx: &HeaderMap,
+    gateaegis: &HeaderMap,
+    length_is_framing: bool,
+    result: &mut CaseResult,
+) {
     let names = nginx
         .keys()
         .chain(gateaegis.keys().filter(|name| !nginx.contains_key(*name)));
     let mut other_differences = false;
     for name in names {
         if hop_by_hop(name)
+            || (length_is_framing && name == header::CONTENT_LENGTH)
             || name == BACKEND
             || name == UPSTREAM_URI
             || nginx
@@ -608,5 +630,60 @@ fn compare_headers(nginx: &HeaderMap, gateaegis: &HeaderMap, result: &mut CaseRe
     }
     if other_differences {
         result.record(Side::Comparison, Issue::Headers);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::migration_parity::probe::TlsObservation;
+    use serde_json::json;
+    use tokio_rustls::rustls::{CipherSuite, NamedGroup};
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn nginx_parity_compares_cipher_suite_and_key_exchange_independently() {
+        let case: CaseInput = serde_json::from_value(json!({
+            "method": "GET", "host": "fixture.test", "path": "/",
+            "expect": {"status": 200, "access": "unrestricted", "upstream": {"mode": "none"}},
+            "tls": {"server_name": "fixture.test", "version": "1.3", "alpn": "http11"}
+        }))
+        .unwrap();
+        let case = case.validate(true, false).unwrap();
+        let observation = |cipher, key_exchange| {
+            Ok(Observation {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: Bytes::new(),
+                tls: Some(TlsObservation {
+                    version: ProtocolVersion::TLSv1_3,
+                    alpn: Some(b"http/1.1"),
+                    cipher,
+                    key_exchange,
+                }),
+            })
+        };
+        let cipher = CipherSuite::TLS13_AES_128_GCM_SHA256;
+        let group = NamedGroup::X25519;
+        for (other_cipher, other_group, expected) in [
+            (cipher, group, None),
+            (
+                CipherSuite::TLS13_AES_256_GCM_SHA384,
+                group,
+                Some("tls_cipher"),
+            ),
+            (cipher, NamedGroup::secp256r1, Some("tls_key_exchange")),
+        ] {
+            let result = case.evaluate(
+                1,
+                observation(cipher, group),
+                observation(other_cipher, other_group),
+            );
+            let findings = result
+                .findings
+                .iter()
+                .map(|finding| (finding.side.label(), finding.code.label()));
+            assert!(findings.eq(expected.map(|code| ("comparison", code))));
+        }
     }
 }

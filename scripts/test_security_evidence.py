@@ -141,12 +141,14 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(next(row for row in complete["requirements"] if row["id"] == "SEC-015")["result"], "passed")
         for reference in parity["tests"]:
             name = reference.partition("::")[2]
-            with self.subTest(name=name):
-                log = self.log.replace(f"test {name} ... ok", f"test {name} ... ignored")
-                result = assess(self.records, log + self.summary, 0, 0)
-                self.assertFalse(result["ci_checks_passed"])
-                observed = next(row for row in result["requirements"] if row["id"] == "SEC-015")
-                self.assertEqual(observed["result"], "failed")
+            entry = f"test {name} ... ok"
+            for replacement in ("", f"test {name} ... ignored"):
+                with self.subTest(name=name, replacement=replacement):
+                    log = self.log.replace(entry, replacement)
+                    result = assess(self.records, log + self.summary, 0, 0)
+                    self.assertFalse(result["ci_checks_passed"])
+                    observed = next(row for row in result["requirements"] if row["id"] == "SEC-015")
+                    self.assertEqual(observed["result"], "failed")
 
 
 if __name__ == "__main__":
