@@ -1,7 +1,5 @@
 //! Keep the last usable TLS generation when a file is temporarily unavailable.
-use super::{
-    Config, Password, Registry, Result, ServerIssuer, Site, fingerprint, fs, load_site, renew,
-};
+use super::{Password, Registry, Result, ServerIssuer, Site, fingerprint, fs, load_site, renew};
 use gateaegis_core::{ServerBuilder, ServerHandle};
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use std::{
@@ -172,13 +170,9 @@ pub(super) async fn serve(dir: &Path, ca: Option<&Path>, pass: &Password) -> Res
     let path = dir.join("gateaegis.toml");
     let next = next_renewal(dir, ca, pass);
     let active = revision(dir, site.mtls)?;
-    let cfg = Config::load_file(&path)?;
-    cfg.preflight_check()?;
-    let handle = ServerBuilder::new(cfg)
-        .with_config_path(&path)
-        .build()?
-        .start()
-        .await?;
+    let builder = ServerBuilder::from_config_file(&path)?;
+    builder.config().preflight_check()?;
+    let handle = builder.build()?.start().await?;
     for listener in handle.bound_listeners() {
         println!(
             "HTTPS {} / {} / {}",

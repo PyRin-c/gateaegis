@@ -1,0 +1,8 @@
+revision = 1
+canaries = 1
+batch = 1
+timeout_seconds = 30
+
+[[nodes]]
+id = "demo"
+candidate = "fleet-integrity.candidate.toml"

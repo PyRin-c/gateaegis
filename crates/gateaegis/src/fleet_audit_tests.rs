@@ -46,6 +46,11 @@ async fn refuse_reload(
                     StatusCode::SERVICE_UNAVAILABLE,
                     r#"{"error":"audit_unavailable","active_generation":17}"#,
                 )
+            } else if request.uri().path() == "/config/active" {
+                (
+                    StatusCode::NOT_FOUND,
+                    r#"{"error":"unknown admin endpoint"}"#,
+                )
             } else {
                 assert_eq!(request.uri().path(), "/healthz");
                 (StatusCode::OK, r#"{"status":"ok","generation":17}"#)
@@ -86,7 +91,7 @@ async fn confirmed_audit_503_restores_staged_file_and_preserves_generation() -> 
         token_file.display(),
     );
     let next = original.replace("body='current'", "body='candidate'");
-    let agent = Agent {
+    let mut agent = Agent {
         store: dir.path().to_owned(),
         node: "node".into(),
         cfg: dir.path().join("gateway.toml"),
@@ -94,6 +99,7 @@ async fn confirmed_audit_503_restores_staged_file_and_preserves_generation() -> 
         backup: dir.path().join("previous.toml"),
         probe: None,
         healthy_seconds: 0,
+        allow_legacy_server: false,
     };
     fs::write(&agent.cfg, &original)?;
     let file = payload(&agent.store, 1, &agent.node);
@@ -108,6 +114,23 @@ async fn confirmed_audit_503_restores_staged_file_and_preserves_generation() -> 
         agent.cfg.clone(),
     ));
     let result = timeout(Duration::from_secs(10), async {
+        let failure = agent
+            .reconcile(&target)
+            .await
+            .expect_err("legacy server requires opt-in");
+        assert!(is_integrity_stop(&failure));
+        assert!(!agent.journal.exists());
+        assert_eq!(fs::read_to_string(&agent.cfg)?, original);
+        assert_eq!(reloads.load(Ordering::Relaxed), 0);
+        agent.allow_legacy_server = true;
+        let pinned = target.clone().with_integrity_required(true);
+        assert!(is_integrity_stop(
+            &agent
+                .reconcile(&pinned)
+                .await
+                .expect_err("guarded target requires integrity")
+        ));
+        assert_eq!(reloads.load(Ordering::Relaxed), 0);
         let failure = agent
             .reconcile(&target)
             .await
@@ -191,6 +214,7 @@ impl LiveAuditNode {
             backup: dir.path().join("previous.toml"),
             probe: None,
             healthy_seconds: 0,
+            allow_legacy_server: false,
         };
         fs::write(&agent.cfg, &original)?;
         let candidate = original.replace("body='current'", "body='candidate'");
@@ -198,7 +222,7 @@ impl LiveAuditNode {
         fs::create_dir_all(file.parent().expect("payload parent"))?;
         fs::write(file, &candidate)?;
         let target = Target::new(1, false, candidate.as_bytes(), None);
-        let mut builder = ServerBuilder::new(config).with_config_path(&agent.cfg);
+        let mut builder = ServerBuilder::from_config_file(&agent.cfg).map_err(io::Error::other)?;
         if guarded {
             builder = builder.with_aegis_policy(
                 AegisPolicy::from_toml_str("version=1\nmode='enforce'\nrequire_audit_log=true")
@@ -254,19 +278,27 @@ async fn real_audit_refusal_restores_fleet_and_converges_rollback() -> io::Resul
         );
         assert_eq!(
             node.audit_failures(),
-            5,
-            "four health reads and one reload intent"
+            6,
+            "five configuration observations and one reload intent"
         );
         assert_eq!(fs::read_to_string(&node.agent.cfg)?, node.original);
         assert_eq!(load::<Journal>(&node.agent.journal)?.result, Some(false));
         assert!(node.agent.reconcile(&node.target).await.is_err());
-        assert_eq!(node.audit_failures(), 6, "repeat poll only reads health");
+        assert_eq!(
+            node.audit_failures(),
+            8,
+            "repeat poll only observes configuration"
+        );
         let rollback = Target {
             rollback: true,
             ..node.target.clone()
         };
         assert_eq!(node.agent.reconcile(&rollback).await?, generation);
-        assert_eq!(node.audit_failures(), 9, "rollback only reads health");
+        assert_eq!(
+            node.audit_failures(),
+            12,
+            "rollback only observes configuration"
+        );
         assert_eq!(node.server.current_generation(), generation);
         assert_eq!(fs::read_to_string(&node.agent.cfg)?, node.original);
         let journal = load::<Journal>(&node.agent.journal)?;

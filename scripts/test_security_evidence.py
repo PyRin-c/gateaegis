@@ -29,6 +29,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(by_id["SEC-011"], "passed")
         self.assertEqual(by_id["SEC-012"], "passed")
         self.assertEqual(by_id["SEC-013"], "passed")
+        self.assertEqual(by_id["SEC-014"], "passed")
         self.assertEqual(sum(s == "passed" for s in by_id.values()), len(self.records) - 1)
 
     def test_nginx_migration_requires_both_cli_and_runtime_evidence(self):
@@ -40,6 +41,17 @@ class EvidenceTests(unittest.TestCase):
                 log = self.log.replace(f"test {name} ... ok", f"test {name} ... FAILED")
                 result = assess(self.records, log + self.summary, 0, 0)
                 observed = next(item for item in result["requirements"] if item["id"] == "SEC-013")
+                self.assertEqual(observed["result"], "failed")
+                self.assertFalse(result["ci_checks_passed"])
+
+    def test_fleet_integrity_requires_each_runtime_and_controller_check(self):
+        control = next(item for item in self.records if item["id"] == "SEC-014")
+        for reference in control["tests"]:
+            name = reference.partition("::")[2]
+            with self.subTest(test=name):
+                log = self.log.replace(f"test {name} ... ok", "")
+                result = assess(self.records, log + self.summary, 0, 0)
+                observed = next(item for item in result["requirements"] if item["id"] == "SEC-014")
                 self.assertEqual(observed["result"], "failed")
                 self.assertFalse(result["ci_checks_passed"])
 
