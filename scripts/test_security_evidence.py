@@ -155,6 +155,12 @@ class EvidenceTests(unittest.TestCase):
 
     def test_nginx_parity_requires_every_live_comparison_result(self):
         parity = next(item for item in self.records if item["id"] == "SEC-015")
+        self.assertLessEqual({
+            "nginx_parity_compares_complete_bodies_across_transfer_framing",
+            "nginx_parity_preserves_representation_length_for_head_and_not_modified",
+            "nginx_parity_distinguishes_unused_allowances_and_empty_header_values",
+            "nginx_parity_compares_cipher_suite_and_key_exchange_independently",
+        }, {ref.rsplit("::", 1)[-1] for ref in parity["tests"]})
         complete = assess(self.records, self.log + self.summary, 0, 0)
         self.assertEqual(next(row for row in complete["requirements"] if row["id"] == "SEC-015")["result"], "passed")
         for reference in parity["tests"]:

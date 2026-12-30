@@ -34,6 +34,9 @@
   - Rust の構造体リテラル構築では新規フィールドの指定が必要です（`CacheConfig` は `Default` 未実装のため `read_while_writer: true`, `l2_write_policy: CacheL2WritePolicy::Always` を明示指定、`UpstreamRuntimeSpec` には `http2: Http2TuningConfig::default()` を追加、`HierarchicalCacheSpec` / `ListenerConfig` / `UpstreamConfig` は `..HierarchicalCacheSpec::default()` / `..ListenerConfig::default()` / `..UpstreamConfig::default()` が利用可能です）。
 
 ### 修正
+- ローカルリロードの監査書き込みに失敗した場合も、反映結果と稼働世代を報告します。[Fleet の稼働設定整合性](docs/fleet-integrity_ja.md)
+- nginx と GateAegis の完全な応答を転送フレーミングの違いにかかわらず比較し、テキストと JSON の診断コードを統一しました。[nginx の実応答比較](docs/nginx-parity_ja.md)
+- 配送時のチェックポイント更新競合を再試行し、空きが戻ったスプールの警告を解消します。認証情報はポーリング間で更新し、停止時は進行中の受領状態を保存します。[外部配送ガイド](docs/audit-delivery_ja.md)
 - 通常のプロキシルートでも、`text/event-stream` の動的圧縮と本文置換を省略し、途中のイベントが終端まで保留される問題を修正しました。
 - ループバック管理 API のバインドに失敗した場合に、既存のトークンファイルを維持するようにしました。
 - Rust の `Debug` 出力で、認証と Cookie に関わるヘッダーの値を重複分も含めてマスクします。転送時の値と順序は維持します。

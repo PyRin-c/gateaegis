@@ -29,6 +29,8 @@ The combined SEC-010 through SEC-013 checks cover signed nginx migration, defaul
 
 The SEC-014 and SEC-016 integration test follows a Fleet deployment, an out-of-band reload and a disk-only restore through a rollout hold and verified sealed delivery. SEC-015 exercises the actual comparison command against running staging listeners. The nginx binary rehearsal and tests of production assets and storage are separate operational checks. [Combined deployment workflow](../guard-deployment.md)
 
+SEC-014 also covers local reload audit failures, restart rebinding, interrupted rollback and mixed-version opt-ins. SEC-015 tests transfer framing, representation length, unused allowances, empty header values and separate TLS cipher and key exchange findings. SEC-016 tests live checkpoint replacement, backlog drain, oversized legacy journal migration and credential refresh between polls. The daemon's Unix SIGTERM test runs separately from the portable register.
+
 Run from a clean checkout with Rust, Git and Python 3.11 or newer.
 
 ```sh
