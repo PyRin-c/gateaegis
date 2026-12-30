@@ -119,6 +119,31 @@ pub(crate) struct AuditEvent {
 }
 
 impl AuditEvent {
+    pub(crate) fn local_configuration(
+        actor: &'static str,
+        endpoint: &'static str,
+        operation: &'static str,
+    ) -> Self {
+        Self {
+            actor: AuditActor {
+                transport: actor,
+                peer: None,
+                unix_uid: None,
+            },
+            authentication: actor,
+            endpoint,
+            operation,
+            target: "configuration",
+            target_id: None,
+            result: "started",
+            reason: "authorized",
+            generation: 0,
+            expected_generation: None,
+            intent_sequence: None,
+            http_status: None,
+        }
+    }
+
     pub(crate) fn target_id(&mut self, configured_id: &str) {
         // Only call with a matched, configured ID. Bound its size independently of input limits.
         if configured_id.len() <= 256 {
@@ -136,6 +161,7 @@ impl AuditEvent {
             self.reason = match &failure.error {
                 crate::Error::AegisPolicy(_) => "aegis_policy_rejected",
                 crate::Error::PolicyIdentityChanged { .. } => "aegis_policy_identity_changed",
+                crate::Error::ActiveConfigChanged { .. } => "active_config_changed",
                 crate::Error::AegisAuditUnavailable { .. } => "audit_unavailable",
                 crate::Error::ConfigParse(_) => "reload_config_parse_failed",
                 crate::Error::ConfigValidation(_) => "reload_config_or_precondition_rejected",

@@ -367,3 +367,32 @@ tests = [
 evidence = "cargo test --workspace --all-targets --locked"
 scope = "NG-2 through NG-4. Declarative HTTP settings and local loopback evidence. Operators verify source nginx behavior and protect the baseline, policy and provisioned assets."
 verification = "cargo-tests"
+
+[[requirements]]
+id = "SEC-014"
+title = "Fleet running configuration integrity"
+status = "implemented"
+control = "Bind the exact applied single-file TOML to the running generation and startup instance on authenticated Admin. Refuse publication on a stale binding and hold later waves and automatic rollback on reported drift or unverifiable strict receipts. Preserve compensation for candidates that were staged but did not publish and keep configuration bytes and active digests out of audit and health output."
+implementation = [
+  "crates/gateaegis-core/src/config.rs",
+  "crates/gateaegis-core/src/server.rs",
+  "crates/gateaegis-core/src/admin.rs",
+  "crates/gateaegis-core/src/audit_log.rs",
+  "crates/gateaegis/src/main.rs",
+  "crates/gateaegis/src/fleet.rs",
+  "crates/gateaegis/src/site/managed.rs",
+]
+tests = [
+  "crates/gateaegis/tests/fleet_integrity_cli.rs::cli_observes_applied_toml_and_refuses_stale_instance_without_public_fingerprint",
+  "crates/gateaegis/tests/fleet_integrity_cli.rs::include_and_programmatic_generations_have_no_single_toml_identity",
+  "crates/gateaegis/src/fleet.rs::fleet::tests::controller_halts_on_canary_drift_during_later_wave_and_before_next_revision",
+  "crates/gateaegis/src/fleet.rs::fleet::tests::controller_distinguishes_legacy_receipts_from_verified_matches",
+  "crates/gateaegis/src/fleet.rs::fleet::tests::interrupted_switch_keeps_staged_compensation_but_stops_on_disk_only_restore",
+  "crates/gateaegis/src/fleet_signed_policy_tests.rs::fleet::signed_policy_tests::signed_live_drift_blocks_reobservation_rollback_and_next_release",
+  "crates/gateaegis/src/fleet_signed_policy_tests.rs::fleet::signed_policy_tests::settled_signed_reobservation_does_not_authorize_rollback",
+  "crates/gateaegis/src/fleet_signed_policy_tests.rs::fleet::signed_policy_tests::settled_signed_release_survives_restart_and_planned_rotation",
+  "crates/gateaegis/src/fleet_signed_policy_tests.rs::fleet::signed_policy_tests::signed_fleet_canary_rolls_back_after_later_node_refuses",
+]
+evidence = "cargo test --workspace --all-targets --locked"
+scope = "Synthetic local configuration and authenticated loopback Admin. The comparison covers bytes of a single TOML file and excludes separately provisioned assets and live upstream mutations. Controller decisions depend on receipts visible in the operator-controlled store."
+verification = "cargo-tests"

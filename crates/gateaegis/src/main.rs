@@ -1640,17 +1640,16 @@ async fn run_server(path: &Path, policy_args: policy::PolicyArgs) -> ExitCode {
         Err(status) => return status,
     };
 
-    let cfg = match Config::load_file(path) {
-        Ok(cfg) => cfg,
+    let builder = match ServerBuilder::from_config_file(path) {
+        Ok(builder) => builder,
         Err(err) => {
             tracing::error!(reason = err.log_code(), "failed to load configuration");
             return ExitCode::FAILURE;
         }
     };
 
-    let budget = cfg.capacity_diagnostic();
+    let budget = builder.config().capacity_diagnostic();
     let guarded = policy.is_some();
-    let builder = ServerBuilder::new(cfg).with_config_path(path);
     let builder = if let Some(policy) = policy {
         policy.apply(builder)
     } else {

@@ -1,0 +1,15 @@
+[[listeners]]
+id = "demo"
+bind = "127.0.0.1:8080"
+protocol = "http"
+
+[[routes]]
+listener = "demo"
+host = "*"
+path_prefix = "/healthz"
+action = { type = "fixed_response", status = 200, body = "release 1" }
+
+[admin]
+type = "loopback_token"
+bind = "127.0.0.1:9909"
+token_file = "fleet-demo-admin.token"

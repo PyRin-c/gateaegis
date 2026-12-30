@@ -1435,6 +1435,12 @@ fn merge_entries<T>(
     Ok(())
 }
 
+/// SHA-256 identity of the exact bytes of a single-file configuration.
+pub fn config_digest(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    crate::signed_policy::encode_hex(&Sha256::digest(data))
+}
+
 impl Config {
     /// Returns an informational estimate based on maximum concurrency. This is
     /// separate from preflight diagnostics so an error-free report can stay empty.
@@ -1485,6 +1491,13 @@ impl Config {
 
     /// Loads and validates a configuration under an explicit aggregate source budget.
     pub fn load_file_with_limits(path: &Path, limits: ConfigFileLimits) -> Result<Self, Error> {
+        Self::load_file_with_source(path, limits).map(|(config, _)| config)
+    }
+
+    pub(crate) fn load_file_with_source(
+        path: &Path,
+        limits: ConfigFileLimits,
+    ) -> Result<(Self, Option<String>), Error> {
         let mut loader = ConfigLoader {
             remaining_files: limits
                 .max_files
@@ -1496,6 +1509,10 @@ impl Config {
         let content = loader.read(path)?;
         let mut cfg: Self =
             toml::from_str(&content).map_err(|err| Error::ConfigParse(err.to_string()))?;
+        let source = cfg
+            .include
+            .is_empty()
+            .then(|| config_digest(content.as_bytes()));
         drop(content);
         if !cfg.include.is_empty() {
             let base_dir = path
@@ -1510,7 +1527,7 @@ impl Config {
             }
         }
         cfg.validate()?;
-        Ok(cfg)
+        Ok((cfg, source))
     }
 
     fn load_include_pattern(
