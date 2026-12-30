@@ -52,8 +52,7 @@ fn checked_report(output: &Output, exit: i32) -> Value {
     assert_eq!(
         output.status.code(),
         Some(exit),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
+        "unexpected exit from comparison CLI"
     );
     assert_eq!(
         output.stderr.len(),
@@ -253,6 +252,148 @@ fn raw_response(headers: &str, body: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nginx_parity_compares_complete_bodies_across_transfer_framing() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixed = raw_reply(raw_response("Content-Type: text/plain\r\n", b"foo")).await;
+    let preamble = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let chunked =
+        raw_reply([preamble.as_slice(), b"1\r\nf\r\n2\r\noo\r\n0\r\n\r\n"].concat()).await;
+    let different = raw_reply([preamble.as_slice(), b"3\r\nbar\r\n0\r\n\r\n"].concat()).await;
+    let incomplete = raw_reply([preamble.as_slice(), b"3\r\nfoo\r\n"].concat()).await;
+    let mut case = base_case();
+    case["expect"]["headers"] = json!([{"name": "content-type", "values": ["text/plain"]}]);
+    write_manifest(dir.path(), &json!({"version":1, "cases":[case]}));
+    for (nginx, gate) in [
+        (fixed.address, chunked.address),
+        (chunked.address, fixed.address),
+    ] {
+        checked_report(&compare(dir.path(), nginx, gate, &["--json"]), 0);
+    }
+    for (peer, side, code) in [
+        (different.address, "comparison", "body"),
+        (incomplete.address, "gateaegis", "body_read_failed"),
+    ] {
+        let report = checked_report(&compare(dir.path(), fixed.address, peer, &["--json"]), 2);
+        assert!(has_finding(&report, 0, side, code));
+        assert!(!has_finding(&report, 0, "comparison", "headers"));
+    }
+    for (values, mismatched_side) in [(json!(["3"]), "gateaegis"), (json!([]), "nginx")] {
+        case["expect"]["headers"] = json!([{"name": "content-length", "values": values}]);
+        write_manifest(dir.path(), &json!({"version":1, "cases":[case]}));
+        let report = checked_report(
+            &compare(dir.path(), fixed.address, chunked.address, &["--json"]),
+            2,
+        );
+        assert_eq!(
+            report["cases"][0]["findings"],
+            json!([
+                {"side": mismatched_side, "code": "expected_header", "expectation_index": 1}
+            ])
+        );
+    }
+    for (request_name, expected_name) in [
+        ("content-length", "content-type"),
+        ("content-type", "transfer-encoding"),
+    ] {
+        case["headers"] = json!([{"name": request_name, "values": ["3"]}]);
+        case["expect"]["headers"] = json!([{"name": expected_name, "values": ["text/plain"]}]);
+        write_manifest(dir.path(), &json!({"version":1, "cases":[case]}));
+        let report = checked_report(
+            &compare(dir.path(), fixed.address, chunked.address, &["--json"]),
+            1,
+        );
+        assert_eq!(report["error"], "invalid_case");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nginx_parity_preserves_representation_length_for_head_and_not_modified() {
+    let dir = tempfile::tempdir().unwrap();
+    for (method, status, status_line) in [("HEAD", 200, "200 OK"), ("GET", 304, "304 Not Modified")]
+    {
+        let reply = |length| {
+            format!(
+                "HTTP/1.1 {status_line}\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n"
+            )
+            .into_bytes()
+        };
+        let nginx = raw_reply(reply(3)).await;
+        let gate = raw_reply(reply(4)).await;
+        let mut case = base_case();
+        case["method"] = json!(method);
+        case["expect"]["status"] = json!(status);
+        write_manifest(dir.path(), &json!({"version":1, "cases":[case]}));
+        let report = checked_report(
+            &compare(dir.path(), nginx.address, gate.address, &["--json"]),
+            2,
+        );
+        assert_eq!(
+            report["cases"][0]["findings"],
+            json!([{"side":"comparison", "code":"headers"}])
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nginx_parity_distinguishes_unused_allowances_and_empty_header_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let headers = "Date: Sun, 06 Nov 1994 08:49:37 GMT\r\nX-Empty:\r\n";
+    let nginx = raw_reply(raw_response(headers, b"foo")).await;
+    let matching = raw_reply(raw_response(headers, b"foo")).await;
+    let mut case = base_case();
+    case["allowances"] = json!(["generated_date", "server_identification"]);
+    case["expect"]["headers"] = json!([
+        {"name":"x-empty", "values":[""]},
+        {"name":"x-absent", "values":[]}
+    ]);
+    write_manifest(dir.path(), &json!({"version":1, "cases":[case]}));
+    let report = checked_report(
+        &compare(dir.path(), nginx.address, matching.address, &["--json"]),
+        0,
+    );
+    assert_eq!(
+        report["cases"][0]["allowances"],
+        json!([
+            {"reason":"generated_date", "applied":false},
+            {"reason":"server_identification", "applied":false}
+        ])
+    );
+
+    for headers in ["X-Empty:\r\n", "Date: fixture-invalid-date\r\nX-Empty:\r\n"] {
+        let gate = raw_reply(raw_response(headers, b"foo")).await;
+        let report = checked_report(
+            &compare(dir.path(), nginx.address, gate.address, &["--json"]),
+            2,
+        );
+        assert_eq!(report["cases"][0]["allowances"][0]["applied"], false);
+        assert_eq!(
+            report["cases"][0]["findings"],
+            json!([{"side":"comparison", "code":"headers"}])
+        );
+    }
+
+    let gate = raw_reply(raw_response(
+        "Date: Sun, 06 Nov 1994 08:49:37 GMT\r\nX-Absent:\r\n",
+        b"foo",
+    ))
+    .await;
+    let report = checked_report(
+        &compare(dir.path(), nginx.address, gate.address, &["--json"]),
+        2,
+    );
+    for index in 1..=2 {
+        assert!(
+            report["cases"][0]["findings"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({
+                    "side": "gateaegis", "code": "expected_header", "expectation_index": index
+                }))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nginx_parity_reports_masked_body_header_and_upstream_differences() {
     let dir = tempfile::tempdir().unwrap();
     let nginx = raw_reply(raw_response(
@@ -298,14 +439,41 @@ async fn nginx_parity_reports_masked_body_header_and_upstream_differences() {
     assert!(has_finding(&report, 0, "gateaegis", "expected_header"));
     assert_eq!(report["cases"][0]["allowances"][0]["applied"], true);
     assert_eq!(report["cases"][0]["allowances"][1]["applied"], true);
-    for output in [
-        output,
-        compare(dir.path(), nginx.address, gate.address, &[]),
-    ] {
-        let masked = String::from_utf8(output.stdout).unwrap();
+    let human = compare(dir.path(), nginx.address, gate.address, &[]);
+    assert_eq!(human.status.code(), Some(2));
+    let human = std::str::from_utf8(&human.stdout).unwrap();
+    for finding in report["cases"][0]["findings"].as_array().unwrap() {
+        let side = finding["side"].as_str().unwrap();
+        let code = finding["code"].as_str().unwrap();
+        assert!(
+            human
+                .lines()
+                .any(|line| line.split_whitespace().take(2).eq([side, code]))
+        );
+    }
+    for masked in [std::str::from_utf8(&output.stdout).unwrap(), human] {
         assert!(!masked.contains("private-"));
         assert!(!masked.contains("x-synthetic-responses"));
     }
+
+    case["method"] = json!("invalid-method");
+    write_manifest(dir.path(), &json!({"version":1, "cases":[case]}));
+    let report = checked_report(
+        &compare(dir.path(), nginx.address, gate.address, &["--json"]),
+        1,
+    );
+    assert_eq!(report["error"], "invalid_case");
+    let human = compare(dir.path(), nginx.address, gate.address, &[]);
+    assert_eq!(human.status.code(), Some(1));
+    let human = std::str::from_utf8(&human.stdout).unwrap();
+    let code = report["error"].as_str().unwrap();
+    assert!(
+        human
+            .lines()
+            .any(|line| line == format!("Comparison stopped with {code} (case 1)"))
+    );
+    assert!(!human.contains("invalid-method"));
+    assert!(!human.contains("private-"));
 
     let redirect = b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:0/private-redirect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     let nginx = raw_reply(redirect.to_vec()).await;

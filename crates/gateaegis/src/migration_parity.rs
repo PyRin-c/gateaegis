@@ -47,48 +47,68 @@ pub(crate) struct Options {
     json: bool,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Issue {
-    InvalidListeners,
-    InvalidTimeout,
-    ManifestRead,
-    InvalidManifest,
-    InvalidCase,
-    InvalidTrustBundle,
-    SuiteTimeout,
-    Timeout,
-    ConnectFailed,
-    TlsHandshakeFailed,
-    TlsParametersMissing,
-    HttpFailed,
-    BodyReadFailed,
-    BodyLimit,
-    TrailersUnsupported,
-    Status,
-    Location,
-    ContentType,
-    CacheControl,
-    Headers,
-    ExpectedHeader,
-    Body,
-    AuthenticationChallenge,
-    UnexpectedUpstreamEvidence,
-    UpstreamEvidenceMissing,
-    UpstreamBackend,
-    UpstreamUri,
-    TlsVersion,
-    TlsAlpn,
-    TlsCipher,
-    TlsKeyExchange,
+// The stable labels are shared by human and JSON output.
+macro_rules! report_labels {
+    ($name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
+        #[derive(Clone, Copy, Debug)]
+        enum $name { $($variant),+ }
+
+        impl $name {
+            const fn label(self) -> &'static str {
+                match self { $(Self::$variant => $label),+ }
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.label())
+            }
+        }
+    };
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Side {
-    Nginx,
-    Gateaegis,
-    Comparison,
+report_labels! {
+    Issue {
+        InvalidListeners => "invalid_listeners",
+        InvalidTimeout => "invalid_timeout",
+        ManifestRead => "manifest_read",
+        InvalidManifest => "invalid_manifest",
+        InvalidCase => "invalid_case",
+        InvalidTrustBundle => "invalid_trust_bundle",
+        SuiteTimeout => "suite_timeout",
+        Timeout => "timeout",
+        ConnectFailed => "connect_failed",
+        TlsHandshakeFailed => "tls_handshake_failed",
+        TlsParametersMissing => "tls_parameters_missing",
+        HttpFailed => "http_failed",
+        BodyReadFailed => "body_read_failed",
+        BodyLimit => "body_limit",
+        TrailersUnsupported => "trailers_unsupported",
+        Status => "status",
+        Location => "location",
+        ContentType => "content_type",
+        CacheControl => "cache_control",
+        Headers => "headers",
+        ExpectedHeader => "expected_header",
+        Body => "body",
+        AuthenticationChallenge => "authentication_challenge",
+        UnexpectedUpstreamEvidence => "unexpected_upstream_evidence",
+        UpstreamEvidenceMissing => "upstream_evidence_missing",
+        UpstreamBackend => "upstream_backend",
+        UpstreamUri => "upstream_uri",
+        TlsVersion => "tls_version",
+        TlsAlpn => "tls_alpn",
+        TlsCipher => "tls_cipher",
+        TlsKeyExchange => "tls_key_exchange",
+    }
+}
+
+report_labels! {
+    Side {
+        Nginx => "nginx",
+        Gateaegis => "gateaegis",
+        Comparison => "comparison",
+    }
 }
 
 #[derive(Serialize)]
@@ -267,7 +287,12 @@ fn render_human(report: &Report, out: &mut impl Write) -> io::Result<()> {
             let expectation = finding.expectation_index.map_or_else(String::new, |index| {
                 format!(" (header expectation {index})")
             });
-            writeln!(out, "  {:?} {:?}{expectation}", finding.side, finding.code)?;
+            writeln!(
+                out,
+                "  {} {}{expectation}",
+                finding.side.label(),
+                finding.code.label()
+            )?;
         }
         for allowance in &case.allowances {
             let state = if allowance.applied {
@@ -286,7 +311,7 @@ fn render_human(report: &Report, out: &mut impl Write) -> io::Result<()> {
         let case = report
             .invalid_case_index
             .map_or_else(String::new, |index| format!(" (case {index})"));
-        writeln!(out, "Comparison stopped with {error:?}{case}")?;
+        writeln!(out, "Comparison stopped with {}{case}", error.label())?;
     }
     let decision = if report.cutover_ready {
         "ready for compared cases"

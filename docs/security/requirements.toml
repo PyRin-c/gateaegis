@@ -421,6 +421,10 @@ tests = [
   "crates/gateaegis/tests/nginx_parity_cli.rs::nginx_parity_reports_masked_body_header_and_upstream_differences",
   "crates/gateaegis/tests/nginx_parity_cli.rs::nginx_parity_blocks_incomplete_observations_and_invalid_input",
   "crates/gateaegis/tests/nginx_parity_cli.rs::nginx_parity_verifies_tls_trust_sni_and_negotiation",
+  "crates/gateaegis/tests/nginx_parity_cli.rs::nginx_parity_compares_complete_bodies_across_transfer_framing",
+  "crates/gateaegis/tests/nginx_parity_cli.rs::nginx_parity_preserves_representation_length_for_head_and_not_modified",
+  "crates/gateaegis/tests/nginx_parity_cli.rs::nginx_parity_distinguishes_unused_allowances_and_empty_header_values",
+  "crates/gateaegis/src/migration_parity/cases.rs::migration_parity::cases::tests::nginx_parity_compares_cipher_suite_and_key_exchange_independently",
 ]
 evidence = "cargo test --workspace --all-targets --locked"
 scope = "Synthetic loopback HTTP/1.1 and Policy B server-authenticated HTTPS, including live GateAegis listeners and bounded fixtures. The version-specific nginx comparison is available through a separate local rehearsal."
