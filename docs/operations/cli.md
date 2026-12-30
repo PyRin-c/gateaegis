@@ -4,9 +4,9 @@
 
 First inspect a route offline, then query the running server. Finally, use the same HTTP port to reach a local application through GateAegis.
 
-Run the commands from the repository root with the CLI from this checkout. Build it with `cargo build --locked -p gateaegis`. Use `./target/debug/gateaegis` for `gateaegis` below, or `./target/debug/gateaegis.exe` on Windows.
+Run these commands from the repository root with GateAegis v0.1.0. Use the CLI on your PATH or substitute the path to the extracted executable. Step 3 uses additional files from the repository.
 
-**Release `v0.1.0-alpha.1`** predates `explain request`. If you use this archive, run the [quickstart](../../README.md#quickstart) and skip to step 2, substituting `./gateaegis` from the extracted directory. Step 3 uses additional files from the repository.
+To build from source, run `cargo build --locked -p gateaegis`. Substitute `./target/debug/gateaegis` for `gateaegis` below, or `./target/debug/gateaegis.exe` on Windows.
 
 ## 1. Inspect a route before startup
 

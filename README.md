@@ -4,7 +4,7 @@
 
 **GateAegis** is a Rust web server and reverse proxy with load balancing, HTTP caching and post-quantum TLS support. It serves static files and proxies HTTP/1.1 through HTTP/3, TCP and UDP. Run it as a standalone CLI with a TOML file or embed it in a Rust or Python application.
 
-> **Early Public Preview (Stage 2)** · GateAegis and its cryptographic dependencies have yet to complete an independent security audit. Review the [security policy](SECURITY.md) and [threat model](docs/threat-model/threat_model.md). Some features in this checkout are newer than the `v0.1.0-alpha.1` release.
+> **v0.1.0 · Early Public Preview (Stage 2)** · GateAegis and its cryptographic dependencies have yet to complete an independent security audit. Review the [security policy](SECURITY.md) and [threat model](docs/threat-model/threat_model.md).
 
 ## Quickstart
 

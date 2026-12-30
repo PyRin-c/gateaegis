@@ -6,7 +6,18 @@
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-30
+
+CLI から Fleet の構成管理、推論先の選択、動画配信の最適化を利用できるようになりました。今回も Stage 2 の公開プレビューで、独立した第三者による監査は完了していません。
+
+**0.1.0-alpha.1 から更新する場合**　Rust では `CachedEntry::body` の型が `bytes::Bytes` に変わりました。再ビルド前に下記の API 移行メモをご確認ください。Fleet の更新前には[監視結果の有効期限と復旧手順](docs/fleet-integrity_ja.md)もご確認ください。
+
 ### 追加
+- CPython 3.11 以降で `python -m pip install gateaegis==0.1.0` を実行すると、CLI と [Python API](python/README_ja.md) が一緒に入ります。
+- [Aegis Guard](docs/guard-deployment_ja.md) で署名付きポリシーを適用し、[Fleet で設定を段階的に配布](docs/fleet-rollout_ja.md)して、ノードごとに監視の稼働状況を確認できます。
+- サイト証明書、テナントごとのアクセス権、公開期間を管理できます。[`gateaegis explain request`](docs/operations/cli_ja.md) で実際に通信せずにリクエストの経路を調べられます。
+- HTTP/3 による上流への転送、[複数ノードのキャッシュ削除](docs/distributed-cache.md)、[Gateway API と xDS による経路の更新](docs/gateway-api-xds.md)に対応しました。
+- [目的別のドキュメント一覧](docs/README_ja.md)と、330 項目を比較できる [OSS 機能対応表](docs/feature-map_ja.md)を追加しました。
 - nginx と GateAegis の実応答を、宣言したアクセス・応答・転送先の期待値と照合し、切り替え候補の承認に使えます。[nginx の実応答比較](docs/nginx-parity_ja.md)
 - Fleet 配布時に単一 TOML の稼働設定と起動インスタンスを照合し、確定済みの配布も再観測します。不一致を観測した場合は後続配布やロールバックを保留します。[Fleet の稼働設定整合性](docs/fleet-integrity_ja.md)
 - 管理対象の監査ジャーナルの封印区間を検証して独立ストレージへ保管し、項目を絞ったイベントを HTTPS の SIEM に、配送異常を webhook に送ります。[外部配送ガイド](docs/audit-delivery_ja.md)・[併用手順](docs/guard-deployment_ja.md)

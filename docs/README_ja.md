@@ -31,7 +31,7 @@
 <details>
 <summary>nginx を起動せずにサンプルの変換診断を試す</summary>
 
-リポジトリのルートから[ソース版の CLI](operations/cli_ja.md) で[静的サイトのサンプル](../examples/operations/migrate-static.nginx.conf)を検査します。出力先を指定していないため、TOML ファイルは書き込みません。配布版 `v0.1.0-alpha.1` のこのコマンドには `--json` がありません。
+リポジトリのルートから [v0.1.0 の CLI](operations/cli_ja.md) で[静的サイトのサンプル](../examples/operations/migrate-static.nginx.conf)を検査します。出力先を指定していないため、TOML ファイルは書き込みません。
 
 ```sh
 gateaegis migrate nginx --strict examples/operations/migrate-static.nginx.conf --json

@@ -4,9 +4,9 @@
 
 起動前にルートを調べ、起動後に管理 CLI で稼働状況を確認します。最後に、同じポートでアプリへの転送を試します。
 
-リポジトリのルートで `cargo build --locked -p gateaegis` を実行し、手元のソースから CLI をビルドします。以下の `gateaegis` は `./target/debug/gateaegis`、Windows では `./target/debug/gateaegis.exe` に読み替えてください。
+リポジトリのルートで GateAegis v0.1.0 を使います。PATH に登録した CLI を使うか、以下の `gateaegis` を展開した実行ファイルのパスに読み替えてください。手順3にはリポジトリのサンプルファイルが必要です。
 
-**配布版 `v0.1.0-alpha.1`** には `explain request` がありません。[クイックスタート](../../README_ja.md#クイックスタート)で起動し、展開先の `./gateaegis` を使って手順2に進んでください。手順3にはリポジトリのサンプルファイルが必要です。
+ソースからビルドする場合は `cargo build --locked -p gateaegis` を実行します。以下の `gateaegis` は `./target/debug/gateaegis`、Windows では `./target/debug/gateaegis.exe` に読み替えてください。
 
 ## 1. 起動前にルートを確認する
 

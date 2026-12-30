@@ -2,7 +2,7 @@
 
 [English](CONTRIBUTING.md) | **日本語**
 
-GateAegis にご関心をお寄せいただきありがとうございます。本リポジトリは現在 **Stage 2（`v0.1.0-alpha.1` Early Public Preview）** です。
+GateAegis にご関心をお寄せいただきありがとうございます。本リポジトリは現在 **Stage 2（`v0.1.0` Early Public Preview）** です。
 
 ## QuantAegis エコシステムとの整合方針
 
