@@ -4,6 +4,7 @@
 
 mod audit;
 mod fleet;
+mod migration_parity;
 mod migration_security;
 mod policy;
 mod preset;
@@ -120,7 +121,7 @@ enum Commands {
     },
     /// Verify an audit journal and print its current signed checkpoint.
     VerifyAudit(audit::Verify),
-    /// Manage an offline audit journal, its checkpoints, and its verified archives.
+    /// Verify, maintain, and deliver a managed audit journal.
     Audit(audit::Command),
     /// Query live generation, listener health, and PQC/HTTP metrics from the Admin API.
     Status {
@@ -333,6 +334,8 @@ enum MigrateSource {
         #[arg(long)]
         json: bool,
     },
+    /// Compare live nginx and GateAegis responses on isolated loopback listeners.
+    CompareNginx(migration_parity::Options),
 }
 
 #[derive(Debug, Subcommand)]
@@ -495,7 +498,7 @@ async fn main() -> ExitCode {
             force_ticket_rotation,
         } => run_reload(&config, force_ticket_rotation).await,
         Commands::VerifyAudit(args) => args.run(),
-        Commands::Audit(command) => command.run(),
+        Commands::Audit(command) => command.run().await,
         Commands::Status {
             config,
             raw_metrics,
@@ -593,6 +596,7 @@ async fn main() -> ExitCode {
                 nginx_bin.as_deref(),
                 json,
             ),
+            MigrateSource::CompareNginx(options) => migration_parity::run(options).await,
         },
         Commands::Explain { action } => match action {
             ExplainAction::Request {
@@ -1640,17 +1644,16 @@ async fn run_server(path: &Path, policy_args: policy::PolicyArgs) -> ExitCode {
         Err(status) => return status,
     };
 
-    let cfg = match Config::load_file(path) {
-        Ok(cfg) => cfg,
+    let builder = match ServerBuilder::from_config_file(path) {
+        Ok(builder) => builder,
         Err(err) => {
             tracing::error!(reason = err.log_code(), "failed to load configuration");
             return ExitCode::FAILURE;
         }
     };
 
-    let budget = cfg.capacity_diagnostic();
+    let budget = builder.config().capacity_diagnostic();
     let guarded = policy.is_some();
-    let builder = ServerBuilder::new(cfg).with_config_path(path);
     let builder = if let Some(policy) = policy {
         policy.apply(builder)
     } else {
@@ -1777,11 +1780,17 @@ async fn serve_until_shutdown(handle: &gateaegis_core::ServerHandle, path: &Path
                             tls_rebuilt = ?outcome.tls_rebuilt,
                             "SIGHUP zero-downtime reload succeeded"
                         ),
-                        Err(err) => tracing::error!(
-                            reason = err.log_code(),
-                            generation = handle.current_generation(),
-                            "SIGHUP reload did not complete successfully"
-                        ),
+                        Err(err) => {
+                            let (generation, published) = match err {
+                                gateaegis_core::Error::ReloadAuditCompletionFailed { published, active_generation } => (active_generation, Some(published)),
+                                gateaegis_core::Error::AegisAuditUnavailable { active_generation: Some(generation) } => (generation, Some(false)),
+                                _ => (handle.current_generation(), None),
+                            };
+                            tracing::error!(
+                                reason = err.log_code(), generation, published = ?published,
+                                "SIGHUP reload did not complete successfully"
+                            );
+                        }
                     }
                     break;
                 }

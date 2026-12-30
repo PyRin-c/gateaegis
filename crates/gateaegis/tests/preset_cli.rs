@@ -1236,12 +1236,14 @@ async fn signed_strict_preset_audits_conditional_refusals_across_segments() {
     let origin = fixture.origin().await;
     fixture.generate("strict", origin.bound_listeners()[0].local_addr);
     for name in ["journal", "pins", "trust", "state"] {
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt as _;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         builder.create(fixture.path(name)).unwrap();
     }
     let policy_path = "strict/aegis-policy.toml";

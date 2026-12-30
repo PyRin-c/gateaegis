@@ -1,7 +1,5 @@
 //! Keep the last usable TLS generation when a file is temporarily unavailable.
-use super::{
-    Config, Password, Registry, Result, ServerIssuer, Site, fingerprint, fs, load_site, renew,
-};
+use super::{Password, Registry, Result, ServerIssuer, Site, fingerprint, fs, load_site, renew};
 use gateaegis_core::{ServerBuilder, ServerHandle};
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use std::{
@@ -98,6 +96,21 @@ impl Monitor {
             .reload_from_file(&dir.join("gateaegis.toml"), true)
             .await
         {
+            match error {
+                gateaegis_core::Error::ReloadAuditCompletionFailed {
+                    published: true, ..
+                } => {
+                    // The disk configuration and updated assets were already published.
+                    self.active = current;
+                    self.retry_config = false;
+                    return Err(error.into());
+                }
+                gateaegis_core::Error::AegisAuditUnavailable { .. }
+                | gateaegis_core::Error::ReloadAuditCompletionFailed { .. } => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
             if self.active.devices != current.devices {
                 // Do not defer revocation just because an unrelated route edit is incomplete.
                 server.reload_active_files().await?;
@@ -172,13 +185,9 @@ pub(super) async fn serve(dir: &Path, ca: Option<&Path>, pass: &Password) -> Res
     let path = dir.join("gateaegis.toml");
     let next = next_renewal(dir, ca, pass);
     let active = revision(dir, site.mtls)?;
-    let cfg = Config::load_file(&path)?;
-    cfg.preflight_check()?;
-    let handle = ServerBuilder::new(cfg)
-        .with_config_path(&path)
-        .build()?
-        .start()
-        .await?;
+    let builder = ServerBuilder::from_config_file(&path)?;
+    builder.config().preflight_check()?;
+    let handle = builder.build()?.start().await?;
     for listener in handle.bound_listeners() {
         println!(
             "HTTPS {} / {} / {}",

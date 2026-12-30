@@ -7,6 +7,9 @@
 ## [Unreleased]
 
 ### 追加
+- nginx と GateAegis の実応答を、宣言したアクセス・応答・転送先の期待値と照合し、切り替え候補の承認に使えます。[nginx の実応答比較](docs/nginx-parity_ja.md)
+- Fleet 配布時に単一 TOML の稼働設定と起動インスタンスを照合し、確定済みの配布も再観測します。不一致を観測した場合は後続配布やロールバックを保留します。[Fleet の稼働設定整合性](docs/fleet-integrity_ja.md)
+- 管理対象の監査ジャーナルの封印区間を検証して独立ストレージへ保管し、項目を絞ったイベントを HTTPS の SIEM に、配送異常を webhook に送ります。[外部配送ガイド](docs/audit-delivery_ja.md)・[併用手順](docs/guard-deployment_ja.md)
 - 推論先の選択に直近の配分と完了を即時反映し、指標の古さによる配分の偏りを抑えました。現行版と旧版の実行ファイルを指定し、P2C を含む 3 条件を比較できます。
 - [vLLM ワーカーの選択](docs/inference-routing_ja.md)を追加しました。候補の比較だけを行うモード、負荷情報の非同期取得、取得障害時の P2C への切り替え、再読み込みをまたぐモデルの分離に対応します。
 - [推定完了時間によるワーカー選択](examples/gateaegis.inference-estimated.toml)を任意で有効にできます。入力処理と出力生成の速度を別々に更新し、先行要求の残り時間とテナントごとの KV 再利用見込みを比較します。
@@ -31,6 +34,9 @@
   - Rust の構造体リテラル構築では新規フィールドの指定が必要です（`CacheConfig` は `Default` 未実装のため `read_while_writer: true`, `l2_write_policy: CacheL2WritePolicy::Always` を明示指定、`UpstreamRuntimeSpec` には `http2: Http2TuningConfig::default()` を追加、`HierarchicalCacheSpec` / `ListenerConfig` / `UpstreamConfig` は `..HierarchicalCacheSpec::default()` / `..ListenerConfig::default()` / `..UpstreamConfig::default()` が利用可能です）。
 
 ### 修正
+- ローカルリロードの監査書き込みに失敗した場合も、反映結果と稼働世代を報告します。[Fleet の稼働設定整合性](docs/fleet-integrity_ja.md)
+- nginx と GateAegis の完全な応答を転送フレーミングの違いにかかわらず比較し、テキストと JSON の診断コードを統一しました。[nginx の実応答比較](docs/nginx-parity_ja.md)
+- 配送時のチェックポイント更新競合を再試行し、空きが戻ったスプールの警告を解消します。認証情報はポーリング間で更新し、停止時は進行中の受領状態を保存します。[外部配送ガイド](docs/audit-delivery_ja.md)
 - 通常のプロキシルートでも、`text/event-stream` の動的圧縮と本文置換を省略し、途中のイベントが終端まで保留される問題を修正しました。
 - ループバック管理 API のバインドに失敗した場合に、既存のトークンファイルを維持するようにしました。
 - Rust の `Debug` 出力で、認証と Cookie に関わるヘッダーの値を重複分も含めてマスクします。転送時の値と順序は維持します。

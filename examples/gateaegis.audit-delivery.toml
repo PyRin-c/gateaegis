@@ -1,0 +1,24 @@
+# Pass to "gateaegis audit --config gateaegis.toml deliver --settings ...".
+# Provision the directories, endpoint routes, CA bundles and tokens first.
+poll_seconds = 5
+max_retry_seconds = 120
+request_timeout_seconds = 5
+
+[storage]
+stream = "gateway-01"
+spool_directory = "/var/lib/gateaegis-delivery/gateway-01"
+destination_directory = "/mnt/gateaegis-delivery-vault/gateway-01"
+max_pending_bytes = 1073741824
+max_segments = 65536
+segments_per_poll = 8
+siem_records_per_poll = 128
+
+[siem]
+url = "https://siem.example.net/v1/gateaegis-audit"
+bearer_token_file = "/etc/gateaegis-delivery/siem.token"
+trust_bundle = "/etc/gateaegis-delivery/siem-ca.pem"
+
+[notification]
+url = "https://alerts.example.net/v1/gateaegis-incidents"
+bearer_token_file = "/etc/gateaegis-delivery/alerts.token"
+trust_bundle = "/etc/gateaegis-delivery/alerts-ca.pem"

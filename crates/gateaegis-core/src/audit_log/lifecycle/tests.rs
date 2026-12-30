@@ -2,6 +2,7 @@
 
 use std::io::Write as _;
 
+use super::delivery::{Code, Delivery, Sink, StorageSettings};
 use super::*;
 use crate::audit_log::{AuditActor, AuditEvent};
 
@@ -84,6 +85,293 @@ fn event(result: &'static str, intent_sequence: Option<u64>) -> AuditEvent {
         intent_sequence,
         http_status: None,
     }
+}
+
+fn delivery_settings(f: &Fixture, max_pending_bytes: u64) -> StorageSettings {
+    let spool_directory = restricted(f.root.path(), "queue");
+    let destination_directory = restricted(f.root.path(), "destination");
+    storage::publish(
+        &destination_directory.join(".gateaegis-audit-destination"),
+        &mut &b"gateaegis-audit-delivery-v1\ntest-stream\n"[..],
+        false,
+    )
+    .unwrap();
+    StorageSettings {
+        stream: "test-stream".into(),
+        spool_directory,
+        destination_directory,
+        max_pending_bytes,
+        max_segments: 100,
+        segments_per_poll: 32,
+        siem_records_per_poll: 128,
+    }
+}
+
+#[test]
+fn delivery_verifies_live_rotations_and_ignores_uncommitted_tail() {
+    let f = Fixture::new();
+    initialize(&f.config, None).unwrap();
+    let settings = delivery_settings(&f, 128 * 1024);
+    let mut delivery = Delivery::open(f.config.clone(), settings, &[], "test").unwrap();
+    let log = f.logger();
+    log.run_write(|j| j.append(event("denied", None), 100))
+        .unwrap();
+    let rendezvous = std::sync::Barrier::new(2);
+    std::thread::scope(|threads| {
+        let rendezvous = &rendezvous;
+        let writer = threads.spawn(|| {
+            rendezvous.wait();
+            for _ in 0..24 {
+                log.run_write(|j| {
+                    j.seal(100)?;
+                    j.append(event("denied", None), 100)
+                })
+                .unwrap();
+            }
+        });
+        rendezvous.wait();
+        for _ in 0..12 {
+            let status = delivery.poll(|_, _, _| Ok(())).unwrap();
+            assert!(
+                matches!(status.source_error, None | Some(Code::SourceBusy)),
+                "{status:?}"
+            );
+            assert_eq!(status.storage_error, None);
+            assert_eq!(status.siem_error, None);
+        }
+        writer.join().unwrap();
+    });
+    let status = delivery.poll(|_, _, _| Ok(())).unwrap();
+    assert_eq!((status.storage_sequence, status.siem_sequence), (48, 48));
+    assert_eq!(status.checkpoint_sequence, 49);
+    drop(log);
+    // A crash can leave bytes beyond the durable checkpoint. These bytes
+    // must never be parsed or treated as deliverable during a live poll.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&f.config.path)
+        .unwrap()
+        .write_all(b"{incomplete")
+        .unwrap();
+    let status = delivery.poll(|_, _, _| Ok(())).unwrap();
+    assert_eq!(status.source_error, None);
+    assert_eq!(status.storage_sequence, 48);
+    let original = fs::read(&f.config.path).unwrap();
+    fs::write(
+        &f.config.path,
+        &original[..original.len() - b"{incomplete".len()],
+    )
+    .unwrap();
+    fs::remove_file(Store::new(&f.config).unwrap().local.segment(48)).unwrap();
+    let status = delivery.poll(|_, _, _| Ok(())).unwrap();
+    assert_eq!(status.source_error, Some(Code::SourceIntegrity));
+}
+
+#[test]
+fn delivery_checks_live_checkpoints_without_rotation() {
+    let f = Fixture::new();
+    initialize(&f.config, None).unwrap();
+    let mut delivery =
+        Delivery::open(f.config.clone(), delivery_settings(&f, 8704), &[], "test").unwrap();
+    let writer = f.logger();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|threads| {
+        let producer = threads.spawn(|| {
+            std::array::from_fn::<_, 10, _>(|_| {
+                barrier.wait();
+                let result = writer.run_write(|j| j.append(event("denied", None), 100));
+                barrier.wait();
+                result
+            })
+        });
+        let reports = std::array::from_fn::<_, 10, _>(|_| {
+            barrier.wait();
+            let report = delivery.poll(|_, _, _| Ok(())).cloned();
+            barrier.wait();
+            report
+        });
+        assert!(
+            producer
+                .join()
+                .unwrap()
+                .into_iter()
+                .all(|result| result.is_ok())
+        );
+        for report in reports {
+            let status = report.unwrap();
+            assert!(matches!(status.source_error, None | Some(Code::SourceBusy)));
+            assert_eq!(status.pending_notifications, 0);
+            assert_eq!(status.queued_sequence, 0);
+        }
+    });
+    drop(writer);
+    assert_eq!(
+        delivery.poll(|_, _, _| Ok(())).unwrap().checkpoint_sequence,
+        10
+    );
+    let path = &f.options().checkpoint_file;
+    let head = fs::read(path).unwrap();
+    fs::write(path, b"malformed checkpoint").unwrap();
+    assert_eq!(
+        delivery.poll(|_, _, _| Ok(())).unwrap().source_error,
+        Some(Code::SourceIntegrity)
+    );
+    storage::write_checkpoint(path, Head::default(), true).unwrap();
+    assert_eq!(
+        delivery.poll(|_, _, _| Ok(())).unwrap().source_error,
+        Some(Code::SourceIntegrity)
+    );
+    fs::remove_file(path).unwrap();
+    assert_eq!(
+        delivery.poll(|_, _, _| Ok(())).unwrap().source_error,
+        Some(Code::SourceUnavailable)
+    );
+    storage::publish(path, &mut head.as_slice(), false).unwrap();
+    assert_eq!(delivery.poll(|_, _, _| Ok(())).unwrap().source_error, None);
+}
+
+#[test]
+fn delivery_clears_spool_full_when_cleanup_makes_room() {
+    let f = Fixture::new();
+    initialize(&f.config, None).unwrap();
+    let writer = f.logger();
+    for now in [100, 200] {
+        writer
+            .run_write(|j| {
+                j.append(event("denied", None), now)?;
+                j.seal(now)
+            })
+            .unwrap();
+    }
+    drop(writer);
+    let store = Store::new(&f.config).unwrap();
+    let limit = [2, 4]
+        .into_iter()
+        .map(|end| store.local.segment(end).metadata().unwrap().len())
+        .max()
+        .unwrap();
+    let mut delivery =
+        Delivery::open(f.config.clone(), delivery_settings(&f, limit), &[], "test").unwrap();
+    for (sequence, unqueued) in [(2, 1), (4, 0)] {
+        let report = delivery
+            .poll(|sink, _, _| {
+                assert!(
+                    matches!(sink, Sink::Siem),
+                    "healthy catch-up must not raise an incident"
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert!(!report.degraded());
+        assert_eq!(report.spool_error, None);
+        assert_eq!(report.pending_bytes, 0);
+        assert_eq!(report.pending_notifications, 0);
+        assert_eq!(report.unqueued_segments, unqueued);
+        assert_eq!(
+            (report.storage_sequence, report.siem_sequence),
+            (sequence, sequence)
+        );
+    }
+}
+
+#[test]
+fn delivery_queue_survives_capacity_and_archive_handoff() {
+    let mut f = Fixture::new();
+    let next = f.root.path().join("second-key");
+    storage::publish(&next, &mut &[44; 32][..], false).unwrap();
+    f.config
+        .lifecycle
+        .as_mut()
+        .unwrap()
+        .key_history
+        .push(next.clone());
+    initialize(&f.config, None).unwrap();
+    let writer = f.logger();
+    writer
+        .run_write(|j| {
+            j.append(event("denied", None), 100)?;
+            j.seal(100)
+        })
+        .unwrap();
+    drop(writer);
+    rotate_key(&f.config, &next).unwrap();
+    let writer = f.logger();
+    writer
+        .run_write(|j| {
+            j.append(event("denied", None), now_ms())?;
+            j.seal(now_ms())
+        })
+        .unwrap();
+    drop(writer);
+    let store = Store::new(&f.config).unwrap();
+    let first_segment = store.local.segment(2);
+    let limit = first_segment
+        .metadata()
+        .unwrap()
+        .len()
+        .max(store.local.segment(5).metadata().unwrap().len());
+    let mut settings = delivery_settings(&f, limit);
+    let offline = f.root.path().join("offline");
+    fs::rename(&settings.destination_directory, &offline).unwrap();
+    let mut delivery = Delivery::open(f.config.clone(), settings.clone(), &[], "test").unwrap();
+    assert!(Delivery::open(f.config.clone(), settings.clone(), &[], "test").is_err());
+    let mut attempted = Vec::new();
+    let first = delivery
+        .poll(|sink, id, _| match sink {
+            Sink::Siem => {
+                attempted.push(id.to_owned());
+                if attempted.len() == 2 {
+                    Err(Code::HttpTimeout)
+                } else {
+                    Ok(())
+                }
+            }
+            Sink::Notification => Err(Code::HttpTimeout),
+        })
+        .unwrap();
+    assert_eq!(first.spool_error, Some(Code::SpoolFull));
+    assert_eq!((first.storage_sequence, first.siem_sequence), (0, 0));
+    assert_eq!(first.siem_record_sequence, 1);
+    assert_eq!(first.pending_segments, 1);
+    assert!(!settings.destination_directory.exists());
+    drop(delivery);
+    let handed_off = f.root.path().join("handoff-queue");
+    fs::rename(&settings.spool_directory, &handed_off).unwrap();
+    settings.spool_directory = handed_off;
+    assert_eq!(archive_at(&f.config, true, u64::MAX).unwrap(), 2);
+    assert!(!first_segment.exists());
+    fs::rename(&offline, &settings.destination_directory).unwrap();
+    let mut delivery = Delivery::open(f.config.clone(), settings.clone(), &[], "test").unwrap();
+    let mut retried = Vec::new();
+    let resumed = delivery
+        .poll(|sink, id, _| {
+            if matches!(sink, Sink::Siem) {
+                retried.push(id.to_owned());
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!((resumed.storage_sequence, resumed.siem_sequence), (2, 2));
+    assert_eq!(resumed.spool_error, None);
+    assert_eq!(resumed.pending_notifications, 0);
+    assert_eq!(retried, attempted[1..]);
+    let finished = delivery.poll(|_, _, _| Ok(())).unwrap();
+    assert_eq!((finished.storage_sequence, finished.siem_sequence), (5, 5));
+    assert_eq!(finished.pending_bytes, 0);
+    assert_eq!(finished.notification_error, None);
+    let name = first_segment.file_name().unwrap();
+    let delivered = settings.destination_directory.join(name);
+    storage::equal(&delivered, &f.archive.join(name)).unwrap();
+    let head = backup(&f.config, &f.backup).unwrap();
+    let backup_segment = f.backup.join(name);
+    fs::remove_file(&backup_segment).unwrap();
+    storage::copy(&delivered, &backup_segment).unwrap();
+    let mut recovered = f.config.clone();
+    recovered.path = restricted(f.root.path(), "recovered").join("audit.jsonl");
+    recovered.lifecycle.as_mut().unwrap().archive_directory = None;
+    recovered.lifecycle.as_mut().unwrap().retain_seconds = None;
+    assert_eq!(restore(&recovered, &f.backup).unwrap(), head);
+    assert_eq!(verify_lifecycle(&recovered, None, None).unwrap(), head);
 }
 
 #[test]

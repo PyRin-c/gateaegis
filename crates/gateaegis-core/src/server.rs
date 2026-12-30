@@ -141,6 +141,19 @@ struct InMemoryTlsOverrides {
 }
 
 impl InMemoryTlsOverrides {
+    fn is_empty(&self) -> bool {
+        self.certs.is_empty()
+            && self.listener_client_cas.is_empty()
+            && self.listener_crls.is_empty()
+            && self.upstream_roots.is_empty()
+            && self.upstream_identities.is_empty()
+            && self.acme_roots.is_empty()
+            && self.dns01_providers.is_empty()
+            && self.custom_lbs.is_empty()
+            && self.custom_caches.is_empty()
+            && self.wasm_modules.is_empty()
+    }
+
     fn validate_config(&self, config: &Config) -> Result<(), Error> {
         let certs = self.certs.iter().map(|(id, _, _)| id.as_str()).collect();
         let wasm = self.wasm_modules.keys().map(String::as_str).collect();
@@ -175,6 +188,7 @@ impl InMemoryTlsOverrides {
 pub struct ServerBuilder {
     config: Config,
     config_path: Option<PathBuf>,
+    config_sha256: Option<String>,
     aegis_policy: Option<Arc<crate::aegis_guard::AegisPolicy>>,
     signed_policy: Option<Box<crate::signed_policy::VerifiedPolicy>>,
     handler: Option<Arc<dyn ErasedProxyHandler>>,
@@ -187,6 +201,7 @@ impl ServerBuilder {
         Self {
             config,
             config_path: None,
+            config_sha256: None,
             aegis_policy: None,
             signed_policy: None,
             handler: None,
@@ -203,6 +218,23 @@ impl ServerBuilder {
                 wasm_modules: HashMap::new(),
             },
         }
+    }
+
+    /// Load the startup configuration and retain its single-file source identity for Admin.
+    /// Configurations expanded with includes have no single-file identity.
+    pub fn from_config_file(path: impl Into<PathBuf>) -> Result<Self, Error> {
+        let path = path.into();
+        let (config, config_sha256) =
+            Config::load_file_with_source(&path, crate::config::ConfigFileLimits::default())?;
+        let mut builder = Self::new(config).with_config_path(path);
+        builder.config_sha256 = config_sha256;
+        Ok(builder)
+    }
+
+    /// The configuration that this builder will validate and serve.
+    #[must_use]
+    pub fn config(&self) -> &Config {
+        &self.config
     }
 
     /// Registers in-memory X.509 Certificate Revocation Lists (CRLs) for inbound mTLS revocation
@@ -482,7 +514,7 @@ impl ServerBuilder {
         )?;
 
         let cache_scope_id = crate::cache::next_cache_scope_id();
-        let snapshot = build_data_plane_snapshot(
+        let mut snapshot = build_data_plane_snapshot(
             self.config,
             1,
             cache_scope_id,
@@ -496,6 +528,9 @@ impl ServerBuilder {
             None,
             None,
         )?;
+        if in_memory.is_empty() && self.handler.is_none() {
+            snapshot.config_sha256 = self.config_sha256;
+        }
         let handshake_pool = build_handshake_pool(snapshot.config.limits.handshake_pool_threads)?;
         snapshot.register_live_try_files_mounts();
 
@@ -1093,6 +1128,7 @@ impl Drop for InflightPrefetchTicket {
 /// TLS resolvers and routing rules.
 #[derive(Clone)]
 pub(crate) struct DataPlaneSnapshot {
+    config_sha256: Option<String>,
     pub(crate) generation: u64,
     pub(crate) config: Arc<Config>,
     pub(crate) listener_tls: Arc<HashMap<String, Arc<LiveListenerTls>>>,
@@ -1520,6 +1556,7 @@ fn build_data_plane_snapshot(
             });
     let inference_routing = InferenceTelemetry::new(&config, &upstreams);
     Ok(DataPlaneSnapshot {
+        config_sha256: None,
         cache_scopes,
         generation,
         receipts: config.server.receipts.as_ref().map(Receipts::new),
@@ -2502,17 +2539,21 @@ pub struct ReloadOutcome {
 
 /// Structured hot-reload error determined atomically inside `reload_lock`, allowing callers such
 /// as SIGHUP and Admin `/reload` to unambiguously distinguish pre-publication rejections
-/// (`published == false`, `active_generation == prev_gen`) from post-retirement degraded
-/// fail-closed publications (`published == true`, `active_generation == next_gen`) even when
-/// concurrent reloads occur (A4).
+/// (`published == false`, `active_generation == prev_gen`) from errors after publication
+/// (`published == true`, `active_generation == next_gen`) even when concurrent reloads occur (A4).
 #[derive(Debug)]
 pub struct ReloadFailure {
-    /// `true` iff this reload actually published a new snapshot (in degraded fail-closed state).
+    /// `true` iff this reload actually published a new snapshot.
     pub published: bool,
     /// The active generation observed inside `reload_lock` at the moment this reload settled.
     pub active_generation: u64,
     /// Underlying validation or I/O error aggregating all failures encountered.
     pub error: Error,
+}
+
+struct LocalReloadAudit {
+    journal: Arc<crate::audit_log::AuditLog>,
+    event: crate::audit_log::AuditEvent,
 }
 
 /// Shared control-plane coordinator backing both [`ServerHandle::reload_config`] and the isolated
@@ -2522,6 +2563,7 @@ pub struct ReloadController {
     aegis_policy: Option<Arc<crate::aegis_guard::AegisPolicy>>,
     signed_policy_lease: Option<crate::signed_policy::StateLease>,
     policy_instance: Option<String>,
+    config_instance: Option<String>,
     policy_activation: Option<watch::Receiver<bool>>,
     stream_plane: Arc<ArcSwap<StreamDataPlane>>,
     stream_reload_tx: watch::Sender<u64>,
@@ -2552,6 +2594,20 @@ impl ReloadController {
 
     pub(crate) fn policy_instance(&self) -> Option<&str> {
         self.policy_instance.as_deref()
+    }
+
+    pub(crate) fn active_config(&self) -> crate::admin::AdminActiveConfig {
+        let snapshot = self.snapshot.load();
+        crate::admin::AdminActiveConfig {
+            health: crate::admin::AdminHealthz {
+                status: "ok".into(),
+                generation: snapshot.generation,
+                verified_policy: self.verified_policy().cloned(),
+                policy_instance: self.policy_instance.clone(),
+            },
+            instance: self.config_instance.clone(),
+            sha256: snapshot.config_sha256.clone(),
+        }
     }
 
     pub(crate) async fn wait_policy_activation(&self) -> bool {
@@ -2720,7 +2776,10 @@ impl ReloadController {
         self.reload_checked(
             None,
             None,
-            move || Config::load_file(&path),
+            None,
+            move || {
+                Config::load_file_with_source(&path, crate::config::ConfigFileLimits::default())
+            },
             force_ticket_rotation,
             audit,
         )
@@ -2732,17 +2791,22 @@ impl ReloadController {
     pub(crate) async fn reload_if_current(
         &self,
         path: &std::path::Path,
-        generation: u64,
-        digest: String,
-        expected_policy: Option<crate::signed_policy::PolicyPrecondition>,
+        condition: crate::admin::ConditionalReload,
         force: bool,
         audit: &mut crate::audit_log::AuditEvent,
     ) -> Result<ReloadOutcome, ReloadFailure> {
         use std::io::Read;
         let path = path.to_owned();
+        let crate::admin::ConditionalReload {
+            generation,
+            digest,
+            policy,
+            active_config,
+        } = condition;
         self.reload_checked(
             Some(generation),
-            expected_policy,
+            policy,
+            active_config,
             move || {
                 let mut input = String::new();
                 let max = crate::config::ConfigFileLimits::default().max_bytes;
@@ -2756,12 +2820,14 @@ impl ReloadController {
                         "fleet configuration exceeds the byte limit".into(),
                     ));
                 }
-                if crate::admin::config_digest(input.as_bytes()) != digest {
+                let source = crate::config::config_digest(input.as_bytes());
+                if source != digest {
                     return Err(Error::ConfigValidation(
                         "configuration digest mismatch".into(),
                     ));
                 }
                 Config::from_toml_str(&input)
+                    .map(|config| (config, Some(source)))
                     .map_err(|_| Error::ConfigValidation("invalid fleet configuration".into()))
             },
             force,
@@ -2776,15 +2842,23 @@ impl ReloadController {
         read_validated: impl FnOnce() -> Result<Config, Error> + Send + 'static,
         force_ticket_rotation: bool,
     ) -> Result<ReloadOutcome, ReloadFailure> {
-        self.reload_checked(None, None, read_validated, force_ticket_rotation, None)
-            .await
+        self.reload_checked(
+            None,
+            None,
+            None,
+            move || read_validated().map(|config| (config, None)),
+            force_ticket_rotation,
+            None,
+        )
+        .await
     }
 
     async fn reload_checked(
         &self,
         generation: Option<u64>,
         expected_policy: Option<crate::signed_policy::PolicyPrecondition>,
-        read_validated: impl FnOnce() -> Result<Config, Error> + Send + 'static,
+        active_config: Option<crate::admin::ActiveConfigPrecondition>,
+        read_validated: impl FnOnce() -> Result<(Config, Option<String>), Error> + Send + 'static,
         force_ticket_rotation: bool,
         audit: Option<&mut crate::audit_log::AuditEvent>,
     ) -> Result<ReloadOutcome, ReloadFailure> {
@@ -2792,22 +2866,15 @@ impl ReloadController {
         // Cancellation releases the publication lock for in-memory and ACME updates.
         let reader = Arc::clone(&self.disk_reader).lock_owned().await;
         let reload_guard = Arc::clone(&self.reload_lock).lock_owned().await;
-        let active_generation = self.current_generation();
+        let active = self.snapshot.load_full();
+        let active_generation = active.generation;
         let reject = |error| ReloadFailure {
             published: false,
             active_generation,
             error,
         };
-        if let (Some(event), Some(log)) = (audit, &self.metrics.audit_log) {
-            event.generation = active_generation;
-            if let Some(identity) = self.verified_policy() {
-                event.target_id = Some(identity.audit_label());
-            }
-            log.begin_mutation(event).await.map_err(|_| {
-                reject(Error::AegisAuditUnavailable {
-                    active_generation: Some(active_generation),
-                })
-            })?;
+        if let Some(event) = audit {
+            self.begin_reload_audit(event, active_generation).await?;
         }
         if expected_policy.as_ref().is_some_and(|expected| {
             self.verified_policy() != Some(&expected.identity)
@@ -2821,11 +2888,19 @@ impl ReloadController {
                 .policy("denied", "aegis_policy_identity_changed");
             return Err(reject(Error::PolicyIdentityChanged { active_generation }));
         }
-        if generation.is_some_and(|expected| expected != active_generation) {
+        if let Some(expected) = active_config {
+            if self.config_instance.as_deref() != Some(&expected.instance)
+                || generation != Some(active_generation)
+                || active.config_sha256.as_deref() != Some(&expected.sha256)
+            {
+                return Err(reject(Error::ActiveConfigChanged { active_generation }));
+            }
+        } else if generation.is_some_and(|expected| expected != active_generation) {
             return Err(reject(Error::ConfigValidation(
                 "configuration generation changed".into(),
             )));
         }
+        drop(active);
         let next_config = tokio::task::spawn_blocking(move || {
             let _reader = reader;
             read_validated()
@@ -2838,35 +2913,107 @@ impl ReloadController {
             force_ticket_rotation,
             reload_guard,
             true,
+            &mut None,
         )
         .await
     }
 
     /// Detailed counterpart of [`Self::reload_config`] returning a lock-synchronized
-    /// [`ReloadFailure`] distinguishing pre-publication rejection from degraded publication (A4).
+    /// [`ReloadFailure`] distinguishing pre-publication rejection from errors after publication.
     pub async fn reload_config_detailed(
         &self,
         next_config: Config,
         force_ticket_rotation: bool,
     ) -> Result<ReloadOutcome, ReloadFailure> {
+        // Keep caller futures small while preparation remains owned by the caller.
+        Box::pin(self.reload_local_config(Some(next_config), force_ticket_rotation)).await
+    }
+
+    async fn begin_reload_audit(
+        &self,
+        event: &mut crate::audit_log::AuditEvent,
+        active_generation: u64,
+    ) -> Result<(), ReloadFailure> {
+        let Some(journal) = &self.metrics.audit_log else {
+            return Ok(());
+        };
+        event.generation = active_generation;
+        event.target_id = self.verified_policy().map_or_else(
+            || self.config_instance.clone(),
+            |identity| Some(identity.audit_label()),
+        );
+        journal
+            .begin_mutation(event)
+            .await
+            .map_err(|_| ReloadFailure {
+                published: false,
+                active_generation,
+                error: Error::AegisAuditUnavailable {
+                    active_generation: Some(active_generation),
+                },
+            })
+    }
+
+    fn local_reload_audit(
+        &self,
+        actor: &'static str,
+        endpoint: &'static str,
+    ) -> Option<LocalReloadAudit> {
+        Some(LocalReloadAudit {
+            journal: Arc::clone(self.metrics.audit_log.as_ref()?),
+            event: crate::audit_log::AuditEvent::local_configuration(actor, endpoint, "reload"),
+        })
+    }
+
+    async fn reload_local_config(
+        &self,
+        next_config: Option<Config>,
+        force_ticket_rotation: bool,
+    ) -> Result<ReloadOutcome, ReloadFailure> {
         let reload_guard = Arc::clone(&self.reload_lock).lock_owned().await;
-        self.publish_validated_config_detailed(
-            next_config,
-            force_ticket_rotation,
-            reload_guard,
-            false,
-        )
-        .await
+        let snapshot = self.snapshot.load_full();
+        let (input, already_validated, endpoint) = match next_config {
+            Some(next_config) => ((next_config, None), false, "memory_reload"),
+            None => (
+                ((*snapshot.config).clone(), snapshot.config_sha256.clone()),
+                true,
+                "active_files_reload",
+            ),
+        };
+        let generation = snapshot.generation;
+        drop(snapshot);
+        let mut audit = self.local_reload_audit("local_process", endpoint);
+        if let Some(audit) = &mut audit {
+            self.begin_reload_audit(&mut audit.event, generation)
+                .await?;
+        }
+        let outcome = self
+            .publish_validated_config_detailed(
+                input,
+                force_ticket_rotation,
+                reload_guard,
+                already_validated,
+                &mut audit,
+            )
+            .await;
+        finish_local_reload(audit, outcome).await
     }
 
     #[allow(clippy::too_many_lines)]
     async fn publish_validated_config_detailed(
         &self,
-        next_config: Config,
+        next: (Config, Option<String>),
         force_ticket_rotation: bool,
         reload_guard: tokio::sync::OwnedMutexGuard<()>,
         already_validated: bool,
+        local_audit: &mut Option<LocalReloadAudit>,
     ) -> Result<ReloadOutcome, ReloadFailure> {
+        let (next_config, config_sha256) = next;
+        let config_sha256 = if self.in_memory.is_empty() && !self.has_proxy_handler {
+            config_sha256
+        } else {
+            None
+        };
         let prev_snap = self.snapshot.load_full();
         let prev_gen = prev_snap.generation;
         let reject = |error: Error| ReloadFailure {
@@ -3107,7 +3254,7 @@ impl ReloadController {
                     }
                 }
 
-                let next_snap = build_data_plane_snapshot(
+                let mut next_snap = build_data_plane_snapshot(
                     next_config,
                     next_gen,
                     cache_scope_id,
@@ -3125,6 +3272,7 @@ impl ReloadController {
                     Some(prev_snap_bg.conn_limiters.as_ref()),
                     Some(&prev_snap_bg.cmcd_prefetch),
                 )?;
+                next_snap.config_sha256 = config_sha256;
                 Ok((
                     next_snap,
                     next_stream_plane,
@@ -3331,9 +3479,7 @@ impl ReloadController {
         let published_gen_flag = Arc::new(AtomicU64::new(0));
         let published_gen_for_task = Arc::clone(&published_gen_flag);
 
-        let commit_task = tokio::spawn(async move {
-            let _reload_guard = reload_guard;
-
+        let commit = async move {
             let mut cold_caches: Vec<Arc<HierarchicalCache>> = Vec::new();
             let mut live_caches: Vec<Arc<HierarchicalCache>> = Vec::new();
             for (new_c, _preflight) in prepared_activations {
@@ -3556,6 +3702,13 @@ impl ReloadController {
                 tls_preserved,
                 tls_rebuilt,
             })
+        };
+        // Before this boundary, dropping the caller still cancels preparation.
+        // After it, publication and its audit completion belong to the same task.
+        let audit = local_audit.take();
+        let commit_task = tokio::spawn(async move {
+            let _reload_guard = reload_guard;
+            finish_local_reload(audit, commit.await).await
         });
 
         commit_task.await.map_err(|err| {
@@ -3988,10 +4141,7 @@ impl ServerHandle {
     /// Refresh TLS files from the active configuration, retaining its routes and settings.
     /// This also invalidates tickets when a revocation list changes during a config edit.
     pub async fn reload_active_files(&self) -> Result<ReloadOutcome, Error> {
-        let guard = Arc::clone(&self.controller.reload_lock).lock_owned().await;
-        let config = (*self.controller.snapshot.load().config).clone();
-        self.controller
-            .publish_validated_config_detailed(config, true, guard, true)
+        Box::pin(self.controller.reload_local_config(None, true))
             .await
             .map_err(|f| f.error)
     }
@@ -4002,77 +4152,64 @@ impl ServerHandle {
         path: &std::path::Path,
         force_ticket_rotation: bool,
     ) -> Result<ReloadOutcome, Error> {
-        self.controller
-            .reload_from_file_detailed(path, force_ticket_rotation, None)
-            .await
-            .map_err(|failure| failure.error)
+        Box::pin(self.reload_local_file(
+            path,
+            force_ticket_rotation,
+            "local_process",
+            "disk_reload",
+            None,
+        ))
+        .await
     }
 
     /// Reloads the startup configuration in response to a local runtime signal.
     pub async fn reload_from_signal(&self, path: &std::path::Path) -> Result<ReloadOutcome, Error> {
-        use crate::audit_log::{AuditActor, AuditEvent};
-        let Some(journal) = self.controller.metrics.audit_log.clone() else {
-            return self.reload_from_file(path, false).await;
+        let permit = if self.controller.metrics.audit_log.is_some() {
+            let permit = Arc::clone(&self.controller.signal_reload)
+                .try_lock_owned()
+                .map_err(|_| Error::Admin("another signal reload is in progress".into()))?;
+            if *self.controller.server_shutdown_rx.borrow() {
+                return Err(Error::Admin("server is shutting down".into()));
+            }
+            Some(permit)
+        } else {
+            None
+        };
+        Box::pin(self.reload_local_file(path, false, "os_signal", "signal_reload", permit)).await
+    }
+
+    async fn reload_local_file(
+        &self,
+        path: &std::path::Path,
+        force: bool,
+        actor: &'static str,
+        endpoint: &'static str,
+        permit: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<ReloadOutcome, Error> {
+        let Some(mut audit) = self.controller.local_reload_audit(actor, endpoint) else {
+            return self
+                .controller
+                .reload_from_file_detailed(path, force, None)
+                .await
+                .map_err(|failure| failure.error);
         };
         let controller = Arc::clone(&self.controller);
-        let permit = Arc::clone(&controller.signal_reload)
-            .try_lock_owned()
-            .map_err(|_| Error::Admin("another signal reload is in progress".into()))?;
-        if *controller.server_shutdown_rx.borrow() {
-            return Err(Error::Admin("server is shutting down".into()));
-        }
         let path = path.to_owned();
         tokio::spawn(async move {
             let _permit = permit;
-            let mut event = AuditEvent {
-                actor: AuditActor {
-                    transport: "os_signal",
-                    peer: None,
-                    unix_uid: None,
-                },
-                authentication: "os_signal",
-                endpoint: "signal_reload",
-                operation: "reload",
-                target: "configuration",
-                target_id: None,
-                result: "started",
-                reason: "authorized",
-                generation: 0,
-                expected_generation: None,
-                intent_sequence: None,
-                http_status: None,
-            };
-            let unavailable = |_| {
-                Error::Admin(
-                    "audit journal unavailable; verify operation state before retrying".into(),
-                )
-            };
             let outcome = controller
-                .reload_from_file_detailed(&path, false, Some(&mut event))
+                .reload_from_file_detailed(&path, force, Some(&mut audit.event))
                 .await;
-            match &outcome {
-                Ok(outcome) => {
-                    event.generation = outcome.generation;
-                    event.result = "succeeded";
-                    event.reason = "completed";
-                }
-                Err(failure) if event.reason != "audit_unavailable" => {
-                    event.record_reload_failure(failure);
-                }
-                Err(_) => {}
-            }
-            if event.reason == "audit_unavailable" {
-                return outcome.map_err(|failure| failure.error);
-            }
-            journal.append_mutation(event).await.map_err(unavailable)?;
-            outcome.map_err(|failure| failure.error)
+            finish_local_reload(Some(audit), outcome)
+                .await
+                .map_err(|failure| failure.error)
         })
         .await
-        .map_err(|_| Error::Admin("signal reload task failed".into()))?
+        .map_err(|_| Error::Admin("local reload task failed".into()))?
     }
 
     /// Detailed counterpart of [`Self::reload_config`] returning a lock-synchronized
-    /// [`ReloadFailure`] distinguishing pre-publication rejection from degraded publication (A4).
+    /// [`ReloadFailure`] distinguishing pre-publication rejection from errors after publication.
     pub async fn reload_config_detailed(
         &self,
         next_config: Config,
@@ -4220,6 +4357,12 @@ impl Server {
             (None, None)
         };
         let initial_snap = self.snapshot.load_full();
+        let config_instance = initial_snap.config.admin.as_ref().and_then(|_| {
+            let mut bytes = [0; 16];
+            gateaegis_tls::fill_os_random(&mut bytes)
+                .ok()
+                .map(|()| crate::signed_policy::encode_hex(&bytes))
+        });
         let conn_permits = Arc::new(Semaphore::new(initial_snap.config.limits.max_connections));
         let handshake_permits = Arc::new(Semaphore::new(initial_snap.config.limits.max_handshakes));
         let audit_log = if let Some(config) = initial_snap.config.server.audit_log.clone() {
@@ -4537,6 +4680,7 @@ impl Server {
             aegis_policy: self.aegis_policy,
             signed_policy_lease: lease,
             policy_instance,
+            config_instance,
             policy_activation: policy_activation.clone(),
             stream_plane: Arc::clone(&self.stream_plane),
             stream_reload_tx,
@@ -4631,6 +4775,21 @@ impl Server {
             }
             tracing::info!(policy = ?policy.identity(), reason = "policy_signature_verified", "activated signed Aegis Guard policy");
         }
+        if initial_snap.config_sha256.is_some()
+            && let (Some(log), Some(instance)) = (&metrics.audit_log, &controller.config_instance)
+        {
+            let mut event = crate::audit_log::AuditEvent::local_configuration(
+                "local_process",
+                "server_startup",
+                "activate_configuration",
+            );
+            event.generation = initial_snap.generation;
+            event.target_id = Some(instance.clone());
+            event.result = "succeeded";
+            event.reason = "completed";
+            // Activation has already occurred. The audit writer counts and reports failures.
+            let _ = log.append_mutation(event).await;
+        }
         spawn_generation_upstream_tasks(&initial_snap, &metrics, hc_rx, shutdown_rx);
 
         Ok(ServerHandle {
@@ -4650,6 +4809,42 @@ impl Server {
             handshake_pool: self.handshake_pool,
         })
     }
+}
+
+async fn finish_local_reload(
+    audit: Option<LocalReloadAudit>,
+    outcome: Result<ReloadOutcome, ReloadFailure>,
+) -> Result<ReloadOutcome, ReloadFailure> {
+    let Some(LocalReloadAudit { journal, mut event }) = audit else {
+        return outcome;
+    };
+    match &outcome {
+        Ok(outcome) => {
+            event.generation = outcome.generation;
+            event.result = "succeeded";
+            event.reason = "completed";
+        }
+        Err(failure) => event.record_reload_failure(failure),
+    }
+    // Intent or policy audit already failed. Preserve the known pre-publication
+    // rejection and avoid attempting a second write to the unavailable journal.
+    if event.reason == "audit_unavailable" {
+        return outcome;
+    }
+    let active_generation = event.generation;
+    let published = !outcome.as_ref().is_err_and(|failure| !failure.published);
+    journal
+        .append_mutation(event)
+        .await
+        .map_err(|_| ReloadFailure {
+            published,
+            active_generation,
+            error: Error::ReloadAuditCompletionFailed {
+                published,
+                active_generation,
+            },
+        })?;
+    outcome
 }
 
 async fn wait_policy_activation(activation: Option<watch::Receiver<bool>>) -> bool {
@@ -12324,7 +12519,7 @@ mod accept_tests {
         assert!(controller.signal_reload.try_lock().is_err());
         assert_eq!(std::fs::metadata(&journal).expect("journal").len(), 0);
         controller
-            .publish_validated_config_detailed(config, false, lock, true)
+            .publish_validated_config_detailed((config, None), false, lock, true, &mut None)
             .await
             .expect("earlier reload");
         handle.shutdown_gracefully().await.expect("shutdown");

@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Subcommand;
-use gateaegis_core::admin::config_digest as digest;
+use gateaegis_core::admin::{ActiveConfigPrecondition, config_digest as digest};
 use gateaegis_core::signed_policy::{PolicyIdentity, PolicyPrecondition};
 use gateaegis_core::{admin::AdminClient, config::Config};
 use http::uri::Authority;
@@ -23,8 +23,10 @@ use tokio::io::{AsyncReadExt, join};
 use tokio::time::{Instant, sleep, timeout};
 
 const TICK: Duration = Duration::from_millis(250);
+const REOBSERVE: Duration = Duration::from_secs(2);
 const PROBE_MAX_BYTES: u64 = 16 * 1024;
 const POLICY_PINNED_DIGEST: &str = "policy:";
+const INTEGRITY_PINNED_DIGEST: &str = "integrity:";
 
 #[cfg(test)]
 #[path = "fleet_audit_tests.rs"]
@@ -38,6 +40,9 @@ pub(super) enum Action {
         store: PathBuf,
         #[arg(long)]
         plan: PathBuf,
+        /// Temporarily accept legacy receipts that cannot attest the running configuration.
+        #[arg(long)]
+        allow_legacy_receipts: bool,
     },
     /// Revert the most recent revision on all its nodes.
     Rollback {
@@ -45,6 +50,9 @@ pub(super) enum Action {
         store: PathBuf,
         #[arg(long)]
         revision: u64,
+        /// Temporarily accept legacy receipts that cannot attest the running configuration.
+        #[arg(long)]
+        allow_legacy_receipts: bool,
     },
     /// Show per-node desired and acknowledged versions.
     Status {
@@ -74,6 +82,9 @@ pub(super) enum Action {
         /// Reconcile once and exit.
         #[arg(long)]
         once: bool,
+        /// Temporarily allow the old protocol when the server lacks the Admin configuration endpoint.
+        #[arg(long)]
+        allow_legacy_server: bool,
     },
 }
 
@@ -104,6 +115,8 @@ struct Release {
     issued: usize,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     expected_policies: BTreeMap<String, PolicyIdentity>,
+    #[serde(default)]
+    integrity_required: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,18 +161,33 @@ impl Target {
     }
 
     fn config_digest(&self) -> io::Result<&str> {
+        let encoded = self
+            .sha256
+            .strip_prefix(INTEGRITY_PINNED_DIGEST)
+            .unwrap_or(&self.sha256);
         match (
             &self.expected_policy,
-            self.sha256.strip_prefix(POLICY_PINNED_DIGEST),
+            encoded.strip_prefix(POLICY_PINNED_DIGEST),
         ) {
             (Some(policy), Some(digest)) if policy.is_valid() => Ok(digest),
-            (None, None) => Ok(&self.sha256),
+            (None, None) => Ok(encoded),
             _ => Err(invalid("invalid fleet policy precondition")),
         }
     }
+
+    fn with_integrity_required(mut self, required: bool) -> Self {
+        if required {
+            self.sha256.insert_str(0, INTEGRITY_PINNED_DIGEST);
+        }
+        self
+    }
+
+    fn requires_integrity(&self) -> bool {
+        self.sha256.starts_with(INTEGRITY_PINNED_DIGEST)
+    }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 struct Receipt {
     target: Target,
     generation: Option<u64>,
@@ -170,6 +198,90 @@ struct Receipt {
     observed_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    #[serde(default)]
+    integrity: Integrity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_instance: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Integrity {
+    Match,
+    Mismatch,
+    #[default]
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum IntegrityStop {
+    Mismatch,
+    Unavailable,
+    Changed,
+    Disk,
+}
+
+impl IntegrityStop {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Mismatch => "active_config_mismatch",
+            Self::Unavailable => "active_config_unavailable",
+            Self::Changed => "active_config_changed",
+            Self::Disk => "configuration_disk_drift",
+        }
+    }
+}
+
+impl std::fmt::Display for IntegrityStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Mismatch => "running configuration differs from the expected TOML",
+            Self::Unavailable => "running configuration integrity cannot be verified",
+            Self::Changed => "running configuration generation or instance changed",
+            Self::Disk => "managed configuration on disk changed",
+        })
+    }
+}
+
+impl std::error::Error for IntegrityStop {}
+
+impl From<IntegrityStop> for io::Error {
+    fn from(stop: IntegrityStop) -> Self {
+        Self::other(stop)
+    }
+}
+
+fn is_integrity_stop(error: &io::Error) -> bool {
+    integrity_stop(error).is_some()
+}
+
+fn integrity_stop(error: &io::Error) -> Option<IntegrityStop> {
+    error.get_ref()?.downcast_ref::<IntegrityStop>().copied()
+}
+
+impl Receipt {
+    fn hold(&self, allow_legacy: bool) -> Option<IntegrityStop> {
+        match (self.integrity, self.reason.as_deref()) {
+            (Integrity::Mismatch, _) => Some(IntegrityStop::Mismatch),
+            (_, Some("active_config_changed")) => Some(IntegrityStop::Changed),
+            (_, Some("active_config_unavailable")) => Some(IntegrityStop::Unavailable),
+            (_, Some("configuration_disk_drift")) => Some(IntegrityStop::Disk),
+            (Integrity::Match, _)
+                if self.ok
+                    && (self.observed_instance.is_none()
+                        || self.generation.is_none()
+                        || self.generation != self.observed_generation) =>
+            {
+                Some(IntegrityStop::Unavailable)
+            }
+            (Integrity::Unavailable, _)
+                if self.target.requires_integrity() || (self.ok && !allow_legacy) =>
+            {
+                Some(IntegrityStop::Unavailable)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -183,6 +295,32 @@ struct Journal {
     policy: Option<PolicyPrecondition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refusal: Option<Refusal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<PendingSwitch>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PendingSwitch {
+    from: String,
+    to: String,
+}
+
+impl Journal {
+    fn settled_digest(&self) -> io::Result<&str> {
+        if self.target.rollback || self.result == Some(false) {
+            Ok(&self.previous_sha256)
+        } else {
+            self.target.config_digest()
+        }
+    }
+
+    fn bind(&mut self, observed: &Live) {
+        self.generation = observed.generation;
+        self.policy.clone_from(&observed.policy);
+        self.instance = observed.instance().map(str::to_owned);
+    }
 }
 
 fn invalid(msg: &'static str) -> io::Error {
@@ -317,14 +455,20 @@ async fn wait_for_nodes(
     store: &Path,
     targets: &[(String, Target)],
     seconds: u32,
+    monitored: &[String],
+    allow_legacy: bool,
 ) -> io::Result<()> {
     let until = Instant::now() + Duration::from_secs(seconds.into());
     loop {
+        check_integrity_holds(store, monitored, allow_legacy)?;
         let mut pending = false;
         for (id, target) in targets {
             let receipt: Option<Receipt> = optional(&ack(store, id))?;
             match receipt {
                 Some(r) if r.target == *target => {
+                    if let Some(stop) = r.hold(allow_legacy) {
+                        return Err(stop.into());
+                    }
                     if !r.ok {
                         return Err(invalid("node rejected deployment"));
                     }
@@ -342,16 +486,38 @@ async fn wait_for_nodes(
     }
 }
 
-async fn rollback(store: &Path, release: &Release) -> io::Result<()> {
+fn check_integrity_holds(store: &Path, nodes: &[String], allow_legacy: bool) -> io::Result<()> {
+    for id in nodes {
+        if !valid_id(id) {
+            return Err(invalid("invalid node ID"));
+        }
+        if let Some(receipt) = optional::<Receipt>(&ack(store, id))?
+            && let Some(stop) = receipt.hold(allow_legacy)
+        {
+            return Err(stop.into());
+        }
+    }
+    Ok(())
+}
+
+async fn rollback(
+    store: &Path,
+    release: &Release,
+    monitored: &[String],
+    allow_legacy: bool,
+) -> io::Result<()> {
     if release.issued > release.nodes.len() || release.nodes.iter().any(|id| !valid_id(id)) {
         return Err(invalid("invalid release manifest"));
     }
+    let issued = &release.nodes[..release.issued];
+    check_integrity_holds(store, monitored, allow_legacy)?;
     let mut state = release.clone();
     state.phase = Phase::Reverting;
     save(&current(store), &state)?;
     let mut targets = Vec::new();
     let mut failed = false;
-    for id in &release.nodes[..release.issued] {
+    for id in issued {
+        check_integrity_holds(store, monitored, allow_legacy)?;
         let path = desired(store, id);
         let result = (|| -> io::Result<Target> {
             let data = read(&payload(store, release.revision, id))?;
@@ -360,7 +526,8 @@ async fn rollback(store: &Path, release: &Release) -> io::Result<()> {
                 true,
                 &data,
                 release.expected_policies.get(id).cloned(),
-            );
+            )
+            .with_integrity_required(release.integrity_required);
             if optional::<Target>(&path)?.is_some_and(|old| {
                 old.revision > t.revision
                     || (old.revision == t.revision
@@ -376,7 +543,14 @@ async fn rollback(store: &Path, release: &Release) -> io::Result<()> {
             Err(_) => failed = true,
         }
     }
-    wait_for_nodes(store, &targets, release.timeout_seconds).await?;
+    wait_for_nodes(
+        store,
+        &targets,
+        release.timeout_seconds,
+        monitored,
+        allow_legacy,
+    )
+    .await?;
     if failed {
         return Err(invalid("rollback incomplete, inspect node state"));
     }
@@ -417,19 +591,12 @@ fn read_plan(path: &Path) -> io::Result<Plan> {
     Ok(plan)
 }
 
-async fn deploy(store: &Path, path: &Path) -> io::Result<()> {
-    let _lock = lock(store.join("controller.lock"))?;
-    let plan = read_plan(path)?;
-    if let Some(prev) = optional::<Release>(&current(store))? {
-        if plan.revision <= prev.revision {
-            return Err(invalid("revision must increase"));
-        }
-        if matches!(prev.phase, Phase::Deploying | Phase::Reverting) {
-            return Err(invalid(
-                "complete rollback of the unfinished revision first",
-            ));
-        }
-    }
+fn stage_release_inputs(
+    store: &Path,
+    path: &Path,
+    plan: &Plan,
+    integrity_required: bool,
+) -> io::Result<Vec<(String, Target)>> {
     let plan_path = path.canonicalize()?;
     let parent = plan_path
         .parent()
@@ -450,7 +617,8 @@ async fn deploy(store: &Path, path: &Path) -> io::Result<()> {
         if cfg.admin.is_none() {
             return Err(invalid("missing admin endpoint"));
         }
-        let t = Target::new(plan.revision, false, &data, n.expected_policy.clone());
+        let t = Target::new(plan.revision, false, &data, n.expected_policy.clone())
+            .with_integrity_required(integrity_required);
         targets.push((n.id.clone(), t));
     }
     fs::create_dir(store.join(format!("v{}", plan.revision)))?;
@@ -461,6 +629,30 @@ async fn deploy(store: &Path, path: &Path) -> io::Result<()> {
         }
         atomic(&payload(store, plan.revision, &n.id), &data)?;
     }
+    Ok(targets)
+}
+
+async fn deploy(store: &Path, path: &Path, allow_legacy: bool) -> io::Result<()> {
+    let _lock = lock(store.join("controller.lock"))?;
+    let plan = read_plan(path)?;
+    let mut monitored = vec![];
+    if let Some(prev) = optional::<Release>(&current(store))? {
+        check_integrity_holds(store, &prev.nodes, allow_legacy)?;
+        if plan.revision <= prev.revision {
+            return Err(invalid("revision must increase"));
+        }
+        if matches!(prev.phase, Phase::Deploying | Phase::Reverting) {
+            return Err(invalid(
+                "complete rollback of the unfinished revision first",
+            ));
+        }
+        monitored = prev.nodes;
+    }
+    monitored.extend(plan.nodes.iter().map(|node| node.id.clone()));
+    monitored.sort_unstable();
+    monitored.dedup();
+    check_integrity_holds(store, &monitored, allow_legacy)?;
+    let targets = stage_release_inputs(store, path, &plan, !allow_legacy)?;
     let mut release = Release {
         revision: plan.revision,
         nodes: targets.iter().map(|(id, _)| id.clone()).collect(),
@@ -476,22 +668,29 @@ async fn deploy(store: &Path, path: &Path) -> io::Result<()> {
                     .map(|policy| (id.clone(), policy.clone()))
             })
             .collect(),
+        integrity_required: !allow_legacy,
     };
     save(&current(store), &release)?;
     let (canaries, rest) = targets.split_at(plan.canaries);
     for wave in std::iter::once(canaries).chain(rest.chunks(plan.batch)) {
         let result = async {
+            check_integrity_holds(store, &monitored, allow_legacy)?;
             release.issued += wave.len();
             save(&current(store), &release)?;
             for (id, t) in wave {
+                check_integrity_holds(store, &monitored, allow_legacy)?;
                 save(&desired(store, id), t)?;
             }
-            wait_for_nodes(store, wave, plan.timeout_seconds).await
+            wait_for_nodes(store, wave, plan.timeout_seconds, &monitored, allow_legacy).await
         }
         .await;
         if let Err(e) = result {
+            if is_integrity_stop(&e) {
+                return Err(e);
+            }
+            check_integrity_holds(store, &monitored, allow_legacy)?;
             eprintln!("stage failed ({e}), requesting rollback");
-            rollback(store, &release).await?;
+            rollback(store, &release, &monitored, allow_legacy).await?;
             return Err(e);
         }
         println!(
@@ -500,6 +699,7 @@ async fn deploy(store: &Path, path: &Path) -> io::Result<()> {
             wave.len()
         );
     }
+    check_integrity_holds(store, &monitored, allow_legacy)?;
     release.phase = Phase::Committed;
     save(&current(store), &release)?;
     Ok(())
@@ -513,6 +713,7 @@ struct Agent {
     backup: PathBuf,
     probe: Option<ReadinessProbe>,
     healthy_seconds: u32,
+    allow_legacy_server: bool,
 }
 
 enum InstallFailure {
@@ -573,6 +774,66 @@ impl InstallFailure {
 struct Live {
     generation: u64,
     policy: Option<PolicyPrecondition>,
+    source: Option<ActiveSource>,
+}
+
+#[derive(Default)]
+struct Observation {
+    live: Option<Live>,
+    integrity: Integrity,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct ActiveSource {
+    instance: Option<String>,
+    sha256: Option<String>,
+}
+
+impl std::fmt::Debug for ActiveSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveSource")
+            .field("instance", &self.instance)
+            .field("has_digest", &self.sha256.is_some())
+            .finish()
+    }
+}
+
+impl Live {
+    fn instance(&self) -> Option<&str> {
+        self.source.as_ref()?.instance.as_deref()
+    }
+
+    fn active_precondition(&self) -> Option<ActiveConfigPrecondition> {
+        Some(ActiveConfigPrecondition {
+            instance: self.instance()?.to_owned(),
+            sha256: self.source.as_ref()?.sha256.clone()?,
+        })
+    }
+
+    fn integrity(&self, expected: &str) -> Integrity {
+        match self.source.as_ref() {
+            Some(ActiveSource {
+                instance: Some(_),
+                sha256: Some(hash),
+            }) => {
+                if hash == expected {
+                    Integrity::Match
+                } else {
+                    Integrity::Mismatch
+                }
+            }
+            _ => Integrity::Unavailable,
+        }
+    }
+
+    fn with_publication(&self, generation: u64, sha256: String) -> Self {
+        let mut next = self.clone();
+        next.generation = generation;
+        if let Some(source) = &mut next.source {
+            source.sha256 = Some(sha256);
+        }
+        next
+    }
 }
 
 fn continues_policy_stream(journal: &Journal, observed: &Live) -> bool {
@@ -601,6 +862,15 @@ fn is_same_policy_startup(journal: &Journal, observed: &Live) -> bool {
                     && current.instance.is_some()
                     && previous.instance != current.instance
             })
+}
+
+fn is_same_config_startup(journal: &Journal, observed: &Live) -> bool {
+    if journal.policy.is_some() || observed.policy.is_some() {
+        return is_same_policy_startup(journal, observed);
+    }
+    observed.generation == 1
+        && observed.instance().is_some()
+        && observed.instance() != journal.instance.as_deref()
 }
 
 async fn confirm_policy_refusal(
@@ -636,10 +906,23 @@ async fn confirm_policy_refusal(
 }
 
 async fn active(client: &AdminClient) -> io::Result<Live> {
-    let health = client
-        .healthz()
-        .await
-        .map_err(|_| invalid("admin health check failed"))?;
+    let (health, source) = match client.active_config().await {
+        Ok(Some(active)) => (
+            active.health,
+            Some(ActiveSource {
+                instance: active.instance,
+                sha256: active.sha256,
+            }),
+        ),
+        Ok(None) => (
+            client
+                .healthz()
+                .await
+                .map_err(|_| IntegrityStop::Unavailable)?,
+            None,
+        ),
+        Err(_) => return Err(IntegrityStop::Unavailable.into()),
+    };
     if health.status != "ok" {
         return Err(invalid("unhealthy server"));
     }
@@ -649,6 +932,7 @@ async fn active(client: &AdminClient) -> io::Result<Live> {
             identity,
             instance: health.policy_instance,
         }),
+        source,
     })
 }
 
@@ -739,14 +1023,54 @@ impl Agent {
         AdminClient::new(addr).map_err(|_| invalid("invalid admin endpoint"))
     }
 
+    async fn require_config(
+        &self,
+        client: &AdminClient,
+        observed: &Live,
+        expected: &str,
+    ) -> io::Result<()> {
+        let stop = match observed.integrity(expected) {
+            Integrity::Match => return Ok(()),
+            Integrity::Mismatch => IntegrityStop::Mismatch,
+            Integrity::Unavailable if observed.source.is_none() && self.allow_legacy_server => {
+                return Ok(());
+            }
+            Integrity::Unavailable => IntegrityStop::Unavailable,
+        };
+        self.audit_config_check(client, observed, expected).await;
+        Err(stop.into())
+    }
+
+    async fn audit_config_check(&self, client: &AdminClient, observed: &Live, expected: &str) {
+        if observed.source.is_some()
+            && client
+                .audit_config_check(expected, observed.generation, observed.instance())
+                .await
+                .is_err()
+        {
+            eprintln!(
+                "node {} could not record the configuration integrity check in Admin audit",
+                self.node
+            );
+        }
+    }
+
+    async fn expect_live(&self, client: &AdminClient, expected: &Live) -> io::Result<()> {
+        let observed = active(client).await?;
+        if let Some(condition) = expected.active_precondition() {
+            self.require_config(client, &observed, &condition.sha256)
+                .await?;
+        }
+        if observed != *expected {
+            return Err(IntegrityStop::Changed.into());
+        }
+        Ok(())
+    }
+
     async fn verify(&self, client: &AdminClient, expected: &Live) -> io::Result<()> {
         let until = Instant::now() + Duration::from_secs(self.healthy_seconds.into());
         loop {
-            if active(client).await? != *expected {
-                return Err(invalid(
-                    "server generation or signed policy changed during rollout",
-                ));
-            }
+            self.expect_live(client, expected).await?;
             if let Some(probe) = &self.probe {
                 probe.check().await?;
             }
@@ -767,14 +1091,18 @@ impl Agent {
     ) -> Result<u64, InstallFailure> {
         let candidate = parse(data)?;
         let existing = read(&self.cfg)?;
-        if digest(&existing) != previous || parse(&existing)?.admin != candidate.admin {
-            return Err(invalid("configuration drift or admin endpoint change").into());
+        if digest(&existing) != previous {
+            return Err(io::Error::from(IntegrityStop::Disk).into());
+        }
+        if parse(&existing)?.admin != candidate.admin {
+            return Err(invalid("admin endpoint change").into());
         }
         candidate
             .preflight_check()
             .map_err(|_| invalid("candidate preflight failed"))?;
-        if active(client).await? != *expected {
-            return Err(invalid("expected generation or signed policy no longer active").into());
+        self.expect_live(client, expected).await?;
+        if digest(&read(&self.cfg)?) != previous {
+            return Err(io::Error::from(IntegrityStop::Disk).into());
         }
         atomic(&self.cfg, data)?;
         let precondition = expected_policy.map_or_else(
@@ -789,15 +1117,21 @@ impl Agent {
                 })
             },
         );
-        let published = match precondition {
-            Some(policy) => {
+        let hash = digest(data);
+        let published = match (expected.active_precondition(), precondition) {
+            (Some(current), policy) => {
                 client
-                    .reload_if_current_with_policy(expected.generation, digest(data), policy)
+                    .reload_if_active_config(expected.generation, hash.clone(), current, policy)
                     .await
             }
-            None => {
+            (None, Some(policy)) => {
                 client
-                    .reload_if_current(expected.generation, digest(data))
+                    .reload_if_current_with_policy(expected.generation, hash.clone(), policy)
+                    .await
+            }
+            (None, None) => {
+                client
+                    .reload_if_current(expected.generation, hash.clone())
                     .await
             }
         }
@@ -820,12 +1154,12 @@ impl Agent {
                 generation,
                 reason: Refusal::AuditUnavailable,
             },
+            gateaegis_core::Error::ActiveConfigChanged { .. } => {
+                InstallFailure::Other(IntegrityStop::Changed.into())
+            }
             _ => invalid("server rejected conditional reload").into(),
         })?;
-        let published_status = Live {
-            generation: published.generation,
-            policy: expected.policy.clone(),
-        };
+        let published_status = expected.with_publication(published.generation, hash);
         self.verify(client, &published_status).await?;
         Ok(published.generation)
     }
@@ -837,12 +1171,15 @@ impl Agent {
         }
         let current = read(&self.cfg)?;
         let disk = digest(&current);
-        if disk != j.target.config_digest()? && disk != j.previous_sha256 {
-            return Err(invalid("refusing to overwrite unmanaged edits"));
-        }
         let observed = active(client).await?;
+        let managed = self
+            .verify_restore_source(client, j, &observed, &disk)
+            .await?;
+        if disk != j.target.config_digest()? && disk != j.previous_sha256 {
+            return Err(IntegrityStop::Disk.into());
+        }
         let generation = observed.generation;
-        let settled_restart = j.result.is_some() && is_same_policy_startup(j, &observed);
+        let settled_restart = j.result.is_some() && is_same_config_startup(j, &observed);
         if !settled_restart && observed.policy != j.policy {
             return Err(invalid(
                 "refusing to roll back under a different signed policy or instance",
@@ -854,20 +1191,31 @@ impl Agent {
         {
             return Err(invalid("refusing to roll back an unexpected generation"));
         }
-        if j.result == Some(false) {
+        if observed.source.is_some()
+            && !settled_restart
+            && j.instance.as_deref() != observed.instance()
+        {
+            return Err(IntegrityStop::Changed.into());
+        }
+        if j.result == Some(false) || (j.result.is_none() && managed && disk == j.previous_sha256) {
             if disk != j.previous_sha256 {
-                return Err(invalid("restored configuration drift"));
+                return Err(IntegrityStop::Disk.into());
             }
             self.verify(client, &observed).await?;
             return Ok(observed);
         }
         if j.result == Some(true) && disk != j.target.config_digest()? {
-            return Err(invalid("deployed configuration drift"));
+            return Err(IntegrityStop::Disk.into());
         }
         let pending = Journal {
             generation,
             result: None,
             policy: observed.policy.clone(),
+            instance: observed.instance().map(str::to_owned),
+            pending: observed.active_precondition().map(|live| PendingSwitch {
+                from: live.sha256,
+                to: j.previous_sha256.clone(),
+            }),
             ..j.clone()
         };
         save(&self.journal, &pending)?;
@@ -875,10 +1223,7 @@ impl Agent {
         // response can also leave its successor live. Re-publish the backup
         // conditionally so the running and on-disk versions converge.
         match self.install(client, &observed, &disk, &bytes, None).await {
-            Ok(generation) => Ok(Live {
-                generation,
-                ..observed
-            }),
+            Ok(generation) => Ok(observed.with_publication(generation, j.previous_sha256.clone())),
             Err(error) => {
                 if let InstallFailure::Refused {
                     generation: rejected,
@@ -900,6 +1245,49 @@ impl Agent {
         }
     }
 
+    /// Return whether the backup is already running. One generation ahead is
+    /// recoverable only when both the recorded publication and its disk file match.
+    async fn verify_restore_source(
+        &self,
+        client: &AdminClient,
+        j: &Journal,
+        observed: &Live,
+        disk: &str,
+    ) -> io::Result<bool> {
+        if observed.source.is_none() && self.allow_legacy_server {
+            if j.instance.is_some() {
+                return Err(IntegrityStop::Unavailable.into());
+            }
+            return Ok(false);
+        }
+        let expected = if j.result.is_some() {
+            j.settled_digest()?
+        } else {
+            let Some(pending) = &j.pending else {
+                return Err(IntegrityStop::Unavailable.into());
+            };
+            if j.instance.as_deref() != observed.instance() || j.instance.is_none() {
+                return Err(IntegrityStop::Changed.into());
+            }
+            if observed.generation == j.generation {
+                &pending.from
+            } else if Some(observed.generation) == j.generation.checked_add(1) {
+                self.require_config(client, observed, &pending.to).await?;
+                if disk != pending.to {
+                    // The journaled TOML matches the running successor. Only the
+                    // file on disk drifted, and replacing it would hide the edit.
+                    self.audit_config_check(client, observed, disk).await;
+                    return Err(IntegrityStop::Disk.into());
+                }
+                &pending.to
+            } else {
+                return Err(IntegrityStop::Changed.into());
+            }
+        };
+        self.require_config(client, observed, expected).await?;
+        Ok(expected == j.previous_sha256)
+    }
+
     async fn restore_rejected_candidate(
         &self,
         client: &AdminClient,
@@ -908,47 +1296,75 @@ impl Agent {
         staged_sha256: &str,
         previous_bytes: &[u8],
     ) -> io::Result<()> {
-        if rejected_generation != expected.generation || active(client).await? != *expected {
-            return Err(invalid(
-                "active server changed after publication was refused",
-            ));
+        if rejected_generation != expected.generation {
+            return Err(IntegrityStop::Changed.into());
         }
+        self.expect_live(client, expected).await?;
         // The authenticated rejection confirms no publication. Restore only the staged file.
         let disk = digest(&read(&self.cfg)?);
         if disk != digest(previous_bytes) {
             if disk != staged_sha256 {
-                return Err(invalid("refusing to overwrite unmanaged edits"));
+                return Err(IntegrityStop::Disk.into());
             }
             atomic(&self.cfg, previous_bytes)?;
         }
-        if active(client).await? != *expected {
-            return Err(invalid(
-                "active server changed while restoring rejected file",
-            ));
-        }
-        Ok(())
+        self.expect_live(client, expected).await
     }
 
     #[cfg(test)]
     async fn reconcile(&self, t: &Target) -> io::Result<u64> {
-        self.reconcile_observed(t, &mut None).await
+        self.reconcile_observed(t, &mut Observation::default())
+            .await
     }
 
     async fn reconcile_observed(
         &self,
         t: &Target,
-        observation: &mut Option<Live>,
+        observation: &mut Observation,
     ) -> io::Result<u64> {
         let journal: Option<Journal> = optional(&self.journal)?;
-        let existing = read(&self.cfg)?;
-        let client = Self::client(&existing)?;
+        let existing = read(&self.cfg).map_err(|_| IntegrityStop::Unavailable)?;
+        let client = Self::client(&existing).map_err(|_| IntegrityStop::Unavailable)?;
         let observed = active(&client).await?;
+        observation.live = Some(observed.clone());
         let result = self
             .apply_target(&client, &observed, &existing, t, journal)
             .await;
-        if observed.policy.is_some() || t.expected_policy.is_some() {
-            // Compensation can advance the generation even when deployment failed.
-            *observation = active(&client).await.ok();
+        // Report the state after settlement; compensation may have advanced the generation.
+        let latest = active(&client).await;
+        if let Ok(live) = &latest {
+            observation.live = Some(live.clone());
+            let journal: Option<Journal> = optional(&self.journal)?;
+            let baseline;
+            let expected = match &journal {
+                Some(j) if j.result.is_some() => j.settled_digest()?,
+                Some(j) => j
+                    .pending
+                    .as_ref()
+                    .map_or(j.previous_sha256.as_str(), |switch| {
+                        if j.generation == live.generation {
+                            &switch.from
+                        } else {
+                            &switch.to
+                        }
+                    }),
+                None => {
+                    baseline = digest(&existing);
+                    &baseline
+                }
+            };
+            observation.integrity = live.integrity(expected);
+            if let Ok(generation) = result {
+                self.require_config(&client, live, expected).await?;
+                if live.generation != generation
+                    || live.instance() != observed.instance()
+                    || live.policy != observed.policy
+                {
+                    return Err(IntegrityStop::Changed.into());
+                }
+            }
+        } else if result.is_ok() {
+            return Err(IntegrityStop::Unavailable.into());
         }
         result
     }
@@ -960,22 +1376,17 @@ impl Agent {
         existing: &[u8],
         journal: &Journal,
     ) -> io::Result<()> {
-        let hash = if journal.target.rollback {
-            journal.previous_sha256.as_str()
-        } else {
-            journal.target.config_digest()?
-        };
+        let hash = journal.settled_digest()?;
+        self.require_config(client, observed, hash).await?;
         if digest(existing) != hash {
-            return Err(invalid("configuration drift"));
+            return Err(IntegrityStop::Disk.into());
         }
         if observed.policy != journal.policy && !continues_policy_stream(journal, observed) {
             return Err(invalid(
                 "signed policy changed outside the acknowledged policy stream",
             ));
         }
-        // This checks the disk digest, policy continuity and live health. An
-        // out-of-band reload can leave a healthy generation with different live
-        // configuration bytes. Observation alone grants no rollback authority.
+        // Observation alone grants no rollback authority.
         self.verify(client, observed).await
     }
 
@@ -987,6 +1398,9 @@ impl Agent {
         t: &Target,
         mut j: Journal,
     ) -> io::Result<Option<u64>> {
+        if j.instance.is_some() && observed.source.is_none() {
+            return Err(IntegrityStop::Unavailable.into());
+        }
         if j.target.revision > t.revision
             || (j.target.revision == t.revision
                 && (j.target.sha256 != t.sha256
@@ -999,14 +1413,18 @@ impl Agent {
             if j.target == *t && j.result == Some(true) {
                 self.verify_settled_observation(client, observed, existing, &j)
                     .await?;
-                if is_same_policy_startup(&j, observed) {
-                    j.generation = observed.generation;
-                    j.policy.clone_from(&observed.policy);
+                if is_same_config_startup(&j, observed) {
+                    j.bind(observed);
                     save(&self.journal, &j)?;
                 }
                 return Ok(Some(observed.generation));
             }
             if j.target == *t && j.result == Some(false) {
+                self.require_config(client, observed, &j.previous_sha256)
+                    .await?;
+                if digest(existing) != j.previous_sha256 {
+                    return Err(IntegrityStop::Disk.into());
+                }
                 return Err(j.refusal.map_or_else(
                     || invalid("node previously rejected release"),
                     io::Error::other,
@@ -1015,23 +1433,20 @@ impl Agent {
             // Recover an interrupted switch before doing anything else.
             // If the controller has advanced, the next poll starts its revision.
             let restored = self.restore(client, &j).await?;
-            j.generation = restored.generation;
-            j.policy = restored.policy;
+            j.bind(&restored);
             j.target.rollback = true;
             j.result = Some(true);
+            j.pending = None;
             save(&self.journal, &j)?;
             if j.target == *t {
                 return Ok(Some(j.generation));
             }
             return Err(invalid("interrupted deployment was rolled back"));
         }
-        let expected = if j.target.rollback || j.result == Some(false) {
-            j.previous_sha256.as_str()
-        } else {
-            j.target.config_digest()?
-        };
+        let expected = j.settled_digest()?;
+        self.require_config(client, observed, expected).await?;
         if digest(existing) != expected {
-            return Err(invalid("unmanaged edits since the previous release"));
+            return Err(IntegrityStop::Disk.into());
         }
         Ok(None)
     }
@@ -1046,6 +1461,9 @@ impl Agent {
     ) -> io::Result<u64> {
         let generation = observed.generation;
         let digest_expected = t.config_digest()?;
+        if t.requires_integrity() && observed.source.is_none() {
+            return Err(IntegrityStop::Unavailable.into());
+        }
         if let Some(journal) = journal
             && let Some(recovered) = self
                 .recover_journal(client, observed, existing, t, journal)
@@ -1053,20 +1471,23 @@ impl Agent {
         {
             return Ok(recovered);
         }
+        let previous_sha256 = digest(existing);
+        self.require_config(client, observed, &previous_sha256)
+            .await?;
+        let mut j = Journal {
+            target: t.clone(),
+            previous_sha256,
+            generation,
+            result: t.rollback.then_some(true),
+            policy: observed.policy.clone(),
+            refusal: None,
+            instance: observed.instance().map(str::to_owned),
+            pending: None,
+        };
         if t.rollback {
             // This node missed the entire wave. Keep the original config and
             // record the tombstone so a delayed apply cannot resurrect it.
-            save(
-                &self.journal,
-                &Journal {
-                    target: t.clone(),
-                    previous_sha256: digest(existing),
-                    generation,
-                    result: Some(true),
-                    policy: observed.policy.clone(),
-                    refusal: None,
-                },
-            )?;
+            save(&self.journal, &j)?;
             return Ok(generation);
         }
         if let Some(expected) = &t.expected_policy
@@ -1081,14 +1502,10 @@ impl Agent {
         if digest(&candidate) != digest_expected {
             return Err(invalid("candidate digest mismatch"));
         }
-        let mut j = Journal {
-            target: t.clone(),
-            previous_sha256: digest(existing),
-            generation,
-            result: None,
-            policy: observed.policy.clone(),
-            refusal: None,
-        };
+        j.pending = observed.source.as_ref().map(|_| PendingSwitch {
+            from: j.previous_sha256.clone(),
+            to: digest_expected.to_owned(),
+        });
         atomic(&self.backup, existing)?;
         save(&self.journal, &j)?;
         match self
@@ -1104,10 +1521,16 @@ impl Agent {
             Ok(next) => {
                 j.generation = next;
                 j.result = Some(true);
+                j.pending = None;
                 save(&self.journal, &j)?;
                 Ok(next)
             }
             Err(e) => {
+                if let InstallFailure::Other(error) = &e
+                    && is_integrity_stop(error)
+                {
+                    return Err(e.into_io());
+                }
                 if let InstallFailure::Refused { generation, reason } = &e {
                     self.restore_rejected_candidate(
                         client,
@@ -1120,10 +1543,10 @@ impl Agent {
                     j.refusal = Some(*reason);
                 } else {
                     let restored = self.restore(client, &j).await?;
-                    j.generation = restored.generation;
-                    j.policy = restored.policy;
+                    j.bind(&restored);
                 }
                 j.result = Some(false);
+                j.pending = None;
                 save(&self.journal, &j)?;
                 Err(e.into_io())
             }
@@ -1133,46 +1556,52 @@ impl Agent {
     async fn sync(&self, once: bool) -> io::Result<()> {
         let _lock = lock(sidecar(&self.cfg, ".fleet.lock"))?;
         let mut seen: Option<Target> = None;
+        let mut observe_after = Instant::now();
         loop {
             let mailbox = desired(&self.store, &self.node);
             let pending = tokio::task::spawn_blocking(move || optional::<Target>(&mailbox)).await?;
             match pending {
-                Ok(Some(t)) if seen.as_ref() != Some(&t) => {
-                    let mut observed = None;
+                Ok(Some(t))
+                    if once || seen.as_ref() != Some(&t) || Instant::now() >= observe_after =>
+                {
+                    let mut observed = Observation::default();
                     let result = self.reconcile_observed(&t, &mut observed).await;
-                    let report_policy = observed.is_some() || t.expected_policy.is_some();
+                    let cause = result.as_ref().err().and_then(io::Error::get_ref);
+                    let stop = result.as_ref().err().and_then(integrity_stop);
+                    let integrity = match stop {
+                        Some(IntegrityStop::Mismatch) => Integrity::Mismatch,
+                        Some(IntegrityStop::Unavailable) => Integrity::Unavailable,
+                        _ => observed.integrity,
+                    };
                     let receipt = Receipt {
                         target: t.clone(),
                         generation: result.as_ref().ok().copied(),
                         ok: result.is_ok(),
-                        observed_generation: observed.as_ref().map(|status| status.generation),
-                        verified_policy: observed
-                            .and_then(|status| status.policy.map(|p| p.identity)),
-                        reason: result
+                        observed_generation: observed.live.as_ref().map(|status| status.generation),
+                        observed_instance: observed
+                            .live
                             .as_ref()
-                            .err()
-                            .filter(|_| report_policy)
-                            .map(|error| {
-                                error
-                                    .get_ref()
-                                    .and_then(|cause| cause.downcast_ref::<Refusal>())
-                                    .map_or("fleet_reconciliation_failed", |refusal| refusal.code())
-                                    .to_owned()
-                            }),
+                            .and_then(Live::instance)
+                            .map(str::to_owned),
+                        integrity,
+                        verified_policy: observed
+                            .live
+                            .and_then(|status| status.policy.map(|p| p.identity)),
+                        reason: result.is_err().then(|| {
+                            stop.map(IntegrityStop::reason)
+                                .or_else(|| {
+                                    cause
+                                        .and_then(|cause| cause.downcast_ref::<Refusal>())
+                                        .map(|refusal| refusal.code())
+                                })
+                                .unwrap_or("fleet_reconciliation_failed")
+                                .to_owned()
+                        }),
                     };
                     let ack_path = ack(&self.store, &self.node);
-                    let keep_ack = result.is_err()
-                        && optional::<Journal>(&self.journal)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|j| {
-                                j.target == t && j.result == Some(true) && j.policy.is_some()
-                            })
-                        && optional::<Receipt>(&ack_path)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|r| r.target == t && r.ok);
-                    let write = if keep_ack {
+                    let write = if optional::<Receipt>(&ack_path)
+                        .is_ok_and(|r| r.as_ref() == Some(&receipt))
+                    {
                         Ok(())
                     } else {
                         save(&ack_path, &receipt)
@@ -1181,15 +1610,12 @@ impl Agent {
                         write?;
                         return result.map(|_| ());
                     }
+                    seen = Some(t.clone());
+                    observe_after = Instant::now() + REOBSERVE;
                     match (write, result) {
-                        (Ok(()), Ok(_)) => seen = Some(t),
+                        (Ok(()), Ok(_)) => {}
                         (Err(e), _) | (_, Err(e)) => {
                             eprintln!("node {} failed revision {} ({e})", self.node, t.revision);
-                            if keep_ack {
-                                seen = Some(t);
-                            } else {
-                                sleep(Duration::from_secs(2)).await;
-                            }
                         }
                     }
                 }
@@ -1208,14 +1634,22 @@ impl Agent {
 
 async fn run(action: Action) -> io::Result<()> {
     match action {
-        Action::Deploy { store, plan } => deploy(&store, &plan).await,
-        Action::Rollback { store, revision } => {
+        Action::Deploy {
+            store,
+            plan,
+            allow_legacy_receipts,
+        } => deploy(&store, &plan, allow_legacy_receipts).await,
+        Action::Rollback {
+            store,
+            revision,
+            allow_legacy_receipts,
+        } => {
             let _lock = lock(store.join("controller.lock"))?;
             let release: Release = load(&current(&store))?;
             if release.revision != revision {
                 return Err(invalid("not the current fleet revision"));
             }
-            rollback(&store, &release).await
+            rollback(&store, &release, &release.nodes, allow_legacy_receipts).await
         }
         Action::Status { store } => {
             let release: Release = load(&current(&store))?;
@@ -1226,7 +1660,9 @@ async fn run(action: Action) -> io::Result<()> {
                 let want: Option<Target> = optional(&desired(&store, &id))?;
                 let got: Option<Receipt> = optional(&ack(&store, &id))?;
                 let accepted = got.as_ref().is_some_and(|r| {
-                    r.ok && Some(&r.target) == want.as_ref()
+                    r.ok && r.integrity == Integrity::Match
+                        && r.hold(false).is_none()
+                        && Some(&r.target) == want.as_ref()
                         && r.target.revision == release.revision
                 });
                 println!(
@@ -1247,6 +1683,7 @@ async fn run(action: Action) -> io::Result<()> {
             probe_body,
             healthy_seconds,
             once,
+            allow_legacy_server,
         } => {
             if !valid_id(&node)
                 || probe.is_some_and(|addr| !addr.ip().is_loopback())
@@ -1271,6 +1708,7 @@ async fn run(action: Action) -> io::Result<()> {
                     expected_body: probe_body,
                 }),
                 healthy_seconds,
+                allow_legacy_server,
             };
             if once {
                 return agent.sync(true).await;
@@ -1477,7 +1915,7 @@ content_type="text/plain"
             text.push_str("\n[server.access_log]\nredact_path = true\n");
         }
         fs::write(&cfg, &text)?;
-        let builder = ServerBuilder::new(parse(text.as_bytes())?).with_config_path(&cfg);
+        let builder = ServerBuilder::from_config_file(&cfg).map_err(io::Error::other)?;
         let builder = if let Some(policy) = policy {
             builder.with_aegis_policy(policy)
         } else {
@@ -1502,6 +1940,7 @@ content_type="text/plain"
             cfg,
             probe,
             healthy_seconds: 0,
+            allow_legacy_server: false,
         });
         Ok((agent, handle, text))
     }
@@ -1514,7 +1953,8 @@ content_type="text/plain"
         fs::create_dir(&dir.0)?;
         let (agent, server, original) = node(&dir.0, "a", None).await?;
         let client = Agent::client(original.as_bytes())?;
-        let generation = live(&client).await?;
+        let observed = active(&client).await?;
+        let generation = observed.generation;
         let next = original.replace("current", "next");
         let target = Target {
             revision: 1,
@@ -1529,16 +1969,18 @@ content_type="text/plain"
             result: None,
             policy: None,
             refusal: None,
+            instance: observed.instance().map(str::to_owned),
+            pending: Some(PendingSwitch {
+                from: digest(original.as_bytes()),
+                to: target.sha256.clone(),
+            }),
         };
         atomic(&agent.backup, original.as_bytes())?;
         save(&agent.journal, &journal)?;
         agent
             .install(
                 &client,
-                &Live {
-                    generation,
-                    policy: None,
-                },
+                &observed,
                 &journal.previous_sha256,
                 next.as_bytes(),
                 None,
@@ -1561,6 +2003,371 @@ content_type="text/plain"
         assert_eq!(fs::read_to_string(&agent.cfg)?, next);
         server.shutdown_gracefully().await.expect("shutdown");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_switch_keeps_staged_compensation_but_stops_on_disk_only_restore()
+    -> io::Result<()> {
+        for published in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let (agent, server, original) = node(dir.path(), "edge", None).await?;
+            let client = Agent::client(original.as_bytes())?;
+            let observed = active(&client).await?;
+            let next = original.replace("current", "candidate");
+            let target = Target::new(1, false, next.as_bytes(), None);
+            let previous_sha256 = digest(original.as_bytes());
+            let journal = Journal {
+                target: target.clone(),
+                previous_sha256: previous_sha256.clone(),
+                generation: observed.generation,
+                result: None,
+                policy: None,
+                refusal: None,
+                instance: observed.instance().map(str::to_owned),
+                pending: Some(PendingSwitch {
+                    from: previous_sha256,
+                    to: target.config_digest()?.to_owned(),
+                }),
+            };
+            atomic(&agent.backup, original.as_bytes())?;
+            save(&agent.journal, &journal)?;
+            atomic(&agent.cfg, next.as_bytes())?;
+            if published {
+                client
+                    .reload_if_active_config(
+                        observed.generation,
+                        target.config_digest()?.to_owned(),
+                        observed.active_precondition().expect("live identity"),
+                        None,
+                    )
+                    .await
+                    .map_err(io::Error::other)?;
+                atomic(&agent.cfg, original.as_bytes())?;
+            }
+            let state = read(&agent.journal)?;
+            let rollback = Target {
+                rollback: true,
+                ..target
+            };
+            if published {
+                let error = agent
+                    .reconcile(&rollback)
+                    .await
+                    .expect_err("disk-only restoration is drift");
+                assert!(is_integrity_stop(&error));
+                assert_eq!(read(&agent.journal)?, state);
+                assert_eq!(
+                    active(&client).await?.integrity(rollback.config_digest()?),
+                    Integrity::Match
+                );
+            } else {
+                let restored = agent.reconcile(&rollback).await?;
+                assert_eq!(active(&client).await?.generation, restored);
+                assert_eq!(
+                    active(&client).await?.integrity(&journal.previous_sha256),
+                    Integrity::Match
+                );
+                assert_eq!(load::<Journal>(&agent.journal)?.result, Some(true));
+            }
+            assert_eq!(fs::read_to_string(&agent.cfg)?, original);
+            server.shutdown_gracefully().await.expect("shutdown");
+        }
+        Ok(())
+    }
+
+    fn stage_test_target(agent: &Agent, revision: u64, bytes: &[u8]) -> io::Result<Target> {
+        let destination = payload(&agent.store, revision, &agent.node);
+        fs::create_dir(destination.parent().expect("payload directory"))?;
+        atomic(&destination, bytes)?;
+        Ok(Target::new(revision, false, bytes, None))
+    }
+
+    #[tokio::test]
+    async fn unsigned_settled_restart_rebinds_current_and_legacy_journals() -> io::Result<()> {
+        for legacy_journal in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let (mut agent, server, original) = node(dir.path(), "edge", None).await?;
+            Arc::get_mut(&mut agent).expect("exclusive fixture").probe = None;
+            let applied = original.replace("current", "candidate");
+            let target = stage_test_target(&agent, 1, applied.as_bytes())?;
+            let wanted = desired(&agent.store, &agent.node);
+            let receipt_path = ack(&agent.store, &agent.node);
+            save(&wanted, &target)?;
+            agent.sync(true).await?;
+            let mut settled: Journal = load(&agent.journal)?;
+            assert_eq!(settled.generation, 2);
+            assert!(settled.policy.is_none());
+            let first_instance = settled.instance.clone().expect("first startup instance");
+            if legacy_journal {
+                // Serialization omits the instance field, as before the integrity protocol.
+                settled.instance = None;
+                save(&agent.journal, &settled)?;
+            }
+            server
+                .shutdown_gracefully()
+                .await
+                .map_err(io::Error::other)?;
+            let restarted = ServerBuilder::from_config_file(&agent.cfg)
+                .map_err(io::Error::other)?
+                .build()
+                .map_err(io::Error::other)?
+                .start()
+                .await
+                .map_err(io::Error::other)?;
+            assert_eq!(restarted.current_generation(), 1);
+            agent.sync(true).await?;
+            let rebound: Journal = load(&agent.journal)?;
+            let receipt: Receipt = load(&receipt_path)?;
+            assert!(receipt.ok && receipt.integrity == Integrity::Match);
+            assert_eq!(receipt.observed_generation, Some(1));
+            assert_eq!(rebound.generation, 1);
+            assert!(
+                rebound
+                    .instance
+                    .as_deref()
+                    .is_some_and(|instance| instance != first_instance)
+            );
+            assert_eq!(receipt.observed_instance, rebound.instance);
+
+            save(
+                &wanted,
+                &Target {
+                    rollback: true,
+                    ..target
+                },
+            )?;
+            agent.sync(true).await?;
+            assert_eq!(restarted.current_generation(), 2);
+            assert!(read(&agent.cfg)?.as_slice().eq(original.as_bytes()));
+            let next = original.replace("current", "next release");
+            save(&wanted, &stage_test_target(&agent, 2, next.as_bytes())?)?;
+            agent.sync(true).await?;
+            let receipt: Receipt = load(&receipt_path)?;
+            assert!(receipt.ok && receipt.integrity == Integrity::Match);
+            assert_eq!(receipt.observed_generation, Some(3));
+            assert_eq!(receipt.observed_instance, rebound.instance);
+            assert!(read(&agent.cfg)?.as_slice().eq(next.as_bytes()));
+            restarted
+                .shutdown_gracefully()
+                .await
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_rollback_resumes_staging_and_lost_reply_but_refuses_disk_drift()
+    -> io::Result<()> {
+        for published in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let (agent, server, original) = node(dir.path(), "edge", None).await?;
+            let candidate = original.replace("current", "candidate");
+            let target = stage_test_target(&agent, 1, candidate.as_bytes())?;
+            assert_eq!(agent.reconcile(&target).await?, 2);
+            let client = Agent::client(original.as_bytes())?;
+            let deployed = active(&client).await?;
+            let mut pending: Journal = load(&agent.journal)?;
+            pending.result = None;
+            pending.pending = Some(PendingSwitch {
+                from: target.config_digest()?.to_owned(),
+                to: pending.previous_sha256.clone(),
+            });
+            save(&agent.journal, &pending)?;
+            atomic(&agent.cfg, original.as_bytes())?;
+            if published {
+                // Publish the rollback but leave the pending journal as after a lost reply.
+                client
+                    .reload_if_active_config(
+                        deployed.generation,
+                        pending.previous_sha256.clone(),
+                        deployed.active_precondition().expect("running candidate"),
+                        None,
+                    )
+                    .await
+                    .map_err(io::Error::other)?;
+                atomic(&agent.cfg, candidate.as_bytes())?;
+            } else {
+                atomic(
+                    &agent.cfg,
+                    format!("# unmanaged edit\n{original}").as_bytes(),
+                )?;
+            }
+            let wanted = desired(&agent.store, &agent.node);
+            let receipt_path = ack(&agent.store, &agent.node);
+            let rollback = Target {
+                rollback: true,
+                ..target
+            };
+            save(&wanted, &rollback)?;
+            let before = read(&agent.journal)?;
+            let disk = read(&agent.cfg)?;
+            let error = agent
+                .sync(true)
+                .await
+                .expect_err("disk drift must stop rollback");
+            assert!(matches!(integrity_stop(&error), Some(IntegrityStop::Disk)));
+            let failed: Receipt = load(&receipt_path)?;
+            assert!(!failed.ok && failed.integrity == Integrity::Match);
+            assert_eq!(failed.reason.as_deref(), Some("configuration_disk_drift"));
+            assert!(read(&agent.journal)?.eq(&before));
+            assert!(read(&agent.cfg)?.eq(&disk));
+            assert_eq!(server.current_generation(), if published { 3 } else { 2 });
+
+            // Re-stage the authorized rollback file. Both persisted states now converge.
+            atomic(&agent.cfg, original.as_bytes())?;
+            agent.sync(true).await?;
+            let settled: Journal = load(&agent.journal)?;
+            assert!(
+                settled.target == rollback
+                    && settled.result == Some(true)
+                    && settled.pending.is_none()
+            );
+            assert_eq!(settled.generation, 3);
+            let receipt: Receipt = load(&receipt_path)?;
+            assert!(receipt.ok && receipt.integrity == Integrity::Match);
+            assert_eq!(receipt.observed_generation, Some(3));
+            assert_eq!(agent.reconcile(&rollback).await?, 3);
+            assert!(read(&agent.cfg)?.as_slice().eq(original.as_bytes()));
+            server
+                .shutdown_gracefully()
+                .await
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    fn write_plan(
+        store: &Path,
+        revision: u64,
+        nodes: &[&str],
+        config: &str,
+    ) -> io::Result<PathBuf> {
+        let plan = store.join("integrity-plan.toml");
+        let mut spec = format!("revision={revision}\ncanaries=1\nbatch=1\ntimeout_seconds=10\n");
+        for id in nodes {
+            use std::fmt::Write as _;
+            let candidate = format!("{id}-candidate.toml");
+            fs::write(
+                store.join(&candidate),
+                config.replace("current", "candidate"),
+            )?;
+            let _ = write!(spec, "[[nodes]]\nid='{id}'\ncandidate='{candidate}'\n");
+        }
+        fs::write(&plan, spec)?;
+        Ok(plan)
+    }
+
+    async fn wait_for_receipt(store: &Path, node: &str, integrity: Integrity) -> io::Result<()> {
+        timeout(Duration::from_secs(8), async {
+            loop {
+                if optional::<Receipt>(&ack(store, node))?.is_some_and(|r| r.integrity == integrity)
+                {
+                    return Ok::<_, io::Error>(());
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn controller_halts_on_canary_drift_during_later_wave_and_before_next_revision()
+    -> io::Result<()> {
+        for committed in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let store = dir.path();
+            let (agent, server, original) = node(store, "canary", None).await?;
+            let config = agent.cfg.clone();
+            let watcher = tokio::spawn(async move { agent.sync(false).await });
+            let members: &[&str] = if committed {
+                &["canary"]
+            } else {
+                &["canary", "second", "third"]
+            };
+            let plan = write_plan(store, 1, members, &original)?;
+            let controller = tokio::spawn({
+                let store = store.to_owned();
+                async move { deploy(&store, &plan, false).await }
+            });
+            wait_for_receipt(store, "canary", Integrity::Match).await?;
+            let controller = if committed {
+                controller.await??;
+                None
+            } else {
+                timeout(Duration::from_secs(8), async {
+                    while !desired(store, "second").exists() {
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await?;
+                Some(controller)
+            };
+            let approved = read(&config)?;
+            atomic(
+                &config,
+                original.replace("current", "outside Fleet").as_bytes(),
+            )?;
+            server
+                .reload_from_file(&config, false)
+                .await
+                .map_err(io::Error::other)?;
+            atomic(&config, &approved)?;
+            wait_for_receipt(store, "canary", Integrity::Mismatch).await?;
+            if committed {
+                let plan = write_plan(store, 2, &["canary", "second"], &original)?;
+                let error = deploy(store, &plan, false)
+                    .await
+                    .expect_err("prior receipt must hold the next release");
+                assert!(is_integrity_stop(&error));
+                assert!(!store.join("v2").exists());
+                assert!(!desired(store, "second").exists());
+            } else {
+                let outcome = controller.expect("uncommitted controller").await?;
+                assert!(is_integrity_stop(
+                    &outcome.expect_err("earlier wave drift must halt")
+                ));
+                assert!(!load::<Target>(&desired(store, "second"))?.rollback);
+            }
+            let release: Release = load(&current(store))?;
+            assert_eq!(
+                release.phase,
+                if committed {
+                    Phase::Committed
+                } else {
+                    Phase::Deploying
+                }
+            );
+            assert_eq!(release.issued, if committed { 1 } else { 2 });
+            assert!(!load::<Target>(&desired(store, "canary"))?.rollback);
+            assert!(!desired(store, "third").exists());
+            assert!(is_integrity_stop(
+                &rollback(store, &release, &release.nodes, false)
+                    .await
+                    .expect_err("rollback must wait for repair")
+            ));
+            watcher.abort();
+            let _ = watcher.await;
+            server.shutdown_gracefully().await.expect("shutdown");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn controller_distinguishes_legacy_receipts_from_verified_matches() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = Target::new(1, false, b"synthetic fixture", None);
+        let node = "edge".to_owned();
+        save(
+            &ack(dir.path(), &node),
+            &serde_json::json!({"target":target,"ok":true,"generation":2}),
+        )?;
+        let targets = [(node.clone(), target)];
+        let monitored = [node];
+        let err = wait_for_nodes(dir.path(), &targets, 0, &monitored, false)
+            .await
+            .expect_err("old acknowledgement lacks integrity");
+        assert!(is_integrity_stop(&err));
+        wait_for_nodes(dir.path(), &targets, 0, &monitored, true).await
     }
 
     #[tokio::test]
@@ -1688,10 +2495,10 @@ candidate="candidate-b.toml"
         let w2 = watch(second.clone());
         update(1, false)?;
         fs::write(store.join("candidate-b.toml"), "invalid")?;
-        assert!(deploy(store, &plan).await.is_err());
+        assert!(deploy(store, &plan, false).await.is_err());
         assert!(!store.join("v1").exists());
         update(1, false)?;
-        deploy(store, &plan).await?;
+        deploy(store, &plan, false).await?;
         assert_eq!(
             fs::read_to_string(&first.cfg)?,
             a.replace("current", "next")
@@ -1700,13 +2507,14 @@ candidate="candidate-b.toml"
             fs::read_to_string(&second.cfg)?,
             b.replace("current", "next")
         );
-        assert!(deploy(store, &plan).await.is_err());
-        rollback(store, &load(&current(store))?).await?;
+        assert!(deploy(store, &plan, false).await.is_err());
+        let release: Release = load(&current(store))?;
+        rollback(store, &release, &release.nodes, false).await?;
         assert_eq!(fs::read_to_string(&first.cfg)?, a);
         assert_eq!(fs::read_to_string(&second.cfg)?, b);
         let b_before = live(&Agent::client(b.as_bytes())?).await?;
         update(2, true)?;
-        assert!(deploy(store, &plan).await.is_err());
+        assert!(deploy(store, &plan, false).await.is_err());
         assert_eq!(live(&Agent::client(b.as_bytes())?).await?, b_before + 2);
         assert_eq!(load::<Release>(&current(store))?.phase, Phase::Reverted);
         for agent in [&first, &second] {
@@ -1727,7 +2535,7 @@ candidate="candidate-b.toml"
             store.join("candidate-a.toml"),
             a.replace("status=200", "status=503"),
         )?;
-        assert!(deploy(store, &plan).await.is_err());
+        assert!(deploy(store, &plan, false).await.is_err());
         let release: Release = load(&current(store))?;
         assert_eq!(release.phase, Phase::Reverted);
         assert_eq!(release.issued, 1);

@@ -31,8 +31,9 @@ gateaegis fleet rollback --store /srv/rollouts --revision 42
 
 The first nodes are canaries. Each wave waits for matching receipts before
 starting the next. The watcher checks local preflight, atomically replaces
-the file, asks the existing Admin API to verify generation and file SHA-256
-under its reload lock, and observes health for two seconds by default.
+the file, asks the Admin API to verify the running instance, generation and
+configuration as well as the candidate bytes under its reload lock, and observes
+health for two seconds by default.
 The optional probe sends plaintext HTTP/1.1 `GET /healthz` to a loopback
 listener. `--probe-host` names the expected virtual host and defaults to
 `localhost`. Configure an explicit `/healthz` route for that host and return
@@ -51,9 +52,17 @@ Each server evaluates a conditional reload with its locally configured Aegis Gua
 
 For signed policies, specify a node's `expected_policy` to require the approved identity during conditional reload. The node verifies the precondition on the server and publishes its observed signed identity and generation in the Fleet receipt. The signed-policy guide covers rollout, restart, and recovery. [Signed policy operations](signed-aegis-policy.md)
 
-To re-observe a completed signed deployment, Fleet checks the on-disk configuration digest against its journal, checks signed policy continuity (the same identity or a higher verified revision in the same stream), and verifies live health. The receipt reports the observed policy and generation. An out-of-band reload can change the live configuration while the on-disk digest still matches, so the receipt does not prove the running configuration has those bytes.
+Watchers periodically re-observe completed deployments. Fleet compares the
+approved TOML with the running generation and the file on disk. Signed nodes
+also check policy continuity, allowing the same verified policy or a higher
+verified revision in the same stream. For receipt fields, recovery and upgrade
+order, see [Fleet configuration integrity](fleet-integrity.md).
 
-A later observed generation leaves the journal's rollback binding intact. After a restart, Fleet can rebind a completed deployment to a fresh startup instance only at generation 1 with the exact same signed policy identity. That same startup condition allows automatic rollback of a settled deployment after restart. An interrupted switch still requires the original startup instance for automatic compensation.
+A later observed generation leaves the journal's rollback binding intact.
+After restart, Fleet can rebind a completed deployment at generation 1 with
+the same configuration bytes and, for signed nodes, the exact same verified
+policy identity. An interrupted switch requires the original startup instance
+for automatic compensation.
 
 Use a private shared directory with coherent reads, working cross-host
 exclusive file locks and atomic same-directory rename. Set restrictive ACLs,
@@ -64,7 +73,9 @@ independent reloads during a rollout. Provision enough space for retained
 versions. The store is polled by the watcher only. Standalone serving has no
 store dependency.
 
-A failed wave requests rollback for all issued nodes. Offline agents
+A normal rejected wave requests rollback for all issued nodes. An integrity
+stop suspends later waves and automatic rollback until an operator reconciles
+the affected nodes. Offline agents
 reconcile on reconnect. Inspect the JSON Lines status, including phase,
 issued flag, receipt and generation. Unissued nodes have a null acceptance.
 After an interrupted controller or incomplete rollback, restore connectivity,

@@ -1,5 +1,6 @@
 //! Segmented audit journal and offline maintenance.
 
+pub mod delivery;
 mod scan;
 mod storage;
 

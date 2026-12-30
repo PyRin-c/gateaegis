@@ -90,6 +90,7 @@ content_type = 'text/plain'
             backup: root.join("fleet-backup"),
             probe: None,
             healthy_seconds: 0,
+            allow_legacy_server: false,
         };
         Ok(Self {
             dir,
@@ -145,8 +146,8 @@ content_type = 'text/plain'
             self.state.clone(),
         )
         .map_err(io::Error::other)?;
-        ServerBuilder::new(parse(&read(&self.agent.cfg)?)?)
-            .with_config_path(&self.agent.cfg)
+        ServerBuilder::from_config_file(&self.agent.cfg)
+            .map_err(io::Error::other)?
             .with_signed_aegis_policy(policy)
             .build()
             .map_err(io::Error::other)?
@@ -419,12 +420,9 @@ async fn settled_signed_reobservation_does_not_authorize_rollback() -> io::Resul
             assert_eq!(server.current_generation(), 1);
         }
 
-        // An out-of-band reload can change the live config while the operator
-        // restores the acknowledged bytes on disk without another reload.
-        let unmanaged = fixture.config.replace("original", "out-of-band");
-        atomic(&fixture.agent.cfg, unmanaged.as_bytes())?;
+        // Reload the byte-identical file outside Fleet. Content still matches,
+        // but the later generation cannot acquire rollback authority.
         let reloaded = client.reload(false).await.map_err(io::Error::other)?;
-        atomic(&fixture.agent.cfg, &config)?;
         let live = active(&client).await?;
         assert_eq!(live.generation, reloaded.generation);
         assert_eq!(live.policy != deployed.policy, restart);
@@ -474,6 +472,102 @@ async fn settled_signed_reobservation_does_not_authorize_rollback() -> io::Resul
             .await
             .map_err(io::Error::other)?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn signed_live_drift_blocks_reobservation_rollback_and_next_release() -> io::Result<()> {
+    let fixture = NodeFixture::new("edge", None)?;
+    let server = fixture.start().await?;
+    let client = Agent::client(fixture.config.as_bytes())?;
+    let wanted = desired(&fixture.agent.store, &fixture.agent.node);
+    let ack_path = ack(&fixture.agent.store, &fixture.agent.node);
+    let target = fixture.target(1, fixture.identity.clone())?;
+    save(&wanted, &target)?;
+    fixture.agent.sync(true).await?;
+    let approved = read(&fixture.agent.cfg)?;
+    let state = read(&fixture.agent.journal)?;
+    let backup = read(&fixture.agent.backup)?;
+    let before = active(&client).await?;
+
+    let unmanaged = fixture
+        .config
+        .replace("original", "unmanaged-fixture-marker");
+    atomic(&fixture.agent.cfg, unmanaged.as_bytes())?;
+    let reloaded = server
+        .reload_from_signal(&fixture.agent.cfg)
+        .await
+        .map_err(io::Error::other)?;
+    atomic(&fixture.agent.cfg, &approved)?;
+    let drift = active(&client).await?;
+    assert_eq!(drift.generation, reloaded.generation);
+    assert_eq!(drift.instance(), before.instance());
+    assert!(matches!(
+        client.reload_if_active_config(
+            drift.generation,
+            digest(&approved),
+            before.active_precondition().expect("original config identity"),
+            drift.policy.clone(),
+        ).await,
+        Err(gateaegis_core::Error::ActiveConfigChanged { active_generation })
+            if active_generation == drift.generation
+    ));
+
+    let rollback = Target {
+        rollback: true,
+        ..target.clone()
+    };
+    let next = fixture.target(2, fixture.identity.clone())?;
+    for target in [target, rollback, next] {
+        save(&wanted, &target)?;
+        let error = fixture
+            .agent
+            .sync(true)
+            .await
+            .expect_err("drift must halt Fleet");
+        assert!(is_integrity_stop(&error));
+        let receipt: Receipt = load(&ack_path)?;
+        assert_eq!(receipt.target, target);
+        assert!(!receipt.ok);
+        assert_eq!(receipt.generation, None);
+        assert_eq!(receipt.integrity, Integrity::Mismatch);
+        assert_eq!(receipt.observed_generation, Some(drift.generation));
+        assert_eq!(receipt.observed_instance.as_deref(), drift.instance());
+        assert_eq!(receipt.reason.as_deref(), Some("active_config_mismatch"));
+        assert_eq!(receipt.verified_policy, Some(fixture.identity.clone()));
+        assert_eq!(read(&fixture.agent.cfg)?, approved);
+        assert_eq!(read(&fixture.agent.journal)?, state);
+        assert_eq!(read(&fixture.agent.backup)?, backup);
+        assert_eq!(active(&client).await?, drift);
+    }
+
+    server
+        .shutdown_gracefully()
+        .await
+        .map_err(io::Error::other)?;
+    audit_log::verify(&fixture.audit, &fixture.dir.path().join("audit-key"), None)?;
+    let audit = fs::read_to_string(&fixture.audit)?;
+    assert!(!audit.contains("unmanaged-fixture-marker"));
+    assert!(!audit.contains(&digest(unmanaged.as_bytes())));
+    assert!(!audit.contains(&digest(&approved)));
+    let records: Vec<_> = audit
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("audit record"))
+        .collect();
+    assert!(
+        records
+            .iter()
+            .any(|row| row["record"]["endpoint"] == "signal_reload"
+                && row["record"]["generation"] == drift.generation
+                && row["record"]["result"] == "succeeded")
+    );
+    assert!(
+        records
+            .iter()
+            .any(|row| row["record"]["reason"] == "active_config_mismatch"
+                && row["record"]["generation"] == drift.generation
+                && row["record"]["target_id"].as_str() == drift.instance())
+    );
     Ok(())
 }
 
@@ -542,7 +636,7 @@ async fn signed_fleet_canary_rolls_back_after_later_node_refuses() -> io::Result
         ),
     )?;
     tokio::select! {
-        result = deploy(store.path(), &plan) => assert!(result.is_err(), "later node rejects"),
+        result = deploy(store.path(), &plan, false) => assert!(result.is_err(), "later node rejects"),
         result = first.agent.sync(false) => return Err(result.err().unwrap_or_else(|| invalid("canary watcher stopped"))),
         result = second.agent.sync(false) => return Err(result.err().unwrap_or_else(|| invalid("later watcher stopped"))),
     }
@@ -572,8 +666,8 @@ async fn signed_fleet_canary_rolls_back_after_later_node_refuses() -> io::Result
 #[tokio::test]
 async fn pinned_unsigned_node_reports_the_observed_generation() -> io::Result<()> {
     let fixture = NodeFixture::new("edge", None)?;
-    let server = ServerBuilder::new(parse(fixture.config.as_bytes())?)
-        .with_config_path(&fixture.agent.cfg)
+    let server = ServerBuilder::from_config_file(&fixture.agent.cfg)
+        .map_err(io::Error::other)?
         .build()
         .map_err(io::Error::other)?
         .start()
@@ -659,6 +753,11 @@ async fn signed_fleet_does_not_resume_an_ambiguous_switch_after_restart() -> io:
         result: None,
         policy: original.policy.clone(),
         refusal: None,
+        instance: original.instance().map(str::to_owned),
+        pending: Some(PendingSwitch {
+            from: digest(fixture.config.as_bytes()),
+            to: target.config_digest()?.to_owned(),
+        }),
     };
     atomic(&fixture.agent.backup, fixture.config.as_bytes())?;
     save(&fixture.agent.journal, &journal)?;

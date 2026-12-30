@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -148,6 +148,31 @@ pub(super) struct History {
 }
 
 impl History {
+    pub(super) fn new(keys: &Keys, anchor: Head, pin: Option<Head>) -> Self {
+        let genesis = Head::default();
+        Self {
+            head: genesis,
+            key: keys.genesis,
+            used_keys: BTreeSet::from([keys.genesis]),
+            segments: Vec::new(),
+            first_ms: None,
+            seal_ms: None,
+            intents: Intents::default(),
+            anchor_found: anchor == genesis,
+            pin_found: pin.is_none() || pin == Some(genesis),
+        }
+    }
+
+    pub(super) fn require_pin(&self) -> io::Result<()> {
+        if self.pin_found {
+            Ok(())
+        } else {
+            Err(invalid_data(
+                "saved audit checkpoint is not in this journal",
+            ))
+        }
+    }
+
     pub(super) fn require_head(&self, anchor: Head) -> io::Result<()> {
         if self.head == anchor {
             Ok(())
@@ -169,13 +194,27 @@ impl History {
         anchor: Head,
         pin: Option<Head>,
     ) -> io::Result<()> {
+        self.read_records(file, keys, anchor, pin, ScanMode::Offline)
+    }
+
+    pub(super) fn read_records(
+        &mut self,
+        file: impl Read,
+        keys: &Keys,
+        anchor: Head,
+        pin: Option<Head>,
+        mode: ScanMode,
+    ) -> io::Result<()> {
         let mut reader = BufReader::new(file);
         let mut buffer = Vec::new();
         self.first_ms = None;
         self.seal_ms = None;
-        while let Some((head, value)) =
-            next_line(&mut reader, &mut buffer, self.head, keys.get(&self.key)?)?
-        {
+        while mode != ScanMode::ActivePrefix || self.head.sequence < anchor.sequence {
+            let Some((head, value)) =
+                next_line(&mut reader, &mut buffer, self.head, keys.get(&self.key)?)?
+            else {
+                break;
+            };
             if self.seal_ms.is_some() {
                 return Err(invalid_data(
                     "audit record follows a seal in the same segment",
@@ -191,7 +230,9 @@ impl History {
             match (record.version, record.kind) {
                 (1, None) => {
                     self.first_ms.get_or_insert(record.timestamp_ms);
-                    self.intents.observe(head.sequence, record)?;
+                    if mode == ScanMode::Offline {
+                        self.intents.observe(head.sequence, record)?;
+                    }
                 }
                 (2, Some("seal")) if self.first_ms.is_some() => {
                     self.seal_ms = Some(record.timestamp_ms);
@@ -218,6 +259,13 @@ impl History {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScanMode {
+    Offline,
+    Sealed,
+    ActivePrefix,
+}
+
 pub(super) fn scan(
     local: &Layout,
     archive: Option<&Layout>,
@@ -225,18 +273,7 @@ pub(super) fn scan(
     anchor: Head,
     pin: Option<Head>,
 ) -> io::Result<History> {
-    let genesis = Head::default();
-    let mut history = History {
-        head: genesis,
-        key: keys.genesis,
-        used_keys: BTreeSet::from([keys.genesis]),
-        segments: Vec::new(),
-        first_ms: None,
-        seal_ms: None,
-        intents: Intents::default(),
-        anchor_found: anchor == genesis,
-        pin_found: pin.is_none() || pin == Some(genesis),
-    };
+    let mut history = History::new(keys, anchor, pin);
     let mut local_segments = local.segments()?;
     let mut archived = archive
         .map(Layout::segments)
@@ -278,10 +315,6 @@ pub(super) fn scan(
         history.scan_file(storage::read_file(&active)?, keys, anchor, pin)?;
     }
     history.intents.finish_session();
-    if !history.pin_found {
-        return Err(invalid_data(
-            "saved audit checkpoint is not in this journal",
-        ));
-    }
+    history.require_pin()?;
     Ok(history)
 }

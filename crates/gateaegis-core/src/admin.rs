@@ -10,6 +10,8 @@
 //!
 //! Endpoints:
 //! - `GET /healthz`
+//! - `GET /config/active`
+//! - `POST /config/active`
 //! - `GET /metrics`
 //! - `GET /upstreams`
 //! - `POST /upstreams/mutate`
@@ -39,6 +41,7 @@ use zeroize::Zeroizing;
 use crate::Error;
 use crate::audit_log::{AuditActor, AuditEvent};
 use crate::cache::PurgeMode;
+pub use crate::config::config_digest;
 use crate::http_sec::mark_sensitive_headers;
 use crate::lb::{UpstreamMutationOp, UpstreamSummary};
 use crate::metrics::ServerMetrics;
@@ -49,8 +52,10 @@ const ADMIN_MAX_CONCURRENT_CONNS: usize = 16;
 const ADMIN_MAX_MUTATIONS: u16 = 16;
 const ADMIN_MAX_BODY_BYTES: usize = 64 * 1024;
 const RECEIPT_LOOKUP_PATH: &str = "/receipts/lookup";
+const ACTIVE_CONFIG_PATH: &str = "/config/active";
 const RECEIPT_LOOKUP_MAX_BODY_BYTES: usize = NUMBER_LEN + 64;
 const RECEIPT_NOT_FOUND: &str = r#"{"error":"unknown_or_expired"}"#;
+const UNKNOWN_ENDPOINT: &str = r#"{"error":"unknown admin endpoint"}"#;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -58,16 +63,6 @@ struct ReceiptLookupBody {
     number: String,
 }
 
-/// SHA-256 identity of a single-file configuration for conditional reloads.
-pub fn config_digest(data: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(64);
-    for byte in Sha256::digest(data) {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
 const ADMIN_CLIENT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const ADMIN_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const ADMIN_CONN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -94,6 +89,46 @@ struct ReloadRequestBody {
     expected_config_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected_policy: Option<crate::signed_policy::PolicyPrecondition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_active: Option<ActiveConfigPrecondition>,
+}
+
+/// Source identity guarding a conditional reload on the authenticated Admin transport.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveConfigPrecondition {
+    /// Opaque startup instance returned by the active configuration endpoint.
+    pub instance: String,
+    /// SHA-256 of the already running single-file configuration.
+    pub sha256: String,
+}
+
+impl ActiveConfigPrecondition {
+    fn is_valid(&self) -> bool {
+        valid_hex(&self.instance, 32) && valid_hex(&self.sha256, 64)
+    }
+}
+
+fn valid_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActiveConfigCheck {
+    sha256: String,
+    generation: u64,
+    instance: Option<String>,
+}
+
+pub(crate) struct ConditionalReload {
+    pub(crate) generation: u64,
+    pub(crate) digest: String,
+    pub(crate) policy: Option<crate::signed_policy::PolicyPrecondition>,
+    pub(crate) active_config: Option<ActiveConfigPrecondition>,
 }
 
 #[derive(Deserialize)]
@@ -130,6 +165,11 @@ fn reload_response_error(status: StatusCode, body: &[u8]) -> Error {
             }
             (StatusCode::UNPROCESSABLE_ENTITY, "aegis_policy_identity_changed") => {
                 return Error::PolicyIdentityChanged {
+                    active_generation: refusal.active_generation,
+                };
+            }
+            (StatusCode::UNPROCESSABLE_ENTITY, "active_config_changed") => {
+                return Error::ActiveConfigChanged {
                     active_generation: refusal.active_generation,
                 };
             }
@@ -193,6 +233,19 @@ pub struct AdminHealthz {
     /// Instance identifier for detecting restarts of a signed-policy server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_instance: Option<String>,
+}
+
+/// Single-snapshot observation on the authenticated Admin configuration route.
+/// Keep the digest private to the management plane.
+#[derive(Serialize, Deserialize)]
+pub struct AdminActiveConfig {
+    /// Generation and policy metadata from the same observation.
+    #[serde(flatten)]
+    pub health: AdminHealthz,
+    /// Restart-sensitive identifier. Absence makes the observation unverifiable.
+    pub instance: Option<String>,
+    /// SHA-256 of the exact applied TOML. Absence means there is no single-file source.
+    pub sha256: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -714,14 +767,21 @@ async fn serve_admin_io<S>(
     }
 }
 
-async fn handle_admin_request(
-    ctx: Arc<AdminContext>,
-    actor: AuditActor,
-    mut req: Request<hyper::body::Incoming>,
-) -> Response<Full<Bytes>> {
-    mark_sensitive_headers(req.headers_mut());
-    let (endpoint, operation, target, mutation) = match (req.method(), req.uri().path()) {
+fn audit_route(method: &Method, path: &str) -> (&'static str, &'static str, &'static str, bool) {
+    match (method, path) {
         (&Method::GET, "/healthz") => ("/healthz", "read_health", "server", false),
+        (&Method::GET, ACTIVE_CONFIG_PATH) => (
+            ACTIVE_CONFIG_PATH,
+            "observe_configuration",
+            "configuration",
+            false,
+        ),
+        (&Method::POST, ACTIVE_CONFIG_PATH) => (
+            ACTIVE_CONFIG_PATH,
+            "check_configuration",
+            "configuration",
+            true,
+        ),
         (&Method::GET, "/metrics") => ("/metrics", "read_metrics", "server", false),
         (&Method::GET, "/upstreams") => ("/upstreams", "list_upstreams", "upstreams", false),
         (&Method::POST, "/upstreams/mutate") => {
@@ -733,7 +793,16 @@ async fn handle_admin_request(
             (RECEIPT_LOOKUP_PATH, "lookup_receipt", "receipt", false)
         }
         _ => ("unknown", "unknown", "unknown", false),
-    };
+    }
+}
+
+async fn handle_admin_request(
+    ctx: Arc<AdminContext>,
+    actor: AuditActor,
+    mut req: Request<hyper::body::Incoming>,
+) -> Response<Full<Bytes>> {
+    mark_sensitive_headers(req.headers_mut());
+    let (endpoint, operation, target, mutation) = audit_route(req.method(), req.uri().path());
     let mut event = AuditEvent {
         actor,
         authentication: "os_endpoint",
@@ -781,7 +850,7 @@ async fn handle_admin_request(
                 StatusCode::UNAUTHORIZED,
                 r#"{"error":"missing or invalid admin bearer token"}"#,
             );
-            if req.uri().path() == RECEIPT_LOOKUP_PATH {
+            if matches!(req.uri().path(), RECEIPT_LOOKUP_PATH | ACTIVE_CONFIG_PATH) {
                 receipt_no_store(&mut response);
             }
             return response;
@@ -853,16 +922,18 @@ async fn dispatch_and_audit(
         "/upstreams" => handle_admin_list_upstreams(ctx),
         "/upstreams/mutate" => handle_admin_mutate_upstream(ctx, req, &mut event).await,
         "/reload" => handle_admin_reload(ctx, req, &mut event).await,
+        ACTIVE_CONFIG_PATH => {
+            let mut response = handle_active_config(ctx, req, &mut event).await;
+            receipt_no_store(&mut response);
+            response
+        }
         "/cache/purge" => handle_admin_purge(ctx, req, &mut event).await,
         RECEIPT_LOOKUP_PATH => {
             let mut response = handle_receipt_lookup(ctx, req).await;
             receipt_no_store(&mut response);
             response
         }
-        _ => admin_json_response(
-            StatusCode::NOT_FOUND,
-            r#"{"error":"unknown admin endpoint"}"#,
-        ),
+        _ => admin_json_response(StatusCode::NOT_FOUND, UNKNOWN_ENDPOINT),
     };
     if let Some(log) = &ctx.metrics.audit_log {
         if event.reason == "audit_unavailable" {
@@ -892,6 +963,67 @@ async fn dispatch_and_audit(
         }
     }
     response
+}
+
+async fn handle_active_config(
+    ctx: &AdminContext,
+    req: Request<hyper::body::Incoming>,
+    event: &mut AuditEvent,
+) -> Response<Full<Bytes>> {
+    if req.method() == Method::GET {
+        let active = ctx.controller.active_config();
+        event.generation = active.health.generation;
+        event.target_id.clone_from(&active.instance);
+        return admin_json_response(
+            StatusCode::OK,
+            serde_json::to_string(&active).unwrap_or_default(),
+        );
+    }
+    let Ok(collected) = Limited::new(req.into_body(), 256).collect().await else {
+        return admin_json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            r#"{"error":"invalid configuration check body"}"#,
+        );
+    };
+    let Ok(check) = serde_json::from_slice::<ActiveConfigCheck>(&collected.to_bytes()) else {
+        return admin_json_response(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"invalid configuration check"}"#,
+        );
+    };
+    if !valid_hex(&check.sha256, 64) {
+        return admin_json_response(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"invalid configuration check"}"#,
+        );
+    }
+    let active = ctx.controller.active_config();
+    event.generation = active.health.generation;
+    event.target_id.clone_from(&active.instance);
+    event.expected_generation = Some(check.generation);
+    if active.health.generation != check.generation || active.instance != check.instance {
+        event.result = "denied";
+        event.reason = "active_config_changed";
+        return admin_json_response(StatusCode::CONFLICT, r#"{"integrity":"unavailable"}"#);
+    }
+    match (active.instance, active.sha256) {
+        (Some(_), Some(sha256)) if sha256 == check.sha256 => {
+            admin_json_response(StatusCode::OK, r#"{"integrity":"match"}"#)
+        }
+        (Some(_), Some(_)) => {
+            event.result = "denied";
+            event.reason = "active_config_mismatch";
+            admin_json_response(StatusCode::CONFLICT, r#"{"integrity":"mismatch"}"#)
+        }
+        _ => {
+            event.result = "denied";
+            event.reason = "active_config_unavailable";
+            admin_json_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                r#"{"integrity":"unavailable"}"#,
+            )
+        }
+    }
 }
 
 async fn audit_intent(ctx: &AdminContext, event: &mut AuditEvent) -> bool {
@@ -976,6 +1108,7 @@ async fn handle_admin_reload(
             expected_generation: None,
             expected_config_sha256: None,
             expected_policy: None,
+            expected_active: None,
         }
     } else {
         match serde_json::from_slice(&bytes) {
@@ -1004,6 +1137,10 @@ async fn handle_admin_reload(
     if parsed.expected_generation.is_some() != parsed.expected_config_sha256.is_some()
         || (parsed.expected_policy.is_some() && parsed.expected_generation.is_none())
         || parsed
+            .expected_active
+            .as_ref()
+            .is_some_and(|active| parsed.expected_generation.is_none() || !active.is_valid())
+        || parsed
             .expected_policy
             .as_ref()
             .is_some_and(|policy| !policy.is_valid())
@@ -1023,9 +1160,12 @@ async fn handle_admin_reload(
             ctx.controller
                 .reload_if_current(
                     cfg_path,
-                    generation,
-                    hash,
-                    parsed.expected_policy,
+                    ConditionalReload {
+                        generation,
+                        digest: hash,
+                        policy: parsed.expected_policy,
+                        active_config: parsed.expected_active,
+                    },
                     force,
                     event,
                 )
@@ -1369,6 +1509,58 @@ impl AdminClient {
             .map_err(|err| Error::Admin(format!("decoding admin /healthz response: {err}")))
     }
 
+    /// Observes the running source on Admin. `None` denotes the legacy endpoint's HTTP 404.
+    pub async fn active_config(&self) -> Result<Option<AdminActiveConfig>, Error> {
+        let (status, body) = self
+            .send_request_raw(Method::GET, ACTIVE_CONFIG_PATH, None)
+            .await?;
+        if status == StatusCode::NOT_FOUND && body.as_ref() == UNKNOWN_ENDPOINT.as_bytes() {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(Error::Admin(format!(
+                "configuration observation returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+        let active: AdminActiveConfig = serde_json::from_slice(&body)
+            .map_err(|_| Error::Admin("invalid configuration observation".into()))?;
+        if active
+            .instance
+            .as_ref()
+            .is_some_and(|id| !valid_hex(id, 32))
+            || active
+                .sha256
+                .as_ref()
+                .is_some_and(|digest| !valid_hex(digest, 64))
+        {
+            return Err(Error::Admin("invalid configuration observation".into()));
+        }
+        Ok(Some(active))
+    }
+
+    /// Ask Admin to check the expected source and record any refusal in its audit journal.
+    pub async fn audit_config_check(
+        &self,
+        sha256: &str,
+        generation: u64,
+        instance: Option<&str>,
+    ) -> Result<(), Error> {
+        let payload = serde_json::to_vec(&ActiveConfigCheck {
+            sha256: sha256.to_owned(),
+            generation,
+            instance: instance.map(str::to_owned),
+        })
+        .map_err(|_| Error::Admin("could not encode configuration check".into()))?;
+        let (status, _) = self
+            .send_request_raw(Method::POST, ACTIVE_CONFIG_PATH, Some(Bytes::from(payload)))
+            .await?;
+        match status {
+            StatusCode::OK | StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY => Ok(()),
+            _ => Err(Error::Admin("configuration check audit unavailable".into())),
+        }
+    }
+
     /// Looks up one receipt through the protected admin endpoint. Expired, evicted,
     /// retired and unknown numbers all return `None`.
     pub async fn receipt(&self, number: &str) -> Result<Option<Receipt>, Error> {
@@ -1407,7 +1599,7 @@ impl AdminClient {
 
     /// Triggers an atomic zero-downtime reload via `POST /reload`.
     pub async fn reload(&self, force_ticket_rotation: bool) -> Result<ReloadOutcome, Error> {
-        self.reload_with_preconditions(force_ticket_rotation, None, None, None)
+        self.reload_with_preconditions(force_ticket_rotation, None, None, None, None)
             .await
     }
 
@@ -1418,7 +1610,7 @@ impl AdminClient {
         generation: u64,
         digest: String,
     ) -> Result<ReloadOutcome, Error> {
-        self.reload_with_preconditions(false, Some(generation), Some(digest), None)
+        self.reload_with_preconditions(false, Some(generation), Some(digest), None, None)
             .await
     }
 
@@ -1429,8 +1621,26 @@ impl AdminClient {
         digest: String,
         policy: crate::signed_policy::PolicyPrecondition,
     ) -> Result<ReloadOutcome, Error> {
-        self.reload_with_preconditions(false, Some(generation), Some(digest), Some(policy))
+        self.reload_with_preconditions(false, Some(generation), Some(digest), Some(policy), None)
             .await
+    }
+
+    /// Condition publication on the currently running TOML, its instance, and generation.
+    pub async fn reload_if_active_config(
+        &self,
+        generation: u64,
+        candidate_sha256: String,
+        current: ActiveConfigPrecondition,
+        policy: Option<crate::signed_policy::PolicyPrecondition>,
+    ) -> Result<ReloadOutcome, Error> {
+        self.reload_with_preconditions(
+            false,
+            Some(generation),
+            Some(candidate_sha256),
+            policy,
+            Some(current),
+        )
+        .await
     }
 
     async fn reload_with_preconditions(
@@ -1439,12 +1649,14 @@ impl AdminClient {
         expected_generation: Option<u64>,
         expected_config_sha256: Option<String>,
         expected_policy: Option<crate::signed_policy::PolicyPrecondition>,
+        expected_active: Option<ActiveConfigPrecondition>,
     ) -> Result<ReloadOutcome, Error> {
         let payload = serde_json::to_vec(&ReloadRequestBody {
             force_ticket_rotation,
             expected_generation,
             expected_config_sha256,
             expected_policy,
+            expected_active,
         })
         .map_err(|err| Error::Admin(format!("serializing admin /reload request: {err}")))?;
         let (status, body) = self
