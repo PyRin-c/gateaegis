@@ -1,0 +1,285 @@
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use gateaegis_core::audit_log::AuditLogConfig;
+use gateaegis_core::audit_log::delivery::{
+    Code, Delivery, Sink, StorageSettings, read_input, separate_credentials,
+};
+use gateaegis_tls::{TlsPolicySpec, build_tcp_client_config};
+use http::{HeaderValue, Request, Uri, header};
+use http_body_util::Full;
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
+use serde::Deserialize;
+use tokio::net::TcpStream;
+use tokio::runtime::Handle;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+use zeroize::Zeroizing;
+
+use super::AuditResult;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    storage: StorageSettings,
+    siem: Endpoint,
+    notification: Endpoint,
+    poll_seconds: u64,
+    max_retry_seconds: u64,
+    request_timeout_seconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Endpoint {
+    url: String,
+    bearer_token_file: PathBuf,
+    trust_bundle: PathBuf,
+}
+
+impl Settings {
+    fn load(path: &Path) -> AuditResult<Self> {
+        let invalid = || io::Error::other("invalid audit delivery settings");
+        let data = Zeroizing::new(read_input(path, 32 * 1024).map_err(|_| invalid())?);
+        let settings: Self = toml::from_str(std::str::from_utf8(&data).map_err(|_| invalid())?)
+            .map_err(|_| invalid())?;
+        if !(1..=3600).contains(&settings.poll_seconds)
+            || !(settings.poll_seconds..=3600).contains(&settings.max_retry_seconds)
+            || !(1..=60).contains(&settings.request_timeout_seconds)
+            || settings.siem.uri()? == settings.notification.uri()?
+        {
+            return Err(invalid().into());
+        }
+        Ok(settings)
+    }
+
+    fn inputs<'a>(&'a self, config: &'a Path, settings: &'a Path) -> [&'a Path; 6] {
+        [
+            config,
+            settings,
+            &self.siem.bearer_token_file,
+            &self.siem.trust_bundle,
+            &self.notification.bearer_token_file,
+            &self.notification.trust_bundle,
+        ]
+    }
+
+    fn binding(&self) -> String {
+        format!("{}\n{}", self.siem.url, self.notification.url)
+    }
+}
+
+impl Endpoint {
+    fn uri(&self) -> io::Result<Uri> {
+        let invalid = || io::Error::other("audit delivery requires a fixed HTTPS URL");
+        if self.url.len() > 2048 || self.url.contains(['@', '#', '?']) {
+            return Err(invalid());
+        }
+        let uri = self.url.parse::<Uri>().map_err(|_| invalid())?;
+        if uri.scheme_str() != Some("https") || uri.host().is_none() || !uri.path().starts_with('/')
+        {
+            return Err(invalid());
+        }
+        Ok(uri)
+    }
+
+    async fn post(&self, deadline: Duration, id: &str, data: &[u8]) -> Result<(), Code> {
+        if data.len() > 8192 {
+            return Err(Code::HttpUnavailable);
+        }
+        let uri = self.uri().map_err(|_| Code::HttpUnavailable)?;
+        let host = uri
+            .host()
+            .ok_or(Code::HttpUnavailable)?
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let server_name =
+            ServerName::try_from(host.to_owned()).map_err(|_| Code::HttpUnavailable)?;
+        let connection = self.connector()?;
+        let request = Request::post(uri.path())
+            .header(
+                header::HOST,
+                uri.authority().ok_or(Code::HttpUnavailable)?.as_str(),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, self.bearer()?)
+            .header(header::CONNECTION, "close")
+            .header("idempotency-key", id)
+            .body(Full::new(Bytes::copy_from_slice(data)))
+            .map_err(|_| Code::HttpUnavailable)?;
+        timeout(deadline, async {
+            let tcp = TcpStream::connect((host, uri.port_u16().unwrap_or(443)))
+                .await
+                .map_err(|_| Code::HttpUnavailable)?;
+            let tls = connection
+                .connect(server_name, tcp)
+                .await
+                .map_err(|_| Code::HttpUnavailable)?;
+            exchange(tls, request).await
+        })
+        .await
+        .map_err(|_| Code::HttpTimeout)?
+    }
+
+    fn bearer(&self) -> Result<HeaderValue, Code> {
+        let bytes = Zeroizing::new(
+            read_input(&self.bearer_token_file, 4096).map_err(|_| Code::HttpUnavailable)?,
+        );
+        let token = std::str::from_utf8(&bytes).map_err(|_| Code::HttpUnavailable)?;
+        let token = token.trim_end_matches(['\r', '\n']);
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte))
+        {
+            return Err(Code::HttpUnavailable);
+        }
+        let value = Zeroizing::new(format!("Bearer {token}"));
+        let mut header = HeaderValue::from_str(&value).map_err(|_| Code::HttpUnavailable)?;
+        header.set_sensitive(true);
+        Ok(header)
+    }
+
+    fn connector(&self) -> Result<TlsConnector, Code> {
+        let pem = Zeroizing::new(
+            read_input(&self.trust_bundle, 256 * 1024).map_err(|_| Code::HttpUnavailable)?,
+        );
+        let roots = CertificateDer::pem_slice_iter(&pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Code::HttpUnavailable)?;
+        if roots.is_empty() || roots.len() > 64 {
+            return Err(Code::HttpUnavailable);
+        }
+        let (tls, _) = build_tcp_client_config(
+            &TlsPolicySpec::default(),
+            &roots,
+            None,
+            vec![b"http/1.1".to_vec()],
+        )
+        .map_err(|_| Code::HttpUnavailable)?;
+        Ok(TlsConnector::from(Arc::new(tls)))
+    }
+}
+
+async fn exchange(
+    tls: tokio_rustls::client::TlsStream<TcpStream>,
+    request: Request<Full<Bytes>>,
+) -> Result<(), Code> {
+    let (mut client, connection) = http1::Builder::new()
+        .max_buf_size(16 * 1024)
+        .handshake(TokioIo::new(tls))
+        .await
+        .map_err(|_| Code::HttpUnavailable)?;
+    // Receivers acknowledge durable acceptance in their final response headers.
+    // Dropping the connection here avoids reading or retaining any response body.
+    let response = client.send_request(request);
+    tokio::pin!(response);
+    let response = tokio::select! {
+        biased;
+        result = &mut response => result,
+        _ = connection => response.await,
+    };
+    let status = response.map_err(|_| Code::HttpUnavailable)?.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(Code::HttpRejected)
+    }
+}
+
+pub(super) fn status(
+    config: &AuditLogConfig,
+    config_path: &Path,
+    settings_path: &Path,
+) -> AuditResult<String> {
+    let settings = Settings::load(settings_path)?;
+    let report = Delivery::status(
+        config,
+        &settings.storage,
+        &settings.inputs(config_path, settings_path),
+        &settings.binding(),
+    )
+    .map_err(|_| {
+        io::Error::other("audit delivery status unavailable or settings disagree with the queue")
+    })?;
+    Ok(serde_json::to_string_pretty(&report)?)
+}
+
+pub(super) fn run(
+    config: AuditLogConfig,
+    config_path: &Path,
+    settings_path: &Path,
+    once: bool,
+) -> AuditResult<String> {
+    let settings = Settings::load(settings_path)?;
+    separate_credentials(
+        &config,
+        [
+            &settings.siem.bearer_token_file,
+            &settings.notification.bearer_token_file,
+        ],
+        &[
+            config_path,
+            settings_path,
+            &settings.siem.trust_bundle,
+            &settings.notification.trust_bundle,
+        ],
+    )
+    .map_err(|_| {
+        io::Error::other(
+            "audit delivery credentials must be separate from journal and configuration files",
+        )
+    })?;
+    let inputs = settings.inputs(config_path, settings_path);
+    let mut delivery = Delivery::open(
+        config,
+        settings.storage.clone(),
+        &inputs,
+        &settings.binding(),
+    )
+    .map_err(|_| {
+        io::Error::other(
+            "audit delivery queue unavailable, already in use, or settings disagree with the queue",
+        )
+    })?;
+    let interval = Duration::from_secs(settings.poll_seconds);
+    let ceiling = Duration::from_secs(settings.max_retry_seconds);
+    let deadline = Duration::from_secs(settings.request_timeout_seconds);
+    let runtime = Handle::current();
+    tokio::task::block_in_place(|| {
+        let mut delay = interval;
+        loop {
+            let report = delivery
+                .poll(|sink, id, data| {
+                    let endpoint = match sink {
+                        Sink::Siem => &settings.siem,
+                        Sink::Notification => &settings.notification,
+                    };
+                    runtime.block_on(endpoint.post(deadline, id, data))
+                })
+                .map_err(|_| io::Error::other("audit delivery status could not be persisted"))?;
+            let output = serde_json::to_string(report)?;
+            if once {
+                if report.degraded() {
+                    println!("{output}");
+                    return Err(io::Error::other("audit delivery is degraded").into());
+                }
+                return Ok(output);
+            }
+            if report.degraded() {
+                eprintln!("{output}");
+            }
+            std::thread::sleep(if report.degraded() { delay } else { interval });
+            delay = if report.degraded() {
+                (delay * 2).min(ceiling)
+            } else {
+                interval
+            };
+        }
+    })
+}

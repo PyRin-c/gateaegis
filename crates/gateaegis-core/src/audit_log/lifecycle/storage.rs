@@ -129,27 +129,43 @@ impl Layout {
     }
 
     pub(super) fn segments(&self) -> io::Result<BTreeMap<u64, PathBuf>> {
-        let prefix = self.segment_prefix();
+        self.segments_bounded(usize::MAX)
+    }
+
+    pub(super) fn segments_bounded(&self, limit: usize) -> io::Result<BTreeMap<u64, PathBuf>> {
         let mut segments = BTreeMap::new();
         for entry in self.directory.read_dir()? {
             let entry = entry?;
             let name = entry.file_name();
-            let Some(number) = name
-                .to_str()
-                .and_then(|name| name.strip_prefix(&prefix))
-                .and_then(|name| name.strip_suffix(".jsonl"))
-            else {
-                continue;
-            };
-            let end = number
-                .parse::<u64>()
-                .map_err(|_| invalid_data("invalid audit segment name"))?;
-            if end == 0 || format!("{end:020}") != number {
-                return Err(invalid_data("invalid audit segment name"));
+            if let Some(end) = self.segment_end(&name)? {
+                if segments.len() >= limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::FileTooLarge,
+                        "audit segment inventory limit exceeded",
+                    ));
+                }
+                segments.insert(end, entry.path());
             }
-            segments.insert(end, entry.path());
         }
         Ok(segments)
+    }
+
+    pub(super) fn segment_end(&self, name: &std::ffi::OsStr) -> io::Result<Option<u64>> {
+        let prefix = self.segment_prefix();
+        let Some(number) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .and_then(|name| name.strip_suffix(".jsonl"))
+        else {
+            return Ok(None);
+        };
+        let end = number
+            .parse::<u64>()
+            .map_err(|_| invalid_data("invalid audit segment name"))?;
+        if end == 0 || format!("{end:020}") != number {
+            return Err(invalid_data("invalid audit segment name"));
+        }
+        Ok(Some(end))
     }
 }
 
@@ -166,8 +182,17 @@ pub(super) fn checkpoint(path: &Path) -> io::Result<Head> {
 /// Publish a complete, synced file. Non-replacing writes protect recovery sources
 /// and exports even if a destination appears during the operation.
 pub(super) fn publish(path: &Path, source: &mut impl Read, replace: bool) -> io::Result<()> {
+    publish_prefixed(path, source, replace, ".audit-tmp-")
+}
+
+pub(super) fn publish_prefixed(
+    path: &Path,
+    source: &mut impl Read,
+    replace: bool,
+    prefix: &str,
+) -> io::Result<()> {
     let mut temp = tempfile::Builder::new()
-        .prefix(".audit-tmp-")
+        .prefix(prefix)
         .tempfile_in(parent(path))?;
     io::copy(source, temp.as_file_mut())?;
     temp.as_file_mut().flush()?;

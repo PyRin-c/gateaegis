@@ -14,6 +14,7 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 mod lifecycle;
+pub use lifecycle::delivery;
 pub use lifecycle::{
     AuditLifecycleConfig, AuditStatus, archive, backup, export_checkpoint, initialize, inspect,
     reconcile_checkpoint, restore, rotate_key, verify_lifecycle,

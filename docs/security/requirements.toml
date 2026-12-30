@@ -367,3 +367,25 @@ tests = [
 evidence = "cargo test --workspace --all-targets --locked"
 scope = "NG-2 through NG-4. Declarative HTTP settings and local loopback evidence. Operators verify source nginx behavior and protect the baseline, policy and provisioned assets."
 verification = "cargo-tests"
+
+[[requirements]]
+id = "SEC-016"
+title = "Independent managed audit delivery"
+status = "implemented"
+control = "Verify checkpoint-committed sealed audit history before staging. Keep bounded durable pending data until independent mounted storage and the verified HTTPS SIEM acknowledge it. Compare recovered and retained copies against the source chain, report missing or inconsistent history, and persist incident notifications through restart and acknowledgement."
+implementation = [
+  "crates/gateaegis-core/src/audit_log/lifecycle/delivery.rs",
+  "crates/gateaegis-core/src/audit_log/lifecycle/delivery/source.rs",
+  "crates/gateaegis-core/src/audit_log/lifecycle/delivery/spool.rs",
+  "crates/gateaegis-core/src/audit_log/lifecycle/delivery/destination.rs",
+  "crates/gateaegis/src/audit.rs",
+  "crates/gateaegis/src/audit/delivery.rs",
+]
+tests = [
+  "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::delivery_verifies_live_rotations_and_ignores_uncommitted_tail",
+  "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::delivery_queue_survives_capacity_and_archive_handoff",
+  "crates/gateaegis/tests/audit_delivery_cli.rs::audit_delivery_cli_retries_tls_storage_and_persisted_incident",
+]
+evidence = "cargo test --workspace --all-targets --locked"
+scope = "Temporary managed journals and archive, synthetic verification keys, a local stand-in for mounted storage and a loopback HTTPS receiver. Operators validate remote mount identity and durability, separate administrative access, receiver acceptance, and recovery."
+verification = "cargo-tests"
