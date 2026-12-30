@@ -1,6 +1,6 @@
 # GateAegis の運用と nginx からの段階移行
 
-[設定辞書](configuration_ja.md) · [検証コマンドと初回実測](rehearsal_ja.md) · [設定例](../../examples/operations/gateaegis.toml)
+[ドキュメント一覧](../README_ja.md) · [ローカル起動と転送](cli_ja.md) · [設定辞書](configuration_ja.md) · [検証コマンドと初回実測](rehearsal_ja.md) · [設定例](../../examples/operations/gateaegis.toml)
 
 [P2 サイト別切替判定とチェックリスト](nginx-p2_ja.md)
 

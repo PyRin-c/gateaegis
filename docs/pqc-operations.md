@@ -65,3 +65,7 @@ Offer counters depend on ClientHello observation (`enable_ja4`). A zero count
 may reflect disabled collection. Negotiation counts span all generations
 since counter reset. Record two snapshots over a representative window and
 compare the deltas before deciding whether to remove fallback.
+
+---
+
+**English** | [日本語](pqc-operations_ja.md) · [Documentation](README.md) · [Production configuration](../examples/gateaegis.production.toml)

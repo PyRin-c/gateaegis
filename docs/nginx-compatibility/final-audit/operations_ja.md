@@ -123,7 +123,7 @@
 - **証拠区分**: **静的所見（コード・資料照合）**。ホットリロード実機挙動の検証は別担当の範囲（本担当では未実行）。
 - **ソースパスと行・関数**:
   - [crates/gateaegis-core/src/server.rs](../../../crates/gateaegis-core/src/server.rs#L410-L437)（`ServerBuilder::build`）、[L2860-L2976](../../../crates/gateaegis-core/src/server.rs#L2860-L2976)（`reload_checked`）、[L4325-L4341](../../../crates/gateaegis-core/src/server.rs#L4325-L4341)（`run`）
-  - [README_ja.md](../../../README_ja.md#L28)、[docs/operations/configuration_ja.md](../../operations/configuration_ja.md#L9-L20)
+  - [監査時点の README_ja.md](https://github.com/PyRin-c/gateaegis/blob/b16a8766921dc6ee4eb9c5fdbe040150003728de/README_ja.md#L26-L31)、[docs/operations/configuration_ja.md](../../operations/configuration_ja.md#L9-L20)
 - **入力・適用条件**:
   1. Unix 環境で既存 `[[listeners]]` の `unix_bind` または `unix_mode` のみを変更してホットリロード（`gateaegis reload`／`SIGHUP`／`fleet`）を行う場合。
   2. `README_ja.md:28` または `docs/operations/configuration_ja.md` の一覧のみを参照してリロード可否を判断する場合。

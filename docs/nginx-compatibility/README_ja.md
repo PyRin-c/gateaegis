@@ -1,6 +1,6 @@
 # GateAegis は nginx をどこまで置き換えられるか
 
-以下は最初の互換性監査です。P0・P1 修正後の比較、旧設定の互換性、残る手動移行と未検証範囲は [P1 最終受入報告](P1_final_ja.md) を参照してください。
+**この記事は初回監査の記録です。** 現在の移行作業は[段階移行ガイド](../operations/README_ja.md)から始めてください。修正前後の差は[検証記録の一覧](#検証記録の一覧)と[最終監査後の受入結果](final-audit/acceptance_ja.md)で確認できます。
 
 P2 の特殊機能を使うサイトは、[提供範囲案](P2_scope_ja.md)、[修正後の実測と残る差](P2_final_ja.md)、[運用上の切替判定](../operations/nginx-p2_ja.md) を参照してください。
 
@@ -214,3 +214,16 @@ python3 scripts/capacity_test.py --gateaegis-bin target/debug/gateaegis \
 | P2 | mail、DAV、SSI、特殊フィルター、外部モジュールの提供範囲を決める | 必要な依存機能ごとに標準実装・外部委譲・非対応を公開。非対応機能を利用中のサイトは切替対象から除外 |
 
 **切替の最低条件** は、利用中の設定がすべて説明できること、未合意の応答差が残らないこと、障害時に元の系へ戻せること。サイトごとに判定し、結果を段階配布に反映する。
+
+## 検証記録の一覧
+
+以下の記録はそれぞれ対象コミットと検証範囲が異なります。修正の経緯を調べるときは左から順に、残る差を調べるときは右端の報告から読んでください。
+
+| 段階 | 修正前・調査範囲 | 修正途中の記録 | 追加修正後の確認 |
+| --- | --- | --- | --- |
+| P0 転送先と応答 | [初期実測](P0_baseline_ja.md) | [初回修正](P0_after_ja.md) · [受入](P0_final_ja.md) · [設計再点検](P0_design_review_ja.md) | [末尾スラッシュの再検証](P0_slash_acceptance_ja.md) |
+| P1 バッファと旧設定 | [初期実測](P1_baseline_ja.md) | [統合時の受入](P1_acceptance_ja.md) | [旧 TOML の互換性と再変換](P1_final_ja.md) |
+| P2 個別機能 | [対象範囲](P2_scope_ja.md) · [移行検証](P2_migration_ja.md) | [補足実測](p2-migration-supplement_ja.md) | [最終受入と未検証範囲](P2_final_ja.md) |
+| 最終監査 | [監査概要](final-audit/README_ja.md) | [コード](final-audit/code_ja.md) · [実行時の挙動](final-audit/runtime_ja.md) · [運用と文書](final-audit/operations_ja.md) | [追加ケースの受入](final-audit/acceptance_ja.md) |
+
+[ドキュメント一覧](../README_ja.md) · [サイト別の切替判定](../operations/nginx-p2_ja.md) · [実応答の比較](../nginx-parity_ja.md)

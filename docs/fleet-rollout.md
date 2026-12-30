@@ -98,3 +98,7 @@ Keep the local journal and backup through recovery. An unexpected generation
 or edited configuration requires operator reconciliation. Locks release on
 process exit. Filesystem stalls can delay polling and shutdown. This is a
 single-controller rollout protocol with local compensation and no quorum.
+
+---
+
+**English** | [日本語](fleet-rollout_ja.md) · [Documentation](README.md) · [Watcher health and configuration integrity](fleet-integrity.md)

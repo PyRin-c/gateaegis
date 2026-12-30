@@ -50,3 +50,7 @@ Aegis Guard records its decisions in the configured audit journal with operation
 JSON, Combined, and custom HTTP access logs emit path-only `request_uri` and `uri`, including early rejections. Referer values appear as `[redacted]` when present. Credential headers, cookies, JWTs, cache purge keys, request bodies, and raw authentication or audit errors are excluded from the structured logs. The custom format has a fixed variable list. Request-header and query variables outside that list do not expand. Logging masks leave the URI and headers used for routing, signature checks, and forwarding intact.
 
 If credentials or personal data can appear in URL path segments, set `redact_path = true` in `[server.access_log]`. This covers early rejections and route overrides. When an individual matched route enables redaction, it stays enabled through internal redirects. Path filters still use the normalized path before masking. Ordinary access fields such as the client IP, host, User-Agent, route ID, and verified SPIFFE identity can contain operational or personal data. Use restricted retention, avoid placing credentials in those fields, and keep operator diagnostics such as explicit configuration inspection output in a trusted terminal.
+
+---
+
+**English** | [日本語](security-logging_ja.md) · [Documentation](README.md) · [Audit journal operations](audit-lifecycle.md)
