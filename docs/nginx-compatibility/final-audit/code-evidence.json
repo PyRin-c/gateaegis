@@ -1,0 +1,620 @@
+{
+  "target_commit": "b16a8766921dc6ee4eb9c5fdbe040150003728de",
+  "binaries": {
+    "nginx": {
+      "sha256": "e531d16d9633f0fe7c8915d490a9c7cebc3521227d407d4eb1580ff39a4a3ae0",
+      "version": "nginx version: nginx/1.30.9"
+    },
+    "gateaegis": {
+      "sha256": "9739e960b2158b57b6bd783b3c095d23e40db371948c825a3b214c7d5fcaf9bf",
+      "version": "gateaegis 0.1.0-alpha.1"
+    }
+  },
+  "cases": {
+    "CODE-01a_server_rewrite_last_loop": {
+      "nginx_t_exit": 0,
+      "strict_migrate": {
+        "exit": 0,
+        "wrote_output": true,
+        "counts": {
+          "INFO": 0,
+          "WARN": 0,
+          "MANUAL": 0
+        },
+        "diagnostics": {
+          "INFO": [],
+          "WARN": [],
+          "MANUAL": []
+        }
+      },
+      "gateaegis_check_syntax_only_exit": 0,
+      "gateaegis_check_exit": 0,
+      "nginx_responses": [
+        {
+          "path": "/app/items",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/plain",
+          "body": "v2-ok"
+        }
+      ],
+      "gateaegis_responses": [
+        {
+          "path": "/app/items",
+          "host": "app.test",
+          "status": 500,
+          "content_type": "text/plain; charset=utf-8",
+          "body": "internal rewrite redirect cycle detected"
+        }
+      ]
+    },
+    "CODE-01b_server_rewrite_break_location": {
+      "nginx_t_exit": 0,
+      "strict_migrate": {
+        "exit": 0,
+        "wrote_output": true,
+        "counts": {
+          "INFO": 0,
+          "WARN": 0,
+          "MANUAL": 0
+        },
+        "diagnostics": {
+          "INFO": [],
+          "WARN": [],
+          "MANUAL": []
+        }
+      },
+      "gateaegis_check_syntax_only_exit": 0,
+      "gateaegis_check_exit": 0,
+      "nginx_responses": [
+        {
+          "path": "/old/page",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/plain",
+          "body": "new-route"
+        }
+      ],
+      "gateaegis_responses": [
+        {
+          "path": "/old/page",
+          "host": "app.test",
+          "status": 404,
+          "content_type": "text/plain; charset=utf-8",
+          "body": "not found"
+        }
+      ]
+    },
+    "CODE-01c_server_rewrite_before_location_acl": {
+      "nginx_t_exit": 0,
+      "strict_migrate": {
+        "exit": 0,
+        "wrote_output": true,
+        "counts": {
+          "INFO": 0,
+          "WARN": 0,
+          "MANUAL": 0
+        },
+        "diagnostics": {
+          "INFO": [],
+          "WARN": [],
+          "MANUAL": []
+        }
+      },
+      "gateaegis_check_syntax_only_exit": 0,
+      "gateaegis_check_exit": 0,
+      "nginx_responses": [
+        {
+          "path": "/legacy/item",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/plain",
+          "body": "v2-ok"
+        }
+      ],
+      "gateaegis_responses": [
+        {
+          "path": "/legacy/item",
+          "host": "app.test",
+          "status": 403,
+          "content_type": "text/plain; charset=utf-8",
+          "body": "access denied"
+        }
+      ]
+    },
+    "CODE-02_map_uri_with_rewrite_break": {
+      "nginx_t_exit": 0,
+      "strict_migrate": {
+        "exit": 0,
+        "wrote_output": true,
+        "counts": {
+          "INFO": 0,
+          "WARN": 0,
+          "MANUAL": 0
+        },
+        "diagnostics": {
+          "INFO": [],
+          "WARN": [],
+          "MANUAL": []
+        }
+      },
+      "gateaegis_check_syntax_only_exit": 0,
+      "gateaegis_check_exit": 0,
+      "nginx_responses": [
+        {
+          "path": "/entry",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/html",
+          "body": "rewritten\n"
+        },
+        {
+          "path": "/actual.html",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/html",
+          "body": "MARKER\n"
+        }
+      ],
+      "gateaegis_responses": [
+        {
+          "path": "/entry",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/html",
+          "body": "original\n"
+        },
+        {
+          "path": "/actual.html",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/html",
+          "body": "MARKER\n"
+        }
+      ]
+    },
+    "CODE-03a_error_page_index_fallbacks": {
+      "nginx_t_exit": 0,
+      "strict_migrate": {
+        "exit": 0,
+        "wrote_output": true,
+        "counts": {
+          "INFO": 0,
+          "WARN": 0,
+          "MANUAL": 0
+        },
+        "diagnostics": {
+          "INFO": [],
+          "WARN": [],
+          "MANUAL": []
+        }
+      },
+      "gateaegis_check_syntax_only_exit": 0,
+      "gateaegis_check_exit": 0,
+      "nginx_responses": [
+        {
+          "path": "/missing",
+          "host": "app.test",
+          "status": 404,
+          "content_type": "text/html",
+          "body": "app.test\n"
+        },
+        {
+          "path": "/err/",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/html",
+          "body": "app.test\n"
+        }
+      ],
+      "gateaegis_responses": [
+        {
+          "path": "/missing",
+          "host": "app.test",
+          "status": 404,
+          "content_type": "text/plain; charset=utf-8",
+          "body": "not found"
+        },
+        {
+          "path": "/err/",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/html",
+          "body": "app.test\n"
+        }
+      ]
+    },
+    "CODE-03b_error_page_target_vs_source_sub_filter": {
+      "nginx_t_exit": 0,
+      "strict_migrate": {
+        "exit": 0,
+        "wrote_output": true,
+        "counts": {
+          "INFO": 0,
+          "WARN": 0,
+          "MANUAL": 0
+        },
+        "diagnostics": {
+          "INFO": [],
+          "WARN": [],
+          "MANUAL": []
+        }
+      },
+      "gateaegis_check_syntax_only_exit": 0,
+      "gateaegis_check_exit": 0,
+      "nginx_responses": [
+        {
+          "path": "/from-plain/missing",
+          "host": "app.test",
+          "status": 404,
+          "content_type": "text/html",
+          "body": "TARGET=app.test\n"
+        },
+        {
+          "path": "/from-filtered/missing",
+          "host": "app.test",
+          "status": 404,
+          "content_type": "text/html",
+          "body": "PLAIN=SRC_TOKEN\n"
+        },
+        {
+          "path": "/err.html",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/html",
+          "body": "TARGET=app.test\n"
+        }
+      ],
+      "gateaegis_responses": [
+        {
+          "path": "/from-plain/missing",
+          "host": "app.test",
+          "status": 404,
+          "content_type": "text/html",
+          "body": "TARGET=ERR_HOST\n"
+        },
+        {
+          "path": "/from-filtered/missing",
+          "host": "app.test",
+          "status": 404,
+          "content_type": "text/html",
+          "body": "PLAIN=LEAKED_FROM_SOURCE_ROUTE\n"
+        },
+        {
+          "path": "/err.html",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/html",
+          "body": "TARGET=app.test\n"
+        }
+      ]
+    },
+    "CODE-03c_error_page_target_try_files": {
+      "nginx_t_exit": 0,
+      "strict_migrate": {
+        "exit": 0,
+        "wrote_output": true,
+        "counts": {
+          "INFO": 0,
+          "WARN": 0,
+          "MANUAL": 0
+        },
+        "diagnostics": {
+          "INFO": [],
+          "WARN": [],
+          "MANUAL": []
+        }
+      },
+      "gateaegis_check_syntax_only_exit": 0,
+      "gateaegis_check_exit": 0,
+      "nginx_responses": [
+        {
+          "path": "/unknown-route",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/html",
+          "body": "SPA_FALLBACK_OK\n"
+        },
+        {
+          "path": "/spa/missing",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/html",
+          "body": "SPA_FALLBACK_OK\n"
+        }
+      ],
+      "gateaegis_responses": [
+        {
+          "path": "/unknown-route",
+          "host": "app.test",
+          "status": 404,
+          "content_type": "text/plain; charset=utf-8",
+          "body": "not found"
+        },
+        {
+          "path": "/spa/missing",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/html",
+          "body": "SPA_FALLBACK_OK\n"
+        }
+      ]
+    },
+    "CODE-04_multiple_sub_filter_chaining": {
+      "nginx_t_exit": 0,
+      "strict_migrate": {
+        "exit": 0,
+        "wrote_output": true,
+        "counts": {
+          "INFO": 0,
+          "WARN": 0,
+          "MANUAL": 0
+        },
+        "diagnostics": {
+          "INFO": [],
+          "WARN": [],
+          "MANUAL": []
+        }
+      },
+      "gateaegis_check_syntax_only_exit": 0,
+      "gateaegis_check_exit": 0,
+      "nginx_responses": [
+        {
+          "path": "/index.html",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/html",
+          "body": "<a href=\"https://app.test/v2/home\"> <a href=\"/legacy/doc\">\n"
+        }
+      ],
+      "gateaegis_responses": [
+        {
+          "path": "/index.html",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/html",
+          "body": "<a href=\"https://app.test/legacy/home\"> <a href=\"/legacy/doc\">\n"
+        }
+      ]
+    },
+    "CODE-05_location_rewrite_break_then_return": {
+      "nginx_t_exit": 0,
+      "strict_migrate": {
+        "exit": 0,
+        "wrote_output": true,
+        "counts": {
+          "INFO": 0,
+          "WARN": 0,
+          "MANUAL": 0
+        },
+        "diagnostics": {
+          "INFO": [],
+          "WARN": [],
+          "MANUAL": []
+        }
+      },
+      "gateaegis_check_syntax_only_exit": 0,
+      "gateaegis_check_exit": 0,
+      "nginx_responses": [
+        {
+          "path": "/files/allow/readme.txt",
+          "host": "app.test",
+          "status": 200,
+          "content_type": "text/plain",
+          "body": "public-doc\n"
+        },
+        {
+          "path": "/files/secret.txt",
+          "host": "app.test",
+          "status": 403,
+          "content_type": "text/html",
+          "body": "<html>\r\n<head><title>403 Forbidden</title></head>\r\n<body>\r\n<center><h1>403 Forbidden</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+        }
+      ],
+      "gateaegis_responses": [
+        {
+          "path": "/files/allow/readme.txt",
+          "host": "app.test",
+          "status": 403,
+          "content_type": "text/plain",
+          "body": ""
+        },
+        {
+          "path": "/files/secret.txt",
+          "host": "app.test",
+          "status": 403,
+          "content_type": "text/plain",
+          "body": ""
+        }
+      ]
+    },
+    "CODE-06_wildcard_and_loopback_same_port_syntax_only": {
+      "nginx_t": "skipped_no_all_interface_bind",
+      "runtime_execution": "skipped_no_all_interface_bind",
+      "strict_migrate": {
+        "exit": 0,
+        "wrote_output": true,
+        "counts": {
+          "INFO": 0,
+          "WARN": 0,
+          "MANUAL": 0
+        },
+        "diagnostics": {
+          "INFO": [],
+          "WARN": [],
+          "MANUAL": []
+        }
+      },
+      "gateaegis_check_syntax_only_exit": 0,
+      "gateaegis_check_exit": 0,
+      "generated_listeners": [
+        {
+          "id": "http_38080",
+          "bind": "0.0.0.0:38080"
+        },
+        {
+          "id": "http_38080_2",
+          "bind": "127.0.0.1:38080"
+        }
+      ]
+    },
+    "CODE-07_standard_fastcgi_param_override": {
+      "nginx_t_exit": 0,
+      "strict_migrate": {
+        "exit": 0,
+        "wrote_output": true,
+        "counts": {
+          "INFO": 3,
+          "WARN": 1,
+          "MANUAL": 0
+        },
+        "diagnostics": {
+          "INFO": [
+            {
+              "line": 7,
+              "directive": "fastcgi_param",
+              "message": "GateAegis FastCGI synthesizes standard CGI param 'SCRIPT_FILENAME' safely"
+            },
+            {
+              "line": 8,
+              "directive": "fastcgi_param",
+              "message": "GateAegis FastCGI synthesizes standard CGI param 'SCRIPT_NAME' safely"
+            },
+            {
+              "line": 9,
+              "directive": "fastcgi_param",
+              "message": "GateAegis FastCGI synthesizes standard CGI param 'HTTPS' safely"
+            }
+          ],
+          "WARN": [
+            {
+              "line": 10,
+              "directive": "fastcgi_pass",
+              "message": "upstream 'php_fpm_1' references non-global IP '127.0.0.1'; scoped to exact `allowed_cidrs` entry '127.0.0.1/32' while keeping `allow_private_ips = false` (SSRF defense)"
+            }
+          ],
+          "MANUAL": []
+        }
+      },
+      "gateaegis_check_syntax_only_exit": 0,
+      "gateaegis_check_exit": 0,
+      "nginx_responses": [
+        {
+          "path": "/api/users",
+          "host": "php.test",
+          "status": 200,
+          "content_type": "application/json",
+          "body": "{\"HTTPS\": \"on\", \"SCRIPT_FILENAME\": \"<case>/html/index.php\", \"SCRIPT_NAME\": \"/index.php\"}"
+        }
+      ],
+      "gateaegis_responses": [
+        {
+          "path": "/api/users",
+          "host": "php.test",
+          "status": 200,
+          "content_type": "application/json",
+          "body": "{\"HTTPS\": \"\", \"SCRIPT_FILENAME\": \"html/api/users\", \"SCRIPT_NAME\": \"/api/users\"}"
+        }
+      ]
+    },
+    "CODE-08_map_variable_in_proxy_set_header": {
+      "nginx_t_exit": 0,
+      "strict_migrate": {
+        "exit": 1,
+        "wrote_output": false,
+        "counts": {
+          "INFO": 0,
+          "WARN": 2,
+          "MANUAL": 3
+        },
+        "diagnostics": {
+          "INFO": [],
+          "WARN": [
+            {
+              "line": 19,
+              "directive": "proxy_pass",
+              "message": "upstream 'inline_upstream_1' references non-global IP '127.0.0.1'; scoped to exact `allowed_cidrs` entry '127.0.0.1/32' while keeping `allow_private_ips = false` (SSRF defense)"
+            },
+            {
+              "line": 19,
+              "directive": "proxy_pass",
+              "message": "`proxy_pass http://127.0.0.1:ORIGIN/` includes a URI path/trailing slash; mapped to `strip_prefix = \"/ws\"` — verify exact upstream path rewriting"
+            }
+          ],
+          "MANUAL": [
+            {
+              "line": 16,
+              "directive": "proxy_set_header",
+              "message": "unsupported nginx variable or expression `$connection_upgrade`; replace it with a supported request variable or implement the expansion explicitly"
+            },
+            {
+              "line": 17,
+              "directive": "proxy_set_header",
+              "message": "unsupported nginx variable or expression `$connection_upgrade`; replace it with a supported request variable or implement the expansion explicitly"
+            },
+            {
+              "line": 18,
+              "directive": "proxy_set_header",
+              "message": "unsupported nginx variable or expression `$tier_label`; replace it with a supported request variable or implement the expansion explicitly"
+            }
+          ]
+        }
+      },
+      "gateaegis_check_syntax_only_exit": null,
+      "gateaegis_check_exit": null,
+      "nginx_responses": [
+        {
+          "path": "/ws/poll",
+          "host": "ws.test",
+          "request_headers": {
+            "X-Tier-In": "pro"
+          },
+          "status": 200,
+          "content_type": "application/json",
+          "body": "{\"connection\": \"close\", \"host\": \"127.0.0.1:44521\", \"path\": \"/poll\", \"upgrade\": \"\", \"x_conn\": \"close\", \"x_tier\": \"enterprise\"}"
+        },
+        {
+          "path": "/ws/chat",
+          "host": "ws.test",
+          "request_headers": {
+            "Upgrade": "websocket",
+            "Connection": "Upgrade",
+            "X-Tier-In": "pro"
+          },
+          "status": 200,
+          "content_type": "application/json",
+          "body": "{\"connection\": \"upgrade\", \"host\": \"127.0.0.1:44521\", \"path\": \"/chat\", \"upgrade\": \"websocket\", \"x_conn\": \"upgrade\", \"x_tier\": \"enterprise\"}"
+        }
+      ],
+      "gateaegis_responses": null,
+      "non_strict_draft": {
+        "normal_migrate_exit": 0,
+        "draft_check_exit": 0,
+        "draft_responses": [
+          {
+            "path": "/ws/poll",
+            "host": "ws.test",
+            "request_headers": {
+              "X-Tier-In": "pro"
+            },
+            "status": 200,
+            "content_type": "application/json",
+            "body": "{\"connection\": \"close\", \"host\": \"127.0.0.1:44521\", \"path\": \"/poll\", \"upgrade\": \"\", \"x_conn\": \"close\", \"x_tier\": \"enterprise\"}"
+          },
+          {
+            "path": "/ws/chat",
+            "host": "ws.test",
+            "request_headers": {
+              "Upgrade": "websocket",
+              "Connection": "Upgrade",
+              "X-Tier-In": "pro"
+            },
+            "status": 200,
+            "content_type": "application/json",
+            "body": "{\"connection\": \"Upgrade\", \"host\": \"ws.test\", \"path\": \"/chat\", \"upgrade\": \"websocket\", \"x_conn\": \"\", \"x_tier\": \"\"}"
+          }
+        ]
+      }
+    }
+  }
+}

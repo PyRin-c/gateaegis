@@ -1,0 +1,1392 @@
+{
+  "head": "b16a8766921dc6ee4eb9c5fdbe040150003728de",
+  "files": 480,
+  "manifest_sha256": "3a4c5bdf4a38911c367e9abc06050fe946c1f2b94da0862b6baf9116c884e231",
+  "binaries": {
+    "nginx": {
+      "sha256": "e531d16d9633f0fe7c8915d490a9c7cebc3521227d407d4eb1580ff39a4a3ae0",
+      "version": "nginx version: nginx/1.30.9"
+    },
+    "gateaegis": {
+      "sha256": "4655f336841540946aac29b0a715d4ae0569911c999ca78780217778c6813f50",
+      "version": "gateaegis 0.1.0-alpha.1"
+    }
+  },
+  "p0": {
+    "31": {
+      "verdicts": {
+        "live-agreement": 11,
+        "live-different": 1,
+        "rejected": 12,
+        "accepted-config-only": 4,
+        "targeted-rejection": 3
+      },
+      "changes": []
+    },
+    "followup": {
+      "verdicts": {
+        "rejected": 3,
+        "live-agreement": 8
+      },
+      "changes": []
+    },
+    "final": {
+      "verdicts": {
+        "targeted-rejection": 2,
+        "live-agreement": 4
+      },
+      "changes": []
+    },
+    "redirect_matrix": {
+      "matches": 66,
+      "total": 66
+    },
+    "slash_error": {
+      "matches": 7,
+      "total": 7,
+      "both_origins_untouched": true
+    },
+    "tls": {
+      "underscore-only": {
+        "exit": 1,
+        "new_created": false,
+        "existing_preserved": true
+      },
+      "invalid-dns-label-only": {
+        "exit": 1,
+        "new_created": false,
+        "existing_preserved": true
+      },
+      "omitted": {
+        "exit": 1,
+        "new_created": false,
+        "existing_preserved": true
+      },
+      "mixed-http-and-tls-names": {
+        "exit": 0,
+        "new_created": true,
+        "existing_preserved": null
+      }
+    }
+  },
+  "p1": {
+    "http48": {
+      "agreement": 46,
+      "intentional-difference": 2
+    },
+    "http48_sha256": "6bfccbc61e44a13bc0fc901175fc445e575f6bb451bf68cc8009ab047a22f7c9",
+    "http48_intentional": [
+      "head-range",
+      "static-post"
+    ],
+    "p0_design_guards": {
+      "guard-ran": true,
+      "untrusted-xff-removed": true,
+      "untrusted-xff-template-scrubbed": true,
+      "trusted-forwarding": true,
+      "native-forwarding": true,
+      "slash-acl": true,
+      "slash-auth": true,
+      "error-page-slash": true
+    },
+    "contracts_passed": 91,
+    "contracts_total": 91,
+    "regressions": [],
+    "migration": {
+      "static-default": {
+        "verdict": "live",
+        "counts": {
+          "agreement": 58,
+          "intentional-difference": 8
+        }
+      },
+      "static-types": {
+        "verdict": "live",
+        "counts": {
+          "agreement": 58,
+          "intentional-difference": 8
+        }
+      },
+      "explicit-compression": {
+        "verdict": "live",
+        "counts": {
+          "agreement": 58,
+          "intentional-difference": 8
+        }
+      },
+      "default-body-limit": {
+        "verdict": "live",
+        "counts": {
+          "agreement": 12
+        }
+      },
+      "explicit-global-limit": {
+        "verdict": "live",
+        "counts": {
+          "agreement": 6
+        }
+      },
+      "layered-limit": {
+        "verdict": "live",
+        "counts": {
+          "agreement": 12
+        }
+      },
+      "transport": {
+        "verdict": "strict-rejection",
+        "counts": {}
+      }
+    },
+    "transport_preserved": {
+      "exit": 1,
+      "retained": true,
+      "directives": [
+        "client_body_timeout",
+        "send_timeout",
+        "proxy_read_timeout",
+        "proxy_send_timeout",
+        "proxy_request_buffering",
+        "proxy_buffering"
+      ]
+    },
+    "buffers": {
+      "native": {
+        "passed": 24,
+        "total": 24,
+        "final_origin_active": 0,
+        "failures": []
+      },
+      "migrated": {
+        "passed": 28,
+        "total": 28,
+        "final_origin_active": 0,
+        "failures": []
+      }
+    },
+    "p0-body-size-2mib-plus-1-chunked": {
+      "nginx": 200,
+      "gateaegis": 413
+    }
+  },
+  "p2": {
+    "56": {
+      "cases": 56,
+      "strict": {
+        "accepted": 8,
+        "refused_and_preserved": 48
+      },
+      "baseline_changes": [],
+      "harness_failures": [],
+      "nginx_validated": 0,
+      "live_matches": 0,
+      "nginx_only_requests": 0,
+      "live_changes": []
+    },
+    "initial": {
+      "cases": 20,
+      "strict": {
+        "accepted": 8,
+        "refused_and_preserved": 12
+      },
+      "baseline_changes": [],
+      "harness_failures": [],
+      "nginx_validated": 20,
+      "live_matches": 7,
+      "nginx_only_requests": 10,
+      "live_changes": []
+    },
+    "related": {
+      "cases": 12,
+      "strict": {
+        "accepted": 4,
+        "refused_and_preserved": 8
+      },
+      "baseline_changes": [],
+      "harness_failures": [],
+      "nginx_validated": 12,
+      "live_matches": 3,
+      "nginx_only_requests": 4,
+      "live_changes": []
+    },
+    "semantics": {
+      "cases": 12,
+      "strict": {
+        "accepted": 8,
+        "refused_and_preserved": 4
+      },
+      "baseline_changes": [],
+      "harness_failures": [],
+      "nginx_validated": 12,
+      "live_matches": 9,
+      "nginx_only_requests": 3,
+      "live_changes": []
+    },
+    "hostnames": {
+      "cases": 2,
+      "strict": {
+        "accepted": 2
+      },
+      "baseline_changes": [],
+      "harness_failures": [],
+      "nginx_validated": 2,
+      "live_matches": 8,
+      "nginx_only_requests": 0,
+      "live_changes": []
+    }
+  },
+  "code": {
+    "CODE-01a_server_rewrite_last_loop": {
+      "nginx_exit": 0,
+      "strict_exit": 1,
+      "live_pairs": 0,
+      "response_matches": 0,
+      "refusal": {
+        "exit": [
+          1,
+          1
+        ],
+        "new_created": false,
+        "existing_preserved": true,
+        "manual_same": true,
+        "manual": [
+          {
+            "line": 6,
+            "directive": "rewrite",
+            "message": "nginx server-level rewrites run before location selection and authorization; express the redirect as an explicit route or keep this server in nginx until the execution order can be preserved"
+          }
+        ],
+        "manual_lines_present": true
+      }
+    },
+    "CODE-01b_server_rewrite_break_location": {
+      "nginx_exit": 0,
+      "strict_exit": 1,
+      "live_pairs": 0,
+      "response_matches": 0,
+      "refusal": {
+        "exit": [
+          1,
+          1
+        ],
+        "new_created": false,
+        "existing_preserved": true,
+        "manual_same": true,
+        "manual": [
+          {
+            "line": 6,
+            "directive": "rewrite",
+            "message": "nginx server-level rewrites run before location selection and authorization; express the redirect as an explicit route or keep this server in nginx until the execution order can be preserved"
+          }
+        ],
+        "manual_lines_present": true
+      }
+    },
+    "CODE-01c_server_rewrite_before_location_acl": {
+      "nginx_exit": 0,
+      "strict_exit": 1,
+      "live_pairs": 0,
+      "response_matches": 0,
+      "refusal": {
+        "exit": [
+          1,
+          1
+        ],
+        "new_created": false,
+        "existing_preserved": true,
+        "manual_same": true,
+        "manual": [
+          {
+            "line": 6,
+            "directive": "rewrite",
+            "message": "nginx server-level rewrites run before location selection and authorization; express the redirect as an explicit route or keep this server in nginx until the execution order can be preserved"
+          }
+        ],
+        "manual_lines_present": true
+      }
+    },
+    "CODE-02_map_uri_with_rewrite_break": {
+      "nginx_exit": 0,
+      "strict_exit": 0,
+      "live_pairs": 2,
+      "response_matches": 2
+    },
+    "CODE-03a_error_page_index_fallbacks": {
+      "nginx_exit": 0,
+      "strict_exit": 0,
+      "live_pairs": 2,
+      "response_matches": 2
+    },
+    "CODE-03b_error_page_target_vs_source_sub_filter": {
+      "nginx_exit": 0,
+      "strict_exit": 0,
+      "live_pairs": 3,
+      "response_matches": 3
+    },
+    "CODE-03c_error_page_target_try_files": {
+      "nginx_exit": 0,
+      "strict_exit": 0,
+      "live_pairs": 2,
+      "response_matches": 2
+    },
+    "CODE-04_multiple_sub_filter_chaining": {
+      "nginx_exit": 0,
+      "strict_exit": 0,
+      "live_pairs": 1,
+      "response_matches": 1
+    },
+    "CODE-05_location_rewrite_break_then_return": {
+      "nginx_exit": 0,
+      "strict_exit": 1,
+      "live_pairs": 0,
+      "response_matches": 0,
+      "refusal": {
+        "exit": [
+          1,
+          1
+        ],
+        "new_created": false,
+        "existing_preserved": true,
+        "manual_same": true,
+        "manual": [
+          {
+            "line": 7,
+            "directive": "rewrite",
+            "message": "a matching nginx rewrite with `break` skips the following return; split matching requests and the fallback response into separate locations"
+          }
+        ],
+        "manual_lines_present": true
+      }
+    },
+    "CODE-06_wildcard_and_loopback_same_port_syntax_only": {
+      "nginx_exit": null,
+      "strict_exit": 1,
+      "live_pairs": 0,
+      "response_matches": 0,
+      "refusal": {
+        "exit": [
+          1,
+          1
+        ],
+        "new_created": false,
+        "existing_preserved": true,
+        "manual_same": true,
+        "manual": [
+          {
+            "line": 8,
+            "directive": "listen",
+            "message": "configuration validation error: overlapping TCP listener binds '0.0.0.0:38080' and '127.0.0.1:38080'; use either a wildcard or specific addresses for this address family and port"
+          },
+          {
+            "line": 2,
+            "directive": "server",
+            "message": "generated TOML failed GateAegis validation: configuration validation error: overlapping TCP listener binds '0.0.0.0:38080' and '127.0.0.1:38080'; use either a wildcard or specific addresses for this address family and port; correct the source or edit and check a non-strict draft"
+          }
+        ],
+        "manual_lines_present": true
+      }
+    },
+    "CODE-07_standard_fastcgi_param_override": {
+      "nginx_exit": 0,
+      "strict_exit": 1,
+      "live_pairs": 0,
+      "response_matches": 0,
+      "refusal": {
+        "exit": [
+          1,
+          1
+        ],
+        "new_created": false,
+        "existing_preserved": true,
+        "manual_same": true,
+        "manual": [
+          {
+            "line": 7,
+            "directive": "fastcgi_param",
+            "message": "`fastcgi_param SCRIPT_FILENAME <case>/html/index.php` is not preserved by the synthesized CGI parameters; review the effective script and backend parameters before manual cutover"
+          },
+          {
+            "line": 8,
+            "directive": "fastcgi_param",
+            "message": "`fastcgi_param SCRIPT_NAME /index.php` is not preserved by the synthesized CGI parameters; review the effective script and backend parameters before manual cutover"
+          },
+          {
+            "line": 9,
+            "directive": "fastcgi_param",
+            "message": "`fastcgi_param HTTPS on` is not preserved by the synthesized CGI parameters; review the effective script and backend parameters before manual cutover"
+          }
+        ],
+        "manual_lines_present": true
+      }
+    },
+    "CODE-08_map_variable_in_proxy_set_header": {
+      "nginx_exit": 0,
+      "strict_exit": 1,
+      "live_pairs": 2,
+      "response_matches": 2,
+      "refusal": {
+        "exit": [
+          1,
+          1
+        ],
+        "new_created": false,
+        "existing_preserved": true,
+        "manual_same": true,
+        "manual": [
+          {
+            "line": 16,
+            "directive": "proxy_set_header",
+            "message": "unsupported nginx variable or expression `$connection_upgrade`; replace it with a supported request variable or implement the expansion explicitly"
+          },
+          {
+            "line": 17,
+            "directive": "proxy_set_header",
+            "message": "unsupported nginx variable or expression `$connection_upgrade`; replace it with a supported request variable or implement the expansion explicitly"
+          },
+          {
+            "line": 18,
+            "directive": "proxy_set_header",
+            "message": "unsupported nginx variable or expression `$tier_label`; replace it with a supported request variable or implement the expansion explicitly"
+          }
+        ],
+        "manual_lines_present": true
+      },
+      "draft_forwarding": [
+        {
+          "connection": "close",
+          "host": "127.0.0.1:ORIGIN",
+          "path": "/poll",
+          "upgrade": "",
+          "x_conn": "close",
+          "x_tier": "enterprise"
+        },
+        {
+          "connection": "upgrade",
+          "host": "127.0.0.1:ORIGIN",
+          "path": "/chat",
+          "upgrade": "websocket",
+          "x_conn": "upgrade",
+          "x_tier": "enterprise"
+        }
+      ]
+    }
+  },
+  "original_runtime_exit": 1,
+  "ops": {
+    "http": {
+      "cycles": 40,
+      "result": "passed",
+      "generations": [
+        1,
+        2,
+        2,
+        3
+      ],
+      "fd": {
+        "gateaegis": {
+          "before": 22,
+          "held": 34,
+          "held_established": 12,
+          "settled": 22
+        },
+        "nginx": {
+          "before": 8,
+          "held": 20,
+          "held_established": 12,
+          "settled": 8
+        }
+      },
+      "sse_in_flight": "completed across publication",
+      "startup_only_reload": "rejected by Admin IPC",
+      "bind_collision": "rejected",
+      "graceful_stop": [
+        "gateaegis SIGTERM",
+        "nginx SIGQUIT"
+      ],
+      "phases": 6,
+      "requests": {
+        "nginx": 1800,
+        "gateaegis": 1080
+      },
+      "contract_failures": {
+        "nginx": 0,
+        "gateaegis": 0
+      }
+    },
+    "https": {
+      "cycles": 40,
+      "result": "passed",
+      "generations": [
+        1,
+        2,
+        2,
+        3
+      ],
+      "fd": {
+        "gateaegis": {
+          "before": 20,
+          "held": 32,
+          "held_established": 12,
+          "settled": 20
+        },
+        "nginx": {
+          "before": 8,
+          "held": 20,
+          "held_established": 12,
+          "settled": 8
+        }
+      },
+      "tls_checks": {
+        "candidate": {
+          "client_authentication": "missing client certificate rejected on both edges",
+          "host_verification": "client rejected wrong certificate name on nginx",
+          "server_trust": "untrusted certificate rejected on both edges",
+          "sni": "GateAegis rejected unknown SNI"
+        },
+        "initial": {
+          "client_authentication": "missing client certificate rejected on both edges",
+          "host_verification": "client rejected wrong certificate name on nginx",
+          "server_trust": "untrusted certificate rejected on both edges",
+          "sni": "GateAegis rejected unknown SNI"
+        },
+        "restored": {
+          "client_authentication": "missing client certificate rejected on both edges",
+          "host_verification": "client rejected wrong certificate name on nginx",
+          "server_trust": "untrusted certificate rejected on both edges",
+          "sni": "GateAegis rejected unknown SNI"
+        }
+      },
+      "sse_in_flight": "completed across publication",
+      "startup_only_reload": "rejected by Admin IPC",
+      "bind_collision": "rejected",
+      "graceful_stop": [
+        "gateaegis SIGTERM",
+        "nginx SIGQUIT"
+      ],
+      "phases": 6,
+      "requests": {
+        "nginx": 1800,
+        "gateaegis": 1080
+      },
+      "contract_failures": {
+        "nginx": 0,
+        "gateaegis": 0
+      }
+    }
+  },
+  "operations_example_check_exit": {
+    "gateaegis": 0,
+    "buffered-upload": 0,
+    "gateaegis.service": 0
+  },
+  "ops_https_initial_attempt": {
+    "cycles": 40,
+    "result": "failed",
+    "generations": [
+      1,
+      2,
+      2,
+      3
+    ],
+    "tls_checks": {
+      "candidate": {
+        "client_authentication": "missing client certificate rejected on both edges",
+        "host_verification": "client rejected wrong certificate name on nginx",
+        "server_trust": "untrusted certificate rejected on both edges",
+        "sni": "GateAegis rejected unknown SNI"
+      },
+      "initial": {
+        "client_authentication": "missing client certificate rejected on both edges",
+        "host_verification": "client rejected wrong certificate name on nginx",
+        "server_trust": "untrusted certificate rejected on both edges",
+        "sni": "GateAegis rejected unknown SNI"
+      },
+      "restored": {
+        "client_authentication": "missing client certificate rejected on both edges",
+        "host_verification": "client rejected wrong certificate name on nginx",
+        "server_trust": "untrusted certificate rejected on both edges",
+        "sni": "GateAegis rejected unknown SNI"
+      }
+    },
+    "sse_in_flight": "completed across publication",
+    "error": "FD increase too small: 20 -> 31",
+    "startup_only_reload": "rejected by Admin IPC",
+    "bind_collision": "rejected",
+    "phases": 6,
+    "requests": {
+      "nginx": 1800,
+      "gateaegis": 1080
+    },
+    "contract_failures": {
+      "nginx": 0,
+      "gateaegis": 0
+    }
+  },
+  "fd_investigation": {
+    "fd-observe": {
+      "fd": {
+        "gateaegis": {
+          "before": 19,
+          "before_edge_tcp": 0,
+          "held": 31,
+          "held_established": 12,
+          "last_single_at_baseline": null,
+          "last_single_at_hold": null,
+          "original_count_gate_passed": true,
+          "prior_socket_fds_disappeared": 0,
+          "prior_tcp_disappeared": 0,
+          "reused": 12,
+          "settled": 19
+        },
+        "nginx": {
+          "before": 8,
+          "before_edge_tcp": 0,
+          "held": 20,
+          "held_established": 12,
+          "last_single_at_baseline": null,
+          "last_single_at_hold": null,
+          "original_count_gate_passed": true,
+          "prior_socket_fds_disappeared": 0,
+          "prior_tcp_disappeared": 0,
+          "reused": 12,
+          "settled": 8
+        }
+      }
+    },
+    "fd-overlap": {
+      "fd": {
+        "gateaegis": {
+          "before": 20,
+          "before_edge_tcp": 1,
+          "held": 31,
+          "held_established": 12,
+          "last_single_at_baseline": null,
+          "last_single_at_hold": null,
+          "original_count_gate_passed": false,
+          "prior_socket_fds_disappeared": 1,
+          "prior_tcp_disappeared": 1,
+          "reused": 12,
+          "settled": 19
+        },
+        "nginx": {
+          "before": 9,
+          "before_edge_tcp": 1,
+          "held": 20,
+          "held_established": 12,
+          "last_single_at_baseline": null,
+          "last_single_at_hold": null,
+          "original_count_gate_passed": false,
+          "prior_socket_fds_disappeared": 1,
+          "prior_tcp_disappeared": 1,
+          "reused": 12,
+          "settled": 8
+        }
+      }
+    },
+    "fd-focused": {
+      "attempts": 40,
+      "observed_totals": {
+        "10/22/10": 22,
+        "11/22/10": 18
+      },
+      "all_12_reused": true,
+      "old_count_gate_failures": 18,
+      "last_one_shot_close_wait_at_baseline": 15,
+      "prior_socket_fd_departures": {
+        "1": 18
+      }
+    },
+    "fd-focused-recovery": {
+      "attempts": 40,
+      "observed_totals": {
+        "10/22/10": 40
+      },
+      "all_12_established": true
+    }
+  },
+  "code06_check": {
+    "draft_migrate_exit": 0,
+    "draft_created": true,
+    "draft_binds": [
+      "0.0.0.0:38080",
+      "127.0.0.1:38080"
+    ],
+    "draft_check": {
+      "exit": 1,
+      "overlap_diagnostic": true,
+      "duplicate_diagnostic": false
+    },
+    "native_check": {
+      "exit": 1,
+      "overlap_diagnostic": false,
+      "duplicate_diagnostic": true
+    },
+    "native_distinct_ports_check": {
+      "exit": 0,
+      "overlap_diagnostic": false,
+      "duplicate_diagnostic": false
+    }
+  },
+  "runtime": {
+    "RT-01": {
+      "nginx_stream_flags": [
+        "--with-stream",
+        "--with-stream_realip_module",
+        "--with-stream_ssl_module",
+        "--with-stream_ssl_preread_module"
+      ],
+      "cases": {
+        "server_mtls_proxy_ssl_udp_responses": {
+          "nginx_t_exit": 0,
+          "strict_new_exit": 1,
+          "strict_existing_exit": 1,
+          "new_created": false,
+          "existing_retained": true,
+          "check_exit": null,
+          "has_manual_diag": true,
+          "refusal": {
+            "exit": [
+              1,
+              1
+            ],
+            "new_created": false,
+            "existing_preserved": true,
+            "manual_same": true,
+            "manual": [
+              {
+                "line": 4,
+                "directive": "listen",
+                "message": "stream TLS termination needs an explicit certificate selection and TLS policy; verify the native stream TLS listener before cutover"
+              },
+              {
+                "line": 7,
+                "directive": "ssl_verify_client",
+                "message": "stream server directive 'ssl_verify_client' is not mapped automatically"
+              },
+              {
+                "line": 8,
+                "directive": "ssl_client_certificate",
+                "message": "stream server directive 'ssl_client_certificate' is not mapped automatically"
+              },
+              {
+                "line": 9,
+                "directive": "proxy_ssl",
+                "message": "stream server directive 'proxy_ssl' is not mapped automatically"
+              },
+              {
+                "line": 14,
+                "directive": "proxy_responses",
+                "message": "stream server directive 'proxy_responses' is not mapped automatically"
+              }
+            ],
+            "manual_lines_present": true
+          },
+          "has_warn_diag": true
+        },
+        "upstream_hash_and_zone": {
+          "nginx_t_exit": 0,
+          "strict_new_exit": 1,
+          "strict_existing_exit": 1,
+          "new_created": false,
+          "existing_retained": true,
+          "check_exit": null,
+          "has_manual_diag": true,
+          "refusal": {
+            "exit": [
+              1,
+              1
+            ],
+            "new_created": false,
+            "existing_preserved": true,
+            "manual_same": true,
+            "manual": [
+              {
+                "line": 4,
+                "directive": "zone",
+                "message": "stream upstream 'backend' directive 'zone' is not mapped automatically"
+              },
+              {
+                "line": 5,
+                "directive": "hash",
+                "message": "stream upstream 'backend' load-balancing method or key is not equivalent to the generated policy; choose an explicit native policy after comparing distribution"
+              }
+            ],
+            "manual_lines_present": true
+          },
+          "has_warn_diag": true
+        },
+        "stream_top_level_unsupported": {
+          "nginx_t_exit": 0,
+          "strict_new_exit": 1,
+          "strict_existing_exit": 1,
+          "new_created": false,
+          "existing_retained": true,
+          "check_exit": null,
+          "has_manual_diag": true,
+          "refusal": {
+            "exit": [
+              1,
+              1
+            ],
+            "new_created": false,
+            "existing_preserved": true,
+            "manual_same": true,
+            "manual": [
+              {
+                "line": 3,
+                "directive": "proxy_timeout",
+                "message": "unsupported Nginx stream directive 'proxy_timeout' requires manual review"
+              }
+            ],
+            "manual_lines_present": true
+          },
+          "has_warn_diag": true
+        }
+      }
+    },
+    "RT-02": {
+      "before_mode": "0o660",
+      "mode_only_exit": 1,
+      "mode_only_unchanged": true,
+      "before_sock_a": {
+        "ok": true,
+        "status_line": "HTTP/1.1 200 OK",
+        "body": "rev-1"
+      },
+      "reload_exit": 1,
+      "status_after_change": "status: ok (generation=1)",
+      "sock_a_mode_after_change": "0o660",
+      "sock_a_after_change": {
+        "ok": true,
+        "status_line": "HTTP/1.1 200 OK",
+        "body": "rev-1"
+      },
+      "sock_b_exists": false,
+      "sock_b_after_change": {
+        "ok": false,
+        "error": "FileNotFoundError"
+      },
+      "status_after_sighup_remove": "status: ok (generation=1)",
+      "sock_a_after_remove": {
+        "ok": true,
+        "status_line": "HTTP/1.1 200 OK",
+        "body": "rev-1"
+      },
+      "addition": {
+        "exit": 1,
+        "socket_exists": false,
+        "status": "status: ok (generation=1)",
+        "restart_required": true
+      }
+    },
+    "RT-03": {
+      "wire_capture": {
+        "deploy_exit": 0,
+        "ack_ok": true,
+        "localhost_status": 404,
+        "localhost_is_diagnostic_json": false,
+        "wire_request": "GET /healthz HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+      },
+      "configured_host_and_body": {
+        "deploy_exit": 0,
+        "ack_ok": true,
+        "localhost_status": 404,
+        "localhost_is_diagnostic_json": false,
+        "wire_request": null
+      },
+      "wrong_configured_body": {
+        "deploy_exit": 1,
+        "ack_ok": false,
+        "localhost_status": 404,
+        "localhost_is_diagnostic_json": false,
+        "wire_request": null
+      },
+      "service_toml_health_test_layout": {
+        "deploy_exit": 1,
+        "ack_ok": false,
+        "localhost_status": 404,
+        "localhost_is_diagnostic_json": false,
+        "wire_request": null
+      },
+      "missing_wildcard_404_fallthrough": {
+        "deploy_exit": 1,
+        "ack_ok": false,
+        "localhost_status": 200,
+        "localhost_is_diagnostic_json": true,
+        "wire_request": null
+      },
+      "explicit_localhost_plus_404_fallback": {
+        "deploy_exit": 0,
+        "ack_ok": true,
+        "localhost_status": 200,
+        "localhost_is_diagnostic_json": false,
+        "wire_request": null
+      }
+    },
+    "RT-04": {
+      "cli_reload_exit": 1,
+      "cli_reload_stderr": "reload FAILED: admin error: admin API returned HTTP 422 (reason=restart_required, active_generation=1)",
+      "raw_admin_422_json": {
+        "active_generation": 1,
+        "error": "restart_required",
+        "published": false
+      },
+      "active_status_preserved": "status: ok (generation=1)",
+      "collision_exit": 1,
+      "collision_has_address_reason": true,
+      "collision_has_reason_io": false,
+      "collision_has_address_in_use": false
+    },
+    "RT-05": {
+      "rt05a_split_clients_arg_uid": {
+        "nginx_t_exit": 0,
+        "nginx": [
+          {
+            "status": 200,
+            "body": "canary and canary\n",
+            "content_length": null,
+            "content_type": "text/plain",
+            "etag": null,
+            "last_modified": null
+          },
+          {
+            "status": 200,
+            "body": "canary and canary\n",
+            "content_length": null,
+            "content_type": "text/plain",
+            "etag": null,
+            "last_modified": null
+          },
+          {
+            "status": 200,
+            "body": "stable and stable\n",
+            "content_length": null,
+            "content_type": "text/plain",
+            "etag": null,
+            "last_modified": null
+          },
+          {
+            "status": 200,
+            "body": "canary and canary\n",
+            "content_length": null,
+            "content_type": "text/plain",
+            "etag": null,
+            "last_modified": null
+          },
+          {
+            "status": 200,
+            "body": "stable and stable\n",
+            "content_length": null,
+            "content_type": "text/plain",
+            "etag": null,
+            "last_modified": null
+          },
+          {
+            "status": 200,
+            "body": "stable and stable\n",
+            "content_length": null,
+            "content_type": "text/plain",
+            "etag": null,
+            "last_modified": null
+          },
+          {
+            "status": 200,
+            "body": "stable and stable\n",
+            "content_length": null,
+            "content_type": "text/plain",
+            "etag": null,
+            "last_modified": null
+          },
+          {
+            "status": 200,
+            "body": "canary and canary\n",
+            "content_length": null,
+            "content_type": "text/plain",
+            "etag": null,
+            "last_modified": null
+          },
+          {
+            "status": 200,
+            "body": "stable and stable\n",
+            "content_length": null,
+            "content_type": "text/plain",
+            "etag": null,
+            "last_modified": null
+          },
+          {
+            "status": 200,
+            "body": "canary and canary\n",
+            "content_length": null,
+            "content_type": "text/plain",
+            "etag": null,
+            "last_modified": null
+          },
+          {
+            "status": 200,
+            "body": "canary and canary\n",
+            "content_length": null,
+            "content_type": "text/plain",
+            "etag": null,
+            "last_modified": null
+          },
+          {
+            "status": 200,
+            "body": "stable and stable\n",
+            "content_length": null,
+            "content_type": "text/plain",
+            "etag": null,
+            "last_modified": null
+          }
+        ],
+        "refusal": {
+          "exit": [
+            1,
+            1
+          ],
+          "new_created": false,
+          "existing_preserved": true,
+          "manual_same": true,
+          "manual": [
+            {
+              "line": 3,
+              "directive": "split_clients",
+              "message": "weighted nginx split_clients assignments use MurmurHash2 and cannot be preserved by GateAegis's native FNV-1a policy. Keep the nginx decision or review bucket changes before configuring a native split"
+            },
+            {
+              "line": 3,
+              "directive": "split_clients",
+              "message": "split_clients input references unsupported or undefined variable `$arg_uid`; use a supported request variable or implement the expansion explicitly"
+            }
+          ],
+          "manual_lines_present": true
+        },
+        "original_created": false
+      },
+      "rt05b_sub_filter_head_vs_get": {
+        "nginx_get": {
+          "status": 200,
+          "body": "much-longer-replacement and much-longer-replacement\n",
+          "content_length": null,
+          "content_type": "text/plain",
+          "etag": null,
+          "last_modified": null
+        },
+        "nginx_head": {
+          "status": 200,
+          "body": "",
+          "content_length": null,
+          "content_type": "text/plain",
+          "etag": null,
+          "last_modified": null
+        },
+        "gateaegis_get": {
+          "status": 200,
+          "body": "much-longer-replacement and much-longer-replacement\n",
+          "content_length": "52",
+          "content_type": "text/plain",
+          "etag": null,
+          "last_modified": null
+        },
+        "gateaegis_head": {
+          "status": 200,
+          "body": "",
+          "content_length": null,
+          "content_type": "text/plain",
+          "etag": null,
+          "last_modified": null
+        }
+      },
+      "b16a876_aegis_guard_directory_index": {
+        "enforce_exit": 0,
+        "enforce_report": {
+          "aegis_guard": {
+            "allowed": true,
+            "findings": [
+              {
+                "code": "internal_route_transition",
+                "kind": "unknown",
+                "listener": 0,
+                "scope": 0
+              }
+            ],
+            "mode": "enforce"
+          },
+          "status": "ok",
+          "syntax_only": false
+        },
+        "strict_exit": 2,
+        "strict_report": {
+          "aegis_guard": {
+            "allowed": false,
+            "findings": [
+              {
+                "code": "internal_route_transition",
+                "kind": "unknown",
+                "listener": 0,
+                "scope": 0
+              }
+            ],
+            "mode": "strict"
+          },
+          "status": "rejected"
+        }
+      }
+    }
+  },
+  "guard": {
+    "nginx_test": 0,
+    "migrate": 0,
+    "check": 0,
+    "policies": {
+      "migration/observe": [
+        0,
+        true,
+        [
+          "internal_route_transition"
+        ]
+      ],
+      "migration/enforce": [
+        0,
+        true,
+        [
+          "internal_route_transition"
+        ]
+      ],
+      "migration/strict": [
+        2,
+        false,
+        [
+          "internal_route_transition"
+        ]
+      ],
+      "migration/file": [
+        0,
+        true,
+        []
+      ],
+      "native/strict": [
+        0,
+        true,
+        []
+      ],
+      "try/strict": [
+        2,
+        false,
+        [
+          "internal_route_transition"
+        ]
+      ]
+    },
+    "diff": [
+      2,
+      [
+        "internal_route_transition"
+      ]
+    ],
+    "run_rejected": 2,
+    "reload": [
+      "status: ok (generation=1)",
+      2,
+      "status: ok (generation=1)",
+      "status: ok (generation=1)",
+      0,
+      "status: ok (generation=2)"
+    ]
+  },
+  "tls": {
+    "ecdsa_then_rsa": {
+      "nginx_test": 0,
+      "strict": {
+        "exit": [
+          1,
+          1
+        ],
+        "new_created": false,
+        "existing_preserved": true,
+        "manual_same": true,
+        "manual": [
+          {
+            "line": 7,
+            "directive": "ssl_certificate",
+            "message": "only one literal certificate and key pair per nginx server can be translated; configure all required certificates and verify client selection before cutover"
+          },
+          {
+            "line": 8,
+            "directive": "ssl_certificate_key",
+            "message": "only one literal certificate and key pair per nginx server can be translated; configure all required certificates and verify client selection before cutover"
+          }
+        ],
+        "manual_lines_present": true
+      },
+      "normal_exit": 0,
+      "draft_check": 0,
+      "draft_certificates": [
+        "ecdsa.pem"
+      ]
+    },
+    "rsa_then_ecdsa": {
+      "nginx_test": 0,
+      "strict": {
+        "exit": [
+          1,
+          1
+        ],
+        "new_created": false,
+        "existing_preserved": true,
+        "manual_same": true,
+        "manual": [
+          {
+            "line": 7,
+            "directive": "ssl_certificate",
+            "message": "only one literal certificate and key pair per nginx server can be translated; configure all required certificates and verify client selection before cutover"
+          },
+          {
+            "line": 8,
+            "directive": "ssl_certificate_key",
+            "message": "only one literal certificate and key pair per nginx server can be translated; configure all required certificates and verify client selection before cutover"
+          }
+        ],
+        "manual_lines_present": true
+      },
+      "normal_exit": 0,
+      "draft_check": 0,
+      "draft_certificates": [
+        "rsa.pem"
+      ]
+    }
+  },
+  "ws": {
+    "strict_exit": 1,
+    "draft_exit": 0,
+    "draft_check": 0,
+    "nginx": {
+      "status": 101,
+      "accept_matches": true,
+      "frame_matches": true,
+      "upstream": {
+        "Host": "127.0.0.1:ORIGIN",
+        "Connection": "upgrade",
+        "Upgrade": "websocket",
+        "X-Conn": "upgrade",
+        "X-Tier": "enterprise"
+      }
+    },
+    "gateaegis": {
+      "status": 101,
+      "accept_matches": true,
+      "frame_matches": true,
+      "upstream": {
+        "Host": "127.0.0.1:ORIGIN",
+        "Connection": "upgrade",
+        "Upgrade": "websocket",
+        "X-Conn": "upgrade",
+        "X-Tier": "enterprise"
+      }
+    }
+  },
+  "stream": {
+    "nginx_test": 0,
+    "strict_exit": 0,
+    "check_exit": 0,
+    "nginx": {
+      "echo": true,
+      "header": {
+        "format": "v1",
+        "destination_matches": true
+      }
+    },
+    "gateaegis": {
+      "echo": true,
+      "header": {
+        "format": "v1",
+        "destination_matches": true
+      }
+    }
+  },
+  "legacy": {
+    "checks": [
+      0,
+      0
+    ],
+    "retained": true,
+    "differences": {
+      "static": {
+        "/note.txt/identity": [],
+        "/note.txt/gzip": [],
+        "/data.unknown/identity": [],
+        "/data.unknown/gzip": []
+      },
+      "request_body": {
+        "1048576/length": [],
+        "1048576/chunked": [],
+        "1048577/length": [],
+        "1048577/chunked": [],
+        "10485760/length": [],
+        "10485760/chunked": [],
+        "10485761/length": [],
+        "10485761/chunked": []
+      }
+    },
+    "p2_native": {
+      "check": 0,
+      "retained": true,
+      "checks": [
+        true,
+        true,
+        true
+      ]
+    },
+    "10mib_plus_1_chunked_status": {
+      "p0": 502,
+      "p1": 413,
+      "current": 413
+    }
+  },
+  "comparison_binary_sha256": "4148a25627b617638a1681fbc184ef48ff8e39eb6079a188311d7dec94cc9dd7",
+  "final_rt03": {
+    "matches_prior": true,
+    "observed": {
+      "wire_capture": {
+        "deploy_exit": 0,
+        "ack_ok": true,
+        "localhost_status": 404,
+        "localhost_is_diagnostic_json": false,
+        "wire_request": "GET /healthz HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+      },
+      "configured_host_and_body": {
+        "deploy_exit": 0,
+        "ack_ok": true,
+        "localhost_status": 404,
+        "localhost_is_diagnostic_json": false,
+        "wire_request": null
+      },
+      "wrong_configured_body": {
+        "deploy_exit": 1,
+        "ack_ok": false,
+        "localhost_status": 404,
+        "localhost_is_diagnostic_json": false,
+        "wire_request": null
+      },
+      "service_toml_health_test_layout": {
+        "deploy_exit": 1,
+        "ack_ok": false,
+        "localhost_status": 404,
+        "localhost_is_diagnostic_json": false,
+        "wire_request": null
+      },
+      "missing_wildcard_404_fallthrough": {
+        "deploy_exit": 1,
+        "ack_ok": false,
+        "localhost_status": 200,
+        "localhost_is_diagnostic_json": true,
+        "wire_request": null
+      },
+      "explicit_localhost_plus_404_fallback": {
+        "deploy_exit": 0,
+        "ack_ok": true,
+        "localhost_status": 200,
+        "localhost_is_diagnostic_json": false,
+        "wire_request": null
+      }
+    }
+  }
+}

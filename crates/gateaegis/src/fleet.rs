@@ -14,11 +14,16 @@ use clap::Subcommand;
 use gateaegis_core::admin::config_digest as digest;
 use gateaegis_core::signed_policy::{PolicyIdentity, PolicyPrecondition};
 use gateaegis_core::{admin::AdminClient, config::Config};
+use http::uri::Authority;
+use http_body_util::{BodyExt as _, Collected, Empty};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, join};
 use tokio::time::{Instant, sleep, timeout};
 
 const TICK: Duration = Duration::from_millis(250);
+const PROBE_MAX_BYTES: u64 = 16 * 1024;
 const POLICY_PINNED_DIGEST: &str = "policy:";
 
 #[cfg(test)]
@@ -57,6 +62,12 @@ pub(super) enum Action {
         /// Optional local HTTP readiness probe on /healthz.
         #[arg(long)]
         probe: Option<SocketAddr>,
+        /// HTTP Host for --probe (defaults to localhost).
+        #[arg(long, requires = "probe", value_parser = parse_probe_host)]
+        probe_host: Option<Authority>,
+        /// Exact UTF-8 body expected from --probe.
+        #[arg(long, requires = "probe")]
+        probe_body: Option<String>,
         /// Require this many consecutive healthy seconds before acknowledging.
         #[arg(long, default_value_t = 2)]
         healthy_seconds: u32,
@@ -500,7 +511,7 @@ struct Agent {
     cfg: PathBuf,
     journal: PathBuf,
     backup: PathBuf,
-    probe: Option<SocketAddr>,
+    probe: Option<ReadinessProbe>,
     healthy_seconds: u32,
 }
 
@@ -641,24 +652,84 @@ async fn active(client: &AdminClient) -> io::Result<Live> {
     })
 }
 
-async fn check_probe(addr: SocketAddr) -> io::Result<()> {
-    timeout(Duration::from_secs(3), async {
-        let mut stream = tokio::net::TcpStream::connect(addr).await?;
-        stream
-            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .await?;
-        let mut response = Vec::new();
-        stream.take(16385).read_to_end(&mut response).await?;
-        if response.len() > 16384
-            || !response.windows(4).any(|s| s == b"\r\n\r\n")
-            || !(response.starts_with(b"HTTP/1.1 200 ") || response.starts_with(b"HTTP/1.0 200 "))
-        {
-            return Err(invalid("readiness probe did not return 200"));
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| invalid("readiness probe timeout"))?
+struct ReadinessProbe {
+    addr: SocketAddr,
+    host: Authority,
+    expected_body: Option<String>,
+}
+
+fn parse_probe_host(input: &str) -> Result<Authority, &'static str> {
+    if input.contains('@') {
+        return Err("probe Host must be an HTTP host with an optional port");
+    }
+    input
+        .parse()
+        .map_err(|_| "probe Host must be an HTTP host with an optional port")
+}
+
+impl ReadinessProbe {
+    async fn check(&self) -> io::Result<()> {
+        timeout(Duration::from_secs(3), async {
+            let socket = tokio::net::TcpStream::connect(self.addr).await?;
+            let (reader, writer) = socket.into_split();
+            let mut reader = reader.take(PROBE_MAX_BYTES + 1);
+            let body = {
+                let (mut sender, connection) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(join(&mut reader, writer)))
+                        .await
+                        .map_err(|_| invalid("invalid readiness probe response"))?;
+                let receive = async {
+                    let request = http::Request::get("/healthz")
+                        .header(http::header::HOST, self.host.as_str())
+                        .header(http::header::CONNECTION, "close")
+                        .body(Empty::<Bytes>::new())
+                        .map_err(|_| invalid("invalid readiness probe request"))?;
+                    let response = sender
+                        .send_request(request)
+                        .await
+                        .map_err(|_| invalid("invalid readiness probe response"))?;
+                    if response.status() != http::StatusCode::OK {
+                        return Err(invalid("readiness probe did not return 200"));
+                    }
+                    response
+                        .into_body()
+                        .collect()
+                        .await
+                        .map(Collected::to_bytes)
+                        .map_err(|_| invalid("incomplete readiness probe response"))
+                };
+                let drive = async {
+                    connection
+                        .await
+                        .map_err(|_| invalid("invalid readiness probe response"))
+                };
+                tokio::try_join!(receive, drive)?.0
+            };
+            if reader.limit() == 0 {
+                return Err(invalid("readiness probe response exceeded 16 KiB"));
+            }
+            validate_probe_body(&body, self.expected_body.as_deref())
+        })
+        .await
+        .map_err(|_| invalid("readiness probe timeout"))?
+    }
+}
+
+fn validate_probe_body(body: &[u8], expected: Option<&str>) -> io::Result<()> {
+    // The default handler can answer any unmatched path with HTTP 200.
+    // Match its diagnostic shape even if a caller configured that body as expected.
+    if let Ok(body) = serde_json::from_slice::<serde_json::Value>(body)
+        && body.get("server").and_then(serde_json::Value::as_str) == Some("GateAegis")
+        && ["host", "path", "tls_version", "kx_group", "pqc_kx"]
+            .iter()
+            .all(|key| body.get(key).is_some())
+    {
+        return Err(invalid("readiness probe reached the diagnostic handler"));
+    }
+    if expected.is_some_and(|value| value.as_bytes() != body) {
+        return Err(invalid("readiness probe returned an unexpected body"));
+    }
+    Ok(())
 }
 
 impl Agent {
@@ -676,8 +747,8 @@ impl Agent {
                     "server generation or signed policy changed during rollout",
                 ));
             }
-            if let Some(addr) = self.probe {
-                check_probe(addr).await?;
+            if let Some(probe) = &self.probe {
+                probe.check().await?;
             }
             if Instant::now() >= until {
                 return Ok(());
@@ -1172,6 +1243,8 @@ async fn run(action: Action) -> io::Result<()> {
             node,
             config,
             probe,
+            probe_host,
+            probe_body,
             healthy_seconds,
             once,
         } => {
@@ -1192,7 +1265,11 @@ async fn run(action: Action) -> io::Result<()> {
                 cfg,
                 journal,
                 backup,
-                probe,
+                probe: probe.map(|addr| ReadinessProbe {
+                    addr,
+                    host: probe_host.unwrap_or_else(|| Authority::from_static("localhost")),
+                    expected_body: probe_body,
+                }),
                 healthy_seconds,
             };
             if once {
@@ -1253,6 +1330,119 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn readiness_requires_the_configured_host_and_rejects_diagnostics() -> io::Result<()> {
+        let config = parse(
+            br#"
+[[listeners]]
+id = "edge"
+protocol = "http"
+bind = "127.0.0.1:0"
+
+[[routes]]
+listener = "edge"
+host = "health.test"
+path_exact = "/healthz"
+[routes.action]
+type = "fixed_response"
+status = 200
+body = '{"status":"ready"}'
+content_type = "application/json"
+
+[[routes]]
+listener = "edge"
+host = "closed.test"
+path_exact = "/healthz"
+[routes.action]
+type = "fixed_response"
+status = 404
+body = "not found"
+content_type = "text/plain"
+"#,
+        )?;
+        let handle = ServerBuilder::new(config)
+            .build()
+            .map_err(io::Error::other)?
+            .start()
+            .await
+            .map_err(io::Error::other)?;
+        let mut probe = ReadinessProbe {
+            addr: handle.bound_listeners()[0].local_addr,
+            host: Authority::from_static("localhost"),
+            expected_body: None,
+        };
+        assert_eq!(
+            probe.check().await.map_err(|err| err.to_string()),
+            Err("readiness probe reached the diagnostic handler".to_owned())
+        );
+        probe.host = parse_probe_host("closed.test:8080").map_err(invalid)?;
+        assert_eq!(
+            probe.check().await.map_err(|err| err.to_string()),
+            Err("readiness probe did not return 200".to_owned())
+        );
+        probe.host = parse_probe_host("health.test").map_err(invalid)?;
+        probe.check().await?;
+        probe.expected_body = Some(r#"{"status":"ready"}"#.into());
+        probe.check().await?;
+        probe.expected_body = Some("other revision".into());
+        assert_eq!(
+            probe.check().await.map_err(|err| err.to_string()),
+            Err("readiness probe returned an unexpected body".to_owned())
+        );
+        handle
+            .shutdown_gracefully()
+            .await
+            .map_err(io::Error::other)?;
+
+        assert!(parse_probe_host("localhost\r\nX-Unexpected: yes").is_err());
+        assert!(parse_probe_host("name@localhost").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn readiness_checks_response_framing_and_size() -> io::Result<()> {
+        let limit = usize::try_from(PROBE_MAX_BYTES).map_err(io::Error::other)?;
+        for (response, valid) in [
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nready\r\n0\r\n\r\n"
+                    .to_vec(),
+                true,
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nrea".to_vec(),
+                false,
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\n\r\n"
+                    .iter()
+                    .copied()
+                    .chain(std::iter::repeat_n(b'x', limit))
+                    .collect(),
+                false,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let probe = ReadinessProbe {
+                addr: listener.local_addr()?,
+                host: Authority::from_static("localhost"),
+                expected_body: None,
+            };
+            let upstream = async {
+                use tokio::io::AsyncWriteExt;
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await?);
+                }
+                socket.write_all(&response).await
+            };
+            let (result, upstream) = tokio::join!(probe.check(), upstream);
+            upstream?;
+            assert_eq!(result.is_ok(), valid, "{result:?}");
+        }
+        Ok(())
+    }
+
     async fn node(
         dir: &Path,
         id: &str,
@@ -1299,7 +1489,11 @@ content_type="text/plain"
             .start()
             .await
             .expect("start");
-        let probe = Some(handle.bound_listeners()[0].local_addr);
+        let probe = Some(ReadinessProbe {
+            addr: handle.bound_listeners()[0].local_addr,
+            host: Authority::from_static("localhost"),
+            expected_body: None,
+        });
         let agent = Arc::new(Agent {
             store: dir.to_path_buf(),
             node: id.to_string(),
@@ -1518,7 +1712,12 @@ candidate="candidate-b.toml"
         for agent in [&first, &second] {
             let receipt: Receipt = load(&ack(store, &agent.node))?;
             assert!(receipt.ok && receipt.target.rollback && receipt.target.revision == 2);
-            check_probe(agent.probe.expect("local readiness")).await?;
+            agent
+                .probe
+                .as_ref()
+                .expect("local readiness")
+                .check()
+                .await?;
         }
         assert_eq!(fs::read_to_string(&first.cfg)?, a);
         assert_eq!(fs::read_to_string(&second.cfg)?, b);

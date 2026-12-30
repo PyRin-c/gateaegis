@@ -1685,15 +1685,19 @@ async fn run_server(path: &Path, policy_args: policy::PolicyArgs) -> ExitCode {
     let handle = match server.start().await {
         Ok(handle) => handle,
         Err(err) => {
+            let reason = match &err {
+                gateaegis_core::Error::Io { source, .. }
+                    if source.kind() == std::io::ErrorKind::AddrInUse =>
+                {
+                    "address_in_use"
+                }
+                _ => err.log_code(),
+            };
             let verified = match &err {
                 gateaegis_core::Error::SignedPolicy(err) => err.verified.as_deref(),
                 _ => None,
             };
-            tracing::error!(
-                reason = err.log_code(),
-                ?verified,
-                "failed to start GateAegis listeners"
-            );
+            tracing::error!(reason, ?verified, "failed to start GateAegis listeners");
             return ExitCode::FAILURE;
         }
     };
@@ -1766,15 +1770,18 @@ async fn serve_until_shutdown(handle: &gateaegis_core::ServerHandle, path: &Path
                     }
                 },
                 result = &mut reload => {
-                    if let Ok(outcome) = result {
-                        tracing::info!(
+                    match result {
+                        Ok(outcome) => tracing::info!(
                             generation = outcome.generation,
                             tls_preserved = ?outcome.tls_preserved,
                             tls_rebuilt = ?outcome.tls_rebuilt,
                             "SIGHUP zero-downtime reload succeeded"
-                        );
-                    } else {
-                        tracing::error!(generation = handle.current_generation(), "SIGHUP reload did not complete successfully");
+                        ),
+                        Err(err) => tracing::error!(
+                            reason = err.log_code(),
+                            generation = handle.current_generation(),
+                            "SIGHUP reload did not complete successfully"
+                        ),
                     }
                     break;
                 }

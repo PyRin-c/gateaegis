@@ -4,7 +4,7 @@
 //! security controls.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -42,7 +42,9 @@ use crate::proxy::{HealthCheckConfig, RetryPolicyConfig, UpstreamHttpVersion, Up
 use crate::proxy_protocol::ProxyProtocolVersion;
 use crate::rate_limit::{RateLimitConfig, RateLimitKey};
 use crate::static_files::{AutoIndexFormat, StaticFileMount, StaticMountSpec};
-use crate::stream::{StreamListenerConfig, StreamUpstreamConfig, validate_stream_config};
+use crate::stream::{
+    StreamListenerConfig, StreamProtocol, StreamUpstreamConfig, validate_stream_config,
+};
 use crate::telemetry::TelemetryConfig;
 use crate::traffic::{
     CompiledStickyCookie, CompiledTrafficEngine, CorsConfig, GeoConfig, MapConfig, MirrorConfig,
@@ -2152,6 +2154,7 @@ impl Config {
 
         let mut listener_ids = HashSet::with_capacity(self.listeners.len());
         let mut bound_addrs = HashSet::with_capacity(self.listeners.len());
+        let mut fixed_tcp_binds = FixedTcpBinds::default();
         for listener in &self.listeners {
             if listener.id.trim().is_empty() {
                 return Err(Error::ConfigValidation(
@@ -2170,6 +2173,7 @@ impl Config {
                     listener.bind
                 )));
             }
+            fixed_tcp_binds.check(listener.bind, listener.socket_options.reuseport)?;
 
             if listener.proxy_protocol && self.server.trusted_proxies.is_empty() {
                 return Err(Error::ConfigValidation(format!(
@@ -2294,6 +2298,11 @@ impl Config {
                         }
                     }
                 }
+            }
+        }
+        for listener in &self.stream_listeners {
+            if listener.protocol == StreamProtocol::Tcp {
+                fixed_tcp_binds.check(listener.bind, listener.socket_options.reuseport)?;
             }
         }
         Ok(listener_ids)
@@ -3693,6 +3702,48 @@ impl Config {
         }
 
         Ok(PreflightReport { diagnostics })
+    }
+}
+
+/// Tracks fixed TCP binds separately for IPv4 and IPv6. Port zero requests an
+/// independent ephemeral allocation and cannot form a fixed-port overlap.
+#[derive(Default)]
+pub(crate) struct FixedTcpBinds(HashMap<(bool, u16), TcpBindGroup>);
+
+#[derive(Default)]
+struct TcpBindGroup {
+    wildcard: Option<(SocketAddr, bool)>,
+    specific: Option<(SocketAddr, bool)>,
+}
+
+impl FixedTcpBinds {
+    pub(crate) fn check(&mut self, addr: SocketAddr, reuseport: bool) -> Result<(), Error> {
+        if addr.port() == 0 {
+            return Ok(());
+        }
+        // Match the platforms on which the TCP binder actually sets SO_REUSEPORT.
+        let reuseport = reuseport
+            && cfg!(all(
+                unix,
+                not(any(target_os = "solaris", target_os = "illumos"))
+            ));
+        let group = self.0.entry((addr.is_ipv6(), addr.port())).or_default();
+        let (entry, conflict) = if addr.ip().is_unspecified() {
+            (&mut group.wildcard, group.specific)
+        } else {
+            (&mut group.specific, group.wildcard)
+        };
+        if let Some((other, other_reuses)) = conflict
+            && !(reuseport && other_reuses)
+        {
+            return Err(Error::ConfigValidation(format!(
+                "overlapping TCP listener binds '{other}' and '{addr}'; use either a wildcard or specific addresses for this address family and port"
+            )));
+        }
+        if entry.is_none() || !reuseport {
+            *entry = Some((addr, reuseport));
+        }
+        Ok(())
     }
 }
 

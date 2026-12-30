@@ -20,7 +20,7 @@ use ed25519_dalek::Signer as _;
 use gateaegis_core::acl::{AccessAction, IpAccessRule};
 use gateaegis_core::config::{Config, UpstreamEndpointConfig};
 use gateaegis_core::lb::LbPolicyKind;
-use gateaegis_core::migrate_nginx::migrate_nginx_conf;
+use gateaegis_core::migrate_nginx::{MigrationSeverity, migrate_nginx_conf};
 use gateaegis_core::proxy_protocol::{
     ProxyProtocolVersion, encode_proxy_protocol_header, read_proxy_protocol_header,
 };
@@ -715,6 +715,12 @@ stream {
 ";
     let report = migrate_nginx_conf(conf).expect("migrate stream");
     assert!(report.config.validate().is_ok());
+    for directive in ["least_conn", "listen"] {
+        assert!(report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.directive == directive
+                && diagnostic.severity == MigrationSeverity::ManualActionRequired
+        }));
+    }
     // `pg_cluster` + pre-existing `pg_cluster_s1` + cloned non-colliding variant + inline UDP
     assert_eq!(report.config.stream_upstreams.len(), 4);
     assert_eq!(report.config.stream_listeners.len(), 3);
@@ -752,7 +758,8 @@ stream {
         .iter()
         .find(|u| u.id == srv1_up_id)
         .expect("srv1 upstream variant");
-    assert_eq!(srv1_up.proxy_protocol, Some(ProxyProtocolVersion::V2));
+    // nginx sends a text PROXY TCP4/TCP6 header to the upstream.
+    assert_eq!(srv1_up.proxy_protocol, Some(ProxyProtocolVersion::V1));
     assert_eq!(
         report.config.stream_listeners[2].upstream.as_deref(),
         Some("pg_cluster")

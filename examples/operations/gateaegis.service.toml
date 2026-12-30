@@ -26,9 +26,10 @@ protocol = "http"
 [[routes]]
 id = "health"
 listener = "edge"
+# For fleet watch, use --probe 127.0.0.1:8080 --probe-host health.test.
 host = "health.test"
 path_exact = "/healthz"
-action = { type = "fixed_response", status = 200, body = "ready\n" }
+action = { type = "fixed_response", status = 200, body = "ready" }
 
 [[routes]]
 id = "unknown"

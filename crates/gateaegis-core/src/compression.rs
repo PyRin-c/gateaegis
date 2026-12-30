@@ -596,6 +596,27 @@ pub async fn maybe_apply_sub_filter(
     apply_eligible_filter(resp, cfg, vars).await
 }
 
+#[derive(Clone, Copy)]
+struct NginxSubFilter;
+
+/// Migrated filters match only the original bytes. For HEAD, omit metadata
+/// that would describe the unfiltered representation, without reading a body.
+pub(crate) fn prepare_nginx_sub_filter(
+    resp: &mut Response<GateBody>,
+    method: &Method,
+    cfg: &SubFilterConfig,
+) {
+    if *method == Method::HEAD {
+        if sub_filter_eligible(resp, &Method::GET, cfg) {
+            resp.headers_mut().remove(CONTENT_LENGTH);
+            resp.headers_mut().remove(ETAG);
+            resp.headers_mut().remove(http::header::LAST_MODIFIED);
+        }
+    } else {
+        resp.extensions_mut().insert(NginxSubFilter);
+    }
+}
+
 fn sub_filter_eligible(resp: &Response<GateBody>, method: &Method, cfg: &SubFilterConfig) -> bool {
     if cfg.is_empty() || *method == Method::HEAD {
         return false;
@@ -672,7 +693,14 @@ async fn apply_eligible_filter(
         }
     };
 
-    let text = match filter_bytes(collected, &cfg.rules, vars, max_output_bytes) {
+    let filtered = if parts.extensions.get::<NginxSubFilter>().is_some() && cfg.rules.len() > 1 {
+        apply_nginx_substitutions(&collected, &cfg.rules, vars, max_output_bytes)
+            .map(Bytes::from)
+            .ok_or(collected)
+    } else {
+        filter_bytes(collected, &cfg.rules, vars, max_output_bytes)
+    };
+    let text = match filtered {
         Ok(changed) => changed,
         Err(original) => return buffered_response(parts, original, trailers),
     };
@@ -743,6 +771,53 @@ fn apply_substitutions(
         }
     }
     output
+}
+
+fn apply_nginx_substitutions(
+    data: &[u8],
+    rules: &[SubFilterRule],
+    vars: &RequestVars<'_>,
+    limit: usize,
+) -> Option<String> {
+    let original = std::str::from_utf8(data).ok()?;
+    // Keep the next match for each rule. A rule that never matches is not
+    // rescanned after every replacement by a different rule.
+    let mut matches: Vec<_> = rules
+        .iter()
+        .map(|rule| {
+            (!rule.pattern.is_empty())
+                .then(|| find_pattern(data, rule))
+                .flatten()
+        })
+        .collect();
+    let mut output = String::new();
+    let mut consumed = 0;
+    while let Some((pos, index)) = matches
+        .iter()
+        .enumerate()
+        .filter_map(|(index, next)| next.map(|pos| (pos, index)))
+        .min()
+    {
+        let rule = &rules[index];
+        append_bounded(&mut output, original.get(consumed..pos)?, limit)?;
+        visit_request_vars(&rule.replacement, vars, |part| {
+            append_bounded(&mut output, part, limit)
+        })?;
+        consumed = pos + rule.pattern.len();
+        if rule.once {
+            matches[index] = None;
+        }
+        for (next, rule) in matches.iter_mut().zip(rules) {
+            if next.is_some_and(|pos| pos < consumed) {
+                *next = find_pattern(&data[consumed..], rule).map(|pos| consumed + pos);
+            }
+        }
+    }
+    if consumed == 0 {
+        return None;
+    }
+    append_bounded(&mut output, original.get(consumed..)?, limit)?;
+    Some(output)
 }
 
 fn set_transformed_length(headers: &mut HeaderMap, len: usize, has_trailers: bool) {
@@ -1148,6 +1223,35 @@ fn replace_substring_bounded<'a>(
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrated_sub_filter_does_not_rescan_replacement_bytes() {
+        let rules = [
+            SubFilterRule {
+                pattern: "left".into(),
+                replacement: "right".into(),
+                case_insensitive: false,
+                once: true,
+            },
+            SubFilterRule {
+                pattern: "right".into(),
+                replacement: "done".into(),
+                case_insensitive: false,
+                once: false,
+            },
+        ];
+        let original = b"left right left";
+        let vars = RequestVars::default();
+        assert_eq!(
+            apply_nginx_substitutions(original, &rules, &vars, original.len()).as_deref(),
+            Some("right done left"),
+        );
+        assert!(apply_nginx_substitutions(original, &rules, &vars, original.len() - 1).is_none());
+        assert_eq!(
+            apply_substitutions(original, &rules, &vars, 32).as_deref(),
+            Some("done done left"),
+        );
+    }
     use std::io::Read;
 
     #[test]
