@@ -1037,6 +1037,11 @@ impl Agent {
             }
             Integrity::Unavailable => IntegrityStop::Unavailable,
         };
+        self.audit_config_check(client, observed, expected).await;
+        Err(stop.into())
+    }
+
+    async fn audit_config_check(&self, client: &AdminClient, observed: &Live, expected: &str) {
         if observed.source.is_some()
             && client
                 .audit_config_check(expected, observed.generation, observed.instance())
@@ -1048,7 +1053,6 @@ impl Agent {
                 self.node
             );
         }
-        Err(stop.into())
     }
 
     async fn expect_live(&self, client: &AdminClient, expected: &Live) -> io::Result<()> {
@@ -1270,7 +1274,9 @@ impl Agent {
             } else if Some(observed.generation) == j.generation.checked_add(1) {
                 self.require_config(client, observed, &pending.to).await?;
                 if disk != pending.to {
-                    self.require_config(client, observed, disk).await?;
+                    // The journaled TOML matches the running successor. Only the
+                    // file on disk drifted, and replacing it would hide the edit.
+                    self.audit_config_check(client, observed, disk).await;
                     return Err(IntegrityStop::Disk.into());
                 }
                 &pending.to
@@ -2065,6 +2071,167 @@ content_type="text/plain"
             }
             assert_eq!(fs::read_to_string(&agent.cfg)?, original);
             server.shutdown_gracefully().await.expect("shutdown");
+        }
+        Ok(())
+    }
+
+    fn stage_test_target(agent: &Agent, revision: u64, bytes: &[u8]) -> io::Result<Target> {
+        let destination = payload(&agent.store, revision, &agent.node);
+        fs::create_dir(destination.parent().expect("payload directory"))?;
+        atomic(&destination, bytes)?;
+        Ok(Target::new(revision, false, bytes, None))
+    }
+
+    #[tokio::test]
+    async fn unsigned_settled_restart_rebinds_current_and_legacy_journals() -> io::Result<()> {
+        for legacy_journal in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let (mut agent, server, original) = node(dir.path(), "edge", None).await?;
+            Arc::get_mut(&mut agent).expect("exclusive fixture").probe = None;
+            let applied = original.replace("current", "candidate");
+            let target = stage_test_target(&agent, 1, applied.as_bytes())?;
+            let wanted = desired(&agent.store, &agent.node);
+            let receipt_path = ack(&agent.store, &agent.node);
+            save(&wanted, &target)?;
+            agent.sync(true).await?;
+            let mut settled: Journal = load(&agent.journal)?;
+            assert_eq!(settled.generation, 2);
+            assert!(settled.policy.is_none());
+            let first_instance = settled.instance.clone().expect("first startup instance");
+            if legacy_journal {
+                // Serialization omits the instance field, as before the integrity protocol.
+                settled.instance = None;
+                save(&agent.journal, &settled)?;
+            }
+            server
+                .shutdown_gracefully()
+                .await
+                .map_err(io::Error::other)?;
+            let restarted = ServerBuilder::from_config_file(&agent.cfg)
+                .map_err(io::Error::other)?
+                .build()
+                .map_err(io::Error::other)?
+                .start()
+                .await
+                .map_err(io::Error::other)?;
+            assert_eq!(restarted.current_generation(), 1);
+            agent.sync(true).await?;
+            let rebound: Journal = load(&agent.journal)?;
+            let receipt: Receipt = load(&receipt_path)?;
+            assert!(receipt.ok && receipt.integrity == Integrity::Match);
+            assert_eq!(receipt.observed_generation, Some(1));
+            assert_eq!(rebound.generation, 1);
+            assert!(
+                rebound
+                    .instance
+                    .as_deref()
+                    .is_some_and(|instance| instance != first_instance)
+            );
+            assert_eq!(receipt.observed_instance, rebound.instance);
+
+            save(
+                &wanted,
+                &Target {
+                    rollback: true,
+                    ..target
+                },
+            )?;
+            agent.sync(true).await?;
+            assert_eq!(restarted.current_generation(), 2);
+            assert!(read(&agent.cfg)?.as_slice().eq(original.as_bytes()));
+            let next = original.replace("current", "next release");
+            save(&wanted, &stage_test_target(&agent, 2, next.as_bytes())?)?;
+            agent.sync(true).await?;
+            let receipt: Receipt = load(&receipt_path)?;
+            assert!(receipt.ok && receipt.integrity == Integrity::Match);
+            assert_eq!(receipt.observed_generation, Some(3));
+            assert_eq!(receipt.observed_instance, rebound.instance);
+            assert!(read(&agent.cfg)?.as_slice().eq(next.as_bytes()));
+            restarted
+                .shutdown_gracefully()
+                .await
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_rollback_resumes_staging_and_lost_reply_but_refuses_disk_drift()
+    -> io::Result<()> {
+        for published in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let (agent, server, original) = node(dir.path(), "edge", None).await?;
+            let candidate = original.replace("current", "candidate");
+            let target = stage_test_target(&agent, 1, candidate.as_bytes())?;
+            assert_eq!(agent.reconcile(&target).await?, 2);
+            let client = Agent::client(original.as_bytes())?;
+            let deployed = active(&client).await?;
+            let mut pending: Journal = load(&agent.journal)?;
+            pending.result = None;
+            pending.pending = Some(PendingSwitch {
+                from: target.config_digest()?.to_owned(),
+                to: pending.previous_sha256.clone(),
+            });
+            save(&agent.journal, &pending)?;
+            atomic(&agent.cfg, original.as_bytes())?;
+            if published {
+                // Publish the rollback but leave the pending journal as after a lost reply.
+                client
+                    .reload_if_active_config(
+                        deployed.generation,
+                        pending.previous_sha256.clone(),
+                        deployed.active_precondition().expect("running candidate"),
+                        None,
+                    )
+                    .await
+                    .map_err(io::Error::other)?;
+                atomic(&agent.cfg, candidate.as_bytes())?;
+            } else {
+                atomic(
+                    &agent.cfg,
+                    format!("# unmanaged edit\n{original}").as_bytes(),
+                )?;
+            }
+            let wanted = desired(&agent.store, &agent.node);
+            let receipt_path = ack(&agent.store, &agent.node);
+            let rollback = Target {
+                rollback: true,
+                ..target
+            };
+            save(&wanted, &rollback)?;
+            let before = read(&agent.journal)?;
+            let disk = read(&agent.cfg)?;
+            let error = agent
+                .sync(true)
+                .await
+                .expect_err("disk drift must stop rollback");
+            assert!(matches!(integrity_stop(&error), Some(IntegrityStop::Disk)));
+            let failed: Receipt = load(&receipt_path)?;
+            assert!(!failed.ok && failed.integrity == Integrity::Match);
+            assert_eq!(failed.reason.as_deref(), Some("configuration_disk_drift"));
+            assert!(read(&agent.journal)?.eq(&before));
+            assert!(read(&agent.cfg)?.eq(&disk));
+            assert_eq!(server.current_generation(), if published { 3 } else { 2 });
+
+            // Re-stage the authorized rollback file. Both persisted states now converge.
+            atomic(&agent.cfg, original.as_bytes())?;
+            agent.sync(true).await?;
+            let settled: Journal = load(&agent.journal)?;
+            assert!(
+                settled.target == rollback
+                    && settled.result == Some(true)
+                    && settled.pending.is_none()
+            );
+            assert_eq!(settled.generation, 3);
+            let receipt: Receipt = load(&receipt_path)?;
+            assert!(receipt.ok && receipt.integrity == Integrity::Match);
+            assert_eq!(receipt.observed_generation, Some(3));
+            assert_eq!(agent.reconcile(&rollback).await?, 3);
+            assert!(read(&agent.cfg)?.as_slice().eq(original.as_bytes()));
+            server
+                .shutdown_gracefully()
+                .await
+                .map_err(io::Error::other)?;
         }
         Ok(())
     }

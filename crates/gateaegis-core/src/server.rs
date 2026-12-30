@@ -2539,17 +2539,21 @@ pub struct ReloadOutcome {
 
 /// Structured hot-reload error determined atomically inside `reload_lock`, allowing callers such
 /// as SIGHUP and Admin `/reload` to unambiguously distinguish pre-publication rejections
-/// (`published == false`, `active_generation == prev_gen`) from post-retirement degraded
-/// fail-closed publications (`published == true`, `active_generation == next_gen`) even when
-/// concurrent reloads occur (A4).
+/// (`published == false`, `active_generation == prev_gen`) from errors after publication
+/// (`published == true`, `active_generation == next_gen`) even when concurrent reloads occur (A4).
 #[derive(Debug)]
 pub struct ReloadFailure {
-    /// `true` iff this reload actually published a new snapshot (in degraded fail-closed state).
+    /// `true` iff this reload actually published a new snapshot.
     pub published: bool,
     /// The active generation observed inside `reload_lock` at the moment this reload settled.
     pub active_generation: u64,
     /// Underlying validation or I/O error aggregating all failures encountered.
     pub error: Error,
+}
+
+struct LocalReloadAudit {
+    journal: Arc<crate::audit_log::AuditLog>,
+    event: crate::audit_log::AuditEvent,
 }
 
 /// Shared control-plane coordinator backing both [`ServerHandle::reload_config`] and the isolated
@@ -2869,17 +2873,8 @@ impl ReloadController {
             active_generation,
             error,
         };
-        if let (Some(event), Some(log)) = (audit, &self.metrics.audit_log) {
-            event.generation = active_generation;
-            event.target_id = self.verified_policy().map_or_else(
-                || self.config_instance.clone(),
-                |identity| Some(identity.audit_label()),
-            );
-            log.begin_mutation(event).await.map_err(|_| {
-                reject(Error::AegisAuditUnavailable {
-                    active_generation: Some(active_generation),
-                })
-            })?;
+        if let Some(event) = audit {
+            self.begin_reload_audit(event, active_generation).await?;
         }
         if expected_policy.as_ref().is_some_and(|expected| {
             self.verified_policy() != Some(&expected.identity)
@@ -2918,49 +2913,90 @@ impl ReloadController {
             force_ticket_rotation,
             reload_guard,
             true,
+            &mut None,
         )
         .await
     }
 
     /// Detailed counterpart of [`Self::reload_config`] returning a lock-synchronized
-    /// [`ReloadFailure`] distinguishing pre-publication rejection from degraded publication (A4).
+    /// [`ReloadFailure`] distinguishing pre-publication rejection from errors after publication.
     pub async fn reload_config_detailed(
         &self,
         next_config: Config,
         force_ticket_rotation: bool,
     ) -> Result<ReloadOutcome, ReloadFailure> {
-        let reload_guard = Arc::clone(&self.reload_lock).lock_owned().await;
-        let mut audit = crate::audit_log::AuditEvent::local_configuration(
-            "local_process",
-            "memory_reload",
-            "reload",
+        // Keep caller futures small while preparation remains owned by the caller.
+        Box::pin(self.reload_local_config(Some(next_config), force_ticket_rotation)).await
+    }
+
+    async fn begin_reload_audit(
+        &self,
+        event: &mut crate::audit_log::AuditEvent,
+        active_generation: u64,
+    ) -> Result<(), ReloadFailure> {
+        let Some(journal) = &self.metrics.audit_log else {
+            return Ok(());
+        };
+        event.generation = active_generation;
+        event.target_id = self.verified_policy().map_or_else(
+            || self.config_instance.clone(),
+            |identity| Some(identity.audit_label()),
         );
-        if let Some(log) = &self.metrics.audit_log {
-            audit.generation = self.current_generation();
-            audit.target_id.clone_from(&self.config_instance);
-            log.begin_mutation(&mut audit)
-                .await
-                .map_err(|_| ReloadFailure {
-                    published: false,
-                    active_generation: audit.generation,
-                    error: Error::AegisAuditUnavailable {
-                        active_generation: Some(audit.generation),
-                    },
-                })?;
+        journal
+            .begin_mutation(event)
+            .await
+            .map_err(|_| ReloadFailure {
+                published: false,
+                active_generation,
+                error: Error::AegisAuditUnavailable {
+                    active_generation: Some(active_generation),
+                },
+            })
+    }
+
+    fn local_reload_audit(
+        &self,
+        actor: &'static str,
+        endpoint: &'static str,
+    ) -> Option<LocalReloadAudit> {
+        Some(LocalReloadAudit {
+            journal: Arc::clone(self.metrics.audit_log.as_ref()?),
+            event: crate::audit_log::AuditEvent::local_configuration(actor, endpoint, "reload"),
+        })
+    }
+
+    async fn reload_local_config(
+        &self,
+        next_config: Option<Config>,
+        force_ticket_rotation: bool,
+    ) -> Result<ReloadOutcome, ReloadFailure> {
+        let reload_guard = Arc::clone(&self.reload_lock).lock_owned().await;
+        let snapshot = self.snapshot.load_full();
+        let (input, already_validated, endpoint) = match next_config {
+            Some(next_config) => ((next_config, None), false, "memory_reload"),
+            None => (
+                ((*snapshot.config).clone(), snapshot.config_sha256.clone()),
+                true,
+                "active_files_reload",
+            ),
+        };
+        let generation = snapshot.generation;
+        drop(snapshot);
+        let mut audit = self.local_reload_audit("local_process", endpoint);
+        if let Some(audit) = &mut audit {
+            self.begin_reload_audit(&mut audit.event, generation)
+                .await?;
         }
         let outcome = self
             .publish_validated_config_detailed(
-                (next_config, None),
+                input,
                 force_ticket_rotation,
                 reload_guard,
-                false,
+                already_validated,
+                &mut audit,
             )
             .await;
-        if let Some(log) = &self.metrics.audit_log {
-            complete_local_reload(&mut audit, &outcome);
-            let _ = log.append_mutation(audit).await;
-        }
-        outcome
+        finish_local_reload(audit, outcome).await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2970,6 +3006,7 @@ impl ReloadController {
         force_ticket_rotation: bool,
         reload_guard: tokio::sync::OwnedMutexGuard<()>,
         already_validated: bool,
+        local_audit: &mut Option<LocalReloadAudit>,
     ) -> Result<ReloadOutcome, ReloadFailure> {
         let (next_config, config_sha256) = next;
         let config_sha256 = if self.in_memory.is_empty() && !self.has_proxy_handler {
@@ -3442,9 +3479,7 @@ impl ReloadController {
         let published_gen_flag = Arc::new(AtomicU64::new(0));
         let published_gen_for_task = Arc::clone(&published_gen_flag);
 
-        let commit_task = tokio::spawn(async move {
-            let _reload_guard = reload_guard;
-
+        let commit = async move {
             let mut cold_caches: Vec<Arc<HierarchicalCache>> = Vec::new();
             let mut live_caches: Vec<Arc<HierarchicalCache>> = Vec::new();
             for (new_c, _preflight) in prepared_activations {
@@ -3667,6 +3702,13 @@ impl ReloadController {
                 tls_preserved,
                 tls_rebuilt,
             })
+        };
+        // Before this boundary, dropping the caller still cancels preparation.
+        // After it, publication and its audit completion belong to the same task.
+        let audit = local_audit.take();
+        let commit_task = tokio::spawn(async move {
+            let _reload_guard = reload_guard;
+            finish_local_reload(audit, commit.await).await
         });
 
         commit_task.await.map_err(|err| {
@@ -4099,12 +4141,7 @@ impl ServerHandle {
     /// Refresh TLS files from the active configuration, retaining its routes and settings.
     /// This also invalidates tickets when a revocation list changes during a config edit.
     pub async fn reload_active_files(&self) -> Result<ReloadOutcome, Error> {
-        let guard = Arc::clone(&self.controller.reload_lock).lock_owned().await;
-        let snapshot = self.controller.snapshot.load_full();
-        let input = ((*snapshot.config).clone(), snapshot.config_sha256.clone());
-        drop(snapshot);
-        self.controller
-            .publish_validated_config_detailed(input, true, guard, true)
+        Box::pin(self.controller.reload_local_config(None, true))
             .await
             .map_err(|f| f.error)
     }
@@ -4149,7 +4186,7 @@ impl ServerHandle {
         endpoint: &'static str,
         permit: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<ReloadOutcome, Error> {
-        let Some(journal) = self.controller.metrics.audit_log.clone() else {
+        let Some(mut audit) = self.controller.local_reload_audit(actor, endpoint) else {
             return self
                 .controller
                 .reload_from_file_detailed(path, force, None)
@@ -4160,29 +4197,19 @@ impl ServerHandle {
         let path = path.to_owned();
         tokio::spawn(async move {
             let _permit = permit;
-            let mut event =
-                crate::audit_log::AuditEvent::local_configuration(actor, endpoint, "reload");
-            let unavailable = |_| {
-                Error::Admin(
-                    "audit journal unavailable; verify operation state before retrying".into(),
-                )
-            };
             let outcome = controller
-                .reload_from_file_detailed(&path, force, Some(&mut event))
+                .reload_from_file_detailed(&path, force, Some(&mut audit.event))
                 .await;
-            if event.reason == "audit_unavailable" {
-                return outcome.map_err(|failure| failure.error);
-            }
-            complete_local_reload(&mut event, &outcome);
-            journal.append_mutation(event).await.map_err(unavailable)?;
-            outcome.map_err(|failure| failure.error)
+            finish_local_reload(Some(audit), outcome)
+                .await
+                .map_err(|failure| failure.error)
         })
         .await
         .map_err(|_| Error::Admin("local reload task failed".into()))?
     }
 
     /// Detailed counterpart of [`Self::reload_config`] returning a lock-synchronized
-    /// [`ReloadFailure`] distinguishing pre-publication rejection from degraded publication (A4).
+    /// [`ReloadFailure`] distinguishing pre-publication rejection from errors after publication.
     pub async fn reload_config_detailed(
         &self,
         next_config: Config,
@@ -4784,11 +4811,14 @@ impl Server {
     }
 }
 
-fn complete_local_reload(
-    event: &mut crate::audit_log::AuditEvent,
-    outcome: &Result<ReloadOutcome, ReloadFailure>,
-) {
-    match outcome {
+async fn finish_local_reload(
+    audit: Option<LocalReloadAudit>,
+    outcome: Result<ReloadOutcome, ReloadFailure>,
+) -> Result<ReloadOutcome, ReloadFailure> {
+    let Some(LocalReloadAudit { journal, mut event }) = audit else {
+        return outcome;
+    };
+    match &outcome {
         Ok(outcome) => {
             event.generation = outcome.generation;
             event.result = "succeeded";
@@ -4796,6 +4826,25 @@ fn complete_local_reload(
         }
         Err(failure) => event.record_reload_failure(failure),
     }
+    // Intent or policy audit already failed. Preserve the known pre-publication
+    // rejection and avoid attempting a second write to the unavailable journal.
+    if event.reason == "audit_unavailable" {
+        return outcome;
+    }
+    let active_generation = event.generation;
+    let published = !outcome.as_ref().is_err_and(|failure| !failure.published);
+    journal
+        .append_mutation(event)
+        .await
+        .map_err(|_| ReloadFailure {
+            published,
+            active_generation,
+            error: Error::ReloadAuditCompletionFailed {
+                published,
+                active_generation,
+            },
+        })?;
+    outcome
 }
 
 async fn wait_policy_activation(activation: Option<watch::Receiver<bool>>) -> bool {
@@ -12470,7 +12519,7 @@ mod accept_tests {
         assert!(controller.signal_reload.try_lock().is_err());
         assert_eq!(std::fs::metadata(&journal).expect("journal").len(), 0);
         controller
-            .publish_validated_config_detailed((config, None), false, lock, true)
+            .publish_validated_config_detailed((config, None), false, lock, true, &mut None)
             .await
             .expect("earlier reload");
         handle.shutdown_gracefully().await.expect("shutdown");

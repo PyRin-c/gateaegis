@@ -16,6 +16,8 @@ The watcher checks the running bytes before applying a first release, advancing 
 
 A confirmed refusal before publication can restore the staged file while the original generation, instance and configuration are still running. For an interrupted switch, the journal records which bytes could be active at the original generation and its immediate successor. Automatic compensation requires the original startup instance and checks the expected running bytes and the staged file. A settled release may be rebound at generation 1 with identical configuration bytes and, when signed, identical verified policy identity. An approved rotation to a higher revision in the same signed policy stream permits re-observation and a later release. It leaves the previous signed rollback binding intact.
 
+On an unsigned node, a settled journal from an older watcher without an instance field can also acquire the generation 1 binding after a byte-exact restart. During rollback, the watcher can resume a backup staged before publication. If the backup already went live and its file still matches, it can confirm completion without publishing another generation. An unexpected disk edit stops this recovery with `configuration_disk_drift`. In that case `integrity: match` can still describe the running TOML, while `accepted: false` shows the requested rollback did not settle.
+
 Keep watchers running after commit. The mailbox check normally repeats every 250 ms. Re-observation of an unchanged target is scheduled two seconds after the preceding reconciliation completes. Readiness and Admin latency add to the interval. With management audit enabled, steady-state Admin reads also generate records. Include their measured volume when sizing journal and delivery retention. [Capacity and delivery timing](guard-deployment.md)
 
 If an interrupted switch cannot be tied to the original instance, pause its watchers and preserve the store, local journals and backups. Reconcile every issued node to an operator-approved configuration and verify its running state. If the unfinished release remains blocked, retain the old store as evidence and enroll the reconciled nodes in a new store with fresh node IDs and a higher release revision. This keeps unresolved rollback bindings available for review.
@@ -26,6 +28,8 @@ The isolated Admin `GET /config/active` endpoint returns generation, startup ins
 
 `server_startup` records activation when the server has both an identifiable single-file TOML source and an Admin startup instance. An error writing that result after activation increments `gateaegis_audit_log_failures_total`. A managed write or sync failure also latches `gateaegis_audit_unavailable`. Check these metrics, verify the journal and confirm the live generation before accepting a deployment that requires startup evidence.
 
+With management audit enabled, local disk, signal, memory and active-files reloads write an intent against the pre-reload generation and link their result to it. An intent or Aegis Guard audit failure refuses publication and reports `audit_unavailable` with the retained generation. An unavailable completion record reports `reload_audit_completion_failed` with the publication status and generation. Check that state before retrying. An active-files reload refreshes TLS assets from the running configuration and retains its TOML identity even if a different file is on disk.
+
 ## Upgrade an existing fleet
 
 1. Pause deployments. Upgrade and restart servers with the approved single-file TOML in place. Preserve node journals and backups. Reconcile interrupted switches from an older version with an operator before continuing, since an old pending journal cannot prove its startup instance.
@@ -33,6 +37,8 @@ The isolated Admin `GET /config/active` endpoint returns generation, startup ins
 3. Use the upgraded controller's default `deploy` and `rollback`. New strict targets require the integrity protocol. Receipts from older watchers cannot satisfy strict acceptance.
 
 For a temporary mixed-version rollout, `fleet watch --allow-legacy-server` permits the legacy Admin protocol only when the server does not support the dedicated endpoint and the release and local journal permit legacy operation. `fleet deploy --allow-legacy-receipts` and `fleet rollback --allow-legacy-receipts` accept legacy receipts for compatible releases. These receipts show `unavailable` and cannot prove running bytes. Both migration flags preserve policy and existing generation checks, and a reported mismatch still stops the controller. Remove the flags after the fleet attests its current release. A server that supports the endpoint but reports no file identity still requires operator reconciliation.
+
+Use both opt-ins for a mixed release. A successful legacy receipt remains `integrity: unavailable` with `accepted: false` even when the compatible controller has committed or rolled back the release. A target already issued in strict mode still requires verified integrity.
 
 ## Try the loopback example
 

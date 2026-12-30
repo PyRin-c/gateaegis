@@ -237,7 +237,9 @@ struct LifecycleMetrics {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy)]
 enum TestWrite {
+    Intent,
     Completion,
     Policy,
 }
@@ -490,6 +492,7 @@ impl Journal {
             .failing_writer
             .as_ref()
             .is_some_and(|(stage, _)| match stage {
+                TestWrite::Intent => event.result == "started",
                 TestWrite::Completion => event.intent_sequence.is_some(),
                 TestWrite::Policy => event.operation == "aegis_policy_check",
             });
@@ -676,7 +679,8 @@ fn invalid_data(msg: impl Into<String>) -> io::Error {
 mod tests {
     use super::*;
     use crate::config::{Config, ListenerConfig, UpstreamConfig, UpstreamEndpointConfig};
-    use crate::{AdminClient, ServerBuilder, ServerHandle, UpstreamMutationOp};
+    use crate::server::ReloadOutcome;
+    use crate::{AdminClient, Error, ServerBuilder, ServerHandle, UpstreamMutationOp};
     use gateaegis_platform::AdminEndpoint;
 
     fn test_config(dir: &Path) -> AuditLogConfig {
@@ -923,6 +927,343 @@ protocol = "http"
                 active_generation: Some(2)
             }
         ));
+        handle.shutdown_gracefully().await.expect("shutdown");
+    }
+
+    #[derive(Clone, Copy)]
+    enum LocalReloadPath {
+        File,
+        Signal,
+        ActiveFiles,
+        Memory,
+    }
+
+    impl LocalReloadPath {
+        const ALL: [Self; 4] = [Self::File, Self::Signal, Self::ActiveFiles, Self::Memory];
+
+        fn endpoint(self) -> &'static str {
+            match self {
+                Self::File => "disk_reload",
+                Self::Signal => "signal_reload",
+                Self::ActiveFiles => "active_files_reload",
+                Self::Memory => "memory_reload",
+            }
+        }
+
+        async fn apply(self, handle: &ServerHandle, path: &Path) -> Result<ReloadOutcome, Error> {
+            match self {
+                Self::File => handle.reload_from_file(path, false).await,
+                Self::Signal => handle.reload_from_signal(path).await,
+                Self::ActiveFiles => handle.reload_active_files().await,
+                Self::Memory => handle
+                    .reload_config_detailed(Config::load_file(path)?, false)
+                    .await
+                    .map_err(|failure| {
+                        match failure.error {
+                            Error::AegisAuditUnavailable { active_generation } => {
+                                assert!(!failure.published);
+                                assert_eq!(Some(failure.active_generation), active_generation);
+                            }
+                            Error::ReloadAuditCompletionFailed {
+                                published,
+                                active_generation,
+                            } => {
+                                assert_eq!(failure.published, published);
+                                assert_eq!(failure.active_generation, active_generation);
+                            }
+                            _ => {}
+                        }
+                        failure.error
+                    }),
+            }
+        }
+    }
+
+    fn local_reload_config(dir: &Path, audit: &AuditLogConfig, listener: &str) -> PathBuf {
+        let path = dir.join("server.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[admin]\ntype='loopback_token'\nbind='127.0.0.1:0'\ntoken_file='{}'\n\
+             [server.audit_log]\npath='{}'\nkey_file='{}'\n{listener}",
+                dir.join("token").display(),
+                audit.path.display(),
+                audit.key_file.display(),
+            ),
+        )
+        .expect("write fixture configuration");
+        path
+    }
+
+    fn reload_records(audit: &AuditLogConfig, endpoint: &str) -> Vec<serde_json::Value> {
+        verify(&audit.path, &audit.key_file, None).expect("verify signed records");
+        std::fs::read_to_string(&audit.path)
+            .expect("read journal")
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("journal record"))
+            .filter(|entry| entry["record"]["endpoint"] == endpoint)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn local_reload_audit_distinguishes_rejection_from_failed_completion() {
+        use crate::aegis_guard::AegisPolicy;
+
+        for stage in [TestWrite::Intent, TestWrite::Policy, TestWrite::Completion] {
+            for path in LocalReloadPath::ALL {
+                let dir = tempfile::tempdir().expect("directory");
+                let audit = test_config(dir.path());
+                let config = local_reload_config(
+                    dir.path(),
+                    &audit,
+                    "[[listeners]]\nid='edge'\nbind='127.0.0.1:0'\nprotocol='http'\n",
+                );
+                let builder = ServerBuilder::from_config_file(&config).expect("file config");
+                let builder = if matches!(stage, TestWrite::Policy) {
+                    builder.with_aegis_policy(
+                        AegisPolicy::from_toml_str(
+                            "version=1\nmode='enforce'\nrequire_audit_log=true\n",
+                        )
+                        .expect("policy"),
+                    )
+                } else {
+                    builder
+                };
+                let handle = builder
+                    .build()
+                    .expect("build")
+                    .start()
+                    .await
+                    .expect("start");
+                let metrics = handle.metrics();
+                let log = metrics.audit_log.as_ref().expect("journal");
+                log.journal.lock().expect("lock").failing_writer =
+                    Some((stage, File::open(&audit.path).expect("read-only file")));
+
+                let error = path
+                    .apply(&handle, &config)
+                    .await
+                    .expect_err("audit failure");
+                if matches!(stage, TestWrite::Completion) {
+                    assert!(matches!(
+                        error,
+                        Error::ReloadAuditCompletionFailed {
+                            published: true,
+                            active_generation: 2
+                        }
+                    ));
+                    assert_eq!(handle.current_generation(), 2);
+                } else {
+                    assert!(matches!(
+                        error,
+                        Error::AegisAuditUnavailable {
+                            active_generation: Some(1)
+                        }
+                    ));
+                    assert_eq!(handle.current_generation(), 1);
+                }
+                assert_eq!(
+                    log.failures(),
+                    1,
+                    "one failed write for {}",
+                    path.endpoint()
+                );
+                handle.shutdown_gracefully().await.expect("shutdown");
+                let records = reload_records(&audit, path.endpoint());
+                assert_eq!(
+                    records.len(),
+                    usize::from(!matches!(stage, TestWrite::Intent))
+                );
+                if let Some(intent) = records.first() {
+                    assert_eq!(intent["record"]["result"], "started");
+                    assert_eq!(intent["record"]["generation"], 1);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_rejected_reload_with_failed_completion_reports_unpublished_generation() {
+        let dir = tempfile::tempdir().expect("directory");
+        let audit = test_config(dir.path());
+        let config = local_reload_config(
+            dir.path(),
+            &audit,
+            "[[listeners]]\nid='edge'\nbind='127.0.0.1:0'\nprotocol='http'\n",
+        );
+        let handle = ServerBuilder::from_config_file(&config)
+            .expect("file config")
+            .build()
+            .expect("build")
+            .start()
+            .await
+            .expect("start");
+        let metrics = handle.metrics();
+        let log = metrics.audit_log.as_ref().expect("journal");
+        log.journal.lock().expect("lock").failing_writer = Some((
+            TestWrite::Completion,
+            File::open(&audit.path).expect("read-only file"),
+        ));
+        std::fs::write(&config, "[invalid =").expect("bad fixture TOML");
+        assert!(matches!(
+            handle.reload_from_file(&config, false).await,
+            Err(Error::ReloadAuditCompletionFailed {
+                published: false,
+                active_generation: 1
+            })
+        ));
+        assert_eq!(handle.current_generation(), 1);
+        assert_eq!(log.failures(), 1);
+        handle.shutdown_gracefully().await.expect("shutdown");
+        let records = reload_records(&audit, "disk_reload");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["record"]["result"], "started");
+    }
+
+    #[tokio::test]
+    async fn audited_memory_reload_cancelled_during_intent_does_not_publish() {
+        use std::future::Future as _;
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("directory");
+        let audit = test_config(dir.path());
+        let path = local_reload_config(
+            dir.path(),
+            &audit,
+            "[[listeners]]\nid='edge'\nbind='127.0.0.1:0'\nprotocol='http'\n",
+        );
+        let candidate = Config::load_file(&path).expect("fixture config");
+        let handle = ServerBuilder::from_config_file(&path)
+            .expect("file config")
+            .build()
+            .expect("build")
+            .start()
+            .await
+            .expect("start");
+        let metrics = handle.metrics();
+        let log = metrics.audit_log.as_ref().expect("journal");
+        let before = {
+            // Block the intent write so the first poll cannot reach preparation or commit.
+            let journal = log.journal.lock().expect("journal");
+            let mut reload = Box::pin(handle.reload_config_detailed(candidate, false));
+            assert!(
+                reload
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            drop(reload);
+            journal.head.sequence
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while log.journal.lock().expect("journal").head.sequence == before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled caller's intent write settled");
+
+        // This publication serializes with any earlier reload that kept running.
+        let next = handle
+            .reload_from_file(&path, false)
+            .await
+            .expect("next reload");
+        assert_eq!(next.generation, 2);
+        handle.shutdown_gracefully().await.expect("shutdown");
+        let records = reload_records(&audit, "memory_reload");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["record"]["result"], "started");
+    }
+
+    #[tokio::test]
+    async fn local_reload_audit_links_generations_and_tls_refresh_keeps_toml_identity() {
+        use crate::acme::local::{Authority, Purpose};
+
+        let dir = tempfile::tempdir().expect("directory");
+        let audit = test_config(dir.path());
+        let pem = dir.path().join("server.pem");
+        let root = Authority::create(Purpose::Server).expect("test authority");
+        let issuer =
+            Authority::open(Purpose::Server, &root.certificate, root.key).expect("test issuer");
+        let write_leaf = || {
+            let leaf = issuer
+                .server(&["localhost".into()])
+                .expect("fixture certificate");
+            let mut options = OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            options
+                .open(&pem)
+                .expect("leaf file")
+                .write_all(leaf.bundle().as_bytes())
+                .expect("write leaf");
+        };
+        write_leaf();
+        let path = local_reload_config(
+            dir.path(),
+            &audit,
+            &format!(
+                "[tls_profiles.edge]\npolicy='compatible'\nmin_version='1.3'\n\
+             [[certificates]]\nid='edge'\nserver_names=['localhost']\n\
+             source={{type='files',certificate='{0}',private_key='{0}'}}\n\
+             [[listeners]]\nid='edge'\nbind='127.0.0.1:0'\nprotocol='https'\ntls_profile='edge'\n",
+                pem.display()
+            ),
+        );
+        let toml = std::fs::read(&path).expect("fixture TOML");
+        let hash = crate::config::config_digest(&toml);
+        let handle = ServerBuilder::from_config_file(&path)
+            .expect("TLS config")
+            .build()
+            .expect("build")
+            .start()
+            .await
+            .expect("start");
+        let client = AdminClient::new(AdminEndpoint::LoopbackToken {
+            bind: handle
+                .bound_admin()
+                .and_then(|admin| admin.local_addr)
+                .expect("Admin listener"),
+            token_file: dir.path().join("token"),
+        })
+        .expect("Admin client");
+        let mut generation = 1;
+        for reload in LocalReloadPath::ALL {
+            if matches!(reload, LocalReloadPath::ActiveFiles) {
+                write_leaf();
+                std::fs::write(&path, "[invalid =").expect("incomplete disk edits");
+            }
+            let outcome = reload.apply(&handle, &path).await.expect("local reload");
+            generation += 1;
+            assert_eq!(outcome.generation, generation);
+            if matches!(reload, LocalReloadPath::ActiveFiles) {
+                assert_eq!(outcome.tls_rebuilt, ["edge"]);
+                std::fs::write(&path, &toml).expect("restore fixture TOML");
+            }
+            let active = client
+                .active_config()
+                .await
+                .expect("Admin observation")
+                .expect("active response");
+            assert_eq!(active.health.generation, generation);
+            let expected_hash =
+                (!matches!(reload, LocalReloadPath::Memory)).then_some(hash.as_str());
+            assert!(active.sha256.as_deref().eq(&expected_hash));
+            let records = reload_records(&audit, reload.endpoint());
+            assert_eq!(records.len(), 2);
+            let intent = &records[0]["record"];
+            let completion = &records[1]["record"];
+            assert_eq!(intent["result"], "started");
+            assert_eq!(intent["generation"], generation - 1);
+            assert_eq!(completion["result"], "succeeded");
+            assert_eq!(completion["generation"], generation);
+            assert_eq!(completion["intent_sequence"], records[0]["sequence"]);
+        }
         handle.shutdown_gracefully().await.expect("shutdown");
     }
 

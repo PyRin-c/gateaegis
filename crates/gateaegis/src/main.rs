@@ -1780,11 +1780,17 @@ async fn serve_until_shutdown(handle: &gateaegis_core::ServerHandle, path: &Path
                             tls_rebuilt = ?outcome.tls_rebuilt,
                             "SIGHUP zero-downtime reload succeeded"
                         ),
-                        Err(err) => tracing::error!(
-                            reason = err.log_code(),
-                            generation = handle.current_generation(),
-                            "SIGHUP reload did not complete successfully"
-                        ),
+                        Err(err) => {
+                            let (generation, published) = match err {
+                                gateaegis_core::Error::ReloadAuditCompletionFailed { published, active_generation } => (active_generation, Some(published)),
+                                gateaegis_core::Error::AegisAuditUnavailable { active_generation: Some(generation) } => (generation, Some(false)),
+                                _ => (handle.current_generation(), None),
+                            };
+                            tracing::error!(
+                                reason = err.log_code(), generation, published = ?published,
+                                "SIGHUP reload did not complete successfully"
+                            );
+                        }
                     }
                     break;
                 }
