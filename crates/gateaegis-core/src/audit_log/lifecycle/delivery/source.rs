@@ -42,10 +42,22 @@ impl Snapshot {
     pub fn read(store: &Store, pin: Head, limit: usize) -> io::Result<Self> {
         store.marker()?;
         for _ in 0..3 {
-            let anchor = store.checkpoint()?;
+            let anchor = storage::delivery_checkpoint(&store.config.checkpoint_file)?;
             let names = inventory(store, limit)?;
             match Self::verify(store, anchor, pin, limit, &names) {
-                Ok(snapshot) => return Ok(snapshot),
+                Ok(snapshot) => {
+                    let last = names.0.keys().chain(names.1.keys()).max().copied();
+                    if let Some(last) = last
+                        && last > anchor.sequence
+                        && last
+                            > storage::delivery_checkpoint(&store.config.checkpoint_file)?.sequence
+                    {
+                        return Err(invalid_data(
+                            "sealed audit segment is ahead of the checkpoint",
+                        ));
+                    }
+                    return Ok(snapshot);
+                }
                 Err(error) => {
                     // The active file can have moved after we listed the sealed
                     // names. Retry only if names changed or opening raced a rename.
@@ -135,19 +147,6 @@ impl Snapshot {
         }
         history.require_head(anchor)?;
         history.require_pin()?;
-        if newer.is_some()
-            && local
-                .keys()
-                .chain(archive.keys())
-                .max()
-                .copied()
-                .unwrap_or(0)
-                > store.checkpoint()?.sequence
-        {
-            return Err(invalid_data(
-                "sealed audit segment is ahead of the checkpoint",
-            ));
-        }
         Ok(Self { anchor, segments })
     }
 }

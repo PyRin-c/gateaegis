@@ -118,7 +118,9 @@ fn load(path: &Path) -> AuditResult<AuditLogConfig> {
 fn emit(result: AuditResult<String>, label: &str) -> ExitCode {
     match result {
         Ok(output) => {
-            println!("{output}");
+            if !output.is_empty() {
+                println!("{output}");
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -151,11 +153,11 @@ impl Verify {
 }
 
 impl Command {
-    pub(crate) fn run(self) -> ExitCode {
-        emit(self.execute(), "audit operation failed")
+    pub(crate) async fn run(self) -> ExitCode {
+        emit(self.execute().await, "audit operation failed")
     }
 
-    fn execute(self) -> AuditResult<String> {
+    async fn execute(self) -> AuditResult<String> {
         let config = if matches!(
             self.action,
             Action::Deliver { .. } | Action::DeliveryStatus { .. }
@@ -167,7 +169,7 @@ impl Command {
         };
         Ok(match self.action {
             Action::Deliver { settings, once } => {
-                return delivery::run(config, &self.config, &settings, once);
+                return delivery::run(config, &self.config, &settings, once).await;
             }
             Action::DeliveryStatus { settings } => {
                 delivery::status(&config, &self.config, &settings)?

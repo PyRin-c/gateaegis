@@ -127,6 +127,12 @@ impl Status {
             || self.pending_notifications != 0
     }
 
+    /// Return whether a fault calls for delaying daemon retries.
+    /// Snapshot contention and queued notifications use the normal poll interval.
+    pub fn has_fault(&self) -> bool {
+        self.alerts().iter().any(Option::is_some) || self.notification_error.is_some()
+    }
+
     fn errors(&self) -> [Option<Code>; 4] {
         [
             self.source_error,
@@ -287,6 +293,23 @@ impl Delivery {
             }
         }
         self.state.refresh_counts(&snapshot);
+        let status = &mut self.state.status;
+        let limit = self.settings.max_pending_bytes;
+        if status.spool_error == Some(Code::SpoolFull)
+            && status.storage_error.is_none()
+            && status.siem_error.is_none()
+            && status.pending_bytes <= limit
+            && snapshot
+                .segments
+                .range((
+                    std::ops::Bound::Excluded(self.state.captured),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .is_none_or(|(_, segment)| segment.len <= limit - status.pending_bytes)
+        {
+            status.spool_error = None;
+        }
         Ok(())
     }
 

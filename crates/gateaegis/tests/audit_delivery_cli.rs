@@ -99,7 +99,17 @@ struct Receiver {
     siem: AtomicU16,
     notification: AtomicU16,
     posts: Mutex<Vec<(String, String, Value)>>,
+    siem_authorization: Mutex<Option<SiemAuthorization>>,
+    #[cfg(unix)]
+    siem_ack_pause: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
+
+type SiemAuthorization = Box<dyn FnMut(&http::HeaderValue) + Send>;
 
 impl Receiver {
     fn check_retries(&self, original_incident: &(String, String, Value)) {
@@ -126,11 +136,23 @@ impl Receiver {
         let path = request.uri().path().to_owned();
         let code = match path.as_str() {
             "/siem" => {
-                assert_eq!(request.headers()["authorization"], "Bearer siem-dummy");
+                let mut check = self.siem_authorization.lock().unwrap();
+                let authorization = &request.headers()["authorization"];
+                if let Some(check) = check.as_mut() {
+                    check(authorization);
+                } else {
+                    assert!(
+                        authorization == "Bearer siem-dummy",
+                        "unexpected SIEM authorization"
+                    );
+                }
                 self.siem.load(Ordering::Relaxed)
             }
             "/incident" => {
-                assert_eq!(request.headers()["authorization"], "Bearer incident-dummy");
+                assert!(
+                    request.headers()["authorization"] == "Bearer incident-dummy",
+                    "unexpected incident authorization"
+                );
                 self.notification.load(Ordering::Relaxed)
             }
             _ => 404,
@@ -145,6 +167,14 @@ impl Receiver {
             .unwrap();
         let payload: Value = serde_json::from_slice(&body.to_bytes()).unwrap();
         assert_eq!(payload["id"], id);
+        #[cfg(unix)]
+        if path == "/siem" {
+            let pause = self.siem_ack_pause.lock().unwrap().take();
+            if let Some((started, release)) = pause {
+                started.send(()).unwrap();
+                release.await.unwrap();
+            }
+        }
         self.posts.lock().unwrap().push((path, id, payload));
         Response::builder()
             .status(StatusCode::from_u16(code).unwrap())
@@ -277,24 +307,48 @@ impl Fixture {
         protected(&self.settings, example.as_bytes());
     }
 
-    async fn command(&self, action: &str) -> (ExitStatus, String) {
+    fn audit(&self, action: &str) -> Command {
         let mut command = cli();
         command
             .args(["audit", "--config"])
             .arg(&self.config)
             .arg(action);
-        if action != "initialize" {
+        if matches!(action, "deliver" | "delivery-status") {
             command.arg("--settings").arg(&self.settings);
         }
+        command
+    }
+
+    async fn command(&self, action: &str) -> (ExitStatus, String) {
+        let mut command = self.audit(action);
         if action == "deliver" {
             command.arg("--once");
         }
         capture(&mut command).await
     }
 
+    fn poll_limits(&self, records: usize, bytes: u64) {
+        let settings = fs::read_to_string(&self.settings)
+            .unwrap()
+            .replace("poll_seconds = 5", "poll_seconds = 1")
+            .replace(
+                "siem_records_per_poll = 128",
+                &format!("siem_records_per_poll = {records}"),
+            )
+            .replace(
+                "max_pending_bytes = 1073741824",
+                &format!("max_pending_bytes = {bytes}"),
+            );
+        fs::write(&self.settings, settings).unwrap();
+    }
+
     async fn poll(&self, healthy: bool) -> Value {
         let (status, output) = self.command("deliver").await;
-        assert_eq!(status.success(), healthy, "delivery exit status {status}");
+        assert_eq!(
+            status.code(),
+            Some(i32::from(!healthy)),
+            "delivery exit status {status}"
+        );
         serde_json::from_str(&output).unwrap()
     }
 
@@ -307,6 +361,290 @@ impl Fixture {
         );
         vault
     }
+}
+
+async fn populate_journal(fixture: &Fixture) {
+    let server = ServerBuilder::from_config_file(&fixture.config)
+        .unwrap()
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    let client = AdminClient::new(AdminEndpoint::LoopbackToken {
+        bind: server.bound_admin().unwrap().local_addr.unwrap(),
+        token_file: fixture.root.path().join("admin.token"),
+    })
+    .unwrap();
+    for _ in 0..45 {
+        assert!(client.healthz().await.is_ok(), "authenticated audit read");
+    }
+    server.shutdown_gracefully().await.unwrap();
+}
+
+async fn wait_for_fixture(mut observed: impl FnMut() -> bool) {
+    timeout(Duration::from_secs(20), async {
+        while !observed() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("delivery fixture deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_delivery_migrates_oversized_legacy_startup_history() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let (url, receiver, task) = receiver(root).await;
+    fixture.configure(&url);
+    let vault = fixture.vault();
+    receiver.siem.store(204, Ordering::Relaxed);
+    receiver.notification.store(204, Ordering::Relaxed);
+
+    let managed = fs::read_to_string(&fixture.config).unwrap();
+    let (legacy, _) = managed.split_once("[server.audit_log.lifecycle]").unwrap();
+    fs::write(&fixture.config, legacy).unwrap();
+    populate_journal(&fixture).await;
+    let log = root.join("local/audit.jsonl");
+    let original = fs::read(&log).unwrap();
+    assert!(original.len() > 8704);
+    let (verified, legacy_head) = capture(
+        cli()
+            .arg("verify-audit")
+            .arg("--log")
+            .arg(&log)
+            .arg("--key-file")
+            .arg(root.join("key")),
+    )
+    .await;
+    assert!(verified.success());
+    let legacy_head = legacy_head.trim();
+    let legacy_end = legacy_head
+        .split_once(':')
+        .unwrap()
+        .0
+        .parse::<u64>()
+        .unwrap();
+
+    fs::write(&fixture.config, &managed).unwrap();
+    let (initialized, _) = capture(
+        fixture
+            .audit("initialize")
+            .args(["--legacy-checkpoint", legacy_head]),
+    )
+    .await;
+    assert!(initialized.success());
+    let server = ServerBuilder::from_config_file(&fixture.config)
+        .unwrap()
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    server.shutdown_gracefully().await.unwrap();
+    let seal = legacy_end + 1;
+    let name = format!(".audit.jsonl.audit-{seal:020}.jsonl");
+    let sealed = fs::read(root.join("local").join(&name)).unwrap();
+    assert!(sealed.starts_with(&original) && sealed.len() > original.len());
+
+    let settings = fs::read(&fixture.settings).unwrap();
+    fixture.poll_limits(128, sealed.len() as u64 - 1);
+    let blocked = fixture.poll(false).await;
+    assert_eq!(blocked["spool_error"], "spool_full");
+    assert_eq!(blocked["queued_sequence"], 0);
+    assert_eq!(blocked["unqueued_segments"], 1);
+    assert!(!vault.join(&name).exists());
+    assert!(
+        receiver
+            .posts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|post| post.0 == "/incident")
+    );
+
+    fs::write(&fixture.settings, settings).unwrap();
+    let complete = fixture.poll(true).await;
+    assert_eq!(complete["storage_sequence"], seal);
+    assert_eq!(complete["siem_sequence"], seal);
+    assert_eq!(complete["pending_bytes"], 0);
+    assert_eq!(complete["unqueued_segments"], 0);
+    assert!(fs::read(vault.join(&name)).unwrap() == sealed);
+    {
+        let posts = receiver.posts.lock().unwrap();
+        let siem: Vec<_> = posts
+            .iter()
+            .filter(|post| post.0 == "/siem")
+            .map(|post| &post.2)
+            .collect();
+        assert!(
+            siem.iter()
+                .map(|event| event["sequence"].as_u64().unwrap())
+                .eq(1..=seal)
+        );
+        assert_eq!(siem[0]["event"]["operation"], "activate_configuration");
+        assert_eq!(siem.last().unwrap()["event"]["kind"], "seal");
+    }
+    restore_from_delivered_seal(&fixture, &vault.join(&name), &managed, legacy_head).await;
+    task.abort();
+}
+
+async fn restore_from_delivered_seal(
+    fixture: &Fixture,
+    seal: &Path,
+    config: &str,
+    legacy_head: &str,
+) {
+    let root = fixture.root.path();
+    let backup = root.join("recovery");
+    mkdir(&backup);
+    let (saved, current) = capture(fixture.audit("backup").arg("--destination").arg(&backup)).await;
+    assert!(saved.success());
+    let staged = backup.join(seal.file_name().unwrap());
+    fs::remove_file(&staged).unwrap();
+    protected(&staged, &fs::read(seal).unwrap());
+    mkdir(&root.join("restored"));
+    fs::write(
+        &fixture.config,
+        config.replace("/local/audit.jsonl", "/restored/audit.jsonl"),
+    )
+    .unwrap();
+    let (restored, _) = capture(fixture.audit("restore").arg("--source").arg(&backup)).await;
+    assert!(restored.success());
+    let (verified, head) = capture(
+        cli()
+            .arg("verify-audit")
+            .arg("--config")
+            .arg(&fixture.config)
+            .arg("--checkpoint")
+            .arg(legacy_head),
+    )
+    .await;
+    assert!(
+        verified.success() && head == current,
+        "recovery must match the original checkpoint"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_delivery_reuses_credentials_within_poll_and_reloads_them_between_polls() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let (url, receiver, task) = receiver(root).await;
+    fixture.configure(&url);
+    fixture.poll_limits(2, 262_144);
+    fixture.vault();
+    assert!(fixture.command("initialize").await.0.success());
+    populate_journal(&fixture).await;
+    receiver.siem.store(204, Ordering::Relaxed);
+    receiver.notification.store(204, Ordering::Relaxed);
+
+    let ca = root.join("siem.pem");
+    let trusted = fs::read(&ca).unwrap();
+    let wrong = Authority::create(Purpose::Server).unwrap();
+    let wrong = Authority::trust_pem(&wrong.certificate);
+    let siem_ca = ca.clone();
+    let token = root.join("siem.token");
+    let mut requests = 0;
+    *receiver.siem_authorization.lock().unwrap() = Some(Box::new(move |header| {
+        requests += 1;
+        let expected = if requests <= 2 {
+            "Bearer siem-dummy"
+        } else {
+            "Bearer siem-next"
+        };
+        assert!(
+            header == expected,
+            "authorization must match the poll's protected file snapshot"
+        );
+        if requests == 1 {
+            fs::write(&token, b"siem-next\n").unwrap();
+            fs::write(&siem_ca, wrong.as_bytes()).unwrap();
+        }
+    }));
+    let _daemon = Process::spawn(fixture.audit("deliver").stdout(Stdio::null()));
+    wait_for_fixture(|| {
+        let posts = receiver.posts.lock().unwrap();
+        posts.iter().any(|post| {
+            post.0 == "/incident" && post.2["status"]["siem_error"] == "http_unavailable"
+        })
+    })
+    .await;
+    assert_eq!(
+        receiver
+            .posts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|post| post.0 == "/siem")
+            .count(),
+        2
+    );
+    fs::write(ca, trusted).unwrap();
+    wait_for_fixture(|| {
+        receiver
+            .posts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|post| post.0 == "/siem")
+            .count()
+            >= 4
+    })
+    .await;
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_delivery_sigterm_waits_for_the_active_poll_receipt() {
+    let fixture = Fixture::new();
+    let (url, receiver, task) = receiver(fixture.root.path()).await;
+    fixture.configure(&url);
+    fixture.poll_limits(1, 262_144);
+    fixture.vault();
+    assert!(fixture.command("initialize").await.0.success());
+    populate_journal(&fixture).await;
+    receiver.siem.store(204, Ordering::Relaxed);
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *receiver.siem_ack_pause.lock().unwrap() = Some((started_tx, release_rx));
+    let mut daemon = Process::spawn(fixture.audit("deliver").stdout(Stdio::null()));
+    timeout(Duration::from_secs(10), started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let (sent, _) =
+        capture(Command::new("kill").args(["-s", "TERM", &daemon.0.id().to_string()])).await;
+    assert!(sent.success());
+    assert!(
+        daemon.0.try_wait().unwrap().is_none(),
+        "poll still awaiting a receipt"
+    );
+    release_tx.send(()).unwrap();
+    let mut exit = None;
+    wait_for_fixture(|| {
+        exit = daemon.0.try_wait().unwrap();
+        exit.is_some()
+    })
+    .await;
+    assert!(
+        exit.unwrap().success(),
+        "SIGTERM must stop the delivery daemon cleanly"
+    );
+    let (status, saved) = fixture.command("delivery-status").await;
+    assert!(status.success());
+    assert_eq!(
+        serde_json::from_str::<Value>(&saved).unwrap()["siem_record_sequence"],
+        1
+    );
+    assert_eq!(fixture.poll(true).await["siem_record_sequence"], 2);
+    let posts = receiver.posts.lock().unwrap();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(posts[0].2["sequence"], 1);
+    assert_eq!(posts[1].2["sequence"], 2);
+    task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

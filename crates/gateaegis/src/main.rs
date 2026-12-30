@@ -498,7 +498,7 @@ async fn main() -> ExitCode {
             force_ticket_rotation,
         } => run_reload(&config, force_ticket_rotation).await,
         Commands::VerifyAudit(args) => args.run(),
-        Commands::Audit(command) => command.run(),
+        Commands::Audit(command) => command.run().await,
         Commands::Status {
             config,
             raw_metrics,
