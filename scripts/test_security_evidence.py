@@ -1,8 +1,10 @@
 """Exercise evidence matching without invoking Cargo again."""
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from security_evidence import assess, load_requirements
+from security_evidence import REQUIREMENTS, assess, load_requirements
 
 
 class EvidenceTests(unittest.TestCase):
@@ -30,7 +32,21 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(by_id["SEC-012"], "passed")
         self.assertEqual(by_id["SEC-013"], "passed")
         self.assertEqual(by_id["SEC-014"], "passed")
+        self.assertEqual(by_id["SEC-015"], "passed")
+        self.assertEqual(by_id["SEC-016"], "passed")
         self.assertEqual(sum(s == "passed" for s in by_id.values()), len(self.records) - 1)
+
+    def test_integrated_controls_are_required_in_the_register(self):
+        source = REQUIREMENTS.read_text(encoding="utf-8")
+        prefix, *sections = source.split("[[requirements]]")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "requirements.toml"
+            for control in ("SEC-014", "SEC-015", "SEC-016"):
+                with self.subTest(control=control):
+                    retained = [section for section in sections if f'id = "{control}"' not in section]
+                    path.write_text("[[requirements]]".join([prefix, *retained]), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "missing required security control"):
+                        load_requirements(path)
 
     def test_nginx_migration_requires_both_cli_and_runtime_evidence(self):
         migration = next(item for item in self.records if item["id"] == "SEC-013")

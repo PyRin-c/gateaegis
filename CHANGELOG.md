@@ -7,6 +7,9 @@ All notable changes to **GateAegis** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Compare live nginx and GateAegis responses against declared access, response and upstream expectations before approving a cutover candidate. [nginx parity guide](docs/nginx-parity.md)
+- Verify the running single-file TOML and startup instance during Fleet rollout and re-observe settled revisions. Hold further deployment or rollback on observed drift. [Fleet integration guide](docs/fleet-integrity.md)
+- Verify and deliver sealed managed audit segments to independently administered storage, redacted events to an HTTPS SIEM, and incidents to a webhook. [Audit delivery guide](docs/audit-delivery.md) · [Combined workflow](docs/guard-deployment.md)
 - Inference routing now accounts for live assignments and completions between scrapes, with bounded corrections for engine pressure. The comparison tool can run a previous executable alongside the new build and P2C.
 - [vLLM worker routing](docs/inference-routing.md) with observation before activation, bounded background collection, P2C fallback, and model isolation across reloads.
 - [Optional completion-time scheduling](examples/gateaegis.inference-estimated.toml) learns worker prefill and decode costs separately, tracks remaining work and accepts tenant-scoped KV reuse estimates from a trusted tokenizer.

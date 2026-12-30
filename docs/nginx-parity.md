@@ -54,4 +54,6 @@ The rehearsal first checks equivalent forwarding, including ACL allow, the rewri
 
 JSON version `1` reports one-based case positions and fixed diagnostic codes. Human output uses the same positions. Share the masked report and record the fixture and candidate revisions in the handoff. Use the case positions to reproduce findings from the restricted case file.
 
+After the required cases pass, hand the exact approved TOML to [Fleet](fleet-integrity.md). Keep the watchers running after deployment and use [external audit delivery](audit-delivery.md) to retain sealed management evidence. [Combined deployment workflow](guard-deployment.md)
+
 Limits are 64 cases, a 256 KiB manifest, a 2,048-byte request target, 8 KiB of configured request headers, a 32 KiB request body, a 32 KiB response head buffer with up to 64 fields, and a 256 KiB response body. `--timeout-ms` accepts 50–5,000 milliseconds (default 2,000) per listener, covering TCP, TLS and the entire HTTP exchange. The network run has a 60-second deadline. The decision covers the supplied HTTP/1.1 cases. Exercise HTTP/2, HTTP/3, mTLS client identity, stream listeners, trailers, network ACL boundaries and deployment topology in the corresponding rehearsals.

@@ -39,6 +39,7 @@ def load_requirements(path: Path = REQUIREMENTS) -> list[dict]:
         "SEC-013": "cargo-tests",
         "SEC-014": "cargo-tests",
         "SEC-015": "cargo-tests",
+        "SEC-016": "cargo-tests",
     })
     if data["schema_version"] != 1 or len({r["id"] for r in records}) != len(records):
         raise ValueError("invalid register version or duplicate requirement")

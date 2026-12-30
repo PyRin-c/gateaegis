@@ -41,6 +41,10 @@ Managed audit journals detect missing, reordered, or altered segments and check 
 
 Signed migration and preflight inspect the revision floor before evaluating the candidate. Activation commits the approved revision before serving. The strict preset requires both logs. Use separate destinations for durable audit records and bounded security events, and retain the independent audit pins outside the policy deployer's control. [Combined deployment workflow](../guard-deployment.md)
 
+Live nginx comparison binds probes to designated loopback listeners and uses independent expectations for the supplied synthetic HTTP/1.1 cases. Trust the case manifest, fixture origins and HTTPS trust roots separately. Both sides can reproduce the same incorrect behavior, so the declared expectations participate in cutover approval. The report carries case positions and fixed diagnostics. [Live nginx comparison](../nginx-parity.md)
+
+The delivery sender verifies the checkpoint-committed prefix before exporting sealed segments and sends a reduced event stream to an authenticated HTTPS receiver. Source retention and a durable spool allow retry during destination failure. Preserve independently administered vault snapshots and checkpoint pins. A sender with HMAC verification keys can sign records, so restrict its source access and keep separate authority over independent history. Delivery can lag local management decisions while a segment is open or when polling, retry, or sink capacity delays acknowledgement. [External audit delivery](../audit-delivery.md)
+
 ```text
   [Untrusted Internet]
           │  (Boundary 1: Listener / TLS / QUIC / HTTP Parser)
@@ -145,9 +149,13 @@ process-wide budget of 128 MiB and 32 slots, with at most 64 MiB per buffer.
 Treat writers to the [fleet store](../fleet-rollout.md) as fully trusted configuration
 administrators. The store contains complete configurations. Restrict access and
 protect transport, retained versions, receipts and local backups. Generation and
-digest checks detect stale or mismatched publication. They do not authenticate
-writers or protect assets referenced outside the TOML. The existing Admin API
-remains local. Only a preconfigured loopback endpoint may be probed.
+digest checks detect stale or mismatched publication. Treat the confirmed
+startup instance, generation, and applied-file digest as private Admin data.
+Protect external files and dynamic upstream state independently. A controller
+uses the observations watchers have written to the store. Already issued work
+can remain in flight when later publication or rollback is held. The Admin API
+remains local. A readiness probe uses a preconfigured loopback endpoint.
+[Fleet configuration integrity](../fleet-integrity.md)
 
 ### Distributed cache
 

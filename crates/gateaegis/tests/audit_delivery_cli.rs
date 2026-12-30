@@ -3,14 +3,17 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, Write as _};
+use std::net::{SocketAddr, TcpListener as PortReservation};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use gateaegis_core::acme::local::{Authority, Purpose};
+use gateaegis_core::admin::config_digest;
 use gateaegis_core::{AdminClient, Config, ServerBuilder};
 use gateaegis_platform::AdminEndpoint;
 use gateaegis_tls::{
@@ -23,7 +26,52 @@ use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::net::TcpListener;
+use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
+
+struct Process(Child);
+
+impl Process {
+    fn spawn(command: &mut Command) -> Self {
+        Self(
+            command
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn capture(command: &mut Command) -> (ExitStatus, String) {
+    let mut output = tempfile::tempfile().unwrap();
+    let mut process = Process::spawn(command.stdout(output.try_clone().unwrap()));
+    let status = timeout(Duration::from_secs(25), async {
+        loop {
+            if let Some(status) = process.0.try_wait().unwrap() {
+                break status;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("CLI deadline");
+    output.rewind().unwrap();
+    let mut text = String::new();
+    output.read_to_string(&mut text).unwrap();
+    (status, text)
+}
+
+fn cli() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_gateaegis"))
+}
 
 fn mkdir(path: &Path) {
     #[cfg(unix)]
@@ -229,8 +277,8 @@ impl Fixture {
         protected(&self.settings, example.as_bytes());
     }
 
-    fn command(&self, action: &str) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_gateaegis"));
+    async fn command(&self, action: &str) -> (ExitStatus, String) {
+        let mut command = cli();
         command
             .args(["audit", "--config"])
             .arg(&self.config)
@@ -241,13 +289,23 @@ impl Fixture {
         if action == "deliver" {
             command.arg("--once");
         }
-        command.output().unwrap()
+        capture(&mut command).await
     }
 
-    fn poll(&self, healthy: bool) -> Value {
-        let output = self.command("deliver");
-        assert_eq!(output.status.success(), healthy, "{output:?}");
-        serde_json::from_slice(&output.stdout).unwrap()
+    async fn poll(&self, healthy: bool) -> Value {
+        let (status, output) = self.command("deliver").await;
+        assert_eq!(status.success(), healthy, "delivery exit status {status}");
+        serde_json::from_str(&output).unwrap()
+    }
+
+    fn vault(&self) -> PathBuf {
+        let vault = self.root.path().join("vault");
+        mkdir(&vault);
+        protected(
+            &vault.join(".gateaegis-audit-destination"),
+            b"gateaegis-audit-delivery-v1\nintegration-stream\n",
+        );
+        vault
     }
 }
 
@@ -257,7 +315,7 @@ async fn audit_delivery_cli_retries_tls_storage_and_persisted_incident() {
     let root = fixture.root.path();
     let (url, receiver, task) = receiver(root).await;
     fixture.configure(&url);
-    assert!(fixture.command("initialize").status.success());
+    assert!(fixture.command("initialize").await.0.success());
     let server = ServerBuilder::new(Config::load_file(&fixture.config).unwrap())
         .build()
         .unwrap()
@@ -281,29 +339,21 @@ async fn audit_delivery_cli_retries_tls_storage_and_persisted_incident() {
     .unwrap();
     receiver.siem.store(307, Ordering::Relaxed);
     receiver.notification.store(503, Ordering::Relaxed);
-    let first = fixture.poll(false);
+    let first = fixture.poll(false).await;
     assert_eq!(first["storage_error"], "storage_unavailable");
     assert_eq!(first["siem_error"], "http_unavailable");
     assert_eq!(first["notification_error"], "http_rejected");
     assert_eq!(first["pending_notifications"], 1);
     assert!(!root.join("vault").exists());
-    let saved = fixture.command("delivery-status");
-    assert!(saved.status.success());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&saved.stdout).unwrap(),
-        first
-    );
+    let (status, saved) = fixture.command("delivery-status").await;
+    assert!(status.success());
+    assert_eq!(serde_json::from_str::<Value>(&saved).unwrap(), first);
     let original_incident = receiver.posts.lock().unwrap()[0].clone();
     assert_eq!(original_incident.0, "/incident");
     assert!(!original_incident.2.to_string().contains("siem-dummy"));
 
     fs::write(root.join("siem.pem"), trust).unwrap();
-    let vault = root.join("vault");
-    mkdir(&vault);
-    protected(
-        &vault.join(".gateaegis-audit-destination"),
-        b"gateaegis-audit-delivery-v1\nintegration-stream\n",
-    );
+    let vault = fixture.vault();
     let staged = fs::read_dir(root.join("spool"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -317,7 +367,7 @@ async fn audit_delivery_cli_retries_tls_storage_and_persisted_incident() {
         &vault.join(".gateaegis-audit-incoming"),
         b"interrupted copy",
     );
-    let redirect = fixture.poll(false);
+    let redirect = fixture.poll(false).await;
     assert_eq!(redirect["siem_error"], "http_rejected");
     assert_eq!(redirect["storage_sequence"], redirect["queued_sequence"]);
     assert_eq!(redirect["siem_sequence"], 0);
@@ -327,24 +377,24 @@ async fn audit_delivery_cli_retries_tls_storage_and_persisted_incident() {
 
     receiver.notification.store(204, Ordering::Relaxed);
     receiver.siem.store(200, Ordering::Relaxed);
-    let resumed = fixture.poll(false);
+    let resumed = fixture.poll(false).await;
     assert_eq!(resumed["pending_notifications"], 1);
     assert_eq!(resumed["siem_sequence"], resumed["storage_sequence"]);
     assert_eq!(resumed["pending_bytes"], 0);
-    let finished = fixture.poll(true);
+    let finished = fixture.poll(true).await;
     assert_eq!(finished["pending_notifications"], 0);
     assert!(
         finished["checkpoint_sequence"].as_u64().unwrap()
             > finished["storage_sequence"].as_u64().unwrap()
     );
     receiver.check_retries(&original_incident);
-    check_vault_reconciliation(&fixture, &vault);
+    check_vault_reconciliation(&fixture, &vault).await;
     assert_eq!(client.healthz().await.unwrap().status, "ok");
     server.shutdown_gracefully().await.unwrap();
     task.abort();
 }
 
-fn check_vault_reconciliation(fixture: &Fixture, vault: &Path) {
+async fn check_vault_reconciliation(fixture: &Fixture, vault: &Path) {
     let segment = fs::read_dir(vault)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -352,16 +402,292 @@ fn check_vault_reconciliation(fixture: &Fixture, vault: &Path) {
         .unwrap();
     let original = fs::read(&segment).unwrap();
     fs::write(&segment, b"damaged archival bytes").unwrap();
-    assert_eq!(fixture.poll(false)["storage_error"], "storage_integrity");
+    assert_eq!(
+        fixture.poll(false).await["storage_error"],
+        "storage_integrity"
+    );
     assert_eq!(fs::read(&segment).unwrap(), b"damaged archival bytes");
     fs::write(&segment, &original).unwrap();
     let missing = fixture.root.path().join("missing-segment");
     fs::rename(&segment, &missing).unwrap();
-    assert_eq!(fixture.poll(false)["storage_error"], "storage_integrity");
+    assert_eq!(
+        fixture.poll(false).await["storage_error"],
+        "storage_integrity"
+    );
     fs::rename(&missing, &segment).unwrap();
     let duplicate = vault.join(".audit.jsonl.audit-00000000000000099999.jsonl");
     protected(&duplicate, &original);
-    assert_eq!(fixture.poll(false)["storage_error"], "storage_integrity");
+    assert_eq!(
+        fixture.poll(false).await["storage_error"],
+        "storage_integrity"
+    );
     fs::remove_file(duplicate).unwrap();
-    fixture.poll(true);
+    fixture.poll(true).await;
+}
+
+fn fleet(root: &Path, args: &[&str]) -> Command {
+    let mut command = cli();
+    command
+        .current_dir(root)
+        .arg("fleet")
+        .args(args)
+        .args(["--store", "fleet-store"]);
+    command
+}
+
+async fn observe_generation(client: &AdminClient, generation: u64) -> String {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(Some(active)) = client.active_config().await {
+                if active.health.generation >= generation {
+                    assert_eq!(active.health.generation, generation);
+                    return active.sha256.expect("single-file running identity");
+                }
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("running generation deadline")
+}
+
+async fn reload_outside_fleet(server: &Process, client: &AdminClient) -> String {
+    #[cfg(unix)]
+    {
+        let (status, _) =
+            capture(Command::new("kill").args(["-s", "HUP", &server.0.id().to_string()])).await;
+        assert!(status.success(), "send SIGHUP to the fixture server");
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = server;
+        assert!(client.reload(false).await.is_ok(), "direct Admin reload");
+    }
+    observe_generation(client, 3).await
+}
+
+async fn fleet_status(root: &Path) -> Value {
+    let (status, output) = capture(&mut fleet(root, &["status"])).await;
+    assert!(status.success());
+    serde_json::from_str(&output).unwrap()
+}
+
+async fn deploy_and_detect_disk_only_restore(
+    fixture: &Fixture,
+    server: &Process,
+    client: &AdminClient,
+    public: SocketAddr,
+) {
+    let root = fixture.root.path();
+    let audit = fs::read_to_string(&fixture.config).unwrap();
+    let (_, audit) = audit.split_once("[server.audit_log]").unwrap();
+    let candidate_path = root.join("fleet-integrity.candidate.toml");
+    let candidate = include_str!("../../../examples/fleet-integrity.candidate.toml")
+        .replace("127.0.0.1:8080", &public.to_string())
+        .replace(
+            "127.0.0.1:9909",
+            &fixture_admin(&fixture.config).to_string(),
+        )
+        .replace("fleet-demo-admin.token", "admin.token");
+    let candidate = format!("{candidate}\n[server.audit_log]{audit}");
+    fs::write(candidate_path, &candidate).unwrap();
+    let plan = include_str!("../../../examples/fleet-integrity.plan.toml");
+    fs::write(
+        root.join("plan.toml"),
+        plan.replace("timeout_seconds = 30", "timeout_seconds = 15"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("next.toml"),
+        plan.replace("revision = 1", "revision = 2"),
+    )
+    .unwrap();
+    mkdir(&root.join("fleet-store"));
+    let mut watch = fleet(
+        root,
+        &[
+            "watch",
+            "--node",
+            "demo",
+            "--config",
+            "gateway.toml",
+            "--healthy-seconds",
+            "0",
+        ],
+    );
+    watch.args(["--probe", &public.to_string()]);
+    let watcher = Process::spawn(watch.stdout(Stdio::null()));
+    let (status, _) = capture(&mut fleet(root, &["deploy", "--plan", "plan.toml"])).await;
+    assert!(status.success(), "Fleet deploy exit status {status}");
+    let accepted = fleet_status(root).await;
+    assert_eq!(accepted["accepted"].as_bool(), Some(true));
+    assert_eq!(accepted["phase"].as_str(), Some("committed"));
+    assert_eq!(accepted["receipt"]["integrity"].as_str(), Some("match"));
+    assert!(observe_generation(client, 2).await == config_digest(candidate.as_bytes()));
+    drop(watcher);
+
+    let outside = candidate.replace("body = \"release 1\"", "body = \"outside-fleet\"");
+    assert!(outside != candidate);
+    fs::write(&fixture.config, &outside).unwrap();
+    assert!(reload_outside_fleet(server, client).await == config_digest(outside.as_bytes()));
+    fs::write(&fixture.config, &candidate).unwrap();
+    assert_eq!(capture(watch.arg("--once")).await.0.code(), Some(1));
+    let stopped = fleet_status(root).await;
+    assert_eq!(stopped["accepted"].as_bool(), Some(false));
+    assert_eq!(stopped["receipt"]["integrity"].as_str(), Some("mismatch"));
+    assert_eq!(
+        stopped["receipt"]["reason"].as_str(),
+        Some("active_config_mismatch")
+    );
+    assert_eq!(stopped["receipt"]["observed_generation"].as_u64(), Some(3));
+    for args in [
+        ["deploy", "--plan", "next.toml"],
+        ["rollback", "--revision", "1"],
+    ] {
+        assert_eq!(capture(&mut fleet(root, &args)).await.0.code(), Some(1));
+    }
+    assert_eq!(fleet_status(root).await["revision"].as_u64(), Some(1));
+    assert!(fs::read_to_string(&fixture.config).unwrap() == candidate);
+    assert!(observe_generation(client, 3).await == config_digest(outside.as_bytes()));
+}
+
+fn fixture_admin(path: &Path) -> SocketAddr {
+    match Config::load_file(path).unwrap().admin.unwrap() {
+        AdminEndpoint::LoopbackToken { bind, .. } => bind,
+        _ => unreachable!("fixture uses token Admin"),
+    }
+}
+
+fn verify_delivered_history(vault: &Path, receiver: &Receiver, storage_sequence: u64) {
+    let mut archived = Vec::new();
+    for entry in fs::read_dir(vault).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "jsonl") {
+            continue;
+        }
+        let mut segment: Vec<Value> = fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let seal = segment.last().expect("nonempty segment");
+        assert_eq!(seal["record"]["kind"].as_str(), Some("seal"));
+        assert!(seal["sequence"].as_u64().unwrap() <= storage_sequence);
+        archived.append(&mut segment);
+    }
+
+    let posts = receiver.posts.lock().unwrap();
+    let mut previous_sequence = 0;
+    for (operation, result, generation) in [
+        ("conditional_reload", "succeeded", 2),
+        ("reload", "succeeded", 3),
+        ("check_configuration", "denied", 3),
+    ] {
+        let entry = archived
+            .iter()
+            .find(|entry| {
+                let record = &entry["record"];
+                record["operation"] == operation
+                    && record["result"] == result
+                    && record["generation"] == generation
+            })
+            .expect("expected event in the sealed vault");
+        let sequence = entry["sequence"].as_u64().unwrap();
+        assert!(sequence > previous_sequence);
+        previous_sequence = sequence;
+        let record = &entry["record"];
+        if operation != "check_configuration" {
+            let intent = record["intent_sequence"].as_u64().unwrap();
+            assert!(archived.iter().any(|entry| {
+                entry["sequence"] == intent
+                    && entry["record"]["operation"] == operation
+                    && entry["record"]["result"] == "started"
+            }));
+            #[cfg(unix)]
+            if generation == 3 {
+                assert_eq!(record["endpoint"].as_str(), Some("signal_reload"));
+            }
+        } else {
+            assert_eq!(record["reason"].as_str(), Some("active_config_mismatch"));
+        }
+        let event = posts
+            .iter()
+            .find(|(path, _, payload)| path == "/siem" && payload["sequence"] == sequence)
+            .map(|(_, _, payload)| &payload["event"])
+            .expect("SIEM acknowledged the archived event");
+        for field in ["operation", "result", "generation", "reason"] {
+            assert!(
+                event[field] == record[field],
+                "redacted record field {field}"
+            );
+        }
+        for field in ["actor", "authentication", "endpoint", "target_id"] {
+            assert!(event.get(field).is_none(), "private record field {field}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fleet_drift_is_held_and_its_sealed_audit_is_delivered() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let public_port = PortReservation::bind("127.0.0.1:0").unwrap();
+    let public = public_port.local_addr().unwrap();
+    let admin_port = PortReservation::bind("127.0.0.1:0").unwrap();
+    let admin = admin_port.local_addr().unwrap();
+    let original = fs::read_to_string(&fixture.config).unwrap();
+    let (_, audit) = original.split_once("[server.audit_log]").unwrap();
+    let original = include_str!("../../../examples/fleet-integrity.node.toml")
+        .replace("127.0.0.1:8080", &public.to_string())
+        .replace("127.0.0.1:9909", &admin.to_string())
+        .replace("fleet-demo-admin.token", "admin.token");
+    let original = format!("{original}\n[server.audit_log]{audit}");
+    fs::write(&fixture.config, &original).unwrap();
+    let (url, receiver, task) = receiver(root).await;
+    receiver.siem.store(204, Ordering::Relaxed);
+    receiver.notification.store(204, Ordering::Relaxed);
+    fixture.configure(&url);
+    let vault = fixture.vault();
+    assert!(fixture.command("initialize").await.0.success());
+    drop((public_port, admin_port));
+    let server = Process::spawn(
+        cli()
+            .current_dir(root)
+            .args(["run", "--config", "gateway.toml"])
+            .stdout(Stdio::null()),
+    );
+    let client = AdminClient::new(AdminEndpoint::LoopbackToken {
+        bind: admin,
+        token_file: root.join("admin.token"),
+    })
+    .unwrap();
+    assert!(observe_generation(&client, 1).await == config_digest(original.as_bytes()));
+    deploy_and_detect_disk_only_restore(&fixture, &server, &client, public).await;
+
+    // Advance the real managed writer far enough to seal the drift checkpoint.
+    timeout(Duration::from_secs(15), async {
+        for _ in 0..45 {
+            assert!(client.healthz().await.is_ok(), "authenticated audit read");
+        }
+    })
+    .await
+    .expect("audit rotation deadline");
+    let delivered = fixture.poll(true).await;
+    let stored = delivered["storage_sequence"].as_u64().unwrap();
+    assert!(stored > 0);
+    assert_eq!(delivered["siem_sequence"].as_u64(), Some(stored));
+    assert_eq!(delivered["pending_bytes"].as_u64(), Some(0));
+    assert_eq!(delivered["unqueued_segments"].as_u64(), Some(0));
+    verify_delivered_history(&vault, &receiver, stored);
+    assert_eq!(
+        fixture.poll(true).await["storage_sequence"].as_u64(),
+        Some(stored)
+    );
+    let (status, persisted) = fixture.command("delivery-status").await;
+    assert!(status.success());
+    assert_eq!(
+        serde_json::from_str::<Value>(&persisted).unwrap()["storage_sequence"].as_u64(),
+        Some(stored)
+    );
+    task.abort();
 }

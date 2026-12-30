@@ -4,6 +4,8 @@
 
 Audit delivery is opt-in for [managed audit journals](audit-lifecycle.md). Run the sender separately from the service. It reads the committed journal and copies complete, authenticated sealed segments to a dedicated directory on independently administered storage. It also sends a redacted event stream to a SIEM and sends delivery incidents to a webhook. The writer keeps its local synchronous append and checkpoint behavior during outages. Use the existing stopped-service archive, backup, and restore commands for offline operations.
 
+For a [Fleet rollout](fleet-integrity.md), use audit sessions and generations to correlate reload and configuration check records with a node's receipts. Measure routine observation volume in addition to changes and incidents. Allow time for sealing and polling, and account for retry backlog when checking the external cursors. [Combined workflow from live nginx comparison through delivery](guard-deployment.md)
+
 ## Provision and start
 
 1. Initialize the managed journal and provision its independent checkpoint as described in the lifecycle guide. Assign a unique `storage.stream` to each audit journal. Keep that stream name and the active journal filename stable.

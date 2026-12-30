@@ -2,6 +2,8 @@
 
 [English](nginx-parity.md) | **日本語**
 
+必須ケースの合格後、承認済みの TOML をそのまま [Fleet](fleet-integrity_ja.md) に渡します。配布後も監視を続け、封印済みの管理監査は[独立先へ配送](audit-delivery_ja.md)します。[併用手順](guard-deployment_ja.md)
+
 `gateaegis migrate compare-nginx` は運用担当者が管理する二つの隔離済みリスナーで切替をリハーサルします。両側に同等のテストデータと上流を用意し、明示的なループバックのソケットに固定します。アクセスログは無効にし、認証情報、証明書、本文はリハーサル専用の値を使います。指定ソケットへ HTTP の `Host` と HTTPS の SNI を直接送ります。DNS 解決、プロキシの探索や環境変数の参照、リダイレクトの追従は行いません。
 
 候補を `migrate nginx --strict` で変換して `check` で確認します。`migrate verify-nginx` は設定上の期待値を確認し、必要に応じて `nginx -t` を実行します。その後、切替に必要な経路と異常系を実応答で比較します。既存の互換性・運用リハーサルからもケースを作成できます。[移行時のセキュリティ確認](nginx-migration-security_ja.md) · [互換性の事例](nginx-compatibility/README_ja.md) · [運用リハーサル](operations/rehearsal_ja.md)
