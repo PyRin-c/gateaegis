@@ -70,6 +70,10 @@ class EvidenceTests(unittest.TestCase):
             "unsigned_settled_restart_rebinds_current_and_legacy_journals",
             "interrupted_rollback_resumes_staging_and_lost_reply_but_refuses_disk_drift",
             "mixed_fleet_cli_requires_legacy_opt_ins_and_keeps_unverified_status",
+            "fleet_status_expires_stopped_watchers_and_recovers_after_reobservation",
+            "late_canary_probe_failure_rolls_back_issued_nodes_before_next_wave",
+            "expired_canary_holds_later_waves_and_requires_a_new_observation",
+            "lost_observation_takes_priority_over_readiness_rollback",
         }, {ref.rsplit("::", 1)[-1] for ref in control["tests"]})
         for reference in control["tests"]:
             name = reference.partition("::")[2]

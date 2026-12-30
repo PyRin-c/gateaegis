@@ -155,6 +155,10 @@ Protect external files and dynamic upstream state independently. A controller
 uses the observations watchers have written to the store. Already issued work
 can remain in flight when later publication or rollback is held. The Admin API
 remains local. A readiness probe uses a preconfigured loopback endpoint.
+Freshness relies on synchronized clocks and atomic receipt replacement.
+A failed probe can trigger rollback, but losing a confirmed observation or
+letting it expire suspends automatic rollback even during a concurrent failure.
+An explicitly accepted untimed legacy receipt provides no liveness assurance.
 [Fleet configuration integrity](../fleet-integrity.md)
 
 ### Distributed cache

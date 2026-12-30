@@ -34,6 +34,7 @@
   - Rust の構造体リテラル構築では新規フィールドの指定が必要です（`CacheConfig` は `Default` 未実装のため `read_while_writer: true`, `l2_write_policy: CacheL2WritePolicy::Always` を明示指定、`UpstreamRuntimeSpec` には `http2: Http2TuningConfig::default()` を追加、`HierarchicalCacheSpec` / `ListenerConfig` / `UpstreamConfig` は `..HierarchicalCacheSpec::default()` / `..ListenerConfig::default()` / `..UpstreamConfig::default()` が利用可能です）。
 
 ### 修正
+- Fleet は配布の最終確定まで先行ノードを再確認し、準備状態の悪化を観測すると整合性を確認できる場合に切り戻しを要求します。監視プロセスは観測時刻付きの受領記録を更新し、期限切れの成功記録では配布を進めず、`accepted` を偽にします。[運用と更新手順](docs/fleet-integrity_ja.md)
 - ローカルリロードの監査書き込みに失敗した場合も、反映結果と稼働世代を報告します。[Fleet の稼働設定整合性](docs/fleet-integrity_ja.md)
 - nginx と GateAegis の完全な応答を転送フレーミングの違いにかかわらず比較し、テキストと JSON の診断コードを統一しました。[nginx の実応答比較](docs/nginx-parity_ja.md)
 - 配送時のチェックポイント更新競合を再試行し、空きが戻ったスプールの警告を解消します。認証情報はポーリング間で更新し、停止時は進行中の受領状態を保存します。[外部配送ガイド](docs/audit-delivery_ja.md)

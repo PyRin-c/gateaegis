@@ -10,6 +10,17 @@ Use `gateaegis run --config` or `ServerBuilder::from_config_file` for startup. D
 
 ## Observe and recover
 
+Each completed reconciliation writes the result and the watcher heartbeat together, even for an unchanged generation. Both successful and failed observations renew the heartbeat. In `fleet status`, `receipt.observed_at_ms` and `expires_at_ms` are Unix timestamps in milliseconds. The lifetime is `--healthy-seconds` plus the two-second re-observation delay and three seconds of grace, seven seconds by default. The same expiry applies to `--once`. A slow store can cause expiry just as a stopped watcher can.
+
+| `freshness` | Interpretation and action |
+| --- | --- |
+| `fresh` | Within the observation lifetime. A failed probe can still be fresh, with `receipt.ok: false` and `receipt.reason: readiness_failed`. |
+| `stale` | Expired. Check the watcher, server, Admin API and writes to the shared store. |
+| `missing` / `unknown` | The receipt is absent or lacks a timestamp. Check the target and watcher version. |
+| `clock_skew` | The observation is over one second ahead of the controller. Synchronize all clocks. A slow watcher clock can cause early expiry. |
+
+Issued nodes require `fresh` for `accepted: true`. A historical `receipt.ok: true` or `phase: committed` alone cannot establish current health. Unissued nodes retain `accepted: null`.
+
 `fleet status` shows the last receipt. A receipt includes `integrity` (`match`, `mismatch`, or `unavailable`), `observed_generation`, the opaque `observed_instance` when known, the observed signed policy when configured, and a reason on failure. Status only sets `accepted` for the current desired target with a successful integrity match. The controller polls the store and therefore only knows the observations the watchers have delivered. Already issued targets may be in flight when it detects a stop.
 
 The watcher checks the running bytes before applying a first release, advancing a settled release, or restoring a backup. A running mismatch, an unverifiable identity, or a conflicting generation or disk file can stop rollout. A file restored on disk while different bytes are running does not authorize either a deployment or a rollback. On a stop, inspect the receipt and the node's management audit, then identify the authorized running and on-disk configuration. Apply the approved configuration through the trusted local management path after identifying which bytes should be active. Re-observe the affected nodes and check their new receipts before reissuing `fleet rollback` for an unfinished release. Keep the journal and backup during diagnosis. A reload of the approved bytes can restore an integrity match while leaving the journal's original rollback generation binding in place. If that binding still prevents rollback, reconcile with the operator-approved configuration and restart procedure before resuming.
@@ -33,8 +44,10 @@ With management audit enabled, local disk, signal, memory and active-files reloa
 ## Upgrade an existing fleet
 
 1. Pause deployments. Upgrade and restart servers with the approved single-file TOML in place. Preserve node journals and backups. Reconcile interrupted switches from an older version with an operator before continuing, since an old pending journal cannot prove its startup instance.
-2. Upgrade watchers and re-observe the current desired targets. Confirm `match`, the observed generation and instance, and the expected signed policy where applicable.
-3. Use the upgraded controller's default `deploy` and `rollback`. New strict targets require the integrity protocol. Receipts from older watchers cannot satisfy strict acceptance.
+2. Upgrade watchers and re-observe the current desired targets. Use the new controller CLI to confirm `freshness: fresh`, `integrity: match`, the observed generation and instance, and the expected signed policy where applicable.
+3. Use the upgraded controller's default `deploy` and `rollback`. New strict targets require the integrity protocol and a fresh receipt. Upgrade any watcher that still reports a match without an observation timestamp.
+
+Only an explicitly compatible target with `--allow-legacy-receipts` can use an untimed, unverified legacy receipt. This exception provides no heartbeat assurance. A timestamped receipt that expires always stops acceptance.
 
 For a temporary mixed-version rollout, `fleet watch --allow-legacy-server` permits the legacy Admin protocol only when the server does not support the dedicated endpoint and the release and local journal permit legacy operation. `fleet deploy --allow-legacy-receipts` and `fleet rollback --allow-legacy-receipts` accept legacy receipts for compatible releases. These receipts show `unavailable` and cannot prove running bytes. Both migration flags preserve policy and existing generation checks, and a reported mismatch still stops the controller. Remove the flags after the fleet attests its current release. A server that supports the endpoint but reports no file identity still requires operator reconciliation.
 
