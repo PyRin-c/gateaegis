@@ -18,6 +18,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 
+#[path = "fleet_integrity_cli/legacy.rs"]
+mod legacy;
+
 struct Gateway(Child);
 
 impl Gateway {

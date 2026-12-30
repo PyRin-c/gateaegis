@@ -62,6 +62,15 @@ class EvidenceTests(unittest.TestCase):
 
     def test_fleet_integrity_requires_each_runtime_and_controller_check(self):
         control = next(item for item in self.records if item["id"] == "SEC-014")
+        self.assertLessEqual({
+            "local_reload_audit_distinguishes_rejection_from_failed_completion",
+            "local_rejected_reload_with_failed_completion_reports_unpublished_generation",
+            "local_reload_audit_links_generations_and_tls_refresh_keeps_toml_identity",
+            "audited_memory_reload_cancelled_during_intent_does_not_publish",
+            "unsigned_settled_restart_rebinds_current_and_legacy_journals",
+            "interrupted_rollback_resumes_staging_and_lost_reply_but_refuses_disk_drift",
+            "mixed_fleet_cli_requires_legacy_opt_ins_and_keeps_unverified_status",
+        }, {ref.rsplit("::", 1)[-1] for ref in control["tests"]})
         for reference in control["tests"]:
             name = reference.partition("::")[2]
             with self.subTest(test=name):

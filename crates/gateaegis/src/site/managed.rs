@@ -96,6 +96,21 @@ impl Monitor {
             .reload_from_file(&dir.join("gateaegis.toml"), true)
             .await
         {
+            match error {
+                gateaegis_core::Error::ReloadAuditCompletionFailed {
+                    published: true, ..
+                } => {
+                    // The disk configuration and updated assets were already published.
+                    self.active = current;
+                    self.retry_config = false;
+                    return Err(error.into());
+                }
+                gateaegis_core::Error::AegisAuditUnavailable { .. }
+                | gateaegis_core::Error::ReloadAuditCompletionFailed { .. } => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
             if self.active.devices != current.devices {
                 // Do not defer revocation just because an unrelated route edit is incomplete.
                 server.reload_active_files().await?;

@@ -36,6 +36,13 @@ pub enum Error {
         /// Active generation during reload. Initial startup has no active generation.
         active_generation: Option<u64>,
     },
+    /// A local reload settled, but the audit journal could not record its completion.
+    ReloadAuditCompletionFailed {
+        /// Whether the attempted reload published a new generation.
+        published: bool,
+        /// Generation active when the reload settled.
+        active_generation: u64,
+    },
     /// TLS policy, certificate loading, or preflight error.
     Tls(gateaegis_tls::Error),
     /// Cross-platform OS/admin boundary error.
@@ -61,6 +68,7 @@ impl Error {
             Self::PolicyIdentityChanged { .. } => "aegis_policy_identity_changed",
             Self::ActiveConfigChanged { .. } => "active_config_changed",
             Self::AegisAuditUnavailable { .. } => "audit_unavailable",
+            Self::ReloadAuditCompletionFailed { .. } => "reload_audit_completion_failed",
             Self::Tls(_) => "tls",
             Self::Platform(_) => "platform",
             Self::Admin(_) => "admin",
@@ -86,6 +94,13 @@ impl fmt::Display for Error {
             }
             Self::AegisAuditUnavailable { .. } => f.write_str(
                 "configuration refused before publication because the audit journal is unavailable",
+            ),
+            Self::ReloadAuditCompletionFailed {
+                published,
+                active_generation,
+            } => write!(
+                f,
+                "reload audit completion unavailable (published={published}, generation={active_generation})"
             ),
             Self::Tls(err) => write!(f, "TLS error: {err}"),
             Self::Platform(err) => write!(f, "platform error: {err}"),
