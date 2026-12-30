@@ -435,14 +435,20 @@ fn fleet(root: &Path, args: &[&str]) -> Command {
     command
 }
 
-async fn observe_generation(client: &AdminClient, generation: u64) -> String {
+async fn expect_generation(client: &AdminClient, generation: u64, config: &str) {
+    let expected_digest = config_digest(config.as_bytes());
     timeout(Duration::from_secs(10), async {
         loop {
-            if let Ok(Some(active)) = client.active_config().await {
-                if active.health.generation >= generation {
-                    assert_eq!(active.health.generation, generation);
-                    return active.sha256.expect("single-file running identity");
-                }
+            if let Ok(Some(active)) = client.active_config().await
+                && active.health.generation >= generation
+            {
+                assert_eq!(active.health.generation, generation);
+                let matches = active.sha256.as_deref() == Some(expected_digest.as_str());
+                assert!(
+                    matches,
+                    "expected the approved bytes for generation {generation}"
+                );
+                return;
             }
             sleep(Duration::from_millis(20)).await;
         }
@@ -451,7 +457,7 @@ async fn observe_generation(client: &AdminClient, generation: u64) -> String {
     .expect("running generation deadline")
 }
 
-async fn reload_outside_fleet(server: &Process, client: &AdminClient) -> String {
+async fn reload_outside_fleet(server: &Process, client: &AdminClient, config: &str) {
     #[cfg(unix)]
     {
         let (status, _) =
@@ -463,7 +469,7 @@ async fn reload_outside_fleet(server: &Process, client: &AdminClient) -> String 
         let _ = server;
         assert!(client.reload(false).await.is_ok(), "direct Admin reload");
     }
-    observe_generation(client, 3).await
+    expect_generation(client, 3, config).await;
 }
 
 async fn fleet_status(root: &Path) -> Value {
@@ -529,13 +535,16 @@ async fn deploy_and_detect_disk_only_restore(
     assert_eq!(accepted["accepted"].as_bool(), Some(true));
     assert_eq!(accepted["phase"].as_str(), Some("committed"));
     assert_eq!(accepted["receipt"]["integrity"].as_str(), Some("match"));
-    assert!(observe_generation(client, 2).await == config_digest(candidate.as_bytes()));
+    expect_generation(client, 2, candidate).await;
     drop(watcher);
 
     let outside = candidate.replace("body = \"release 1\"", "body = \"outside-fleet\"");
-    assert!(outside != candidate);
+    assert!(
+        outside.contains("body = \"outside-fleet\""),
+        "replace the fixture release marker"
+    );
     fs::write(&fixture.config, &outside).unwrap();
-    assert!(reload_outside_fleet(server, client).await == config_digest(outside.as_bytes()));
+    reload_outside_fleet(server, client, &outside).await;
     fs::write(&fixture.config, candidate).unwrap();
     assert_eq!(capture(watch.arg("--once")).await.0.code(), Some(1));
     let stopped = fleet_status(root).await;
@@ -553,8 +562,9 @@ async fn deploy_and_detect_disk_only_restore(
         assert_eq!(capture(&mut fleet(root, &args)).await.0.code(), Some(1));
     }
     assert_eq!(fleet_status(root).await["revision"].as_u64(), Some(1));
-    assert!(fs::read_to_string(&fixture.config).unwrap() == candidate);
-    assert!(observe_generation(client, 3).await == config_digest(outside.as_bytes()));
+    let disk_is_approved = fs::read_to_string(&fixture.config).unwrap() == candidate;
+    assert!(disk_is_approved, "Fleet left the restored file on disk");
+    expect_generation(client, 3, &outside).await;
 }
 
 fn verify_delivered_history(vault: &Path, receiver: &Receiver, storage_sequence: u64) {
@@ -673,7 +683,7 @@ async fn fleet_drift_is_held_and_its_sealed_audit_is_delivered() {
         token_file: root.join("admin.token"),
     })
     .unwrap();
-    assert!(observe_generation(&client, 1).await == config_digest(original.as_bytes()));
+    expect_generation(&client, 1, &original).await;
     deploy_and_detect_disk_only_restore(&fixture, &server, &client, public, &candidate).await;
 
     // Advance the real managed writer far enough to seal the drift checkpoint.
