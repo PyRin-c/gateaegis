@@ -75,12 +75,22 @@ filesystem and certificate preflight. Stream-only configurations are supported.
   removes untrusted forwarding headers before template expansion and proxying.
   Trusted forwarding fields can reach the upstream. Native proxy routes
   generate their forwarding headers after the same ingress trust decision. Use
-  `proxy_set_header` to set or remove headers explicitly. The default
-  `proxy_redirect` rewrites matching upstream `Location` prefixes.
+  `proxy_set_header` to set or remove headers explicitly. Migrated WebSocket
+  routes use the same upstream Host and expanded header overrides for HTTP/1.1
+  Upgrade and HTTP/2 Extended CONNECT. HTTP/2 uses `:authority` for the Host.
+  GateAegis manages handshake, framing, and hop-by-hop headers. Strict migration
+  still reports unsupported custom variables in `proxy_set_header`, including
+  user-defined `map` variables, as `MANUAL` and preserves the output file.
+  The default `proxy_redirect` rewrites matching upstream `Location` prefixes.
   Fixed prefixes and `off` are supported. Origin errors pass through by default.
   `proxy_intercept_errors on` enables configured error page substitution.
   An internal `error_page` uses the destination's `add_header` settings and
-  query. The final response status determines which headers require `always`.
+  query. It checks the destination's literal `index` candidates in order and
+  follows supported `try_files` fallbacks. When those steps select a new
+  location, the final location supplies the response headers and body filter.
+  The original location's body filter is skipped. Internal routing still
+  enforces access control, authentication, applicable hooks, and path checks.
+  The final response status determines which headers require `always`.
   If the destination issues a `return` redirect, its status and `Location`
   take precedence over the original error and any explicit `error_page`
   status override. Ordinary content uses the error status or the override
@@ -116,6 +126,34 @@ filesystem and certificate preflight. Stream-only configurations are supported.
   existing behavior. Keep nginx virtual-server routes together on their own
   listener when combining generated and native configurations.
 
+### Configuration that requires an explicit cutover decision
+
+- A server-level rewrite can run before location selection and access control in
+  nginx. GateAegis flags this when it cannot preserve the ordering. A location's
+  `rewrite ... break` followed by `return` also needs manual migration. Use
+  separate locations for the rewritten request and fallback response, then
+  validate the access rules for each location.
+- The converter supports one literal certificate and key pair per nginx
+  `server`. Additional pairs require manual migration before cutover. Use an
+  explicit native TLS configuration for stream termination and verify key
+  selection with representative clients.
+- `stream` handles supported plain TCP and UDP listeners and static upstreams.
+  In a supported TCP `stream` server, `proxy_protocol on` configures outbound
+  PROXY protocol v1, for both named upstreams and literal upstream addresses.
+  Verify that the backend accepts v1 before cutover.
+  Unsupported listener, server, and upstream options produce line-numbered
+  `MANUAL` diagnostics. Examples include upstream TLS, inbound PROXY trust
+  configuration, outbound PROXY protocol for UDP, UDP response counts, shared
+  upstream zones and nginx hash keys.
+  Approximate load-balancing policies in the draft require an explicit decision.
+- `check` validates fixed TCP binds before startup. A wildcard address and a
+  specific address of the same IP family and port conflict unless both listeners
+  explicitly enable platform-supported `reuseport`. IPv4 and IPv6 are checked
+  separately. Review dual-stack socket settings when combining families.
+- GateAegis synthesizes CGI parameters for FastCGI. A `fastcgi_param` override
+  such as a fixed `SCRIPT_FILENAME`, a fixed `SCRIPT_NAME` or `HTTPS on` requires
+  manual migration. Verify the script and the parameters received by the backend.
+
 ### HTTP traffic expressions and response substitution
 
 The converter checks HTTP `map` inputs, entry values, and `default` expressions.
@@ -126,6 +164,13 @@ first, then maps in variable-name order, then splits. A map can use a translated
 geo variable or an earlier map, even if that earlier map is declared farther
 down the nginx file. External module variables, regex captures, and expressions
 such as `$arg_name` and `$is_args` are unavailable in these templates.
+
+An nginx `split_clients` table can be translated when it always yields the same
+value, for example `split_clients $host $bucket { * stable; }`. Unsupported or
+unavailable input variables need manual migration. When outcomes differ by
+bucket, nginx's MurmurHash2 partition cannot be preserved by GateAegis's FNV-1a
+policy. Keep the nginx assignment or validate the changed bucket assignment
+before configuring a native split.
 
 Newly migrated maps compare literal keys without regard to ASCII case. They
 try exact keys first, then the longest matching `*.example.com` mask, the
@@ -153,13 +198,23 @@ evaluates both tables in its traffic evaluation pass. The converter reports
 destination. Remove `volatile` only after verifying the input stays invariant
 at every use within a request. [nginx map](https://nginx.org/en/docs/http/ngx_http_map_module.html#map) · [nginx geo](https://nginx.org/en/docs/http/ngx_http_geo_module.html#geo)
 
+A migrated location's `rewrite ... break` reevaluates traffic variables for
+upstream and response templates using the rewritten `$uri` and `$args`. Access
+decisions already made still apply, and `$request_uri` keeps its original value.
+GateAegis evaluates variables at defined processing steps. Verify nginx
+configurations that depend on first-use timing or cached values across rewrites.
+
 A location's `sub_filter` can use a literal search and a replacement with
 supported request or translated traffic variables. nginx includes `text/html`
 when `sub_filter_types` lists additional media types. New migration output
 keeps the explicit `types` list and emits `include_html = true` when HTML must
 be added. A native nonempty `types` list without that option is the entire
 allowlist, which also preserves older migration outputs. Verify response media
-types, encoding, and size. [nginx sub_filter_types](https://nginx.org/en/docs/http/ngx_http_sub_module.html#sub_filter_types)
+types, encoding, and size. On migrated routes, multiple rules scan the original
+body in a single pass, so later rules skip text inserted by an
+earlier rule. A HEAD response that qualifies for filtering omits
+`Content-Length`, `ETag`, and `Last-Modified` without reading a body. Response
+filter size and encoding limits still apply. [nginx sub_filter_types](https://nginx.org/en/docs/http/ngx_http_sub_module.html#sub_filter_types)
 
 Unavailable expressions and dynamic search patterns produce `MANUAL` diagnostics
 on their source directives. For a multiline map, the message also identifies the
@@ -178,6 +233,15 @@ alone. New migrations explicitly select nginx static representations and set
 the effective body limit independently. All static routes use the current HTTP
 precondition handling, and a streamed request that exceeds its cap can return
 413.
+
+The internal error routing, rewrite evaluation, response filtering, and
+WebSocket runtime fixes also apply to older TOML on routes that already carry
+nginx migration settings. WebSocket forwarding uses the route's existing
+`routes.nginx.proxy_host` and header settings. Native routes keep their
+existing behavior for these features. Previously generated stream upstreams that specify
+`proxy_protocol = "v2"` continue to send v2. Regenerate the TCP stream
+configuration to get the nginx-compatible v1 setting and confirm the version
+with the backend.
 
 Keep the existing TOML and generate a candidate from the original nginx
 configuration. Compare the candidate and run filesystem and TLS preflight.

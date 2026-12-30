@@ -28,7 +28,7 @@ use crate::cache::RouteCacheRules;
 use crate::compression::{SubFilterConfig, SubFilterRule, needs_sub_filter_html};
 use crate::config::{
     CacheConfig, CertificateConfig, CertificateSource, Config, FastCgiUpstreamConfig,
-    ListenerConfig, ListenerProtocol, NginxRouteConfig, RouteAction, RouteConfig,
+    FixedTcpBinds, ListenerConfig, ListenerProtocol, NginxRouteConfig, RouteAction, RouteConfig,
     ServerConfigSection, UpstreamConfig, UpstreamEndpointConfig,
 };
 use crate::fastcgi::FastCgiEndpoint;
@@ -413,13 +413,21 @@ struct TrafficTemplate {
     line: usize,
     value: String,
     part: &'static str,
-    map: Option<(String, usize)>,
+    scope: TrafficTemplateScope,
+}
+
+#[derive(Clone)]
+enum TrafficTemplateScope {
+    Map { name: String, line: usize },
+    SplitClients(String),
+    SubFilter,
 }
 
 #[derive(Default)]
 struct NginxConverter {
     listeners: Vec<ListenerConfig>,
     listener_by_addr_proto: HashMap<(SocketAddr, ListenerProtocol, Option<PathBuf>), usize>,
+    fixed_tcp_binds: FixedTcpBinds,
     tls_profiles: BTreeMap<String, TlsPolicySpec>,
     certificates: Vec<CertificateConfig>,
     upstreams: Vec<UpstreamConfig>,
@@ -468,6 +476,29 @@ impl NginxConverter {
             directive: directive.to_string(),
             message: msg.into(),
         });
+    }
+
+    fn record_certificate_path(&mut self, stmt: &Statement, path: &mut Option<PathBuf>) {
+        if let [file] = stmt.args.as_slice()
+            && !file.contains('$')
+            && path.is_none()
+        {
+            *path = Some(PathBuf::from(file));
+        } else {
+            self.diag(stmt.line, MigrationSeverity::ManualActionRequired, &stmt.name,
+                "only one literal certificate and key pair per nginx server can be translated; configure all required certificates and verify client selection before cutover");
+        }
+    }
+
+    fn check_migrated_tcp_bind(&mut self, addr: SocketAddr, line: usize, reuseport: bool) {
+        if let Err(err) = self.fixed_tcp_binds.check(addr, reuseport) {
+            self.diag(
+                line,
+                MigrationSeverity::ManualActionRequired,
+                "listen",
+                err.to_string(),
+            );
+        }
     }
 
     fn diag_proxy_buffering(&mut self, stmt: &Statement) {
@@ -604,24 +635,25 @@ impl NginxConverter {
         line: usize,
         value: &str,
         part: &'static str,
-        map: Option<(&str, usize)>,
+        scope: TrafficTemplateScope,
     ) {
         if value.contains('$') {
             self.traffic_templates.push(TrafficTemplate {
                 line,
                 value: value.to_owned(),
                 part,
-                map: map.map(|(name, line)| (name.to_owned(), line)),
+                scope,
             });
         }
     }
 
     fn check_traffic_templates(&mut self) {
         for template in std::mem::take(&mut self.traffic_templates) {
-            let (directive, line) = template
-                .map
-                .as_ref()
-                .map_or(("sub_filter", template.line), |(_, line)| ("map", *line));
+            let (directive, line) = match &template.scope {
+                TrafficTemplateScope::Map { line, .. } => ("map", *line),
+                TrafficTemplateScope::SplitClients(_) => ("split_clients", template.line),
+                TrafficTemplateScope::SubFilter => ("sub_filter", template.line),
+            };
             let part = if template.line == line {
                 std::borrow::Cow::Borrowed(template.part)
             } else {
@@ -654,16 +686,22 @@ impl NginxConverter {
                 if self.geos.contains_key(name) {
                     continue;
                 }
-                if let Some((map, _)) = &template.map {
-                    if self.maps.contains_key(name) && name < map.as_str() {
-                        continue;
-                    }
-                    if self.maps.contains_key(name) || self.split_clients.contains_key(name) {
+                let map_var = self.maps.contains_key(name);
+                let split_var = self.split_clients.contains_key(name);
+                if map_var || split_var {
+                    let available = match &template.scope {
+                        TrafficTemplateScope::Map { name: owner, .. } => {
+                            map_var && name < owner.as_str()
+                        }
+                        TrafficTemplateScope::SplitClients(owner) => {
+                            map_var || name < owner.as_str()
+                        }
+                        TrafficTemplateScope::SubFilter => true,
+                    };
+                    if !available {
                         self.diag(line, MigrationSeverity::ManualActionRequired, directive,
-                            format!("{part} references `${name}`, which is not available when map `${map}` runs; use a geo or an earlier map in variable-name order, or restructure the dependency"));
-                        continue;
+                            format!("{part} references `${name}`, which is not available at this stage of traffic-table evaluation; use a geo or an available earlier table, or restructure the dependency"));
                     }
-                } else if self.maps.contains_key(name) || self.split_clients.contains_key(name) {
                     continue;
                 }
                 if is_traffic_builtin(name) {
@@ -891,15 +929,22 @@ impl NginxConverter {
     }
 
     fn check_rewrite_order(&mut self, stmt: &Statement, scope: &[Statement]) {
+        let mut following = scope
+            .iter()
+            .skip_while(|item| !std::ptr::eq(*item, stmt))
+            .skip(1);
         if stmt.args.len() == 2
-            && scope
-                .iter()
-                .skip_while(|item| !std::ptr::eq(*item, stmt))
-                .skip(1)
+            && following
+                .clone()
                 .any(|item| matches!(item.name.as_str(), "rewrite" | "return"))
         {
             self.diag(stmt.line, MigrationSeverity::ManualActionRequired, "rewrite",
                 "flagless rewrite continues to the next nginx rewrite or return in this scope; express the sequence as explicit internal redirects");
+        } else if stmt.args.get(2).is_some_and(|flag| flag == "break")
+            && following.any(|item| item.name == "return")
+        {
+            self.diag(stmt.line, MigrationSeverity::ManualActionRequired, "rewrite",
+                "a matching nginx rewrite with `break` skips the following return; split matching requests and the fallback response into separate locations");
         }
     }
 
@@ -1258,8 +1303,11 @@ impl NginxConverter {
             );
             return;
         };
-        let map = Some((var_name, stmt.line));
-        self.track_traffic_template(stmt.line, source, "map input", map);
+        let map = TrafficTemplateScope::Map {
+            name: var_name.to_owned(),
+            line: stmt.line,
+        };
+        self.track_traffic_template(stmt.line, source, "map input", map.clone());
         // nginx registers masks only after `hostnames`, but trims a final dot
         // from every lookup once the directive has appeared anywhere in the map.
         let trim_hostname_dot = block.iter().any(|entry| {
@@ -1289,10 +1337,10 @@ impl NginxConverter {
                 && sub.block.is_none()
             {
                 if sub.name == "default" {
-                    self.track_traffic_template(sub.line, val, "map default value", map);
+                    self.track_traffic_template(sub.line, val, "map default value", map.clone());
                     default.clone_from(val);
                 } else {
-                    self.track_traffic_template(sub.line, val, "map entry value", map);
+                    self.track_traffic_template(sub.line, val, "map entry value", map.clone());
                     match migrate_map_matcher(&sub.name, hostname_masks, trim_hostname_dot) {
                         Ok((priority, pattern)) => entries.push((
                             priority,
@@ -1400,9 +1448,7 @@ impl NginxConverter {
     }
 
     fn convert_split_clients_block(&mut self, stmt: &Statement) {
-        let (Some(source), Some(raw_var), Some(block)) =
-            (stmt.args.first(), stmt.args.get(1), stmt.block.as_ref())
-        else {
+        let ([source, raw_var], Some(block)) = (stmt.args.as_slice(), &stmt.block) else {
             self.diag(
                 stmt.line,
                 MigrationSeverity::ManualActionRequired,
@@ -1411,10 +1457,46 @@ impl NginxConverter {
             );
             return;
         };
-        let var_name = raw_var.trim_start_matches('$').to_string();
+        let Some(var_name) = raw_var
+            .strip_prefix('$')
+            .filter(|name| valid_traffic_var_name(name))
+        else {
+            self.diag(
+                stmt.line,
+                MigrationSeverity::ManualActionRequired,
+                "split_clients",
+                "set the split destination to a single variable name such as `$variant`",
+            );
+            return;
+        };
+        self.track_traffic_template(
+            stmt.line,
+            source,
+            "split_clients input",
+            TrafficTemplateScope::SplitClients(var_name.to_owned()),
+        );
         let mut buckets = Vec::new();
         for sub in block {
-            let Some(val) = sub.args.first() else {
+            if sub.block.is_some()
+                || buckets
+                    .last()
+                    .is_some_and(|bucket: &SplitClientBucket| bucket.percent.is_none())
+            {
+                self.diag(
+                    sub.line,
+                    MigrationSeverity::ManualActionRequired,
+                    "split_clients",
+                    "place the single `*` fallback last and use simple bucket entries",
+                );
+                continue;
+            }
+            let [val] = sub.args.as_slice() else {
+                self.diag(
+                    sub.line,
+                    MigrationSeverity::ManualActionRequired,
+                    "split_clients",
+                    "use one bucket value per split_clients entry",
+                );
                 continue;
             };
             if sub.name == "*" {
@@ -1424,15 +1506,40 @@ impl NginxConverter {
                 });
             } else if let Some(num) = sub.name.strip_suffix('%')
                 && let Ok(pct) = num.parse::<f64>()
+                && (0.0..=100.0).contains(&pct)
+                && pct > 0.0
             {
                 buckets.push(SplitClientBucket {
                     percent: Some(pct),
                     value: val.clone(),
                 });
+            } else {
+                self.diag(
+                    sub.line,
+                    MigrationSeverity::ManualActionRequired,
+                    "split_clients",
+                    "use a positive percentage or the `*` fallback for the bucket",
+                );
             }
         }
+        // nginx uses MurmurHash2 and GateAegis uses FNV-1a. Only a constant
+        // result (including the fallback) is independent of the partition.
+        if buckets.is_empty() {
+            self.diag(
+                stmt.line,
+                MigrationSeverity::ManualActionRequired,
+                "split_clients",
+                "configure a split_clients fallback value",
+            );
+        } else if let [first, ..] = buckets.as_slice()
+            && (buckets.last().is_none_or(|bucket| bucket.percent.is_some())
+                || buckets.iter().any(|bucket| bucket.value != first.value))
+        {
+            self.diag(stmt.line, MigrationSeverity::ManualActionRequired, "split_clients",
+                "weighted nginx split_clients assignments use MurmurHash2 and cannot be preserved by GateAegis's native FNV-1a policy. Keep the nginx decision or review bucket changes before configuring a native split");
+        }
         self.split_clients.insert(
-            var_name,
+            var_name.to_owned(),
             SplitClientsConfig {
                 source: source.clone(),
                 buckets,
@@ -1543,7 +1650,7 @@ impl NginxConverter {
         } else {
             inherited.error_pages.clone()
         };
-        let mut server_rewrites: Vec<RewriteRuleConfig> = Vec::new();
+        let mut server_rewrite_rules = Vec::new();
         let mut server_expires: Option<ExpiresConfig> = None;
         let mut server_access_log: Option<AccessLogConfig> = None;
         let mut server_auth_basic_realm: Option<String> = None;
@@ -1553,7 +1660,7 @@ impl NginxConverter {
         for stmt in stmts {
             match stmt.name.as_str() {
                 "listen" => {
-                    if let Some(parsed) = parse_nginx_listen(&stmt.args) {
+                    if let Some(parsed) = parse_nginx_listen(&stmt.args, stmt.line) {
                         listens.push(parsed);
                     } else {
                         self.diag(
@@ -1574,14 +1681,10 @@ impl NginxConverter {
                     }
                 }
                 "ssl_certificate" => {
-                    if let Some(p) = stmt.args.first() {
-                        ssl_cert = Some(PathBuf::from(p));
-                    }
+                    self.record_certificate_path(stmt, &mut ssl_cert);
                 }
                 "ssl_certificate_key" => {
-                    if let Some(p) = stmt.args.first() {
-                        ssl_key = Some(PathBuf::from(p));
-                    }
+                    self.record_certificate_path(stmt, &mut ssl_key);
                 }
                 "ssl_password_file" => {
                     if let Some(p) = stmt.args.first() {
@@ -1693,7 +1796,7 @@ impl NginxConverter {
                         self.check_template(stmt, &rw.replacement, true);
                         if server_return.is_none() {
                             self.check_rewrite_order(stmt, stmts);
-                            server_rewrites.push(rw);
+                            server_rewrite_rules.push((rw, stmt.line));
                         }
                     } else {
                         self.diag(
@@ -1754,8 +1857,21 @@ impl NginxConverter {
             }
         }
 
+        let server_rewrites = server_rewrite_rules.into_iter().map(|(rule, line)| {
+            let standalone_redirect = matches!(rule.flag, RewriteFlag::Redirect | RewriteFlag::Permanent)
+                && locations.is_empty() && server_return.is_none()
+                && server_access_rules.is_empty() && server_auth_basic_realm.is_none()
+                && server_auth_basic_file.is_none();
+            if !standalone_redirect {
+                self.diag(line, MigrationSeverity::ManualActionRequired, "rewrite",
+                    "nginx server-level rewrites run before location selection and authorization; express the redirect as an explicit route or keep this server in nginx until the execution order can be preserved");
+            }
+            rule
+        }).collect::<Vec<_>>();
+
         if listens.is_empty() {
             listens.push(ParsedNginxListen {
+                line: server_line,
                 addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 80),
                 protocol: ListenerProtocol::Http,
                 is_quic: false,
@@ -1941,6 +2057,7 @@ impl NginxConverter {
                 id = format!("{base_id}_{suffix}");
                 suffix += 1;
             }
+            self.check_migrated_tcp_bind(addr, parsed_l.line, parsed_l.socket_options.reuseport);
             let idx = self.listeners.len();
             self.listeners.push(ListenerConfig {
                 id: id.clone(),
@@ -2636,7 +2753,12 @@ impl NginxConverter {
                                 "dynamic search pattern cannot be preserved; use a literal search pattern or implement request-dependent matching explicitly");
                             continue;
                         }
-                        self.track_traffic_template(sub.line, repl, "sub_filter replacement", None);
+                        self.track_traffic_template(
+                            sub.line,
+                            repl,
+                            "sub_filter replacement",
+                            TrafficTemplateScope::SubFilter,
+                        );
                         loc_sub_filter_rules.push(SubFilterRule {
                             pattern: pat.clone(),
                             replacement: repl.clone(),
@@ -2660,14 +2782,14 @@ impl NginxConverter {
                     loc_sub_filter_types.extend(sub.args.iter().cloned());
                 }
                 "fastcgi_param" => {
-                    let param_name = sub.args.first().map_or("", String::as_str);
-                    if is_standard_fastcgi_param(param_name) {
+                    if fastcgi_param_matches_synthesis(&sub.args) {
                         self.diag(
                             sub.line,
                             MigrationSeverity::Info,
                             "fastcgi_param",
                             format!(
-                                "GateAegis FastCGI synthesizes standard CGI param '{param_name}' safely"
+                                "GateAegis FastCGI synthesizes the standard CGI parameter '{}'",
+                                sub.args[0]
                             ),
                         );
                     } else {
@@ -2676,7 +2798,7 @@ impl NginxConverter {
                             MigrationSeverity::ManualActionRequired,
                             "fastcgi_param",
                             format!(
-                                "custom `fastcgi_param {}` is not automatically forwarded; verify whether your backend depends on it",
+                                "`fastcgi_param {}` is not preserved by the synthesized CGI parameters; review the effective script and backend parameters before manual cutover",
                                 sub.args.join(" ")
                             ),
                         );
@@ -3726,7 +3848,7 @@ impl NginxConverter {
         let Some(name) = stmt.args.first().cloned() else {
             self.diag(
                 stmt.line,
-                MigrationSeverity::Warning,
+                MigrationSeverity::ManualActionRequired,
                 "upstream",
                 "stream `upstream` block missing name; skipped",
             );
@@ -3739,40 +3861,22 @@ impl NginxConverter {
         let mut endpoints = Vec::new();
         for item in block {
             match item.name.as_str() {
-                "least_conn" => lb_policy = LbPolicyKind::P2cLeastRequests,
-                "least_time" => lb_policy = LbPolicyKind::PeakEwma,
-                "hash" => lb_policy = LbPolicyKind::ConsistentHash,
-                "server" => {
-                    let Some(addr) = item.args.first().cloned() else {
-                        continue;
+                "least_conn" | "least_time" | "hash" => {
+                    lb_policy = match item.name.as_str() {
+                        "least_conn" => LbPolicyKind::P2cLeastRequests,
+                        "least_time" => LbPolicyKind::PeakEwma,
+                        _ => LbPolicyKind::ConsistentHash,
                     };
-                    let mut weight = 1u32;
-                    let mut backup = false;
-                    let mut down = false;
-                    for flag in item.args.iter().skip(1) {
-                        if let Some(w) = flag.strip_prefix("weight=")
-                            && let Ok(parsed) = w.parse::<u32>()
-                            && parsed >= 1
-                        {
-                            weight = parsed;
-                        } else if flag == "backup" {
-                            backup = true;
-                        } else if flag == "down" {
-                            down = true;
-                        }
-                    }
-                    endpoints.push(UpstreamEndpointConfig {
-                        addr,
-                        weight,
-                        backup,
-                        down,
-                        slow_start_ms: 0,
-                    });
+                    self.diag(item.line, MigrationSeverity::ManualActionRequired, &item.name,
+                        format!("stream upstream '{name}' load-balancing method or key is not equivalent to the generated policy; choose an explicit native policy after comparing distribution"));
+                }
+                "server" => {
+                    endpoints.extend(self.convert_stream_endpoint(item));
                 }
                 other => {
                     self.diag(
                         item.line,
-                        MigrationSeverity::Warning,
+                        MigrationSeverity::ManualActionRequired,
                         other,
                         format!(
                             "stream upstream '{name}' directive '{other}' is not mapped automatically"
@@ -3784,7 +3888,7 @@ impl NginxConverter {
         if endpoints.is_empty() {
             self.diag(
                 stmt.line,
-                MigrationSeverity::Warning,
+                MigrationSeverity::ManualActionRequired,
                 "upstream",
                 format!("stream upstream '{name}' had no `server` entries; skipped"),
             );
@@ -3813,13 +3917,53 @@ impl NginxConverter {
         self.stream_upstream_names.insert(name, idx);
     }
 
+    fn convert_stream_endpoint(&mut self, stmt: &Statement) -> Option<UpstreamEndpointConfig> {
+        let Some(addr) = stmt.args.first() else {
+            self.diag(
+                stmt.line,
+                MigrationSeverity::ManualActionRequired,
+                "server",
+                "stream upstream requires a static host:port endpoint",
+            );
+            return None;
+        };
+        if addr.starts_with("unix:") || addr.contains('$') || !addr.contains(':') {
+            self.diag(stmt.line, MigrationSeverity::ManualActionRequired, "server",
+                format!("stream upstream endpoint '{addr}' requires a supported static host:port address"));
+        }
+        let mut endpoint = UpstreamEndpointConfig {
+            addr: addr.clone(),
+            weight: 1,
+            backup: false,
+            down: false,
+            slow_start_ms: 0,
+        };
+        for flag in stmt.args.iter().skip(1) {
+            match flag.as_str() {
+                "backup" => endpoint.backup = true,
+                "down" => endpoint.down = true,
+                _ => {
+                    if let Some(weight) = flag.strip_prefix("weight=")
+                        && let Ok(weight) = weight.parse::<u32>()
+                        && weight > 0
+                    {
+                        endpoint.weight = weight;
+                    } else {
+                        self.diag(stmt.line, MigrationSeverity::ManualActionRequired, "server",
+                            format!("stream upstream endpoint option '{flag}' is not mapped automatically; configure the endpoint policy explicitly"));
+                    }
+                }
+            }
+        }
+        Some(endpoint)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn convert_stream_server_block(&mut self, stmts: &[Statement], server_line: usize) {
-        let mut listens: Vec<(SocketAddr, StreamProtocol, bool, bool, SocketOptionsConfig)> =
-            Vec::new();
+        let mut listens = Vec::new();
         let mut proxy_pass: Option<(String, usize)> = None;
         let mut ssl_preread = false;
-        let mut outbound_pp = false;
+        let mut outbound_pp = None;
         let mut ssl_cert: Option<PathBuf> = None;
         let mut ssl_key: Option<PathBuf> = None;
         let mut access_rules: Vec<IpAccessRule> = Vec::new();
@@ -3832,12 +3976,38 @@ impl NginxConverter {
                     let is_udp = stmt.args.iter().skip(1).any(|f| f == "udp");
                     let is_ssl = stmt.args.iter().skip(1).any(|f| f == "ssl");
                     let is_pp = stmt.args.iter().skip(1).any(|f| f == "proxy_protocol");
-                    if let Some(parsed) = parse_nginx_listen(&stmt.args) {
+                    for flag in stmt
+                        .args
+                        .iter()
+                        .skip(1)
+                        .filter(|flag| !supported_stream_listen_option(flag))
+                    {
+                        self.diag(stmt.line, MigrationSeverity::ManualActionRequired, "listen",
+                            format!("stream listen option '{flag}' is not mapped automatically; configure the listener explicitly"));
+                    }
+                    if let Some(parsed) = parse_nginx_listen(&stmt.args, stmt.line)
+                        .filter(|parsed| parsed.unix_bind.is_none() && !parsed.is_quic)
+                    {
                         let proto = if is_udp {
                             StreamProtocol::Udp
                         } else {
                             StreamProtocol::Tcp
                         };
+                        if is_ssl {
+                            self.diag(stmt.line, MigrationSeverity::ManualActionRequired, "listen",
+                                "stream TLS termination needs an explicit certificate selection and TLS policy; verify the native stream TLS listener before cutover");
+                        }
+                        if is_pp {
+                            self.diag(stmt.line, MigrationSeverity::ManualActionRequired, "listen",
+                                "receiving stream PROXY protocol requires an explicit trusted-proxy configuration and TCP; verify the listener trust boundary before cutover");
+                        }
+                        if proto == StreamProtocol::Tcp {
+                            self.check_migrated_tcp_bind(
+                                parsed.addr,
+                                stmt.line,
+                                parsed.socket_options.reuseport,
+                            );
+                        }
                         listens.push((parsed.addr, proto, is_ssl, is_pp, parsed.socket_options));
                     } else {
                         self.diag(
@@ -3856,33 +4026,15 @@ impl NginxConverter {
                         proxy_pass = Some((target.clone(), stmt.line));
                     }
                 }
-                "ssl_preread" => {
-                    if stmt
-                        .args
-                        .first()
-                        .is_some_and(|v| v.eq_ignore_ascii_case("on"))
-                    {
-                        ssl_preread = true;
-                    }
-                }
-                "proxy_protocol" => {
-                    if stmt
-                        .args
-                        .first()
-                        .is_some_and(|v| v.eq_ignore_ascii_case("on"))
-                    {
-                        outbound_pp = true;
-                    }
-                }
+                "ssl_preread" if stmt.args.as_slice() == ["on"] => ssl_preread = true,
+                "ssl_preread" if stmt.args.as_slice() == ["off"] => ssl_preread = false,
+                "proxy_protocol" if stmt.args.as_slice() == ["on"] => outbound_pp = Some(stmt.line),
+                "proxy_protocol" if stmt.args.as_slice() == ["off"] => outbound_pp = None,
                 "ssl_certificate" => {
-                    if let Some(p) = stmt.args.first() {
-                        ssl_cert = Some(PathBuf::from(p));
-                    }
+                    self.record_certificate_path(stmt, &mut ssl_cert);
                 }
                 "ssl_certificate_key" => {
-                    if let Some(p) = stmt.args.first() {
-                        ssl_key = Some(PathBuf::from(p));
-                    }
+                    self.record_certificate_path(stmt, &mut ssl_key);
                 }
                 "allow" => {
                     if let Some(v) = stmt.args.first() {
@@ -3900,26 +4052,29 @@ impl NginxConverter {
                         });
                     }
                 }
-                "proxy_connect_timeout" => {
-                    if let Some(raw) = stmt.args.first()
+                "proxy_connect_timeout" | "proxy_timeout" => {
+                    if let [raw] = stmt.args.as_slice()
                         && let Some(ms) = parse_nginx_duration_ms(raw)
                         && ms > 0
                     {
-                        connect_timeout_ms = Some(ms);
-                    }
-                }
-                "proxy_timeout" => {
-                    if let Some(raw) = stmt.args.first()
-                        && let Some(ms) = parse_nginx_duration_ms(raw)
-                        && ms > 0
-                    {
-                        idle_timeout_ms = Some(ms);
+                        if stmt.name == "proxy_connect_timeout" {
+                            connect_timeout_ms = Some(ms);
+                        } else {
+                            idle_timeout_ms = Some(ms);
+                        }
+                    } else {
+                        self.diag(
+                            stmt.line,
+                            MigrationSeverity::ManualActionRequired,
+                            &stmt.name,
+                            "use a positive literal stream timeout in a supported time unit",
+                        );
                     }
                 }
                 other => {
                     self.diag(
                         stmt.line,
-                        MigrationSeverity::Warning,
+                        MigrationSeverity::ManualActionRequired,
                         other,
                         format!("stream server directive '{other}' is not mapped automatically"),
                     );
@@ -3930,17 +4085,29 @@ impl NginxConverter {
         if listens.is_empty() {
             self.diag(
                 server_line,
-                MigrationSeverity::Warning,
+                MigrationSeverity::ManualActionRequired,
                 "server",
                 "stream `server` block has no `listen` directive; skipped",
             );
             return;
         }
 
+        if let Some(line) = outbound_pp
+            && listens
+                .iter()
+                .any(|(_, proto, _, _, _)| *proto == StreamProtocol::Udp)
+        {
+            self.diag(
+                line,
+                MigrationSeverity::ManualActionRequired,
+                "proxy_protocol",
+                "sending stream PROXY protocol for UDP listeners is not mapped automatically",
+            );
+        }
+        let desired_pp = outbound_pp.map(|_| ProxyProtocolVersion::V1);
         let upstream_id = if let Some((target, pp_line)) = proxy_pass {
             if let Some(&idx) = self.stream_upstream_names.get(&target) {
                 let base = &self.stream_upstreams[idx];
-                let desired_pp = outbound_pp.then_some(ProxyProtocolVersion::V2);
                 let needs_clone = connect_timeout_ms
                     .is_some_and(|ms| ms != base.connect_timeout_ms)
                     || desired_pp != base.proxy_protocol;
@@ -3978,6 +4145,14 @@ impl NginxConverter {
                     ),
                 );
                 None
+            } else if target.starts_with("unix:") || !target.contains(':') {
+                self.diag(
+                    pp_line,
+                    MigrationSeverity::ManualActionRequired,
+                    "proxy_pass",
+                    "use a named stream upstream or a supported static host:port endpoint",
+                );
+                None
             } else {
                 let id = loop {
                     self.inline_upstream_counter += 1;
@@ -4000,7 +4175,7 @@ impl NginxConverter {
                     allowed_cidrs,
                     connect_timeout_ms: connect_timeout_ms.unwrap_or(2_000),
                     idle_timeout_ms: idle_timeout_ms.unwrap_or(60_000),
-                    proxy_protocol: outbound_pp.then_some(ProxyProtocolVersion::V2),
+                    proxy_protocol: desired_pp,
                     passive_unhealthy_threshold: 3,
                     passive_eject_ms: 10_000,
                     endpoints: vec![UpstreamEndpointConfig {
@@ -4538,6 +4713,7 @@ fn parse_nginx_access_log(args: &[String]) -> Option<AccessLogConfig> {
 }
 
 struct ParsedNginxListen {
+    line: usize,
     addr: SocketAddr,
     protocol: ListenerProtocol,
     is_quic: bool,
@@ -4547,7 +4723,7 @@ struct ParsedNginxListen {
     socket_options: SocketOptionsConfig,
 }
 
-fn parse_nginx_listen(args: &[String]) -> Option<ParsedNginxListen> {
+fn parse_nginx_listen(args: &[String], line: usize) -> Option<ParsedNginxListen> {
     let first = args.first()?;
     let mut is_ssl = false;
     let mut is_quic = false;
@@ -4595,6 +4771,7 @@ fn parse_nginx_listen(args: &[String]) -> Option<ParsedNginxListen> {
             return None;
         }
         return Some(ParsedNginxListen {
+            line,
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             protocol,
             is_quic: false,
@@ -4620,6 +4797,7 @@ fn parse_nginx_listen(args: &[String]) -> Option<ParsedNginxListen> {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)
     };
     Some(ParsedNginxListen {
+        line,
         addr,
         protocol,
         is_quic,
@@ -4630,29 +4808,39 @@ fn parse_nginx_listen(args: &[String]) -> Option<ParsedNginxListen> {
     })
 }
 
-fn is_standard_fastcgi_param(name: &str) -> bool {
+fn supported_stream_listen_option(flag: &str) -> bool {
     matches!(
-        name,
-        "SCRIPT_FILENAME"
-            | "SCRIPT_NAME"
-            | "PATH_INFO"
-            | "DOCUMENT_ROOT"
-            | "DOCUMENT_URI"
-            | "QUERY_STRING"
-            | "REQUEST_METHOD"
-            | "CONTENT_TYPE"
-            | "CONTENT_LENGTH"
-            | "REQUEST_URI"
-            | "SERVER_PROTOCOL"
-            | "GATEWAY_INTERFACE"
-            | "SERVER_SOFTWARE"
-            | "REMOTE_ADDR"
-            | "REMOTE_PORT"
-            | "SERVER_ADDR"
-            | "SERVER_PORT"
-            | "SERVER_NAME"
-            | "HTTPS"
-    )
+        flag,
+        "udp" | "ssl" | "proxy_protocol" | "reuseport" | "ipv6only=on" | "ipv6only=off"
+    ) || flag
+        .strip_prefix("backlog=")
+        .is_some_and(|n| n.parse::<u32>().is_ok_and(|value| value > 0))
+        || flag
+            .strip_prefix("fastopen=")
+            .is_some_and(|n| n.parse::<u32>().is_ok())
+}
+
+fn fastcgi_param_matches_synthesis(args: &[String]) -> bool {
+    let [name, value, options @ ..] = args else {
+        return false;
+    };
+    match (name.as_str(), value.as_str()) {
+        ("REQUEST_METHOD", "$request_method")
+        | ("SCRIPT_FILENAME", "$document_root$fastcgi_script_name")
+        | ("SCRIPT_NAME", "$fastcgi_script_name")
+        | ("DOCUMENT_ROOT", "$document_root")
+        | ("QUERY_STRING", "$query_string" | "$args")
+        | ("SERVER_PROTOCOL", "$server_protocol")
+        | ("SERVER_ADDR", "$server_addr")
+        | ("SERVER_PORT", "$server_port")
+        | ("GATEWAY_INTERFACE", "CGI/1.1") => options.is_empty(),
+        ("HTTPS", "$https")
+        | ("CONTENT_TYPE", "$content_type")
+        | ("CONTENT_LENGTH", "$content_length") => {
+            matches!(options, [option] if option == "if_not_empty")
+        }
+        _ => false,
+    }
 }
 
 fn certificate_server_name(host: &str) -> Option<String> {

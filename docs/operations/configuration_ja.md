@@ -14,7 +14,7 @@
 | `[server].trusted_proxies` | CIDR 文字列配列、空 | プロセス共通。入口プロキシの実際の送信元だけを指定し、再読込時は新規接続で確認 | クライアント提供の転送ヘッダーをそのまま渡す設定を移さない |
 | `[[listeners]].id, bind, protocol` | 文字列 ID、IP:port、列挙 `http` / `https`。必須 | リスナー単位。ID・アドレス・プロトコル・HTTP/3 用 UDP ソケットの追加、削除、変更は再起動 | `http` は平文 HTTP/1.1。公開 TLS のプロファイルは明示。同一ポートを既存 nginx と共用せず別の bind で試す |
 | `[[listeners]].enable_http3, quic_require_retry, strict_sni, proxy_protocol` | bool、順に false、false、true、false | 各リスナー。HTTP/3 有効化は再起動。TLS と接続メタデータの変更は既存接続と新規接続を分けて確認 | QUIC は別 UDP ソケット。PROXY は信頼 CIDR に限定し、非対応の送信元を混在させない |
-| `[[listeners]].unix_bind, unix_mode` | 任意パス、任意 u32（モードは `0o660` 等）。省略時は Unix バインドなし | 起動時のソケット。変更は再起動で反映を確認 | Windows ではクライアント側 Unix リスナーは無視される。管理 IPC とは別 |
+| `[[listeners]].unix_bind, unix_mode` | 任意パス、任意 u32（モードは `0o660` 等）。省略時は Unix バインドなし | 起動時のソケット。追加・削除・変更を含むリロードは拒否され、反映には再起動が必要 | Windows ではクライアント側 Unix リスナーは無視される。管理 IPC とは別 |
 | `[[listeners]].socket_options` | `reuseport` bool = false、`backlog` u32 = 実効 1024、`tcp_nodelay` bool = true。TCP keepalive の秒数、送受信バッファのバイト数は省略可 | ソケット作成時。再起動。systemd から渡されたソケットには監督側の設定が残る | TCP の SO_SNDBUF/SO_RCVBUF はカーネルへの指定。HTTP の本文バッファとは別。予約項目 `tcp_notsent_lowat`、`tcp_congestion` の指定は検査で拒否される |
 | `[[listeners]].tls_profile, certificates`、`[[certificates]].source` | 名前文字列、ID 配列（空なら全証明書）、タグ付きテーブル（`files` 等） | HTTPS につなぐ明示的な参照。証明書とプロファイルは再読込対象。既存接続での切替は別途検証 | `[tls_profiles.<id>]` の `policy` を明示。 `min_version` は既定 1.3、`allow_rsa_signing` は既定 false。対応できない証明書や TLS 設定は移行を止める |
 | `[acme.<id>]`、`[[stream_listeners]]` | 名前付きプロバイダー、リスナー配列。既定では空 | ACME の初回有効化と L4 バインド構成の変更は再起動 | ACME の保存領域とチャレンジ経路、TCP と UDP の停止・切替を別々に検証 |
@@ -87,7 +87,7 @@
 | 設定位置とキー | 型と既定値 | 継承、再読込と差 |
 | --- | --- | --- |
 | `[server.access_log]`、`[routes.access_log]` | テーブル省略時は無効。指定時 `enabled` bool = true、`min_status` u16 未設定、`exclude_paths` 空配列 | ルート設定があれば全体設定を置き換え。再読込。完全一致の除外パスを利用 |
-| `*.access_log.format`、`*.access_log.sink` | タグ付きテーブル。既定はそれぞれ `json` と `tracing` | JSON/combined は元の URI（クエリを含む）を記録し得る。出力を限定する場合は `custom`。 `stdout` は tracing のレベル制御と独立 |
+| `*.access_log.format`、`*.access_log.sink` | タグ付きテーブル。既定はそれぞれ `json` と `tracing` | 全形式で URI の `?` または `#` 以降を除去し、非空の `Referer` は `[redacted]` に置換。`redact_path` はパスもマスクする。`custom` は出力項目を選択できる。`stdout` は tracing のレベル制御と独立 |
 | ファイル sink の `path, max_bytes, max_backups` | パス必須、任意 u64 バイト、usize = 5 | `file` は同期。 `max_bytes` を指定すると世代付きのサイズ回転。プロセス間でファイルを共有しない |
 | `async_file` の `queue_records, queue_bytes, drain_timeout_ms, overflow` | usize 1〜65536、usize 1〜67108864、u64 1〜60000 ms、`"drop_newest"`。すべて必須 | ベストエフォートの FIFO。満杯時は新規行を破棄。CLI の nginx 式 USR1 reopen とは別 |
 

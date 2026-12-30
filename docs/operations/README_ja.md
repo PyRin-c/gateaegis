@@ -61,7 +61,7 @@ curl --fail --silent --show-error -H 'Host: health.test' http://127.0.0.1:8080/h
 
 ## ログと監視
 
-- 例のアクセスログは stdout の 1 行形式です。ルート ID、メソッド、正規化パス、HTTP ステータス、送信バイト数、所要秒を扱います。再書換後のパスが記録される場合があります。stdout/stderr は journald に集約し、収集側は unit 名と時刻カーソルで追います。JSON/combined やエラー側の記録も点検し、署名付き URL や認証情報が出ないことを確認します。URL パスにも資格情報を入れず、保持期間と閲覧権限を絞ります。
+- 例のアクセスログは stdout の 1 行形式です。ルート ID、メソッド、正規化パス、HTTP ステータス、送信バイト数、所要秒を扱います。再書換後のパスが記録される場合があります。全形式の HTTP アクセスログで URI の `?` または `#` 以降を除去し、非空の `Referer` は `[redacted]` に置換します。切替前に収集側のパーサーと監視ルールがこの値を扱えることを確認します。stdout/stderr は journald に集約し、収集側は unit 名と時刻カーソルで追います。URL パスにも資格情報を入れず、保持期間と閲覧権限を絞ります。[ログの秘匿化](../security-logging_ja.md)
 - journald の保持はホスト全体の用途と空き容量に合わせ、永続ストレージなら `SystemMaxUse`、`SystemKeepFree`、`MaxRetentionSec`、揮発ストレージなら `RuntimeMaxUse` と `RuntimeKeepFree` を設定します。 `journalctl --disk-usage` と転送側の遅延・欠落・ドロップ、メッセージのレート制限を監視します。ログを別基盤に送る場合も機密ヘッダー、本文、クエリを保存する経路を作らないでください。 [journald.conf(5)](https://www.freedesktop.org/software/systemd/man/latest/journald.conf.html)
 - ファイル収集が必要な場合は、専用書込み領域に `[server.access_log.sink]` の `type = "file"`、`path = "/var/lib/gateaegis/access.log"`、`max_bytes = 10485760`、`max_backups = 5` を設定できます。収集側は名前変更後も旧 inode を EOF まで追い、新ファイルを開きます。同じファイルに対する外部 rename/copytruncate を併用しないでください。 `async_file` を選ぶ場合は、満杯時に新規行を落とす動作を前提に、ログ警告と収集件数を監視します。
 - Admin の `status --raw-metrics` から世代、`gateaegis_http_request_duration_seconds` と `gateaegis_http_ttfb_seconds`、`gateaegis_connections_shed_total`、`gateaegis_upstream_errors_total`、`gateaegis_upstream_retries_total`、`gateaegis_cache_requests_total` を観測します。管理 IPC は変更権限を持つため収集サーバーへ直接公開しません。必要ならホスト内の権限を絞った収集ジョブが観測値だけを転送します。カウンターは世代やプロセス再起動を踏まえて差分で比較し、遅延の分位は該当するバケットを集計します。
@@ -71,16 +71,18 @@ curl --fail --silent --show-error -H 'Host: health.test' http://127.0.0.1:8080/h
 
 1. nginx の元設定に `nginx -t` を実行し、代表要求の期待値を記録します。 `gateaegis explain request` と `config diff` でルーティングをレビューし、通常の `check` と実プローブを行います。元のルート、直前の GateAegis 設定一式、証明書などの参照先、起動に使うバイナリ版を保存します。主設定と include の両方を固定した版で管理します。
 2. nginx を稼働させたまま GateAegis を別の bind で起動し、候補だけに Host/SNI を指定してプローブします。LB 等の入口で 0%→少量→段階拡大し、各段階でエラー率、上流観測、p99、資源余裕を元系と同条件で比較します。書込み要求は重複実行しません。切戻し先の nginx に必要な容量と参照先を保持し、変動理由を説明できない間は拡大を止めます。
-3. 同じプロセス内の変更は、同じファイルシステム上の候補を同一ユーザー・作業ディレクトリで `check` し、所有者とモードを維持して原子的に有効パスへ rename します。複数ファイルは版付きで先に展開し、主設定の参照を一度に切り替えます。 `systemctl reload gateaegis.service` を実行し、世代と実際の応答を確認します。管理 IPC や bind 等の再起動必須項目を含む変更には、新プロセス・別アドレスでの切替を使います。
-4. 障害時は先に入口を正常な nginx へ戻し、GateAegis への新規トラフィックが止まったことをログと上流で確認します。GateAegis を復旧する場合は正常版を原子的に戻し、再読込または再起動し、世代・応答を確認します。構文・事前検査エラーで旧世代が継続した場合も、再起動時に不良ファイルを読むことを防ぐためディスク上の正常版を復元します。リロード失敗の後は status と実応答を確認し、一部の外部依存が失敗した場合に備えて、終了コードだけから稼働世代を推測しません。
+3. 同じプロセス内の変更は、同じファイルシステム上の候補を同一ユーザー・作業ディレクトリで `check` し、所有者とモードを維持して原子的に有効パスへ rename します。複数ファイルは版付きで先に展開し、主設定の参照を一度に切り替えます。 `systemctl reload gateaegis.service` を実行し、世代と実際の応答を確認します。管理 IPC、bind、クライアント用 Unix ソケットの `unix_bind`／`unix_mode` の追加・削除・変更は再起動が必要です。再起動必須項目の切替は別アドレスやソケットを使う新プロセスで検証し、対象ソケットの実パスとモードを確認します。[設定辞書](configuration_ja.md)
+4. 障害時は先に入口を正常な nginx へ戻し、GateAegis への新規トラフィックが止まったことをログと上流で確認します。GateAegis を復旧する場合は正常版を原子的に戻し、再読込または再起動し、世代・応答を確認します。構文・事前検査エラーで旧世代が継続した場合も、再起動時に不良ファイルを読むことを防ぐためディスク上の正常版を復元します。Admin IPC の HTTP 422 では `restart_required` や `config_parse` と有効世代を確認できます。 `reload_published_degraded` では新世代が縮退状態で反映されています。失敗時は `status` と実応答を照合してください。
 5. SSE、WebSocket、gRPC、UDP セッションなどの残存接続を観察し、アプリ側の再接続を確認します。元系の終了は合意した観察期間の後に行います。複数ノードの候補配布・受領・復元は [fleet の段階配布](../fleet-rollout_ja.md) を参照してください。
+
+移行設定に Aegis Guard を適用する場合は、サービスと同じポリシーで `check --aegis-policy` と `config diff --aegis-policy` を実行し、判定不能箇所もレビューします。たとえば移行した静的ディレクトリで `index` が別ルートを選び、判定対象の認証・ACL・マスキング等を確定できない場合は `internal_route_transition` が `Unknown` になります。`observe` は指摘を報告し、`enforce` は違反を拒否し、`strict` は違反と判定不能を拒否します。違反がなくても判定不能のまま切替を決めず、内部遷移後の許可・拒否を確認し、静的に評価できるネイティブルートへの整理も検討します。ポリシーで拒否された `check`、`config diff`、`run`、`reload` の終了コードは `2` です。リロードが拒否された場合は旧世代の維持を確認し、ディスク上も正常版へ戻します。[Aegis Guard の設定と判定範囲](../aegis-guard_ja.md)
 
 ## 障害時の復旧
 
 | 症状 | 診断と復旧 | 復旧の確認 |
 | --- | --- | --- |
 | 起動しない、config/preflight エラー | `journalctl -u gateaegis.service -n 100 --no-pager` で起動時診断を確認。同じユーザー・作業ディレクトリ・sandbox で、設定、include、root、証明書、管理ソケットの親ディレクトリの読取り・通過・書込み権限を点検。直前の正常版を復元して check。起動制限に達した場合は原因解消後に `systemctl reset-failed gateaegis.service` を使い、対象 unit を起動 | Admin とデータプレーンの両方、複数サイトの 200/404、アプリの応答まで確認 |
-| TCP/UDP ポートや Unix ソケットが競合 | `ss -ltnp`、`ss -lunp`、`ss -xlp` とプロセス監督情報で所有者を特定。正常な nginx を残して候補を別ポートへ。稼働中の同一プロセス内で bind を変更できないため候補を再起動。Unix ソケットを手で除去する場合は、所有するプロセスが停止済みで、目的のソケットであることを確認 | 予定アドレスへの bind、旧エッジ継続、UDP や UDS を使う場合は対応経路もプローブ |
+| TCP/UDP ポートや Unix ソケットが競合 | 起動ログの `reason="address_in_use"` と `ss -ltnp`、`ss -lunp`、`ss -xlp`、プロセス監督情報で確認。正常な nginx を残して候補を別ポートへ。稼働中の同一プロセス内で bind を変更できないため候補を再起動。Unix ソケットを手で除去する場合は、所有するプロセスが停止済みで、目的のソケットであることを確認 | 予定アドレスへの bind、旧エッジ継続、UDP や UDS を使う場合は対応経路もプローブ |
 | ディスク容量・inode・クォータが不足 | `df -h`、`df -i`、ジャーナル容量、ログとキャッシュの保存先、クォータを確認。入口の流量を戻し、保存ポリシーに沿って古いログの保持操作を行う。キャッシュは対象ユニット・名前空間の管理手順に従って回復。設定と証明書、ACME 状態、配布ジャーナルは保持 | 書込み余裕とログ収集の再開、通常チェックとリロード、キャッシュ再温め中の上流負荷 |
 | FD 枯渇、上流キュー飽和、OOM | `/proc/<MainPID>/limits` と `/proc/<MainPID>/fd`、systemd の `LimitNOFILE`、cgroup のメモリ・OOM、上流とクライアントの接続数を確認。まず流量を下げる。必要な容量と上限の対応を整理し、起動時限定の変更は別候補で再検証。[接続容量と安定性](../benchmarks/connection-capacity.md) の測定を使用 | 負荷停止後に FD が基準へ戻り、再試行・接続拒否・p99 が許容範囲に入る |
 | 認証・上流・ストリーミングの失敗 | 認証を外さず、正常な経路へ戻す。上流ヘルス、接続・応答ヘッダー・無通信期限、失敗時の 401/403/5xx、アプリへの到達可否を確認。キャッシュ済み公開応答と動的処理を別に調べる | 拒否要求がアプリへ届かず、許可要求が期待本文を返し、途中切断後の資源を回収する |

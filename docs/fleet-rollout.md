@@ -23,7 +23,7 @@ candidate = "east-b.toml"
 ```
 
 ```sh
-gateaegis fleet watch --store /srv/rollouts --node east-a --config /etc/gateaegis/node.toml --probe 127.0.0.1:8080
+gateaegis fleet watch --store /srv/rollouts --node east-a --config /etc/gateaegis/node.toml --probe 127.0.0.1:8080 --probe-host health.test --probe-body ready
 gateaegis fleet deploy --store /srv/rollouts --plan plan.toml
 gateaegis fleet status --store /srv/rollouts
 gateaegis fleet rollback --store /srv/rollouts --revision 42
@@ -33,9 +33,14 @@ The first nodes are canaries. Each wave waits for matching receipts before
 starting the next. The watcher checks local preflight, atomically replaces
 the file, asks the existing Admin API to verify generation and file SHA-256
 under its reload lock, and observes health for two seconds by default.
-The optional loopback probe requires HTTP 200 on /healthz and a complete
-header within a small response (16 KiB maximum). Set the timeout above the
-sum of preflight, reload, propagation and observation time.
+The optional probe sends plaintext HTTP/1.1 `GET /healthz` to a loopback
+listener. `--probe-host` names the expected virtual host and defaults to
+`localhost`. Configure an explicit `/healthz` route for that host and return
+404 for unmatched routes. The probe requires a complete HTTP 200 response
+within three seconds and 16 KiB, and rejects the built-in diagnostic JSON.
+`--probe-body` optionally requires an exact UTF-8 body, including any newline.
+The sample command expects a body of `ready` without a newline. Set the
+deployment timeout above the sum of preflight, reload, propagation and observation time.
 
 With `[server.audit_log]` enabled, each node records the Fleet request as a
 `conditional_reload` with the expected generation and the result. Keep each
