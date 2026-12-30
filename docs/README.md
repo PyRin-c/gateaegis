@@ -31,7 +31,7 @@ For local HTTPS sites, device enrollment, revocation and renewal, start with `ga
 <details>
 <summary>Try the migration diagnostics without running nginx</summary>
 
-Run this from the repository root using the [CLI built from source](operations/cli.md) and the [static site example](../examples/operations/migrate-static.nginx.conf). Without `--output`, the command prints a report and writes no TOML. The `v0.1.0-alpha.1` binary lacks the `--json` option for this command.
+Run this command from the repository root with the [v0.1.0 CLI](operations/cli.md) and the [static site example](../examples/operations/migrate-static.nginx.conf). Without `--output`, the command prints a report and writes no TOML.
 
 ```sh
 gateaegis migrate nginx --strict examples/operations/migrate-static.nginx.conf --json

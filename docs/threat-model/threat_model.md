@@ -2,7 +2,7 @@
 
 **English** | [日本語](threat_model_ja.md)
 
-> **Maturity Status**: Stage 2 (`v0.1.0-alpha.1` Early Public Preview). Core protocol, TLS/PQC, L4 stream proxy, uWSGI/SCGI/Memcached gateways, VOD/live video streaming optimizations & quiescent L2 cache, circuit breaking, outlier detection, sandboxed Pure-Rust WASM plugins, cache, auth, compression, observability, internal conformance, external strict `h2spec` conformance, isolated 12-target `cargo-fuzz` suite, and multi-protocol soak stability suites are implemented; multi-host Linux comparative benchmarks and independent third-party cryptographic/security audits of `QuantAegis`, `quantaegis-rustls`, and `GateAegis` are planned prior to `v1.0.0`. See [SECURITY.md](../../SECURITY.md) for full maturity definitions.
+> **Maturity Status**: Stage 2 (`v0.1.0` Early Public Preview). Core protocol, TLS/PQC, L4 stream proxy, uWSGI/SCGI/Memcached gateways, VOD/live video streaming optimizations & quiescent L2 cache, circuit breaking, outlier detection, sandboxed Pure-Rust WASM plugins, cache, auth, compression, observability, internal conformance, external strict `h2spec` conformance, isolated 12-target `cargo-fuzz` suite, and multi-protocol soak stability suites are implemented; multi-host Linux comparative benchmarks and independent third-party cryptographic/security audits of `QuantAegis`, `quantaegis-rustls`, and `GateAegis` are planned prior to `v1.0.0`. See [SECURITY.md](../../SECURITY.md) for full maturity definitions.
 
 ---
 

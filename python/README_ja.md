@@ -2,15 +2,20 @@
 
 [English](README.md) | **日本語**
 
-リポジトリのルートで、仮想環境を有効にしてインストールします。ソースからビルドする場合は CPython 3.11 以降、Rust 1.88 以降とリンカーが必要です。ビルド済みの対応 wheel をインストールする場合は Rust は不要です。
+CPython 3.11 以降の仮想環境を有効にし、CLI と Python API をインストールします。対応する wheel には両方が含まれているため、Rust のインストールは不要です。
 
 ```sh
-python -m pip install .
+python -m pip install --only-binary=:all: gateaegis==0.1.0
 gateaegis --version
-gateaegis check --config examples/gateaegis.python.toml
 ```
 
-1 回のインストールで、仮想環境に Rust 製の `gateaegis` コマンドと Python の `gateaegis` モジュールが入ります。どちらも同じ GateAegis コアを使います。
+GateAegis は Stage 2 の公開プレビューです。独立した第三者による監査は完了していません。[セキュリティ方針](../SECURITY_ja.md)をご確認ください。
+
+以降の例は [v0.1.0 のソースツリー](https://github.com/PyRin-c/gateaegis/tree/v0.1.0) のルートで実行します。ソースからビルドする場合は、Rust 1.88 以降とリンカーを用意して同じ場所で `python -m pip install .` を実行してください。
+
+```sh
+gateaegis check --config examples/gateaegis.python.toml
+```
 
 ## 単独で起動
 

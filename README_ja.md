@@ -4,7 +4,7 @@
 
 **GateAegis** は Rust 製の Web サーバー兼リバースプロキシです。静的配信、HTTP/1.1〜3 と TCP・UDP の中継、負荷分散、HTTP キャッシュ、耐量子暗号を使った TLS に対応します。TOML で設定して単体で起動するほか、Rust や Python のアプリにも組み込めます。
 
-> **Early Public Preview（Stage 2）**　GateAegis と依存先の暗号ライブラリは、独立した第三者による監査を完了していません。[セキュリティ方針](SECURITY_ja.md)と[脅威モデル](docs/threat-model/threat_model_ja.md)をご確認ください。開発版の機能の一部は配布版 `v0.1.0-alpha.1` では使えません。
+> **v0.1.0 · Early Public Preview（Stage 2）**　GateAegis と依存先の暗号ライブラリは、独立した第三者による監査を完了していません。[セキュリティ方針](SECURITY_ja.md)と[脅威モデル](docs/threat-model/threat_model_ja.md)をご確認ください。
 
 ## クイックスタート
 

@@ -1,16 +1,21 @@
 # GateAegis for Python
 
-**English** | [日本語](https://github.com/PyRin-c/gateaegis/blob/main/python/README_ja.md)
+**English** | [日本語](https://github.com/PyRin-c/gateaegis/blob/v0.1.0/python/README_ja.md)
 
-From an active virtual environment in the repository root, run the following commands. Building from source requires CPython 3.11+, Rust 1.88+ and a linker. Installing a matching prebuilt wheel needs no Rust toolchain.
+Install the CLI and Python API in an active virtual environment with CPython 3.11 or later. A matching wheel includes both components and needs no Rust toolchain.
 
 ```sh
-python -m pip install .
+python -m pip install --only-binary=:all: gateaegis==0.1.0
 gateaegis --version
-gateaegis check --config examples/gateaegis.python.toml
 ```
 
-The wheel installs the standalone Rust CLI and a Python extension. Both use the same GateAegis core.
+GateAegis is a Stage 2 public preview. Independent security audits are pending. See the [security policy](https://github.com/PyRin-c/gateaegis/blob/v0.1.0/SECURITY.md).
+
+Run the examples below from the [v0.1.0 source tree](https://github.com/PyRin-c/gateaegis/tree/v0.1.0). To build from source, run `python -m pip install .` there with Rust 1.88 or later and a linker.
+
+```sh
+gateaegis check --config examples/gateaegis.python.toml
+```
 
 ## Run the CLI
 

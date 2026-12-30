@@ -377,13 +377,16 @@ jobs:
               re.M | re.S,
           )
           m = pattern.search(changelog)
-          body = m.group(1).strip() if m else f"GateAegis {tag} pre-release."
+          body = m.group(1).strip() if m else f"GateAegis {tag}."
+          source = f"https://github.com/PyRin-c/gateaegis/blob/{tag}/"
+          body = re.sub(r"\]\((?=(?:docs|examples|python)/)", f"]({source}", body)
 
           header = textwrap.dedent(f"""\
-              # GateAegis `{tag}` (Early Public Preview)
+              # GateAegis `{tag}`
 
-              > **Pre-Release Notice (Stage 2)**
-              > Prebuilt 100% Pure-Rust (Policy B — zero native C crypto/compression dependencies) standalone binaries for Linux, macOS, and Windows are attached below. Independent third-party security and cryptographic audits have not yet been completed. Crates.io publication is intentionally deferred for this preview release.
+              > **Public preview (Stage 2)** · Independent security and cryptographic audits are pending. Publication on crates.io remains deferred.
+
+              [Quickstart]({source}README.md#quickstart) · [Python installation]({source}python/README.md) · [日本語の変更履歴]({source}CHANGELOG_ja.md)
 
               ## Highlights & Changes
           """)

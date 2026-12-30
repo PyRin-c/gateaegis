@@ -6,7 +6,18 @@ All notable changes to **GateAegis** are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-30
+
+GateAegis 0.1.0 brings fleet management, inference routing and streaming improvements to the standalone CLI. It remains a Stage 2 public preview pending independent security audits.
+
+**Upgrading from 0.1.0-alpha.1** — Check the Rust API changes below before rebuilding. In particular, `CachedEntry::body` now uses `bytes::Bytes`. Review [watcher expiry and rollout recovery](docs/fleet-integrity.md) before upgrading Fleet nodes.
+
 ### Added
+- Install the CLI and the [Python API](python/README.md) together with `python -m pip install gateaegis==0.1.0` on CPython 3.11 or later.
+- Apply signed policies with [Aegis Guard](docs/guard-deployment.md), roll out configuration in [Fleet waves](docs/fleet-rollout.md) and track watcher health on each node.
+- Manage site certificates, tenant access and publication windows. Inspect request routing offline with [`gateaegis explain request`](docs/operations/cli.md).
+- Route traffic to HTTP/3 upstreams, coordinate [cache purges across nodes](docs/distributed-cache.md) and apply [Gateway API and xDS updates](docs/gateway-api-xds.md).
+- Find examples in the [documentation index](docs/README.md) and compare 330 features in the [Japanese OSS feature map](docs/feature-map_ja.md).
 - Compare live nginx and GateAegis responses against declared access, response and upstream expectations before approving a cutover candidate. [nginx parity guide](docs/nginx-parity.md)
 - Verify the running single-file TOML and startup instance during Fleet rollout and re-observe settled revisions. Hold further deployment or rollback on observed drift. [Fleet integration guide](docs/fleet-integrity.md)
 - Verify and deliver sealed managed audit segments to independently administered storage, redacted events to an HTTPS SIEM, and incidents to a webhook. [Audit delivery guide](docs/audit-delivery.md) · [Combined workflow](docs/guard-deployment.md)
