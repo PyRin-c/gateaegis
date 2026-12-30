@@ -578,6 +578,7 @@ fn verify_delivered_history(vault: &Path, receiver: &Receiver, storage_sequence:
     let posts = receiver.posts.lock().unwrap();
     let mut previous_sequence = 0;
     for (operation, result, generation) in [
+        ("activate_configuration", "succeeded", 1),
         ("conditional_reload", "succeeded", 2),
         ("reload", "succeeded", 3),
         ("check_configuration", "denied", 3),
@@ -595,7 +596,7 @@ fn verify_delivered_history(vault: &Path, receiver: &Receiver, storage_sequence:
         assert!(sequence > previous_sequence);
         previous_sequence = sequence;
         let record = &entry["record"];
-        if operation != "check_configuration" {
+        if matches!(operation, "conditional_reload" | "reload") {
             let intent = record["intent_sequence"].as_u64().unwrap();
             assert!(archived.iter().any(|entry| {
                 entry["sequence"] == intent
@@ -606,8 +607,14 @@ fn verify_delivered_history(vault: &Path, receiver: &Receiver, storage_sequence:
             if generation == 3 {
                 assert_eq!(record["endpoint"].as_str(), Some("signal_reload"));
             }
-        } else {
+        } else if operation == "check_configuration" {
             assert_eq!(record["reason"].as_str(), Some("active_config_mismatch"));
+        } else {
+            assert_eq!(record["endpoint"].as_str(), Some("server_startup"));
+            assert!(
+                record.get("target_id").is_some(),
+                "startup instance in restricted audit"
+            );
         }
         let event = posts
             .iter()

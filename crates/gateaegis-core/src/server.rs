@@ -4748,7 +4748,9 @@ impl Server {
             }
             tracing::info!(policy = ?policy.identity(), reason = "policy_signature_verified", "activated signed Aegis Guard policy");
         }
-        if let (Some(log), Some(instance)) = (&metrics.audit_log, &controller.config_instance) {
+        if initial_snap.config_sha256.is_some()
+            && let (Some(log), Some(instance)) = (&metrics.audit_log, &controller.config_instance)
+        {
             let mut event = crate::audit_log::AuditEvent::local_configuration(
                 "local_process",
                 "server_startup",
@@ -4758,6 +4760,7 @@ impl Server {
             event.target_id = Some(instance.clone());
             event.result = "succeeded";
             event.reason = "completed";
+            // Activation has already occurred. The audit writer counts and reports failures.
             let _ = log.append_mutation(event).await;
         }
         spawn_generation_upstream_tasks(&initial_snap, &metrics, hc_rx, shutdown_rx);
