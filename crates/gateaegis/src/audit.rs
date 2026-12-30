@@ -1,4 +1,6 @@
-//! Offline audit verification and lifecycle commands.
+//! Audit verification, lifecycle maintenance, and delivery commands.
+
+mod delivery;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -41,6 +43,22 @@ pub(crate) struct Command {
 
 #[derive(Debug, Subcommand)]
 enum Action {
+    /// Deliver verified sealed segments from a separate process.
+    Deliver {
+        /// Restricted audit delivery configuration.
+        #[arg(long)]
+        settings: PathBuf,
+        /// Perform one bounded polling cycle.
+        #[arg(long)]
+        once: bool,
+    },
+    /// Read persisted delivery status as JSON.
+    #[command(alias = "status")]
+    DeliveryStatus {
+        /// Restricted audit delivery configuration.
+        #[arg(long)]
+        settings: PathBuf,
+    },
     /// Create independent checkpoint storage for an empty or verified legacy journal.
     Initialize {
         /// Exact head from legacy verify-audit, required to adopt existing records.
@@ -138,8 +156,22 @@ impl Command {
     }
 
     fn execute(self) -> AuditResult<String> {
-        let config = load(&self.config)?;
+        let config = if matches!(
+            self.action,
+            Action::Deliver { .. } | Action::DeliveryStatus { .. }
+        ) {
+            load(&self.config)
+                .map_err(|_| io::Error::other("invalid audit journal configuration"))?
+        } else {
+            load(&self.config)?
+        };
         Ok(match self.action {
+            Action::Deliver { settings, once } => {
+                return delivery::run(config, &self.config, &settings, once);
+            }
+            Action::DeliveryStatus { settings } => {
+                delivery::status(&config, &self.config, &settings)?
+            }
             Action::Initialize { legacy_checkpoint } => {
                 audit_log::initialize(&config, legacy_checkpoint.as_deref())?
             }

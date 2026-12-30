@@ -121,7 +121,7 @@ enum Commands {
     },
     /// Verify an audit journal and print its current signed checkpoint.
     VerifyAudit(audit::Verify),
-    /// Manage an offline audit journal, its checkpoints, and its verified archives.
+    /// Verify, maintain, and deliver a managed audit journal.
     Audit(audit::Command),
     /// Query live generation, listener health, and PQC/HTTP metrics from the Admin API.
     Status {

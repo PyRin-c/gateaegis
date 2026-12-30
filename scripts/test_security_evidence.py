@@ -94,6 +94,17 @@ class EvidenceTests(unittest.TestCase):
                 log = self.log.replace(f"test {name} ... ok", change) + self.summary
                 self.assertFalse(assess(self.records, log, 0, 0)["ci_checks_passed"])
 
+    def test_audit_delivery_requires_live_storage_and_https_evidence(self):
+        delivery = next(record for record in self.records if record["id"] == "SEC-016")
+        for reference in delivery["tests"]:
+            name = reference.partition("::")[2]
+            with self.subTest(test=name):
+                log = self.log.replace(f"test {name} ... ok", f"test {name} ... ignored")
+                result = assess(self.records, log + self.summary, 0, 0)
+                self.assertFalse(result["ci_checks_passed"])
+                check = next(row for row in result["requirements"] if row["id"] == "SEC-016")
+                self.assertEqual(check["result"], "failed")
+
     def test_command_failure_is_preserved(self):
         for cargo, policy in [(101, 0), (0, 1)]:
             result = assess(self.records, self.log + self.summary, cargo, policy)
