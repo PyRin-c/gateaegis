@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use gateaegis_core::audit_log::AuditLogConfig;
 use gateaegis_core::audit_log::delivery::{
-    Code, Delivery, Sink, StorageSettings, read_input, separate_credentials,
+    Code, Delivery, Sink, Status, StorageSettings, read_input, separate_credentials,
 };
 use gateaegis_tls::{TlsPolicySpec, build_tcp_client_config};
 use http::{HeaderValue, Request, Uri, header};
@@ -40,6 +40,13 @@ struct Endpoint {
     url: String,
     bearer_token_file: PathBuf,
     trust_bundle: PathBuf,
+}
+
+struct PreparedEndpoint {
+    uri: Uri,
+    server_name: ServerName<'static>,
+    connector: TlsConnector,
+    authorization: HeaderValue,
 }
 
 impl Settings {
@@ -88,10 +95,7 @@ impl Endpoint {
         Ok(uri)
     }
 
-    async fn post(&self, deadline: Duration, id: &str, data: &[u8]) -> Result<(), Code> {
-        if data.len() > 8192 {
-            return Err(Code::HttpUnavailable);
-        }
+    fn prepare(&self) -> Result<PreparedEndpoint, Code> {
         let uri = self.uri().map_err(|_| Code::HttpUnavailable)?;
         let host = uri
             .host()
@@ -100,30 +104,12 @@ impl Endpoint {
             .trim_end_matches(']');
         let server_name =
             ServerName::try_from(host.to_owned()).map_err(|_| Code::HttpUnavailable)?;
-        let connection = self.connector()?;
-        let request = Request::post(uri.path())
-            .header(
-                header::HOST,
-                uri.authority().ok_or(Code::HttpUnavailable)?.as_str(),
-            )
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::AUTHORIZATION, self.bearer()?)
-            .header(header::CONNECTION, "close")
-            .header("idempotency-key", id)
-            .body(Full::new(Bytes::copy_from_slice(data)))
-            .map_err(|_| Code::HttpUnavailable)?;
-        timeout(deadline, async {
-            let tcp = TcpStream::connect((host, uri.port_u16().unwrap_or(443)))
-                .await
-                .map_err(|_| Code::HttpUnavailable)?;
-            let tls = connection
-                .connect(server_name, tcp)
-                .await
-                .map_err(|_| Code::HttpUnavailable)?;
-            exchange(tls, request).await
+        Ok(PreparedEndpoint {
+            uri,
+            server_name,
+            connector: self.connector()?,
+            authorization: self.bearer()?,
         })
-        .await
-        .map_err(|_| Code::HttpTimeout)?
     }
 
     fn bearer(&self) -> Result<HeaderValue, Code> {
@@ -163,6 +149,41 @@ impl Endpoint {
         )
         .map_err(|_| Code::HttpUnavailable)?;
         Ok(TlsConnector::from(Arc::new(tls)))
+    }
+}
+
+impl PreparedEndpoint {
+    async fn post(&self, deadline: Duration, id: &str, data: &[u8]) -> Result<(), Code> {
+        if data.len() > 8192 {
+            return Err(Code::HttpUnavailable);
+        }
+        let uri = &self.uri;
+        let authority = uri.authority().ok_or(Code::HttpUnavailable)?;
+        let host = authority
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let request = Request::post(uri.path())
+            .header(header::HOST, authority.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, self.authorization.clone())
+            .header(header::CONNECTION, "close")
+            .header("idempotency-key", id)
+            .body(Full::new(Bytes::copy_from_slice(data)))
+            .map_err(|_| Code::HttpUnavailable)?;
+        timeout(deadline, async {
+            let tcp = TcpStream::connect((host, uri.port_u16().unwrap_or(443)))
+                .await
+                .map_err(|_| Code::HttpUnavailable)?;
+            let tls = self
+                .connector
+                .connect(self.server_name.clone(), tcp)
+                .await
+                .map_err(|_| Code::HttpUnavailable)?;
+            exchange(tls, request).await
+        })
+        .await
+        .map_err(|_| Code::HttpTimeout)?
     }
 }
 
@@ -210,7 +231,7 @@ pub(super) fn status(
     Ok(serde_json::to_string_pretty(&report)?)
 }
 
-pub(super) fn run(
+pub(super) async fn run(
     config: AuditLogConfig,
     config_path: &Path,
     settings_path: &Path,
@@ -251,35 +272,116 @@ pub(super) fn run(
     let ceiling = Duration::from_secs(settings.max_retry_seconds);
     let deadline = Duration::from_secs(settings.request_timeout_seconds);
     let runtime = Handle::current();
-    tokio::task::block_in_place(|| {
-        let mut delay = interval;
-        loop {
-            let report = delivery
+    let mut poll = || {
+        tokio::task::block_in_place(|| {
+            // Prepare each endpoint at most once, on its first use in this poll.
+            let mut siem = None;
+            let mut notification = None;
+            delivery
                 .poll(|sink, id, data| {
-                    let endpoint = match sink {
-                        Sink::Siem => &settings.siem,
-                        Sink::Notification => &settings.notification,
+                    let (endpoint, cached) = match sink {
+                        Sink::Siem => (&settings.siem, &mut siem),
+                        Sink::Notification => (&settings.notification, &mut notification),
                     };
-                    runtime.block_on(endpoint.post(deadline, id, data))
+                    let prepared = cached
+                        .get_or_insert_with(|| endpoint.prepare())
+                        .as_ref()
+                        .map_err(|code| *code)?;
+                    runtime.block_on(prepared.post(deadline, id, data))
                 })
-                .map_err(|_| io::Error::other("audit delivery status could not be persisted"))?;
-            let output = serde_json::to_string(report)?;
-            if once {
-                if report.degraded() {
-                    println!("{output}");
-                    return Err(io::Error::other("audit delivery is degraded").into());
-                }
-                return Ok(output);
-            }
-            if report.degraded() {
-                eprintln!("{output}");
-            }
-            std::thread::sleep(if report.degraded() { delay } else { interval });
-            delay = if report.degraded() {
-                (delay * 2).min(ceiling)
-            } else {
-                interval
-            };
+                .cloned()
+                .map_err(|_| io::Error::other("audit delivery status could not be persisted"))
+        })
+    };
+    if once {
+        let report = poll()?;
+        let output = serde_json::to_string(&report)?;
+        if report.degraded() {
+            println!("{output}");
+            return Err(io::Error::other("audit delivery is degraded").into());
         }
-    })
+        return Ok(output);
+    }
+
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    let mut wait = Duration::ZERO;
+    let mut retry = interval;
+    loop {
+        // Register for shutdown before the first poll. A signal during a poll
+        // is handled after that poll has saved all completed receipts.
+        tokio::select! {
+            biased;
+            result = &mut shutdown => {
+                result.map_err(|_| io::Error::other("audit delivery shutdown signal unavailable"))?;
+                return Ok(String::new());
+            }
+            () = tokio::time::sleep(wait) => {}
+        }
+        let report = poll()?;
+        if report.degraded() {
+            eprintln!("{}", serde_json::to_string(&report)?);
+        }
+        wait = next_wait(&mut retry, interval, ceiling, &report);
+    }
+}
+
+fn next_wait(
+    retry: &mut Duration,
+    interval: Duration,
+    ceiling: Duration,
+    report: &Status,
+) -> Duration {
+    if report.has_fault() {
+        let wait = *retry;
+        *retry = (*retry * 2).min(ceiling);
+        wait
+    } else {
+        *retry = interval;
+        interval
+    }
+}
+
+async fn shutdown_signal() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            _ = terminate.recv() => Ok(()),
+            result = tokio::signal::ctrl_c() => result,
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivery_backoff_resets_with_deferred_notifications() {
+        let interval = Duration::from_secs(5);
+        let ceiling = Duration::from_secs(40);
+        let mut retry = interval;
+        let mut report = Status {
+            pending_notifications: 2,
+            notification_error: Some(Code::HttpUnavailable),
+            ..Status::default()
+        };
+        for seconds in [5, 10, 20, 40, 40] {
+            assert_eq!(
+                next_wait(&mut retry, interval, ceiling, &report).as_secs(),
+                seconds
+            );
+        }
+        report.notification_error = None;
+        report.pending_notifications = 1;
+        assert!(report.degraded());
+        assert_eq!(next_wait(&mut retry, interval, ceiling, &report), interval);
+        assert_eq!(retry, interval);
+        report.pending_notifications = 0;
+        assert!(!report.degraded());
+    }
 }

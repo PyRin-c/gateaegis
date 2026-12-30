@@ -428,6 +428,7 @@ implementation = [
   "crates/gateaegis-core/src/audit_log/lifecycle/delivery/source.rs",
   "crates/gateaegis-core/src/audit_log/lifecycle/delivery/spool.rs",
   "crates/gateaegis-core/src/audit_log/lifecycle/delivery/destination.rs",
+  "crates/gateaegis-core/src/audit_log/lifecycle/storage.rs",
   "crates/gateaegis/src/audit.rs",
   "crates/gateaegis/src/audit/delivery.rs",
 ]
@@ -435,7 +436,13 @@ tests = [
   "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::delivery_verifies_live_rotations_and_ignores_uncommitted_tail",
   "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::delivery_queue_survives_capacity_and_archive_handoff",
   "crates/gateaegis/tests/audit_delivery_cli.rs::audit_delivery_cli_retries_tls_storage_and_persisted_incident",
-   "crates/gateaegis/tests/audit_delivery_cli.rs::fleet_drift_is_held_and_its_sealed_audit_is_delivered",
+  "crates/gateaegis/tests/audit_delivery_cli.rs::fleet_drift_is_held_and_its_sealed_audit_is_delivered",
+  "crates/gateaegis-core/src/audit_log/lifecycle/storage.rs::audit_log::lifecycle::storage::checkpoint_tests::delivery_checkpoint_retry_is_bounded_and_preserves_faults",
+  "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::delivery_checks_live_checkpoints_without_rotation",
+  "crates/gateaegis-core/src/audit_log/lifecycle/tests.rs::audit_log::lifecycle::tests::delivery_clears_spool_full_when_cleanup_makes_room",
+  "crates/gateaegis/src/audit/delivery.rs::audit::delivery::tests::delivery_backoff_resets_with_deferred_notifications",
+  "crates/gateaegis/tests/audit_delivery_cli.rs::audit_delivery_migrates_oversized_legacy_startup_history",
+  "crates/gateaegis/tests/audit_delivery_cli.rs::audit_delivery_reuses_credentials_within_poll_and_reloads_them_between_polls",
 ]
 evidence = "cargo test --workspace --all-targets --locked"
 scope = "Temporary managed journals and archive, synthetic verification keys, a local stand-in for mounted storage and a loopback HTTPS receiver. Operators validate remote mount identity and durability, separate administrative access, receiver acceptance, and recovery."

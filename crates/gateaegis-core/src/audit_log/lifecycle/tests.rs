@@ -168,6 +168,113 @@ fn delivery_verifies_live_rotations_and_ignores_uncommitted_tail() {
 }
 
 #[test]
+fn delivery_checks_live_checkpoints_without_rotation() {
+    let f = Fixture::new();
+    initialize(&f.config, None).unwrap();
+    let mut delivery =
+        Delivery::open(f.config.clone(), delivery_settings(&f, 8704), &[], "test").unwrap();
+    let writer = f.logger();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|threads| {
+        let producer = threads.spawn(|| {
+            std::array::from_fn::<_, 10, _>(|_| {
+                barrier.wait();
+                let result = writer.run_write(|j| j.append(event("denied", None), 100));
+                barrier.wait();
+                result
+            })
+        });
+        let reports = std::array::from_fn::<_, 10, _>(|_| {
+            barrier.wait();
+            let report = delivery.poll(|_, _, _| Ok(())).cloned();
+            barrier.wait();
+            report
+        });
+        assert!(
+            producer
+                .join()
+                .unwrap()
+                .into_iter()
+                .all(|result| result.is_ok())
+        );
+        for report in reports {
+            let status = report.unwrap();
+            assert!(matches!(status.source_error, None | Some(Code::SourceBusy)));
+            assert_eq!(status.pending_notifications, 0);
+            assert_eq!(status.queued_sequence, 0);
+        }
+    });
+    drop(writer);
+    assert_eq!(
+        delivery.poll(|_, _, _| Ok(())).unwrap().checkpoint_sequence,
+        10
+    );
+    let path = &f.options().checkpoint_file;
+    let head = fs::read(path).unwrap();
+    fs::write(path, b"malformed checkpoint").unwrap();
+    assert_eq!(
+        delivery.poll(|_, _, _| Ok(())).unwrap().source_error,
+        Some(Code::SourceIntegrity)
+    );
+    storage::write_checkpoint(path, Head::default(), true).unwrap();
+    assert_eq!(
+        delivery.poll(|_, _, _| Ok(())).unwrap().source_error,
+        Some(Code::SourceIntegrity)
+    );
+    fs::remove_file(path).unwrap();
+    assert_eq!(
+        delivery.poll(|_, _, _| Ok(())).unwrap().source_error,
+        Some(Code::SourceUnavailable)
+    );
+    storage::publish(path, &mut head.as_slice(), false).unwrap();
+    assert_eq!(delivery.poll(|_, _, _| Ok(())).unwrap().source_error, None);
+}
+
+#[test]
+fn delivery_clears_spool_full_when_cleanup_makes_room() {
+    let f = Fixture::new();
+    initialize(&f.config, None).unwrap();
+    let writer = f.logger();
+    for now in [100, 200] {
+        writer
+            .run_write(|j| {
+                j.append(event("denied", None), now)?;
+                j.seal(now)
+            })
+            .unwrap();
+    }
+    drop(writer);
+    let store = Store::new(&f.config).unwrap();
+    let limit = [2, 4]
+        .into_iter()
+        .map(|end| store.local.segment(end).metadata().unwrap().len())
+        .max()
+        .unwrap();
+    let mut delivery =
+        Delivery::open(f.config.clone(), delivery_settings(&f, limit), &[], "test").unwrap();
+    for (sequence, unqueued) in [(2, 1), (4, 0)] {
+        let report = delivery
+            .poll(|sink, _, _| {
+                assert!(
+                    matches!(sink, Sink::Siem),
+                    "healthy catch-up must not raise an incident"
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert!(!report.degraded());
+        assert_eq!(report.spool_error, None);
+        assert_eq!(report.pending_bytes, 0);
+        assert_eq!(report.pending_notifications, 0);
+        assert_eq!(report.unqueued_segments, unqueued);
+        assert_eq!(
+            (report.storage_sequence, report.siem_sequence),
+            (sequence, sequence)
+        );
+    }
+}
+
+#[test]
 fn delivery_queue_survives_capacity_and_archive_handoff() {
     let mut f = Fixture::new();
     let next = f.root.path().join("second-key");
@@ -245,6 +352,8 @@ fn delivery_queue_survives_capacity_and_archive_handoff() {
         })
         .unwrap();
     assert_eq!((resumed.storage_sequence, resumed.siem_sequence), (2, 2));
+    assert_eq!(resumed.spool_error, None);
+    assert_eq!(resumed.pending_notifications, 0);
     assert_eq!(retried, attempted[1..]);
     let finished = delivery.poll(|_, _, _| Ok(())).unwrap();
     assert_eq!((finished.storage_sequence, finished.siem_sequence), (5, 5));

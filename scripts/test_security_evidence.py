@@ -112,6 +112,15 @@ class EvidenceTests(unittest.TestCase):
 
     def test_audit_delivery_requires_live_storage_and_https_evidence(self):
         delivery = next(record for record in self.records if record["id"] == "SEC-016")
+        names = {reference.rsplit("::", 1)[-1] for reference in delivery["tests"]}
+        self.assertTrue({
+            "delivery_checkpoint_retry_is_bounded_and_preserves_faults",
+            "delivery_checks_live_checkpoints_without_rotation",
+            "delivery_clears_spool_full_when_cleanup_makes_room",
+            "delivery_backoff_resets_with_deferred_notifications",
+            "audit_delivery_migrates_oversized_legacy_startup_history",
+            "audit_delivery_reuses_credentials_within_poll_and_reloads_them_between_polls",
+        }.issubset(names))
         for reference in delivery["tests"]:
             name = reference.partition("::")[2]
             with self.subTest(test=name):
