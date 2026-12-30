@@ -1,0 +1,2405 @@
+{
+  "files": {
+    ".github/release-targets.json": [
+      "eac95519777d0c20a551d125517521d14914643ad75a66c1eeb0345a9af9baa4",
+      853,
+      "100644"
+    ],
+    ".github/workflows/ci.yml": [
+      "d1c0cceb9368422d0835ab01ce78a54c111f29e7bf07f6c6eeee37a003a6ff14",
+      7931,
+      "100644"
+    ],
+    ".github/workflows/fuzz.yml": [
+      "09c326b82c0c8898ceb2fbbc665f7d1ee96c033298506715551c66480ae82c48",
+      1741,
+      "100644"
+    ],
+    ".github/workflows/pypi.yml": [
+      "2b883fc04bfe0b908d08eaba0742903e150dbeb9ed42d6dc92a42be54662d736",
+      7549,
+      "100644"
+    ],
+    ".github/workflows/release.yml": [
+      "c264d34fd8c8380dfee8e0f102df7b34576ea5989a5578fd128b9544ddf01c61",
+      19084,
+      "100644"
+    ],
+    ".gitignore": [
+      "00cf7e150c24ab93fb21864c3f66b688038485c1ebccbef419c82f60bb615d52",
+      978,
+      "100644"
+    ],
+    "CHANGELOG.md": [
+      "fb5b5030d42b3faba8829cc4c90e42e6ed6264c81274fd3a4d8e59c9b625bf9d",
+      17596,
+      "100644"
+    ],
+    "CHANGELOG_ja.md": [
+      "fd3b53e8a5de146acf4357af41920e532d9a906cbee2e69fc9493b498451de33",
+      20961,
+      "100644"
+    ],
+    "CONTRIBUTING.md": [
+      "057aa3cf0bd1244b6dd93cc405f68cb8349ce1fbfaccc062071b24a795ba426f",
+      2567,
+      "100644"
+    ],
+    "CONTRIBUTING_ja.md": [
+      "f4e807c317d6cfd2f97c3c04f7ea4f65b1b7357374a90e564374453d52cbde4b",
+      3230,
+      "100644"
+    ],
+    "Cargo.lock": [
+      "5fef6ed9ef5975c4edacebf188fdfa3b3abd4a80605b1ce66711730c779769dd",
+      75469,
+      "100644"
+    ],
+    "Cargo.toml": [
+      "5b17b86fb266c060b13078565e0426d4743df22514cdf307aac456e6ebe0d036",
+      4275,
+      "100644"
+    ],
+    "LICENSE": [
+      "9011bfcf036cb681e397002a0849e5f78756a66f81aa06a4455a1e69d79b9b7b",
+      11394,
+      "100644"
+    ],
+    "MANIFEST.in": [
+      "ff5c23aeebb0d668ae33ce9338d24bf2a757ddef93dfb8dca65fdaa91d48d4ce",
+      366,
+      "100644"
+    ],
+    "README.md": [
+      "14a46050ac6fa34c6859ff7a025b1afff91650c789097d2a42e9dc8c2223327a",
+      15555,
+      "100644"
+    ],
+    "README_ja.md": [
+      "11a03cdcd0c6d8ab9bc4f3f2d0f97326c938104de027998123bd2fd659081273",
+      19153,
+      "100644"
+    ],
+    "SECURITY.md": [
+      "a29039a2c47c63367aa8101b9b5d05e02de43ad841588c99ace72dbd893d40b3",
+      5453,
+      "100644"
+    ],
+    "SECURITY_ja.md": [
+      "ded146b207d11e2eba6e5a9bcc13a7dc13b080898f4500fbaca764a29dc8943b",
+      6662,
+      "100644"
+    ],
+    "benches/Cargo.lock": [
+      "6877a5702d83ecab3dfcf823e5e49b90fb32e53d382dcbb5cd28f702d081e558",
+      61999,
+      "100644"
+    ],
+    "benches/Cargo.toml": [
+      "6401a7a68d528bf3c5bd470bb219712727a5e54be7d0e1eb1db92ffbbbe455cb",
+      1447,
+      "100644"
+    ],
+    "benches/oss-comparison/.gitignore": [
+      "569087cb961df6545a5c112336bba4abff0865a5e29550a8eab9e41cf313d243",
+      38,
+      "100644"
+    ],
+    "benches/oss-comparison/Dockerfile.additional": [
+      "36d67005f38dc2594937a482cfb4a6670b498af8c9be649b7c4bcc41d79ddacc",
+      508,
+      "100644"
+    ],
+    "benches/oss-comparison/Dockerfile.origin": [
+      "a8a9f1142f0c9c410bf4774793b44c189d4c0289e8375d029a459a088567b2ab",
+      252,
+      "100644"
+    ],
+    "benches/oss-comparison/Dockerfile.origin_extended": [
+      "d1cfcacc0e51134c22cae8c2fc44aa8dee0602d30140b5615e7d5bb218982755",
+      306,
+      "100644"
+    ],
+    "benches/oss-comparison/README.md": [
+      "9fbccf970b619952323d2a6b8249addb27ee1632fc589e19bfd5720b0c9f4bd1",
+      5672,
+      "100644"
+    ],
+    "benches/oss-comparison/build_html_report.py": [
+      "77c30985417bf63e4006029e62efc6e2bf58f6631577a845f41d11a68941ec61",
+      19125,
+      "100644"
+    ],
+    "benches/oss-comparison/compare_runs.py": [
+      "9b140db1db0c26e833c0fd6442e4a7e6289bc0561f358adc37bddcaf386edd96",
+      3529,
+      "100644"
+    ],
+    "benches/oss-comparison/export_archive.py": [
+      "f15dd7270d55be45fcfcbb82c9dcf1fda26faaa7a13fafc7b821341b5ed5bbae",
+      22416,
+      "100644"
+    ],
+    "benches/oss-comparison/load.js": [
+      "7712bde868aa8cdf8dea4675fc881266c5d35add45fa6cc8f039ac4a1826d001",
+      3546,
+      "100644"
+    ],
+    "benches/oss-comparison/load_cache.js": [
+      "9a988eac5acdfb3131c22424efeb28a139e9e0ae4ab21a32e625bee0ff1373d4",
+      3941,
+      "100644"
+    ],
+    "benches/oss-comparison/load_https.js": [
+      "6708fcfc07f1d19986a739754aa9badd9889337612502c4ade65e9c58e914936",
+      4722,
+      "100644"
+    ],
+    "benches/oss-comparison/load_static.js": [
+      "4bb36cc5f612098185ca919c0a2b93d5b4ad520a4cdefd4b52130dc13c89739f",
+      3504,
+      "100644"
+    ],
+    "benches/oss-comparison/load_sustained.js": [
+      "f596981ed13887b5c8d1eb065883dba094e20fb3a62294e7dea00b95e13edadd",
+      3333,
+      "100644"
+    ],
+    "benches/oss-comparison/origin.go": [
+      "b061eef5ae7b7b558c95d459bc12be4a1453ea4508008cd07a84a640de610418",
+      1717,
+      "100644"
+    ],
+    "benches/oss-comparison/origin_extended.go": [
+      "3c2fe47e76e74c5b2af2fc194bf199db2de7592c55143ad75979766fc990f40e",
+      2484,
+      "100644"
+    ],
+    "benches/oss-comparison/oss-survey.ja.md": [
+      "bf198d48f0fa4800f46b8629f5f8be9c1f10dd6f7f5759de948e6d03ebdca40f",
+      9723,
+      "100644"
+    ],
+    "benches/oss-comparison/pingora/Cargo.lock": [
+      "ec3847ab9aafeef16136dae1e32f9f592e6414a8388792e124b88b3a17ea4559",
+      48389,
+      "100644"
+    ],
+    "benches/oss-comparison/pingora/Cargo.toml": [
+      "1d46d10285196f014d273f4b36014efab0e5a90f258e94723b01e1c18093fcc2",
+      357,
+      "100644"
+    ],
+    "benches/oss-comparison/pingora/src/main.rs": [
+      "1bb40cb5273ef4ddebbf05b16a0cdc7d40c087340abfe0660fb172f43043da51",
+      1194,
+      "100644"
+    ],
+    "benches/oss-comparison/run.py": [
+      "cdc9296dbfef58f48421bb654c66886fe1d839d472971510477857dae940d67d",
+      14463,
+      "100644"
+    ],
+    "benches/oss-comparison/run_all.py": [
+      "4036486f7ab5fb195ec8888dac3a5ccdbea473f1ad9519b4da154e0acb198685",
+      6909,
+      "100644"
+    ],
+    "benches/oss-comparison/run_extended.py": [
+      "1d01a246f4ed2441757b901701cf163e9f20019ab47f5e208006e56ee019d0ee",
+      28379,
+      "100644"
+    ],
+    "benches/oss-comparison/summarize.py": [
+      "9fd32d288af43b2cccd084841b64884591bb7faa6ecd19a9b43d1dcceb4c48a1",
+      3884,
+      "100644"
+    ],
+    "benches/oss-comparison/summarize_extended.py": [
+      "2dc689a4480c14c24bf5f37e09a320baceee55af6503b3372fa480da217865d0",
+      6982,
+      "100644"
+    ],
+    "benches/oss-comparison/verify_tls_groups.py": [
+      "b5e14513b395461d1dba9695842dbd14ca15a0f960fc0dcb23c80d0a8ee2d416",
+      3074,
+      "100644"
+    ],
+    "benches/src/main.rs": [
+      "01061f0ad59cb89be932be44525f6a41b56a7834bdff81c3ae66fc5a5fa66fc6",
+      40702,
+      "100644"
+    ],
+    "clippy.toml": [
+      "cb01e107d529df539f1916e5471724989a547e6ae80722044f87c6e2da024b40",
+      172,
+      "100644"
+    ],
+    "crates/gateaegis-core/Cargo.toml": [
+      "72bf963a1d5816d0b996b24ff0b8ac75ada3dd43aecbc882b9c36a57f1891e81",
+      2247,
+      "100644"
+    ],
+    "crates/gateaegis-core/examples/programmable_proxy.rs": [
+      "39a8f3015bb26821c122bd5cc2b9ce0ab645247065fa7c5fcecfd629ad6abfab",
+      6268,
+      "100644"
+    ],
+    "crates/gateaegis-core/examples/video_streaming_bench.rs": [
+      "2015208c3e31eb2da172ec2af0fd08a9c7115265d0bb3f00b56c0652052bc880",
+      41522,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/access_log.rs": [
+      "4af200be8462e7cf54fbc7ed821f1ef1eb9f9be0c60d03adbe463fe2bc368f9e",
+      49158,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/acl.rs": [
+      "c43139347106fa1f999d364b76156d48e05aabb56b6c6d0e33218e501d3c7ca1",
+      50188,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/acme.rs": [
+      "3ef8975659b0587389b35710c5c538f2df741155a38dd97e144c73b80b7dcd0b",
+      71197,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/acme/local.rs": [
+      "f9b02b4df2f8cc18ec7e1d51e4c515ef98564029ad3815a7416a980a78b1c623",
+      21234,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/adaptive.rs": [
+      "9238508f93bc4a222a2aef5635a17b218fdcf277aeaf795d0de042f07117d76a",
+      38894,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/admin.rs": [
+      "4a5e8b69eb93864338a4620603add2eb7631fc591cdcc9c18ad99df01ca24cdc",
+      61621,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/aegis_guard.rs": [
+      "bc2a9a496f39c8dbe54c5c8845ed8d7a099bb9466a567955cbfb8dee92c12592",
+      40063,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/api_access.rs": [
+      "4207381439ab925ee4db255431b7c025fbd7879a1b1dd2390dfa07bcd357cad2",
+      11338,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/audit_log.rs": [
+      "ffa2805297ba27003bb31ac79d1ea691bc9965828888206f532cd518a002dc67",
+      31486,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/auth.rs": [
+      "c8f11f48618bcc7206e04b408acb53384ce846331db1dfcb38bd495dde7e63a6",
+      86078,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/body.rs": [
+      "63156eb53faf5696ea5bac7f926754e7e38107a45e8021839868a9a8144dc41a",
+      40234,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/cache.rs": [
+      "efba0c92936bced5a930377b47a1c87eebeceb10636f0d507912ff37805eb517",
+      1081313,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/cache/fill.rs": [
+      "20912a63a13bd95594d6529243b07b918ca2705650f6ea4aa7f6039f32df8550",
+      7607,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/cache/purge.rs": [
+      "9ffdde27a4fc033faec4b6427f08dded5757b04bf6bd1bce10f84fb4c630404e",
+      81886,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/compression.rs": [
+      "3897522d9171f36a27e29e14d0466839f81324bd3abb794e2ce0ea61181d6e12",
+      75650,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/compression/br.rs": [
+      "31a0b10c4307d3bea6c46b1fe8513c77358f24e123cbdc8765545a7de6d4500b",
+      9765,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/compression/dispatch.rs": [
+      "8bae309ce7f919d52bc21ff6eff25a58c40fa5eac345724e85194282e82fe0d7",
+      12196,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/compression/gzip.rs": [
+      "65fb42e3218e6dc14a76ed3337770df2d39b03294d24042098fc1adf96860734",
+      10569,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/compression/queue.rs": [
+      "ec403003175c23097bd6d1de5713456250b855fe734ff90cce7feed730691f67",
+      40553,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/compression/zstd.rs": [
+      "862757bb1a0ab812f8df0926a6382496068a0271682eeeb526d5d1936134e624",
+      10189,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/config.rs": [
+      "f93eaf71c8d39fcdf42f54bb590616eb9909cc0a0d956161aae92e72c23976af",
+      179541,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/config_inspect.rs": [
+      "6de06044878d5f21c70b753fa93a6d69747df92ca0bc083460b2eb3628c131db",
+      59838,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/continuity.rs": [
+      "5077db575fef3a05fdc07e56fabb0a06bacaa0d160c7c37b3ae466dd4fcc9efb",
+      17755,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/error.rs": [
+      "e4b0e36e1b8bcd166a60f76103ddced7c3614354ba8bb10b5f6773bee70f1c64",
+      3523,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/fastcgi.rs": [
+      "df10a203de68b14553e1dda872485671ec873e611fe555d09b3ff3d5ce688940",
+      88217,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/gateway.rs": [
+      "178e871410aaaaa254f5c4309b4d9a517807fe3baf8e29a6e0db42b6f7682ceb",
+      71000,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/h3_server.rs": [
+      "b07008a30e9b7cafb38f3032db92cafc48c172740bd79132990c8c753ed027d5",
+      31656,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/handler.rs": [
+      "41d7f65c51fc71a6e77da841c1f6849e35a9130e689f5d78541eccc63f7847bd",
+      23857,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/http_sec.rs": [
+      "ef3a487de24465e963e80de08fa785f4d1abebaeb0c9e26b26270527eaa37a21",
+      38370,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/config.rs": [
+      "9026e3b06fd6a7d9a7f4da70ba0bb5e342fe4d26afe778843f372d41c6e65370",
+      38075,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/gateway.rs": [
+      "4500ccf30bf9106b0fdcfc5c38ad8c12e67d21a1737531993d19ce8615558384",
+      35152,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/kv.rs": [
+      "33f604bcede70c1609fce2390acb5cc8da94fcbb4eecbc794ab32c61cf49dbda",
+      13652,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/mod.rs": [
+      "38596e0a43a3e73aa3f422a73d96452e096d95f40921b3859af1acd366ced6d3",
+      1216,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/policy.rs": [
+      "21c784475f583797b39d617beeb5e0fbe429aba4c07ae7915ee164def69c980f",
+      37208,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/quota.rs": [
+      "95c0792efce1928e4b9460ab5c35ed414f66a3a2063920b2d9c968ccd8e33b00",
+      22781,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/quota/remote.rs": [
+      "41cbfe0719d0802eec8c34b29cf4554136f4f0c4f192acdf14b70a2f68121293",
+      6525,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/quota/shared.rs": [
+      "502c8b674250d99036f1cf94c609bbc0fc35d1a0a5874b86f926802391fc06a5",
+      13565,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/routing.rs": [
+      "74efe41952943d4dc54b029d23ced45921dd9ce524853b8fa8950a9b909c0bdb",
+      56149,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/routing/service.rs": [
+      "60266f52d970ab6b0b3e80859de778c8010fb655b6bd8a2b41914cac8444ce31",
+      8916,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/scheduler.rs": [
+      "24611666f7873aa4ccb5dae3a03646430e84921c7dd3d44d09eeb2793f223679",
+      11211,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/stream.rs": [
+      "608a3d62fc529b31975e38a43c2e5c22bd2b59b0121a3faf3d282daf06f2c783",
+      25523,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/stream/metrics.rs": [
+      "458c91cdfb03448b9607d9869bc1baa93fcc8484f15d9502252aab69394d1378",
+      8252,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/stream/sse.rs": [
+      "78df4f9d50d8f0cacf6bd6960acb815d339e9e52dd55602b42696da71dafb1d5",
+      4059,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/stream/tests.rs": [
+      "564a20890a960edc95472ae532fb61496ff41d99b87d1eed9d82f5e9a2c133aa",
+      15420,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/telemetry.rs": [
+      "0099c1e6292a10dcc92b7e148ffae13640ee877aba2cbd0846ccdd52d490c0ee",
+      14272,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/inference/telemetry/prometheus.rs": [
+      "55085aa4d1e13bd3ffb85d2060b686ef22b66741135c721d2b0af379f09a44fe",
+      25147,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/lb.rs": [
+      "bb4f89398e13dd2ddcc1d4bbeb5f5c50e68e797e2c3194ebe4c535c0290ac68a",
+      91831,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/lib.rs": [
+      "3bc5db1bfd21105c5081ba8e15d9595dee08f878618096d9796273fc9f0a21a1",
+      5873,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/media.rs": [
+      "32dd0fc059c8ff8d8b8228c359fe21e9cc26d32a84b3e08b621f9ca76f69ece7",
+      29012,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/method_rules.rs": [
+      "f7f308ebd4e1fe34c17cfd163d76d89b4ba65ab3bc75bd178f8f4624e076e06d",
+      1867,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/metrics.rs": [
+      "f8d00a8ffc160ca1694ca76000965108c34141e3a88ae7d8785335f1b90e3a84",
+      50966,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/migrate_nginx.rs": [
+      "36b4b1be75e55b18eb2bd1def3829ab7dc8cd6b985652c6ab940efcb64e70ee3",
+      227038,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/moq.rs": [
+      "cb67eb17862542864895597794caf6e6cd5b8bf954155ee6f10fe498fdef02fa",
+      59795,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/mp4.rs": [
+      "fefde4be0392271640444ee0a01e90bae32449a4f4721eaae42772e47ae5980a",
+      72219,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/plugin_manager.rs": [
+      "908dd4251075aa0f19096fa2ab6454cedc1172f95dd7e591ee735f2d17aa6601",
+      28957,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/pqc_ops.rs": [
+      "81ad79aeddfc20da4e893a17e757ca78951793a70149543648ab8289acebd15a",
+      38611,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/proxy.rs": [
+      "81f7263c572db5deb7aeeb4d7e749dd0a0cd13908258d48eba66a7bd86a57d2e",
+      225534,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/proxy/h3_client.rs": [
+      "634ac779022441c4e1c0dd3c3af1a8e514aaaacf841a61763578bc2a0f4e7103",
+      32381,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/proxy/h3_client/response_frames.rs": [
+      "477d7e14bbb553ad31e650250f167ac39bef9bf78cbe63101afb87167d4971ae",
+      9682,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/proxy/h3_client/tests.rs": [
+      "34ee37f287baa4190c2c8010e86fe51bce2f5933d96fa530f8ba4f87b3096851",
+      23924,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/proxy/publication_h2.rs": [
+      "49e2eeacc2254c58a4eae2eb72c45a7db0eee085577ce0a4d66140720231ec7d",
+      11171,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/proxy_protocol.rs": [
+      "16fad236f36dfab9249dc2949bb6cbe72e5cebf93257639411e2106e26ea097a",
+      23715,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/publication.rs": [
+      "1162b80f62b386c4272a2e247e1a36c4ab15ba9d010643543c7a7032402799f4",
+      15336,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/rate_limit.rs": [
+      "95ec3d31ecc88d4d5918e2831a0b27a9cdeb06a4a0c2e9a21a773c91a210ee95",
+      14477,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/receipts.rs": [
+      "e8f259460f67dae71937bdddc27492b4b05fff41ef574f99bb3e6d431756682e",
+      18614,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/router.rs": [
+      "57cfb243c1d01be9fefc4eca62baee48b60382e23968b94d07a5caff73c3d4f7",
+      37991,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/security_log.rs": [
+      "b50a643e9215668f0cddf8ec9c641f3f6953a37e9d151e79c8270f407ccd792c",
+      13119,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/server.rs": [
+      "f46b7b24182b061169e0a89e4316fc32eba7a70ae4cd27b1c592b1b9a771c37b",
+      548896,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/server/framing.rs": [
+      "49a31d10dcf3fe053ead27826c01a63a5da67ea02466b6bbf410aebfc3046a8e",
+      8254,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/ssrf.rs": [
+      "6df4e97c394ce5fb29e5bfed497f1907a36852f96283cc782c4c38d217151016",
+      16223,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/static_files.rs": [
+      "1e17495fbde6fd3c59b75d94643187601d48dff7be51e30201a3ed9ad839f6a8",
+      78152,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/stream.rs": [
+      "f37d356996323c09e07d796fbd547afd390fe6728abfedeaa01e173fdc5383a2",
+      80717,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/telemetry.rs": [
+      "5f740b7ecf1f69062bab54a2cfa5870877d0ec177fe1a2e5ebeee55dbdd46ec2",
+      38166,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/traffic.rs": [
+      "10293a258b63889fe5b0df7990d25b5123420aadf22c2efad52203f5aa9b7a93",
+      66051,
+      "100644"
+    ],
+    "crates/gateaegis-core/src/wasm_plugin.rs": [
+      "1b36e6a778a6f6eb394eb0e904408b4c892441e7b11e86f19c9841758a595ba8",
+      39935,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/adaptive_traffic.rs": [
+      "d90dbb5125f7458d6d741a71d5beac5249dd8f4e4acf90044cf5295037db389e",
+      6579,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/aegis_guard.rs": [
+      "e597a51317bbfacba849f1f7521b168b679b272edaae1b1c9a52612564b8b036",
+      39004,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/audit_remediation_and_perf.rs": [
+      "a10142ec0fb41417db77e6cd4b6aaf231bac14fd24ad7c235a47c58f746b4f0c",
+      73352,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/auth_compression_content_hints.rs": [
+      "ce177d5a5ba72eac60cab279b3ee705df2ab40e1ff7011fc86b74ff535c7f269",
+      39757,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/cache_lb_grpc_reload.rs": [
+      "078202dbe9afa369dbb3da23de0c90b979b8b7c304c437b27a48e1d26dac51ba",
+      39177,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/cache_static_reload_admin.rs": [
+      "24c1bf6e92a1e1ee2fbdfcfa0c2d83f6de4e49d9fc670359fd944d0b75c19bdb",
+      45860,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/conformance_harness.rs": [
+      "cf144cdfab95a3b0f4ca35d3ee93a6a8cb754bf151da331be7f27bfe99addb86",
+      118913,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/core_security.rs": [
+      "7497854708617698a8d955e1186f625547827a81558c2732c92d79fb388919eb",
+      24440,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/declarative_web_ops.rs": [
+      "da25f35708dfd2688ac6701f8b1238e6b37f7f77e5c8c21e3886f36f8031829d",
+      39369,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/edge_tls_network_observability.rs": [
+      "1a9bb64eec6dbd57174f8c7a25ea6e8c19e35868cd4935cb6abf243c1081d3ec",
+      92828,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/gateways.rs": [
+      "75c6c9bba46e89039caab78a5f6c80987709a785851d2512db7197869496a38b",
+      109541,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/h3_acme_migrate.rs": [
+      "e7e947e468b3a320ef1abbb332a92b6f70fb992c7d1b313bd28d71f684b568de",
+      57276,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/inference_gateway.rs": [
+      "c6c3607a03140de4ba3fd31adb60b5df55921d1a3c458e943d55bf2434831e03",
+      32162,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/inference_kv.rs": [
+      "2bf7fa9c934dcf71cd521cc5529babad0e5cf3b2514390a86daa16bd9063b964",
+      13560,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/inference_routing.rs": [
+      "24aafbbc51c8191548205abbe633a5580b231a8cf800eb9f93a67207e05aed5f",
+      32056,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/p1_http_policy.rs": [
+      "71b2452962796131ea5af827e1fc730c3f1c06bf3ce298931d760b0a458c85f3",
+      24223,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/programmable_hooks.rs": [
+      "79e76227423ba4cc723e0121cdf368573b22409d92b0cd17b92909759fe565cc",
+      55509,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/proxy_mtls_ws_fastcgi.rs": [
+      "31e2aea27a09c4d36a0928f0178d986da4b6e4a50c3fbc4ada407304e762aab6",
+      67789,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/resilience.rs": [
+      "7f737baf47fe83ccf54228c4743926e6989ea51e26f2bbc5026d80e5b72496e3",
+      26296,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/security_hardening.rs": [
+      "c77b813d28d138aff106b8300afc35b3fab3efd82120f8272335000132bb36dd",
+      39391,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/security_logging.rs": [
+      "2db4c3853b8fec866520116740f44b39dee2ca91ea60d9370cb9f08edd6ac1ab",
+      23767,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/stream_proxy.rs": [
+      "f0d55c2dd5501d35bcbdddf20d7f299ffe1b44d8206ea58d3ed9f7eeba130125",
+      32340,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/tls_server_poc.rs": [
+      "f6b0eaa4663308533093132a6357a50dbbdbbea75eded42736de94f2a95d4eef",
+      17093,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/traffic_sticky_admin_srv.rs": [
+      "30095dfa973a59fe5ffd00e7f77aaf0bf700aedb33de0c261b91fa16f1887151",
+      19982,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/upstream_pool.rs": [
+      "3ef5e358a6e86cf245bff5ef36b87ef571cea8eccabf9a55618747c2593ced64",
+      11670,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/video_streaming_audit_regressions.rs": [
+      "f4a2e1895616df476a974da4327d9f421fbd1aea5f9b0998a260b6375dc81f73",
+      898616,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/video_streaming_cmcd_mp4_and_moq.rs": [
+      "c0db34f95be6428ae42cac42c13574cd52e6d8737153c17a9cd6f6c017ba58a9",
+      61877,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/video_streaming_slice_rww_and_l2.rs": [
+      "78167472b77a4e04c17b149c7261cfaa05d0bd24542e93c895c18bf06a00988a",
+      35425,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/video_streaming_transport_and_cache.rs": [
+      "ef410e4a24fcb5d38bc132c8906367d158ab40e6a805f8dec515c4158f357529",
+      46607,
+      "100644"
+    ],
+    "crates/gateaegis-core/tests/wasm_plugins.rs": [
+      "01c25bb264d221919001276d0de38d11fdbc78e420951b33cb0f7bf8a6ed1f8e",
+      27266,
+      "100644"
+    ],
+    "crates/gateaegis-platform/Cargo.toml": [
+      "d792f95db4a69c9bfd5d02b97219d4c641f9f9ef2f5e2ce5ddb2f8f65f462648",
+      937,
+      "100644"
+    ],
+    "crates/gateaegis-platform/src/lib.rs": [
+      "90822341439d1f0ff29622b193c5790308e86d75ba776e88d614581de7affdc6",
+      21129,
+      "100644"
+    ],
+    "crates/gateaegis-tls/Cargo.toml": [
+      "e1a31d8df224d49922f75d4ff3f58c6051154a98f08a8326956207dca7a40940",
+      1055,
+      "100644"
+    ],
+    "crates/gateaegis-tls/src/ja4.rs": [
+      "73694504322aec1a920d744467c95a245d3a2373def0f60967660420fcafe497",
+      26990,
+      "100644"
+    ],
+    "crates/gateaegis-tls/src/lib.rs": [
+      "91df15e0d457e5541cc9fef75f67e5f528418cf483a9d1664babf2c6ecccdca7",
+      104948,
+      "100644"
+    ],
+    "crates/gateaegis-tls/src/pbes2.rs": [
+      "e93451504f16e4462cb8360faa1d491992e81c7beadd53ea2c84897f45229a39",
+      26808,
+      "100644"
+    ],
+    "crates/gateaegis-tls/src/quic_bridge.rs": [
+      "2c796cc594b29652fc4b5bfe912bf40f93c1c3e4e0aef47560621de5b8b4f7e4",
+      42735,
+      "100644"
+    ],
+    "crates/gateaegis-wasm-sdk/Cargo.toml": [
+      "9e0fada1460e77496ff64f625c0bb938018b5620092dd952722dbc7d47245a9c",
+      354,
+      "100644"
+    ],
+    "crates/gateaegis-wasm-sdk/src/lib.rs": [
+      "f2832c2cfbfe2227237d5626ab200af972391beba33f150d3b0a04f8a5b0fad5",
+      8184,
+      "100644"
+    ],
+    "crates/gateaegis/Cargo.toml": [
+      "bdbeade709dbaddd754e5ad23482e57a45da1f94972e19d278344cfe1c89e455",
+      1847,
+      "100644"
+    ],
+    "crates/gateaegis/LICENSE-webpki-roots": [
+      "d5ce1804d57f517c763e3c64d2058aabf6253341b287500100987bc4def9ab87",
+      2432,
+      "100644"
+    ],
+    "crates/gateaegis/src/fleet.rs": [
+      "c45fd9bf70537c0bd22d5adf5349785f8299cd22c8b1be5c260e92e97fe21988",
+      46150,
+      "100644"
+    ],
+    "crates/gateaegis/src/idle_trim.rs": [
+      "dfbb9fbe12118ab6ccf25b305e97d3aef0aa36dcece176c697a1481fed7b3126",
+      4914,
+      "100644"
+    ],
+    "crates/gateaegis/src/main.rs": [
+      "56e6a7c44db9439b0e26925755e6dbc2d6a0aac6e0cd5fa9dd96ed307513e8b5",
+      58552,
+      "100644"
+    ],
+    "crates/gateaegis/src/receipt.rs": [
+      "6ce48a1870abf3929eff1333885101309bb0072c2e4bd10380ac62149edc6177",
+      4197,
+      "100644"
+    ],
+    "crates/gateaegis/src/site.html": [
+      "c8667eddc828729a8cf1614957b1671e75fd771afd103a47e4d955628d93f059",
+      7275,
+      "100644"
+    ],
+    "crates/gateaegis/src/site.rs": [
+      "23312a1fc37fa34e5d85b7ea3b15a13f6a8b8349e5c505d3ba64b3f1c3df4203",
+      28471,
+      "100644"
+    ],
+    "crates/gateaegis/src/site/export.rs": [
+      "156ef809c94bfc0379b3b971f22c4ffbce992eec50abb56e84b8e86b1a5d5447",
+      4473,
+      "100644"
+    ],
+    "crates/gateaegis/src/site/inspect_api.rs": [
+      "1507949df9df5b60462a4b93e161263202a051c5568e7ba799653ae20213c9cc",
+      21335,
+      "100644"
+    ],
+    "crates/gateaegis/src/site/keys.rs": [
+      "5c315aa6e7a298d4ab05cda0492da4a149ceeb2e9b7c5fc1a025645d969957b8",
+      11864,
+      "100644"
+    ],
+    "crates/gateaegis/src/site/managed.rs": [
+      "6af7987baf056a2ea1a46be68fa72efa56e31fcd74a4bf9a2a9496c8f3c1649b",
+      6812,
+      "100644"
+    ],
+    "crates/gateaegis/src/site/qr.rs": [
+      "dad70658f31c0a87257ee95d61584c2c3f1cd8afeffbcadc9a7e82e2e3a0e86c",
+      27556,
+      "100644"
+    ],
+    "crates/gateaegis/src/site/qr/enroll.rs": [
+      "06e9927996191d884ca706df86a957e816b39c8ebf082b81a83a5074900826a7",
+      7113,
+      "100644"
+    ],
+    "crates/gateaegis/src/site/qr/https.rs": [
+      "982b80417427741f1906e64140ba0bdfcd5c59a6f0e9dd2d49e9e93582f9ca41",
+      11911,
+      "100644"
+    ],
+    "crates/gateaegis/src/site/qr/offline-sha256.js": [
+      "276a35536dd344624f98008cfa1ea177ce10941bbc89880e3f87e7537cc28a68",
+      2663,
+      "100644"
+    ],
+    "crates/gateaegis/src/site/qr/page.rs": [
+      "3eaecca8c4a9e101ed8e79f50098c57df85f40e473aa184592d21141ca167731",
+      13082,
+      "100644"
+    ],
+    "crates/gateaegis/src/site/qr/style.css": [
+      "d1c12e69b153f4028f3152a972d3f884b9eb19b11c054e1146c1d37951c111df",
+      2044,
+      "100644"
+    ],
+    "crates/gateaegis/src/site/qr/verify.js": [
+      "d060c5b2ee2e87c508d9a7831de0e05ea305d1e11f957c60f8d5103536bdb72d",
+      5927,
+      "100644"
+    ],
+    "crates/gateaegis/src/site/receive.rs": [
+      "9b74e432a6c362218f54ec751ec68dd8f1a5cf8130c7db13153e1ffc6228d2f2",
+      12536,
+      "100644"
+    ],
+    "crates/gateaegis/src/site/registry.rs": [
+      "c8322b5f728c673849040012a4fdb76687a32661e76049268dd97f5753c9b612",
+      9225,
+      "100644"
+    ],
+    "crates/gateaegis/src/site/tenant.rs": [
+      "0a2b53ad0cc17e19389ea4b9aa7525b8ec0937984d7131561b35787c7880947e",
+      19954,
+      "100644"
+    ],
+    "crates/gateaegis/src/site/tenant/catalog.rs": [
+      "ced3249f32d51ea77eb5f2a17ca59cfb09974298d760c506891e4f1d4f66760b",
+      10025,
+      "100644"
+    ],
+    "crates/gateaegis/src/site/tenant/paths.rs": [
+      "372f8ae689b9a9a138b97733a301928c4397a679add046ce9231b2c0eb25e968",
+      8669,
+      "100644"
+    ],
+    "crates/gateaegis/tests/api_access.rs": [
+      "3ab6a66d8eb49446e641f4f0a7f915d09c1570927f7124d7faa9dc5b41a9e32b",
+      48540,
+      "100644"
+    ],
+    "crates/gateaegis/tests/api_access/combined.rs": [
+      "41af93cbf4334cfb7c745d0ada5b1b9ccb42afa78a51ccb16ec7893e4fa91d14",
+      5384,
+      "100644"
+    ],
+    "crates/gateaegis/tests/continuity.rs": [
+      "6ed6829b0226e008f29618a6783ec13aa3fb41d1f135e538f456a90f2284e4eb",
+      32238,
+      "100644"
+    ],
+    "crates/gateaegis/tests/inspection_cli.rs": [
+      "d27a50baaa62d1bea72060030c5ead1f062fa47efd09a41bb54eeb6c65828378",
+      33887,
+      "100644"
+    ],
+    "crates/gateaegis/tests/operations_cli.rs": [
+      "823656087c0ac51badef6d25d9901149f13b0b9477db7d6d6a0805726e115c8c",
+      6450,
+      "100644"
+    ],
+    "crates/gateaegis/tests/publication.rs": [
+      "f10aa9f78616797e544895126d0e81efce83af9ee96793e5b71ed18974884e9f",
+      46130,
+      "100644"
+    ],
+    "crates/gateaegis/tests/site.rs": [
+      "10788c1baced9833e6630d1e47af2a2b49db3c224f519b8c75e2ab5dff932410",
+      16349,
+      "100644"
+    ],
+    "crates/gateaegis/tests/site/managed.rs": [
+      "b4e4800bdb9f1233a8539bfd437437ab06d03dc8900c42b7f3593b526889985b",
+      15163,
+      "100644"
+    ],
+    "crates/gateaegis/tests/site/qr.rs": [
+      "5c06d176d0eafdb793913a714c4ca258f08cf37e159402a79fce04184fb63eb7",
+      38034,
+      "100644"
+    ],
+    "crates/gateaegis/tests/support_receipts.rs": [
+      "d4cdcfafac66e348b7b4b4d80310556a26d420df1a69d500d4d566298039249c",
+      23289,
+      "100644"
+    ],
+    "crates/gateaegis/tests/support_receipts/interop.rs": [
+      "de450f0956fb6bc8e06de4acda710536d6e39efec2f631bc37aebcf6715595a1",
+      23964,
+      "100644"
+    ],
+    "crates/gateaegis/tests/tenant_sites.rs": [
+      "0b737be7f637d1861ea406cd63f2e017aea235d943fca0e4463ca93a36a67ddd",
+      26209,
+      "100644"
+    ],
+    "crates/gateaegis/tests/upstream_h3.rs": [
+      "5c6cb95bd07faf0d940e0a3da39121b5fab6f2a5168a9b9a0cf39d0987288ce3",
+      51416,
+      "100644"
+    ],
+    "deny.toml": [
+      "ad9387dbb8829fb0f4ccf9e779d478173c345d22c9c38094e58039c6a35e33f7",
+      3131,
+      "100644"
+    ],
+    "docs/adaptive-traffic.md": [
+      "e4f23629263ec6e1fbc7ecc9a9687832d05a04ecdab2195fb9acb1c538e48368",
+      3682,
+      "100644"
+    ],
+    "docs/aegis-guard.md": [
+      "aadac5cecf3c08a284ef7262641de672184162e877dab1ff1e9f1bca157edba0",
+      8330,
+      "100644"
+    ],
+    "docs/aegis-guard_ja.md": [
+      "e718fe653e75641ac6c737eb51b68fcc6e896436ff967a75cbe66c6843a77c81",
+      10016,
+      "100644"
+    ],
+    "docs/benchmarks/connection-capacity.md": [
+      "c67ca785632b400be694e5c4e68f57ed174c2072c7dc6840edb8120517e845ed",
+      2777,
+      "100644"
+    ],
+    "docs/benchmarks/inference-estimated/heterogeneous-windows.jsonl.gz": [
+      "01e03e53c0eda193a7980a05ac0846ff346a4a9b44751a2eadbf9b67604c5594",
+      62336,
+      "100644"
+    ],
+    "docs/benchmarks/inference-estimated/heterogeneous.json.gz": [
+      "84e29830baf1b592cfc4f144a1ff9befa690b119a567287c591102463e48853d",
+      17426,
+      "100644"
+    ],
+    "docs/benchmarks/inference-estimated/heterogeneous.jsonl.gz": [
+      "b843169bc79a640546212e18de0ba24528f54e62db7ed324810d8d3b31cbb2c3",
+      69450,
+      "100644"
+    ],
+    "docs/benchmarks/inference-estimated/locality-windows.jsonl.gz": [
+      "5a87cd3a2653d765ecba9d59ee97d0bb42f4a37fa4a104c87027916a7116fb67",
+      61828,
+      "100644"
+    ],
+    "docs/benchmarks/inference-estimated/locality.json.gz": [
+      "ef2f139b59720902e94166174cfecb668d9977b27599db45298eedc6e18486e8",
+      16537,
+      "100644"
+    ],
+    "docs/benchmarks/inference-estimated/locality.jsonl.gz": [
+      "6fb685ab6b3fa2dd581626e6104d5d4867175bf7b320ba7f73200756188f7774",
+      69187,
+      "100644"
+    ],
+    "docs/benchmarks/inference-estimated_ja.md": [
+      "64f79d2d133b5848be70a466e9b09ff3081d1d74691a97abe4bde43e71b7488b",
+      9118,
+      "100644"
+    ],
+    "docs/benchmarks/inference-p1/gpu-windows.jsonl.gz": [
+      "cfe1bad0ed8440946c934c5885fbf5f85dca5bd130f1c7290a7591e583eb4317",
+      12514,
+      "100644"
+    ],
+    "docs/benchmarks/inference-p1/gpu.json.gz": [
+      "cda0f94029f7cdbe5c1fbe28bc05aed89c09dcd4dc7d1eb6cdcb965674fb77c7",
+      12488,
+      "100644"
+    ],
+    "docs/benchmarks/inference-p1/gpu.jsonl.gz": [
+      "f08bcd697a1cee8240ac1d7aa07090133d8d61c9c2304cca85295d84ace90345",
+      31182,
+      "100644"
+    ],
+    "docs/benchmarks/inference-p1/nginx-loopback.conf": [
+      "f4f175532aabf50e1d4f1b817b3d1fdd92f16986a2b09d75ed896fecc1ee3e4f",
+      1203,
+      "100644"
+    ],
+    "docs/benchmarks/inference-p1/recovery-windows.jsonl.gz": [
+      "a2cc55e6c29f29b045223671e8b84fbf4d1cb9d2307ca0cbfbd2c755014df642",
+      63670,
+      "100644"
+    ],
+    "docs/benchmarks/inference-p1/recovery.json.gz": [
+      "55313f3bbe1b07fa1d24409a7b6f7b3fd7b88c4221320151e69b33a1d2892502",
+      21674,
+      "100644"
+    ],
+    "docs/benchmarks/inference-p1/recovery.jsonl.gz": [
+      "588263a7274a0cb98273786236736e20743f621de1f445b56f43483f079f281e",
+      111071,
+      "100644"
+    ],
+    "docs/benchmarks/inference-p1/skew-windows.jsonl.gz": [
+      "38cacfed93b0eb6c1af9f70387cee609e93a4fb485835d907dd8dc6b65b4ad69",
+      57415,
+      "100644"
+    ],
+    "docs/benchmarks/inference-p1/skew.json.gz": [
+      "5eba98bbe452e3eefe4bd30487f3b9dec7dac0b1bb5dcc05f07778ad1f66e9a6",
+      14922,
+      "100644"
+    ],
+    "docs/benchmarks/inference-p1/skew.jsonl.gz": [
+      "72114dd9ddbbc04695f46e079751c12a1cb11d1dcf6641c0f439f9e9bf1e9f4e",
+      119245,
+      "100644"
+    ],
+    "docs/benchmarks/inference-p1_ja.md": [
+      "759685b579b743f8ec985cdcd02bee0072b73448244097bebd236803ef58e89d",
+      11566,
+      "100644"
+    ],
+    "docs/benchmarks/inference-routing/burst.json": [
+      "c988556485491d96a58cfc2ce39f6f6391114245d49d5ae505c5d33c37f588a0",
+      9006,
+      "100644"
+    ],
+    "docs/benchmarks/inference-routing/four-windows.jsonl.gz": [
+      "859dfb818f96bc01cfd92bce0ee121d013705a5eac57b2de8fe008f221e6eb54",
+      66125,
+      "100644"
+    ],
+    "docs/benchmarks/inference-routing/four.json.gz": [
+      "40c105f8deacc5828c8671922e457f3a05efd6034b2024d6a04312881f2a1f3e",
+      17845,
+      "100644"
+    ],
+    "docs/benchmarks/inference-routing/four.jsonl.gz": [
+      "1dd15a1acf1742e0e26dd32d0a8fbf03d8cd0855b451be19c7b98167ae068b05",
+      284329,
+      "100644"
+    ],
+    "docs/benchmarks/inference-routing/recovery-windows.jsonl.gz": [
+      "2f62d92f5a57f69cb15ae0140f8db27c1c823ab075a0f782a562e5d673647c60",
+      75904,
+      "100644"
+    ],
+    "docs/benchmarks/inference-routing/recovery.json.gz": [
+      "d02487b5087d887dd7076c1fc3e47098dd284485d29a3532dcd3aaf802978e1d",
+      24931,
+      "100644"
+    ],
+    "docs/benchmarks/inference-routing/recovery.jsonl.gz": [
+      "f6de2acf3806d93ebe1c6cbe168e102f7846e51e61700dfe1874fa2d40f5e1da",
+      132981,
+      "100644"
+    ],
+    "docs/benchmarks/inference-routing/skew-windows.jsonl.gz": [
+      "fbafe5e84e7418677d22e26de0e6d15db545b1c0d6e5755e0d4b1bc17d730655",
+      68926,
+      "100644"
+    ],
+    "docs/benchmarks/inference-routing/skew.json.gz": [
+      "35b9fb8a7b13516808a968673fdfebd19d2d0d7c76e17437a2179f61ef708b93",
+      16775,
+      "100644"
+    ],
+    "docs/benchmarks/inference-routing/skew.jsonl.gz": [
+      "af3e5f6adc1227fb5966ead92000944e5f2b577165f61020ae56366ca7841579",
+      142624,
+      "100644"
+    ],
+    "docs/benchmarks/inference-routing/steady-windows.jsonl.gz": [
+      "3763b6ea6bccffbda477b6f503615483e54286f095bd9aff176cda3dd8f93998",
+      39257,
+      "100644"
+    ],
+    "docs/benchmarks/inference-routing/steady.json.gz": [
+      "35e2ab0f0fc7925888b8dba293330c9acbb65e412eafa2bddfa831c5d5fef9c4",
+      15285,
+      "100644"
+    ],
+    "docs/benchmarks/inference-routing/steady.jsonl.gz": [
+      "e9a273fae3d30074f5aa317e3f80c170492dac8078805cd13e605e5219c2fc45",
+      85161,
+      "100644"
+    ],
+    "docs/benchmarks/inference-routing_ja.md": [
+      "eb842a701d629d71fd5b273c97f02e29670f205e4d62239bce4b97dc3e740d05",
+      13098,
+      "100644"
+    ],
+    "docs/benchmarks/inference-sse-f9cf27a.csv": [
+      "7a219f2abb99d88d8bae245d76871fd3eba8b6af0ee1fda352bdde268d3e17d6",
+      1392,
+      "100644"
+    ],
+    "docs/benchmarks/inference-sse-p0.csv": [
+      "a985553b8c42198dbb66b3fc707cb952ad76b39968ee45db2dee8276af6bb01c",
+      1381,
+      "100644"
+    ],
+    "docs/benchmarks/pure-rust-baseline.md": [
+      "36910b85bd3e83a5f980d2ac4f57ec5fe2653bd4bdc80aa9befa80724e25b542",
+      6977,
+      "100644"
+    ],
+    "docs/benchmarks/pure-rust-baseline_ja.md": [
+      "2dc8b55b1c1112bea765161bb0033d6702608a44057bd71f76386f578938925e",
+      8072,
+      "100644"
+    ],
+    "docs/config-inspection.md": [
+      "408740de66aa28a389bcc637ab31792f3161e009710a529076b534938dc4fdb8",
+      20486,
+      "100644"
+    ],
+    "docs/config-inspection_ja.md": [
+      "51cf61947cabe2f15f85158739e4ca588ca7249bb14de9733a9e787b1706f877",
+      23990,
+      "100644"
+    ],
+    "docs/distributed-cache.md": [
+      "148191a1e599dc2150bd8846966dae498466a6a221e7854d468ce406a21a03ed",
+      6251,
+      "100644"
+    ],
+    "docs/fleet-rollout.md": [
+      "d7b9a853579ec67fe520436835f690a0e40fb07425d8b5221a6bfa5057105964",
+      4066,
+      "100644"
+    ],
+    "docs/fleet-rollout_ja.md": [
+      "e8a8f3e80703f89a66006d71a32043f73ada3403c5588e7795b910850fb458a2",
+      4630,
+      "100644"
+    ],
+    "docs/gateway-api-xds.md": [
+      "d7a9a71d6f56c200dd01324540413444de46fa83a0b651a8c370ef865b0ae135",
+      4590,
+      "100644"
+    ],
+    "docs/gateway-publishing.md": [
+      "2ce6da93e5ebad815c0a286a3a2c3db5e23577f17d7f7b97e9609f49ad9bd53c",
+      3761,
+      "100644"
+    ],
+    "docs/inference-gateway-assessment_ja.md": [
+      "65851bf346068527f33a4beef00f2d3e6d87843378757bcda615d983639f97a4",
+      47589,
+      "100644"
+    ],
+    "docs/inference-routing.md": [
+      "6704eea51f6380dc43715439ddaee9d5bc127bcb5ef865f4a644fb6026750afd",
+      21783,
+      "100644"
+    ],
+    "docs/inference-routing_ja.md": [
+      "e34e8cce9d639aab0972a601716d5772c7509a14bd91f9fd19ed1ea9a719d384",
+      26398,
+      "100644"
+    ],
+    "docs/inference.md": [
+      "66799f5bbbb9011e44eea087390d77c5817f8eb05db71fdb9dfeb4a96d0e7377",
+      12726,
+      "100644"
+    ],
+    "docs/inference_ja.md": [
+      "74637f7e15f313dd2fb025185b18e39fb70e9f9f99eec7ea2eb68c1551166b77",
+      23606,
+      "100644"
+    ],
+    "docs/nginx-compatibility/P0_after_ja.md": [
+      "afddcdebcaf6ea35f9f117be296f10eb52899bcb93e1d7459b945eaef8cf251c",
+      9729,
+      "100644"
+    ],
+    "docs/nginx-compatibility/P0_baseline_ja.md": [
+      "f00447af46c72915d307bc0b94f59c52a5a50433d3a563136e173c854e55e684",
+      6488,
+      "100644"
+    ],
+    "docs/nginx-compatibility/P0_design_review_ja.md": [
+      "3590f6d47b2d3ee7dc3849e2ebeace2bcec14017807ed50feec4b8d9c2f8cd1f",
+      10642,
+      "100644"
+    ],
+    "docs/nginx-compatibility/P0_final_ja.md": [
+      "a456120a5245d4474674c078ccc1701ea21a29ffdde64755643afb0cb4f9a7b9",
+      9319,
+      "100644"
+    ],
+    "docs/nginx-compatibility/P0_slash_acceptance_ja.md": [
+      "ea363dd5b9ef7f11f354a011968bc1045016f9d914ede16a01f4f5fe329d4639",
+      6671,
+      "100644"
+    ],
+    "docs/nginx-compatibility/P1_acceptance_ja.md": [
+      "4c9399e18c0c4bd2aefded9daf7c8042b33256810a774fd7162a8fbb30910ca4",
+      11524,
+      "100644"
+    ],
+    "docs/nginx-compatibility/P1_baseline_ja.md": [
+      "00e58c31a40c8bd62c8191f79bc4a408b2eb8c1b460f5407c0e2cd17ec2e918c",
+      8906,
+      "100644"
+    ],
+    "docs/nginx-compatibility/P1_final_ja.md": [
+      "ca9b74bd16fb02e967d563a2419b41b044a2ee24aff8fa214cc2d1354abf98e4",
+      10773,
+      "100644"
+    ],
+    "docs/nginx-compatibility/P2_final_ja.md": [
+      "138c767f5190f675660139ca1fc31c79dd431b899e3d1fdd903a962c38d94416",
+      25605,
+      "100644"
+    ],
+    "docs/nginx-compatibility/P2_migration_ja.md": [
+      "9eb4931f196702edf2712b616ba49b8a15eee0117b774862813d3ea05339d020",
+      10647,
+      "100644"
+    ],
+    "docs/nginx-compatibility/P2_scope_ja.md": [
+      "f914fe0853c4b9d5555c64ae7d6c156f94aed28ab1c15468422c0d133c0fe022",
+      32630,
+      "100644"
+    ],
+    "docs/nginx-compatibility/README_ja.md": [
+      "953068a4b23d57b96f9612a12219af2cfc3cdbe6e7dc6736894edf72304f57ea",
+      38528,
+      "100644"
+    ],
+    "docs/nginx-compatibility/compare.py": [
+      "8b529b45e331c4452908e556b30c8816938674b730cc2fea2993d0037adfbf56",
+      13401,
+      "100644"
+    ],
+    "docs/nginx-compatibility/compare_p0.py": [
+      "cde5ca5572a05c747534cd6d05c5c2d37377811f989a0655a5e1ce21ce9ba954",
+      19073,
+      "100644"
+    ],
+    "docs/nginx-compatibility/compare_p0_design.py": [
+      "2bd5c0a7b5310514173951b0dcfc172daef6d9384e2f14cfe42bb65196ea1ff0",
+      9138,
+      "100644"
+    ],
+    "docs/nginx-compatibility/compare_p0_final.py": [
+      "fc13816c20b6ed4f7464783ca8ab1fb9d5fd096e18c866176bac8defa42bf194",
+      4015,
+      "100644"
+    ],
+    "docs/nginx-compatibility/compare_p0_followup.py": [
+      "16b6bf6070c3a320e15787ac9acec415df2543e57f0a86ac3af4104ee4392b2e",
+      5733,
+      "100644"
+    ],
+    "docs/nginx-compatibility/compare_p0_redirect_matrix.py": [
+      "eb314b3ec4fa7351dadb67958c0bc4c73ad3ab2d1f5f3c8e96f05b5e1933e92f",
+      4754,
+      "100644"
+    ],
+    "docs/nginx-compatibility/compare_p0_slash_error.py": [
+      "2371a6ce547cc6cc21abe34db8292cb4ace531f87b026dd5aba3c635125bb08f",
+      4082,
+      "100644"
+    ],
+    "docs/nginx-compatibility/compare_p1.py": [
+      "c50db146c0f519fbb0be67dd689782e78514d1ad4cab9fe0fcb5acbe6e5b9d62",
+      25682,
+      "100644"
+    ],
+    "docs/nginx-compatibility/compare_p1_buffers.py": [
+      "aebbbf61388efe3d03247e44311131d4cabffcba017d5d29218d6b60a647bc7f",
+      15866,
+      "100644"
+    ],
+    "docs/nginx-compatibility/compare_p1_old_toml.py": [
+      "1bc3dea3bcc2df69543dac556e8293a4b16d4b3909ed20ea9160ed17403c454d",
+      4220,
+      "100644"
+    ],
+    "docs/nginx-compatibility/compare_p1_transport.py": [
+      "e880ecac7945cfd00d1aa25de2e91e51d025202d446d89a8337d39cc6a2bbfca",
+      8935,
+      "100644"
+    ],
+    "docs/nginx-compatibility/compare_p2.py": [
+      "cdcd56cf8e3105ce44be3be6d32e4811de0984b55525e7c487a97f531a80aec8",
+      14316,
+      "100644"
+    ],
+    "docs/nginx-compatibility/directives.csv": [
+      "8b411912faf2ba26057e09962f0769dac81fd431a312a7ac35a457d24b504396",
+      162650,
+      "100644"
+    ],
+    "docs/nginx-compatibility/final-audit/README_ja.md": [
+      "3c91237febb4596be547f1ed94035fda2d35a2f11cd70b0522597730b6ab8011",
+      11582,
+      "100644"
+    ],
+    "docs/nginx-compatibility/final-audit/code-evidence.json": [
+      "d8dd26c401f35640eba34222dd6e0e95f55d6427314188ca6130bb37177466a8",
+      17413,
+      "100644"
+    ],
+    "docs/nginx-compatibility/final-audit/code-verify.py": [
+      "a406be18357dae17ddbb19ec7307efb6fc721afd8bb3be0e4f09c0e7503a8f9f",
+      27506,
+      "100644"
+    ],
+    "docs/nginx-compatibility/final-audit/code_ja.md": [
+      "c906a620150c8236ee0d9988defe67538f548431be53ecdd78bdd24cba381be7",
+      53560,
+      "100644"
+    ],
+    "docs/nginx-compatibility/final-audit/coverage.csv": [
+      "facd6a0dbc58ad78e105f7d4a245d6b9411e87aa48bc5e539e2d8dac8e2f68f3",
+      18792,
+      "100644"
+    ],
+    "docs/nginx-compatibility/final-audit/findings.csv": [
+      "92f3bf376dbc09879b1ced49e0665ca1aa2092fe6a011e25712465aebddd4607",
+      31830,
+      "100644"
+    ],
+    "docs/nginx-compatibility/final-audit/operations_ja.md": [
+      "7aa20b6954fc6708f591d1d79bd84a4b59b6f1f7f22bab0e0dbb119f0660bad2",
+      62853,
+      "100644"
+    ],
+    "docs/nginx-compatibility/final-audit/runtime-repro.py": [
+      "7c0f1e70cf6abc87c8730985ae816a4dd348c1eb803e79d10bf557fe151b5ed4",
+      26232,
+      "100644"
+    ],
+    "docs/nginx-compatibility/final-audit/runtime-summary.json": [
+      "58fe0eb1096dc885a15b18231191c31d7a29010bd5907a9ddf3d2e2e190824e9",
+      13371,
+      "100644"
+    ],
+    "docs/nginx-compatibility/final-audit/runtime_ja.md": [
+      "10a2c9533133a667d3eb3c8c06ea8c88b96fa866affb01ced913ecff31e279e6",
+      51471,
+      "100644"
+    ],
+    "docs/nginx-compatibility/http-p0-accepted.csv": [
+      "6612b30d817a2f7c9dca76e72d97b0dc4d1ddde3e2f2798d2a331692ce089204",
+      4063,
+      "100644"
+    ],
+    "docs/nginx-compatibility/http-p0-after.csv": [
+      "6612b30d817a2f7c9dca76e72d97b0dc4d1ddde3e2f2798d2a331692ce089204",
+      4063,
+      "100644"
+    ],
+    "docs/nginx-compatibility/http-p0-baseline.csv": [
+      "e296ce733e8cd2797ee7da89dbf65f8980660ccd2efb7f3754a0144ea1774351",
+      3994,
+      "100644"
+    ],
+    "docs/nginx-compatibility/http-p0-design.csv": [
+      "6612b30d817a2f7c9dca76e72d97b0dc4d1ddde3e2f2798d2a331692ce089204",
+      4063,
+      "100644"
+    ],
+    "docs/nginx-compatibility/http-p0-final.csv": [
+      "6612b30d817a2f7c9dca76e72d97b0dc4d1ddde3e2f2798d2a331692ce089204",
+      4063,
+      "100644"
+    ],
+    "docs/nginx-compatibility/http-p0-slash.csv": [
+      "6612b30d817a2f7c9dca76e72d97b0dc4d1ddde3e2f2798d2a331692ce089204",
+      4063,
+      "100644"
+    ],
+    "docs/nginx-compatibility/http-p1-baseline.csv": [
+      "6612b30d817a2f7c9dca76e72d97b0dc4d1ddde3e2f2798d2a331692ce089204",
+      4063,
+      "100644"
+    ],
+    "docs/nginx-compatibility/http-p1-candidate.csv": [
+      "6bfccbc61e44a13bc0fc901175fc445e575f6bb451bf68cc8009ab047a22f7c9",
+      4024,
+      "100644"
+    ],
+    "docs/nginx-compatibility/http-p1-final.csv": [
+      "6bfccbc61e44a13bc0fc901175fc445e575f6bb451bf68cc8009ab047a22f7c9",
+      4024,
+      "100644"
+    ],
+    "docs/nginx-compatibility/http.csv": [
+      "e296ce733e8cd2797ee7da89dbf65f8980660ccd2efb7f3754a0144ea1774351",
+      3994,
+      "100644"
+    ],
+    "docs/nginx-compatibility/migration.csv": [
+      "9c734b8f611885e2a4f311879287f26b94fc4f84eb8ff7c60757bcea79186e74",
+      4513,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-accepted.json": [
+      "bfb22a33b9505bd895e2b8631bcc4902aad6576ad1117be980be0775f8a27716",
+      207597,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-after.json": [
+      "901499ce6afaa74233920e75c6566a06010154fa9767281f02ed166ddb3364f6",
+      207607,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-design-contracts.json": [
+      "3ffb8359eb80c5e67f05b20659d1b06f6e014df65349a19acd52f1c9f6325fc6",
+      30446,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-design-rust-tests.txt": [
+      "8f8d2339a278322fa82f3078624268dcace4990a6e6388b7c3ce58b229cd148e",
+      2509,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-design.json": [
+      "3209de4e91ae4c1f8130039b2b117dab8bbe87b58f9cc2c1d8d66e47273d72a0",
+      207570,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-final-targets.json": [
+      "60b21f54c13485357384843bdd3794ead1dc1ee7bbdc955b960aef79f9119442",
+      36733,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-final.json": [
+      "bfb22a33b9505bd895e2b8631bcc4902aad6576ad1117be980be0775f8a27716",
+      207597,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-followup-accepted.json": [
+      "58850a2a1dea37231705d623d3210ad0bc89b425887c76a4cd97ddecfe2c776c",
+      76774,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-followup-after.json": [
+      "bcf63601735d93e7eeedaceda1affbd5233816cc380e183c5cecb489a01f63c0",
+      82894,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-followup-design.json": [
+      "29ff2456c822530a2e5b508e10c69a176d9262c0ff8ecfccd13964d9390499bd",
+      76774,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-followup-final.json": [
+      "ad1ba4456ad63e8ccf26b044d2fda73d3e57bb73756fc8cec737eb7634b8f6cc",
+      76774,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-followup-p1-final.json": [
+      "b2c1be427588b8396357e111d66e1ef14bdeb57aca621edc261b2ca909fd0eca",
+      77706,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-followup-slash.json": [
+      "ffc2a19a417666a89b2bfcc58be50060f795182474f79366ce05f91fc65db321",
+      76774,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-p1-final.json": [
+      "c15c07af9b458d3c5ccba7933b440b7978fcdb736f46d74cc4e8187bbf0d99d3",
+      213123,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-redirect-matrix-accepted.json": [
+      "11babaa955e7eddb816b5c05f0442772dd3b45b947aa277fbc5783f5891e9083",
+      58822,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-redirect-matrix-design.json": [
+      "11babaa955e7eddb816b5c05f0442772dd3b45b947aa277fbc5783f5891e9083",
+      58822,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-redirect-matrix-slash.json": [
+      "11babaa955e7eddb816b5c05f0442772dd3b45b947aa277fbc5783f5891e9083",
+      58822,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-redirect-p1-final.json": [
+      "11babaa955e7eddb816b5c05f0442772dd3b45b947aa277fbc5783f5891e9083",
+      58822,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-slash-contracts.json": [
+      "4337678390b55042a9843337d62e9f95cd1554abb00d20447676638d5f10169c",
+      30472,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-slash-p1-final.json": [
+      "204ca170eb36cfabd453c2d9725fe5f0e497f4366a72e393e2d1a80b6b536d78",
+      5030,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-slash-rust-tests.txt": [
+      "f34f19f910be4bf29c38b17b1e8b8ef6d08e9e45dcd5e89c6cefb946599e7170",
+      4657,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-slash-seven-pre-fix.json": [
+      "7f73436b4f7e3060d1a5fbc5979a5b4c90a88d39d14d955eec2bc4c9c894e8e5",
+      5067,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-slash-seven.json": [
+      "204ca170eb36cfabd453c2d9725fe5f0e497f4366a72e393e2d1a80b6b536d78",
+      5030,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-slash.json": [
+      "3209de4e91ae4c1f8130039b2b117dab8bbe87b58f9cc2c1d8d66e47273d72a0",
+      207570,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-targets-accepted.json": [
+      "06c887d86e9bad7f4d3d4b00d875acce49ff3956d346f727b43b52f491a2445b",
+      36734,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-targets-design.json": [
+      "06c887d86e9bad7f4d3d4b00d875acce49ff3956d346f727b43b52f491a2445b",
+      36734,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-targets-p1-final.json": [
+      "37e4182662be4224582fdb30d9584521aa046eac06ba030e082301603814b011",
+      37286,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p0-targets-slash.json": [
+      "06c887d86e9bad7f4d3d4b00d875acce49ff3956d346f727b43b52f491a2445b",
+      36734,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p1-baseline.json": [
+      "764654ee9bfa864fb9038a269c0914e7bfafea84db6b2eabef1bbae90be5d995",
+      440261,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p1-buffers-candidate.json": [
+      "90523032f5bb491e609ce1dfd9344c22e749cdda783c868e8d9002dac251737e",
+      46225,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p1-buffers-final.json": [
+      "330ac58c3c6a75b889bc12a023bb828e2a3682e5aebc6cd372e370fa068a8821",
+      46256,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p1-candidate-rust-tests.txt": [
+      "8a60c7a99312e4bc2bb0e8fcd069b7faae257b8fc52dbe2d894063574e7fa88a",
+      3754,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p1-candidate.json": [
+      "fc3884967c704282070b4f658c4e4ffcd36e1ff971f615257277ae8830567443",
+      592208,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p1-final-cache-tests.txt": [
+      "5303cfc60bcdf45aa633680fdfb4cf6d82a821a7fa4f8f39180ffd139b40f11c",
+      1791,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p1-final-rust-tests.txt": [
+      "072251210fc501cc9eada00fa5f8a3346c576386b503298a7a6945657ea999a1",
+      2811,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p1-final.json": [
+      "208f3e13a1fb196616fea5dcf923843ec3581e91d37b5364f96f5783350861dd",
+      592213,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p1-old-toml-candidate.json": [
+      "603e4d1131c40cf635b32f91451eedced20d2b7a06ad5243de775b506d12accc",
+      39804,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p1-old-toml-final.json": [
+      "1a21db9bace58393f45b342b0e9c8b0e92d512390321d9f41d8fad319bd76410",
+      39743,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-4431972.json": [
+      "eea4ee0b408a9cfcd02e5fa625fde43b8ddd4c177aee8d6e2110eb2ad10908c3",
+      250592,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-acceptance.json": [
+      "48c30f073d5b91e259025116b2feb28ce384521c1ec2d60ad8d05e39aa34e756",
+      63845,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-final-20.json": [
+      "3e43d4f85c4d7201f2bfe5e4882d092c3366df4631434af0ea63691a2939db90",
+      105740,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-final-56.json": [
+      "9576fcc0e71107ad940efb0c86963cdb0649bcb2ab0e2d5f7b667143a1450ccb",
+      255507,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-final-http48.csv": [
+      "6bfccbc61e44a13bc0fc901175fc445e575f6bb451bf68cc8009ab047a22f7c9",
+      4024,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-final-nginx.json": [
+      "3df4321a78ef72f273718f45bf4e6aebd43436955234d6c55c33c55dc9b790d3",
+      20603,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-final-p1-buffers.json": [
+      "e699f7414d5560a8394aef8de4bf211e048f0be10326c4b8504023e471aa4694",
+      46256,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-final-p1-old-toml.json": [
+      "55df3b06ab6d6691cd37c871e28cbfaa6b86d379f3bfb4324320fb0e7230e47f",
+      39743,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-final-p1.json": [
+      "518e0b28a0fe411f5cb94b2efb81aba41f2fce43c103c1e8e5729b5170ce2517",
+      592201,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-final-related-before.json": [
+      "d0ba1938d417cd79c64a45c3f522a23c1cb62123b79b0083844b0a2b79e27027",
+      63565,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-final-related-nginx.json": [
+      "6af2e042af1efbaa9c1bd93acecf9c14513026a74b594ae99dc02bc761d62d02",
+      12218,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-final-related.json": [
+      "cd72dd876e73df3c3a76980cc4aa76e9090b567abc8bd80f623c2635317359ce",
+      66642,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-final-rust.txt": [
+      "c57c55621a9252556755d94d9a3692e50b637addedf5b07bc506936fbabfe6b1",
+      1855,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-final-semantics-before.json": [
+      "d8725d34681fdcd7cee711df76fd6f7cf0537c03d1159340ead90aaf20b44464",
+      62590,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-final-semantics-nginx.json": [
+      "f57bce3539fb85196b0e562c133aa2f5aa08fc403f02319ac1814b27c8eebc83",
+      12921,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-final-semantics.json": [
+      "37da73c05b9038276205cf22d6526e0694711b6b5cf9a802c405e97a756f75ef",
+      62590,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-hostnames-acceptance.json": [
+      "0e6b364d76712cef7d7c5d08c6ce67654fc66ee6cb73813e3c38c868d0a1db94",
+      10363,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-preservation.py": [
+      "cbc82240826b20d47f6613017606096ea345e490a8546244256f6918f7356cbc",
+      4230,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-supplement-4431972.json": [
+      "1320acf9c0490cbd5c1fcedcc4eccf240b4bdebbf9d57a8c59f99e898e23e2bc",
+      101320,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-supplement-nginx-1.30.9.json": [
+      "94f4f1b787f42ff13c08f088f4628dda7c33fa08d11bfef29b6af32e777fad75",
+      20059,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-supplement.py": [
+      "949dc443d58032192ddcb3f8054efc445f44ea40faa0f986c2be4caacac597f1",
+      13529,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-migration-supplement_ja.md": [
+      "3ca8ce4f96dd792177dfa6df541d255b5fd1e0336f100a64c2027a33fc694a1e",
+      5519,
+      "100644"
+    ],
+    "docs/nginx-compatibility/p2-scope.csv": [
+      "4fc3385da2b9b827a25b200fe65a37e25f2b85576047053d6087dd8107dc575e",
+      37355,
+      "100644"
+    ],
+    "docs/nginx-compatibility/run_p1_cache_regressions.sh": [
+      "b690dc2055d5abefed7925b869896d0c5a483dfa8a6e3ef2899acf228dbf0140",
+      2025,
+      "100644"
+    ],
+    "docs/nginx-compatibility/variables.csv": [
+      "9041422f73bd44bbb0a624ba3869f1de4839c2b213c7b16ce734ca3926eb11ec",
+      22208,
+      "100644"
+    ],
+    "docs/operations/README_ja.md": [
+      "cc3a0943032035319dc99937f61cf4a69d6be0482add694fe55838f90ad2f535",
+      21451,
+      "100644"
+    ],
+    "docs/operations/configuration_ja.md": [
+      "81836fbd5cfd1380f20299232e7d5e5ca0c89e4bc16a8d185f9bafa21ac6379c",
+      22558,
+      "100644"
+    ],
+    "docs/operations/nginx-p2-checklist.csv": [
+      "55775c1ab60a68ae2ff0dd824cdadc2fe208cc52d26ad828297814536548bde7",
+      6782,
+      "100644"
+    ],
+    "docs/operations/nginx-p2_ja.md": [
+      "7dfcac23d46061c06ba14ff4aa0462b8ccb79a4c6c30512b60e564285bcd3e43",
+      23055,
+      "100644"
+    ],
+    "docs/operations/rehearsal_ja.md": [
+      "6a869c0501482f0ca5a1a7b3781780efca9e1ef550b7fe6e0361655630908ce0",
+      19741,
+      "100644"
+    ],
+    "docs/pqc-operations.md": [
+      "aa5cebc01997a038c912e270bc6499c09b3dee5fb81f078a0a47ed3995850ea8",
+      3923,
+      "100644"
+    ],
+    "docs/pqc-operations_ja.md": [
+      "13ea14da66daeaf2367ff7cbeae25d93b80656729047561da6b63702dd9057e8",
+      2020,
+      "100644"
+    ],
+    "docs/pypi.md": [
+      "b4726512b9b73f9798315c517b9535ac5c49c69ce05876142135781366257160",
+      4679,
+      "100644"
+    ],
+    "docs/pypi_ja.md": [
+      "e91753781645eecdcb30b3ffcff5c739612bbfdeff5ddaea1916296a20d7ae55",
+      5314,
+      "100644"
+    ],
+    "docs/security-logging.md": [
+      "681d8427ce2de78e207693a168be8d33b220a6a5569824c898a88f698fadbda9",
+      7859,
+      "100644"
+    ],
+    "docs/security-logging_ja.md": [
+      "ff8a494a3b222d491be0eddfddefc0fc7fd0e5648b158857dac2633da5b2e07c",
+      9943,
+      "100644"
+    ],
+    "docs/security/release-verification.md": [
+      "42a795bd336602e0322e6336e51c236b6bc03d921149c67136360620adadd779",
+      3885,
+      "100644"
+    ],
+    "docs/security/release-verification_ja.md": [
+      "a7f64544e2b9f37d966e30c0123d2315685a079afb421dd96fc206027b8534a9",
+      4422,
+      "100644"
+    ],
+    "docs/security/requirements.md": [
+      "51539c54562a210c75b301a2964ec2881016e0911109f32f748b191f5e03e0e8",
+      2997,
+      "100644"
+    ],
+    "docs/security/requirements.toml": [
+      "3eb4432722c9c43def5957752449f0e7f52d583f2c95095976790c38d948ac35",
+      14083,
+      "100644"
+    ],
+    "docs/security/requirements_ja.md": [
+      "ce24c1dfee4f0d915a2577fb9dc41941ecd0095d304a8ab24e679a0599acfa63",
+      3606,
+      "100644"
+    ],
+    "docs/threat-model/threat_model.md": [
+      "b6f3c82ccd3ca20f2cc84c6ad3fa31547938a32e178478ed8664ae0886405261",
+      26804,
+      "100644"
+    ],
+    "docs/threat-model/threat_model_ja.md": [
+      "88dbd3f3c18bb69a32560b96aa1d8f151e9084655a9494d5b3c6d6e45e4dd445",
+      31481,
+      "100644"
+    ],
+    "docs/wasm-plugins.md": [
+      "327f862f63fcbf25a5f6f6ba04ec3a958ac54a45350828e393c8651289ca3868",
+      4103,
+      "100644"
+    ],
+    "examples/aegis-policy.toml": [
+      "01aa9e328aad6a9824e89809ff61663d2abaa46e48027bddd3795a7e631f831d",
+      1237,
+      "100644"
+    ],
+    "examples/gateaegis.aegis-guard.toml": [
+      "246c9c83fc6e95ef1cdb2a39463d9cf79e1db10eb4370cbbbe0791873e9727c4",
+      1572,
+      "100644"
+    ],
+    "examples/gateaegis.inference-estimated.toml": [
+      "7ea82eeb6148e714844d61a3db6a87cbf7b1d7ce7a7692eedb50b1208ef2bb4e",
+      2877,
+      "100644"
+    ],
+    "examples/gateaegis.inference-routing.toml": [
+      "be10d41cc0a2d605257bd47dbeb1ab4bedaa5adfdf030018f39b843fb84b1695",
+      2042,
+      "100644"
+    ],
+    "examples/gateaegis.inference.toml": [
+      "336daf9a78df38a380721089bc5908c35d02896c97661296ed39eebb19043729",
+      2674,
+      "100644"
+    ],
+    "examples/gateaegis.production.toml": [
+      "b0a506d8ba2371867e6526841c9dd1abdca294517d57162b8e3d421f9fb436c0",
+      9231,
+      "100644"
+    ],
+    "examples/gateaegis.python.toml": [
+      "b75a8801270d03106888ff9ab6a403c767847096a018bb70afad2ae9bcbd1785",
+      440,
+      "100644"
+    ],
+    "examples/gateaegis.quickstart.toml": [
+      "5c1d87b9330246ee823baf76b59606f79202483846f3813f36237103b43c043c",
+      1275,
+      "100644"
+    ],
+    "examples/inference_kv_adapter.py": [
+      "08c412dfe8e3b247fa817d0771685aae99209117c4b6911cb8048ff2da2514d3",
+      6929,
+      "100644"
+    ],
+    "examples/operations/api.toml": [
+      "0c5b7f64ae64ab9c471d46ec41079ec87ce9f70f5114104af379488677d63243",
+      1533,
+      "100644"
+    ],
+    "examples/operations/buffered-upload.toml": [
+      "8635723d018f52d420a0fa6f0e09f166433cd48f6ee3df2c62bb1370bc3a9604",
+      964,
+      "100644"
+    ],
+    "examples/operations/gateaegis.service": [
+      "04501c506c92b1d9bf0cf24d7d18b6030ef79a6dbb3c32a59562d4c4a5442e31",
+      1046,
+      "100644"
+    ],
+    "examples/operations/gateaegis.service.toml": [
+      "768954e97ceab980bb1413507906ff435d5cc70760469e9cab2d638331edd45e",
+      917,
+      "100644"
+    ],
+    "examples/operations/gateaegis.toml": [
+      "bb355a8c8ae7262dce3f3bdc36fa5d0ad7ffcbd6bf9ac8d4e4a85e8a0b4b86d6",
+      844,
+      "100644"
+    ],
+    "examples/operations/migrate-static.nginx.conf": [
+      "c38c57dfe9a511c9dc3308f333582b04bb941c35b52c9cfc685f71e10dfae12a",
+      481,
+      "100644"
+    ],
+    "examples/operations/migrate-upgrade.nginx.conf": [
+      "b94d8ba61e33295b48f8b3676e92b85bebe113344771973271a54ba2e8c21c71",
+      291,
+      "100644"
+    ],
+    "examples/operations/nginx.conf": [
+      "817bb3c4feb3e52f03392585d694581fa369d98507078717cbb768ccc3df8977",
+      3217,
+      "100644"
+    ],
+    "examples/operations/php.toml": [
+      "021c24ec324f78e79fc77a7ff33d7bc4986bb40ec64d60ef96c691f7cdcb1c09",
+      761,
+      "100644"
+    ],
+    "examples/operations/sites.toml": [
+      "520f0061588e8c69e4a0551ff4127ac313c8a6313535d92c65dac66d4339fa93",
+      711,
+      "100644"
+    ],
+    "examples/operations/www/docs/index.html": [
+      "1e79fed0fd21bf1936606b1e5a74901ed3fa73c1d37f3ff5f2931ae3d4a67d31",
+      120,
+      "100644"
+    ],
+    "examples/operations/www/php/index.php": [
+      "15a256e380b9513dafcc7dd99a9788180a53afd4d94ad8ff15c3154090ce9a73",
+      77,
+      "100644"
+    ],
+    "examples/operations/www/spa/assets/app.js": [
+      "f51c389e37be600e8a8e0a9ee647b1e97560f69140b611169768511cf76b8638",
+      52,
+      "100644"
+    ],
+    "examples/operations/www/spa/index.html": [
+      "d2196a548489788d98c68c50f586e66190b45ed5699515d2eba2294c26f85ce7",
+      146,
+      "100644"
+    ],
+    "examples/python_proxy.py": [
+      "7c929c0f8060ed116b6d1eeb1526ba3a2acf34eead459bfccb08e932cf6af5e2",
+      1239,
+      "100644"
+    ],
+    "fuzz/.gitignore": [
+      "0126fb8922cbe5b263caf90b5c7ea0bd49df01148f93030216c4b0771233b055",
+      41,
+      "100644"
+    ],
+    "fuzz/Cargo.lock": [
+      "af585ac27bc4c7d331c472475482ee19cc2f1f982da5b5ebc0daabfbc1b60ea0",
+      62534,
+      "100644"
+    ],
+    "fuzz/Cargo.toml": [
+      "b6a66f107e3781b2c6afae4b74535f60b26c340bab0140a179f2d01cc77d2678",
+      1736,
+      "100644"
+    ],
+    "fuzz/README.md": [
+      "7caa8626bfb8e40594309024777d290643644bbcef63ca20be1f11cdce9d4508",
+      2280,
+      "100644"
+    ],
+    "fuzz/fuzz_targets/auth_parsers.rs": [
+      "c436b207bd2af7929753dddb692be2c358fb2ef0a374543f1b4089b65d8b2ea6",
+      693,
+      "100644"
+    ],
+    "fuzz/fuzz_targets/cache_headers.rs": [
+      "ed70268027e4c098cfe8acf2f2970dd37ca2ee281c143a080aa04f750ae83b3d",
+      1191,
+      "100644"
+    ],
+    "fuzz/fuzz_targets/config_toml.rs": [
+      "6a5b394eddfecf9ec29f2aa7682082e928f8e6b3b59c4771a4b496530d3c500c",
+      387,
+      "100644"
+    ],
+    "fuzz/fuzz_targets/fastcgi_cgi.rs": [
+      "15ec9e1de7a35ec24156e4f4f04410830487fe4ebf815fd611ff93219d2c0be8",
+      1784,
+      "100644"
+    ],
+    "fuzz/fuzz_targets/gateway_parsers.rs": [
+      "f0a8413426e5aaa68057f16868eeeb0546d0235517e1a7b915bcb9085e670777",
+      1756,
+      "100644"
+    ],
+    "fuzz/fuzz_targets/http_sec_input.rs": [
+      "1e70bd8d827d929b5c3fdd0e69ca7deeca546bf8ce4533b485e89696749b049a",
+      2831,
+      "100644"
+    ],
+    "fuzz/fuzz_targets/media_parsers.rs": [
+      "b44772b7a4ec1829fe50b4461c59ba27ced5ae2545ab44aafc3af860fcdf4372",
+      2853,
+      "100644"
+    ],
+    "fuzz/fuzz_targets/migrate_nginx.rs": [
+      "a5044abe589ae998646c3937fb6c7dac16a5c6034e3d68f1a5c1c222f8ad39d8",
+      448,
+      "100644"
+    ],
+    "fuzz/fuzz_targets/pbes2_pkcs8.rs": [
+      "4a00fcbf085e68a2bbeac4de26e643b9e1b5c74e81abe0665e2a7a38970a022b",
+      327,
+      "100644"
+    ],
+    "fuzz/fuzz_targets/proxy_protocol.rs": [
+      "03434b19bbe6fdd5acb363abb13990c60b1dd5cdfbbe00cd0826614624e90b86",
+      1850,
+      "100644"
+    ],
+    "fuzz/fuzz_targets/tls_client_hello.rs": [
+      "b4974f69313f466fe5f7cb0a9a36f0e68c8b4110d36683485c97e635e74b2782",
+      647,
+      "100644"
+    ],
+    "fuzz/fuzz_targets/wasm_plugin_loader.rs": [
+      "add0e508593c6504614bf6fe30e5a70410ae78ff52fdb80c744cbab67be96be0",
+      837,
+      "100644"
+    ],
+    "operator/Dockerfile": [
+      "4358f3a3bde92781f7ae4addce0297e4feb5d7cd87fd6120d7632e700edd6379",
+      299,
+      "100644"
+    ],
+    "operator/deploy/deployment.yaml": [
+      "94156648a2219b3c4f59b581cf13c1ee29a2917afe613cf60764f3facc8ccac3",
+      1155,
+      "100644"
+    ],
+    "operator/deploy/rbac.yaml": [
+      "0c13f7ffb9b5df42e443793ebb63a1209e38ca6adaf2cf560bb327faba80a42f",
+      1020,
+      "100644"
+    ],
+    "operator/gateaegis_operator/__init__.py": [
+      "a3f3e744f58edcc651bbed6f43433f7142fc5e90820b1904e7a74c02b3e1b690",
+      683,
+      "100644"
+    ],
+    "operator/gateaegis_operator/kube.py": [
+      "d9c9d663b080e572b7dbfa1ce953a6564556d2f9d671f0230bcad326399bb93c",
+      27632,
+      "100644"
+    ],
+    "operator/gateaegis_operator/main.py": [
+      "f09e4c2c7de78158ab03277193678e193f1b374e27f4a7020d96c1ff40219ffb",
+      6911,
+      "100644"
+    ],
+    "operator/gateaegis_operator/model.py": [
+      "3166834253376f79cfffb505baaea664343b78363542d2c2d5d5eceed24c418f",
+      15657,
+      "100644"
+    ],
+    "operator/gateaegis_operator/publish.py": [
+      "802754469d1d24bb57a1d8a467c3bb2610274ab349a5d7e150f9118038598064",
+      15884,
+      "100644"
+    ],
+    "operator/gateaegis_operator/reconcile.py": [
+      "eb40c3b1e1e9ef3820863a3209d0936aefe1f715c425e31965b11f85f0ba7630",
+      14206,
+      "100644"
+    ],
+    "operator/gateaegis_operator/xds.py": [
+      "7cea89904988863a141edfbca7ac8363cd43904eba2d3b2048749ce15eef5f17",
+      11994,
+      "100644"
+    ],
+    "operator/pyproject.toml": [
+      "5d0145828b3578772ea1416032747b761d3d47e38142bfe667b49465006ae8cf",
+      619,
+      "100644"
+    ],
+    "operator/requirements.txt": [
+      "fcc7885d90e99fed5a9af6a7c8d5dad13f538d4e4f94e9a27a99e6468ef40645",
+      117,
+      "100644"
+    ],
+    "operator/tests/test_adapter.py": [
+      "5dcaadc2711cc877d59f6809f6618dd28568b6542363efd62f1c7cb4ea31cf8f",
+      10310,
+      "100644"
+    ],
+    "operator/tests/test_operator.py": [
+      "e7e00848b64a945e60c04c08b005c4d22542068b075c995335b951e05734e2de",
+      12305,
+      "100644"
+    ],
+    "operator/tests/test_publish.py": [
+      "c3ebe2df4fe837ea6dfa999c3a7da81ec2c4b8a7ec4f23c43534c27c88a0f039",
+      10602,
+      "100644"
+    ],
+    "operator/tests/test_watch_publish.py": [
+      "aeb3dd72210869cfa10a544afebc57fc04411935e532c7eb591a76ed1b6787ac",
+      4941,
+      "100644"
+    ],
+    "operator/tests/test_xds.py": [
+      "3e6c7be20f8aa8bf777e54de923249c8b1caebc8558780025719eb4fd0352c98",
+      4292,
+      "100644"
+    ],
+    "operator/tests/test_xds_grpc.py": [
+      "7a0a71f92a15176849e0e27dec3b6c1c7a952eb69b50af931c838df193f334d4",
+      6520,
+      "100644"
+    ],
+    "pyproject.toml": [
+      "b5aa530d9e73937755f2447d1535bfba1d322b28e536677a56510a739e3b529e",
+      996,
+      "100644"
+    ],
+    "python/Cargo.lock": [
+      "645d528d841298c8d83ab960c6e9b9db48e865eb7a1edc5fe3d76a028e736ef4",
+      63358,
+      "100644"
+    ],
+    "python/Cargo.toml": [
+      "fc4db432dd34293b4b7fa0507631a1bd0c3bc146c86863f3460d7126fa0cf84a",
+      631,
+      "100644"
+    ],
+    "python/README.md": [
+      "541dab24565759e7014b7010eb0b44bafbbbca7c708f14eba8562225fa94e2ea",
+      5574,
+      "100644"
+    ],
+    "python/README_ja.md": [
+      "8aebbb5ae63916a08693dafbb2d9a1edebebdb81e43b0d977613ba8f07aef38d",
+      6809,
+      "100644"
+    ],
+    "python/gateaegis/__init__.py": [
+      "30663a79c45487159a03ea58348f2d0955735a8434063f5b1c1a52d5aa9100a9",
+      9525,
+      "100644"
+    ],
+    "python/gateaegis/_native.pyi": [
+      "0a10be02ded56748ebeb7e09110d30ee66dabfd3993643c4b3093f110a298ced",
+      1192,
+      "100644"
+    ],
+    "python/gateaegis/py.typed": [
+      "7eb70257593da06f682a3ddda54a9d260d4fc514f645237f5ca74b08f8da61a6",
+      2,
+      "100644"
+    ],
+    "python/src/handler.rs": [
+      "c859f20c5e028e42ccad9b40b54e09c43fbfe66fd3f022c796034700a0431b1a",
+      6454,
+      "100644"
+    ],
+    "python/src/lib.rs": [
+      "69ec36c74f94635b7eb13b370e715de38100186b55194fd1f9f2198cc0e60b13",
+      6504,
+      "100644"
+    ],
+    "python/tests/test_server.py": [
+      "d6b6b98874bae25a6df1cea26f305725a81458c1ba161043478221da0e45b3d0",
+      24133,
+      "100644"
+    ],
+    "scripts/capacity_test.py": [
+      "1fd419c89d681c08396200edc05b6381b5e570540153dbbb099e759c63e357f5",
+      8589,
+      "100644"
+    ],
+    "scripts/h2spec_conformance.py": [
+      "160f883fbc3d45c111bb1ab77ead8cbdfd9692bf915209ab741148fd869777f9",
+      10131,
+      "100644"
+    ],
+    "scripts/inference_bench.py": [
+      "68fe3fe88d88e9839cfb60caead994c6803a2ff525e3b133f1d188a4deff7150",
+      37777,
+      "100644"
+    ],
+    "scripts/inference_compare.py": [
+      "240043d496d4ce2010bd3104f5c47bc2ee4c52acc207673ecf13650b3d4843c7",
+      33061,
+      "100644"
+    ],
+    "scripts/inference_manifest.py": [
+      "30bbac165d4bea35abcd1eaa7e2a22e0e37f92d56acd5d948420484bcc9ba3dc",
+      13023,
+      "100644"
+    ],
+    "scripts/inference_mock_cluster.py": [
+      "b8ed33985d89df5c9b0ad584b0e31667ad1cfc3584640131e75af1907d30e018",
+      24476,
+      "100644"
+    ],
+    "scripts/inference_recovery_smoke.py": [
+      "b0e3c1cf9e6450e0552229bdd219f8198be4e63dfff54e5e4bc814ef62483d47",
+      3160,
+      "100644"
+    ],
+    "scripts/inference_scheduling_mock.py": [
+      "a9150e5091e4064ce4f1a5de890a0d34627363d9fd1cd3038abd52d9487d56d8",
+      10881,
+      "100644"
+    ],
+    "scripts/inference_scheduling_smoke.py": [
+      "9011e3101c85e2a26f87a4987a33bca843005c85754d2691b8bc60cc06f65e6f",
+      2130,
+      "100644"
+    ],
+    "scripts/inference_sse_probe.py": [
+      "6d0b8492f972c4dfa9cda90a960cda8d3419c0de0e2851b33a4f889e4f571926",
+      7646,
+      "100644"
+    ],
+    "scripts/operations_rehearsal.py": [
+      "bc289ba28292af3ac00c640a92ea4b1b1536ac47d0bd6187d6f2e0a12819da95",
+      43628,
+      "100644"
+    ],
+    "scripts/policy_b_check.py": [
+      "5bdd7a4b7b9c9175035dbfc186f97a670522a63f036bfee82810cdb10a3e81d3",
+      4066,
+      "100644"
+    ],
+    "scripts/python_release.py": [
+      "a0343494a63b83ad71302aa842c16c4d0f8f8d98a6991fd4526b419d1e18de3a",
+      5977,
+      "100644"
+    ],
+    "scripts/release_assets.py": [
+      "e2cce8c309af887b7a86480097d38aaedd00afaf67699acb1b5076840465bbb6",
+      2946,
+      "100644"
+    ],
+    "scripts/release_sbom.py": [
+      "1950bf1500e8b0291fd07076ff346f39f31fbe3452bda5471a663068a5a2a547",
+      9226,
+      "100644"
+    ],
+    "scripts/security_evidence.py": [
+      "cbfd1554766c96cb52e7f9e957ad6741907449730c03ef2aec16268967d997af",
+      6084,
+      "100644"
+    ],
+    "scripts/soak_test.py": [
+      "b31c077e6590d9b9b8908dbc8258b8b779771a4ff0b1ae837a158f05c943607e",
+      34452,
+      "100644"
+    ],
+    "scripts/test_inference_bench.py": [
+      "e0341a02dd02245a20043be906f6639aac1effacdb9f8bda5020690bfb47428a",
+      9369,
+      "100644"
+    ],
+    "scripts/test_inference_compare.py": [
+      "d5f9d3fdd9b0efda210c44b45c62102a3de0710ea2431d297be5b018e1758fed",
+      12216,
+      "100644"
+    ],
+    "scripts/test_inference_kv_adapter.py": [
+      "a80644feb11e7680b59529f13e172ed4acc3ee51cfce2ea53f5fc22964e4e518",
+      5118,
+      "100644"
+    ],
+    "scripts/test_inference_manifest.py": [
+      "5e48feda1e142440fcda809a18c0106ebf7c5e06ef00e50e3d7a4e26f6f12c3a",
+      7773,
+      "100644"
+    ],
+    "scripts/test_inference_scheduling_mock.py": [
+      "bf77a709cfe2f892b3bb0b9acd4321fe98f564b9d00ab98c147146b231c23bfa",
+      5978,
+      "100644"
+    ],
+    "scripts/test_policy_b_check.py": [
+      "043e6bd782f468cc59c36e2fdd827d54695185b67d850757725cb73adfd6114f",
+      3442,
+      "100644"
+    ],
+    "scripts/test_python_release.py": [
+      "f7c56daff03bf23d9d195928eefd2c4ad3fb133b2a7e8dba651f17d660adae49",
+      5234,
+      "100644"
+    ],
+    "scripts/test_release_assets.py": [
+      "fada4c280d5cfc7c5287ee93db29d31f02c888b452d977543801313e8513c078",
+      2880,
+      "100644"
+    ],
+    "scripts/test_release_sbom.py": [
+      "287208bc29c0bf0db00d6fa58b20005cee2794eb680770f122ac2ffae91fcb43",
+      7788,
+      "100644"
+    ],
+    "scripts/test_security_evidence.py": [
+      "29e6fe8cce7cf33ac5155d94e17f6c5c32a7732652d913f51f73452261de54c0",
+      2609,
+      "100644"
+    ],
+    "scripts/test_site_pages.mjs": [
+      "c5a21cac5e655d7eb329ddaf3398710baf8d3b53a8bb99a764476b064f8c9699",
+      8027,
+      "100644"
+    ],
+    "setup.cfg": [
+      "7676f6561b116e56205c6e8ee1d10b44afa8e6259ebb44c7c3ea6d91b8cf4970",
+      39,
+      "100644"
+    ]
+  },
+  "head": "b16a8766921dc6ee4eb9c5fdbe040150003728de"
+}
