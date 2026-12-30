@@ -30,3 +30,5 @@ gateaegis migrate nginx examples/nginx-security/nginx.conf \
 差分を確認し、参照ファイルを用意したら `gateaegis check -c candidate.toml --aegis-policy policy.toml` で最終設定を検証します。`gateaegis migrate verify-nginx` には信頼できる期待値を用意し、主要なホスト、パス、接続元範囲、認証の結果を確認します。切り替え前には隔離したリスナーで受信側 TLS、上流検証、アクセス拒否、監査配送を試験します。`gateaegis run` に独立管理したポリシーを渡すと、起動とリロードにも同じ判定が適用されます。[Aegis Guard の運用](aegis-guard_ja.md)と[設定検査ガイド](config-inspection_ja.md)も参照してください。
 
 `--require-signed-policy` と信頼、署名、状態のオプションを指定すると、変換時に承認済みの署名を必須にできます。[署名付き変換と導入の手順](guard-deployment_ja.md)
+
+切替前に、隔離した nginx と GateAegis のリスナーを `gateaegis migrate compare-nginx` で比較します。許可と拒否それぞれの期待値を独立に指定し、信頼済みのテスト上流で転送を観測します。マスク済みレポートを移行時の証跡と一緒に保存します。[実応答の比較ガイド](nginx-parity_ja.md)

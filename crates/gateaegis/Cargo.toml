@@ -23,6 +23,7 @@ hex = "0.4"
 hmac = "0.13"
 http.workspace = true
 http-body-util.workspace = true
+httpdate.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 base64ct = { version = "1", features = ["alloc"] }

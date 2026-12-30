@@ -4,6 +4,7 @@
 
 mod audit;
 mod fleet;
+mod migration_parity;
 mod migration_security;
 mod policy;
 mod preset;
@@ -333,6 +334,8 @@ enum MigrateSource {
         #[arg(long)]
         json: bool,
     },
+    /// Compare live nginx and GateAegis responses on isolated loopback listeners.
+    CompareNginx(migration_parity::Options),
 }
 
 #[derive(Debug, Subcommand)]
@@ -593,6 +596,7 @@ async fn main() -> ExitCode {
                 nginx_bin.as_deref(),
                 json,
             ),
+            MigrateSource::CompareNginx(options) => migration_parity::run(options).await,
         },
         Commands::Explain { action } => match action {
             ExplainAction::Request {

@@ -96,6 +96,19 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(summary=summary):
                 self.assertFalse(assess(self.records, self.log + summary, 0, 0)["ci_checks_passed"])
 
+    def test_nginx_parity_requires_every_live_comparison_result(self):
+        parity = next(item for item in self.records if item["id"] == "SEC-015")
+        complete = assess(self.records, self.log + self.summary, 0, 0)
+        self.assertEqual(next(row for row in complete["requirements"] if row["id"] == "SEC-015")["result"], "passed")
+        for reference in parity["tests"]:
+            name = reference.partition("::")[2]
+            with self.subTest(name=name):
+                log = self.log.replace(f"test {name} ... ok", f"test {name} ... ignored")
+                result = assess(self.records, log + self.summary, 0, 0)
+                self.assertFalse(result["ci_checks_passed"])
+                observed = next(row for row in result["requirements"] if row["id"] == "SEC-015")
+                self.assertEqual(observed["result"], "failed")
+
 
 if __name__ == "__main__":
     unittest.main()
