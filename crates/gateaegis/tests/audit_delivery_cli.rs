@@ -446,7 +446,7 @@ async fn expect_generation(client: &AdminClient, generation: u64, config: &str) 
                 let matches = active.sha256.as_deref() == Some(expected_digest.as_str());
                 assert!(
                     matches,
-                    "expected the approved bytes for generation {generation}"
+                    "expected the fixture bytes for generation {generation}"
                 );
                 return;
             }
@@ -454,7 +454,7 @@ async fn expect_generation(client: &AdminClient, generation: u64, config: &str) 
         }
     })
     .await
-    .expect("running generation deadline")
+    .expect("running generation deadline");
 }
 
 async fn reload_outside_fleet(server: &Process, client: &AdminClient, config: &str) {
