@@ -14,10 +14,17 @@ pub(crate) fn validate_destinations(config: &crate::config::Config) -> Result<()
     use crate::access_log::is_backup;
 
     let mut protected = Vec::new();
-    let mut other = Vec::new();
     if let Some(audit) = &config.server.audit_log {
         protected.push((audit.path.as_path(), 0));
         protected.push((audit.key_file.as_path(), 0));
+        if let Some(lifecycle) = &audit.lifecycle {
+            lifecycle
+                .validate(&audit.path)
+                .map_err(|err| Error::ConfigValidation(err.to_string()))?;
+            validate_audit_storage_dirs(&audit.path, lifecycle)?;
+            protected.push((lifecycle.checkpoint_file.as_path(), 0));
+            protected.extend(lifecycle.key_history.iter().map(|path| (path.as_path(), 0)));
+        }
     }
     let security_sink = config
         .server
@@ -31,6 +38,38 @@ pub(crate) fn validate_destinations(config: &crate::config::Config) -> Result<()
     if protected.is_empty() {
         return Ok(());
     }
+    let mut other = config_file_destinations(config);
+    let checked = |(path, backups): (&Path, usize)| {
+        if path.as_os_str().is_empty() {
+            return Err(Error::ConfigValidation(
+                "audit and security log paths must not be empty".into(),
+            ));
+        }
+        resolved_path(path)
+            .map(|path| (comparison_path(path), backups))
+            .map_err(|source| Error::Io {
+                context: "resolving log destination".into(),
+                source,
+            })
+    };
+    for entry in protected {
+        let (path, backups) = checked(entry)?;
+        for &entry in &other {
+            let (candidate, count) = checked(entry)?;
+            if path == candidate
+                || is_backup(&candidate, &path, backups)
+                || is_backup(&path, &candidate, count)
+            {
+                return Err(Error::ConfigValidation("audit, security and access log destinations, backups, audit key and admin endpoint paths must be distinct".into()));
+            }
+        }
+        other.push(entry);
+    }
+    Ok(())
+}
+
+pub(crate) fn config_file_destinations(config: &crate::config::Config) -> Vec<(&Path, usize)> {
+    let mut other = Vec::new();
     if let Some(gateaegis_platform::AdminEndpoint::LoopbackToken { token_file, .. }) = &config.admin
     {
         other.push((token_file.as_path(), 0));
@@ -73,37 +112,51 @@ pub(crate) fn validate_destinations(config: &crate::config::Config) -> Result<()
             other.push((path.as_path(), 0));
         }
     }
-    let checked = |(path, backups): (&Path, usize)| {
-        if path.as_os_str().is_empty() {
-            return Err(Error::ConfigValidation(
-                "audit and security log paths must not be empty".into(),
-            ));
-        }
+    other
+}
+
+fn validate_audit_storage_dirs(
+    active: &Path,
+    lifecycle: &crate::audit_log::AuditLifecycleConfig,
+) -> Result<(), Error> {
+    let resolve = |path: &Path| {
+        let path = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
         resolved_path(path)
-            .map(|path| (comparison_path(path), backups))
+            .map(comparison_path)
             .map_err(|source| Error::Io {
-                context: "resolving log destination".into(),
+                context: "resolving audit storage directory".into(),
                 source,
             })
     };
-    for entry in protected {
-        let (path, backups) = checked(entry)?;
-        for &entry in &other {
-            let (candidate, count) = checked(entry)?;
-            if path == candidate
-                || is_backup(&candidate, &path, backups)
-                || is_backup(&path, &candidate, count)
-            {
-                return Err(Error::ConfigValidation("audit, security and access log destinations, backups, audit key and admin endpoint paths must be distinct".into()));
-            }
-        }
-        other.push(entry);
+    let local = resolve(active.parent().unwrap_or_else(|| Path::new(".")))?;
+    let checkpoint = resolve(
+        lifecycle
+            .checkpoint_file
+            .parent()
+            .unwrap_or_else(|| Path::new(".")),
+    )?;
+    let archive = lifecycle
+        .archive_directory
+        .as_deref()
+        .map(resolve)
+        .transpose()?;
+    let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+    if overlaps(&local, &checkpoint)
+        || archive.is_some_and(|path| overlaps(&path, &local) || overlaps(&path, &checkpoint))
+    {
+        return Err(Error::ConfigValidation(
+            "audit storage directories must be disjoint".into(),
+        ));
     }
     Ok(())
 }
 
 // Resolve existing ancestors even before a file or directory has been created.
-fn resolved_path(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn resolved_path(path: &Path) -> std::io::Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let mut resolved = PathBuf::new();
     for component in absolute.components() {
@@ -122,7 +175,7 @@ fn resolved_path(path: &Path) -> std::io::Result<PathBuf> {
     Ok(resolved)
 }
 
-fn comparison_path(path: PathBuf) -> PathBuf {
+pub(crate) fn comparison_path(path: PathBuf) -> PathBuf {
     if cfg!(any(windows, target_os = "macos")) {
         return PathBuf::from(path.to_string_lossy().to_lowercase());
     }

@@ -92,6 +92,8 @@ struct ReloadRequestBody {
     expected_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected_config_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_policy: Option<crate::signed_policy::PolicyPrecondition>,
 }
 
 #[derive(Deserialize)]
@@ -124,6 +126,11 @@ fn reload_response_error(status: StatusCode, body: &[u8]) -> Error {
             (StatusCode::SERVICE_UNAVAILABLE, "audit_unavailable") => {
                 return Error::AegisAuditUnavailable {
                     active_generation: Some(refusal.active_generation),
+                };
+            }
+            (StatusCode::UNPROCESSABLE_ENTITY, "aegis_policy_identity_changed") => {
+                return Error::PolicyIdentityChanged {
+                    active_generation: refusal.active_generation,
                 };
             }
             (
@@ -164,9 +171,13 @@ struct MutateUpstreamRequestBody {
 }
 
 #[derive(Serialize)]
-struct HealthzResponse {
+struct HealthzResponse<'a> {
     status: &'static str,
     generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_policy: Option<&'a crate::signed_policy::PolicyIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_instance: Option<&'a str>,
 }
 
 /// Decoded response returned by `GET /healthz` on the isolated administrative control plane.
@@ -176,6 +187,12 @@ pub struct AdminHealthz {
     pub status: String,
     /// Currently active atomic configuration generation.
     pub generation: u64,
+    /// Verified policy fixed for the server lifetime, when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_policy: Option<crate::signed_policy::PolicyIdentity>,
+    /// Instance identifier for detecting restarts of a signed-policy server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_instance: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -202,6 +219,28 @@ pub async fn start_admin_server(
     tasks: &mut JoinSet<()>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<BoundAdmin, Error> {
+    let (bound, _) = prepare_admin_server(
+        endpoint,
+        controller,
+        metrics,
+        default_config_path,
+        tasks,
+        shutdown,
+        false,
+    )
+    .await?;
+    Ok(bound)
+}
+
+pub(crate) async fn prepare_admin_server(
+    endpoint: &AdminEndpoint,
+    controller: Arc<ReloadController>,
+    metrics: Arc<ServerMetrics>,
+    default_config_path: Option<PathBuf>,
+    tasks: &mut JoinSet<()>,
+    shutdown: watch::Receiver<bool>,
+    defer_token: bool,
+) -> Result<(BoundAdmin, Option<PendingAdminToken>), Error> {
     endpoint.validate()?;
 
     match endpoint {
@@ -218,7 +257,13 @@ pub async fn start_admin_server(
             // address inspection fails, an existing token remains valid for the still-running
             // admin endpoint instead of being replaced by an unusable credential.
             let token = generate_bearer_token()?;
-            write_owner_only_token(token_file, &token)?;
+            let pending = prepare_owner_only_token(token_file, &token)?;
+            let pending = if defer_token {
+                Some(pending)
+            } else {
+                pending.publish()?;
+                None
+            };
             let ctx = Arc::new(AdminContext {
                 controller,
                 metrics,
@@ -228,11 +273,14 @@ pub async fn start_admin_server(
                 mutations: Arc::new(Semaphore::new(usize::from(ADMIN_MAX_MUTATIONS))),
             });
             tasks.spawn(run_tcp_admin_loop(tcp, ctx, shutdown));
-            Ok(BoundAdmin {
-                endpoint: format!("loopback_token://{local_addr}"),
-                local_addr: Some(local_addr),
-                token_file: Some(token_file.clone()),
-            })
+            Ok((
+                BoundAdmin {
+                    endpoint: format!("loopback_token://{local_addr}"),
+                    local_addr: Some(local_addr),
+                    token_file: Some(token_file.clone()),
+                },
+                pending,
+            ))
         }
         AdminEndpoint::UnixSocket { path } => start_unix_admin(
             path,
@@ -241,7 +289,8 @@ pub async fn start_admin_server(
             default_config_path,
             tasks,
             shutdown,
-        ),
+        )
+        .map(|bound| (bound, None)),
         AdminEndpoint::WindowsNamedPipe { name } => start_named_pipe_admin(
             name,
             controller,
@@ -249,7 +298,8 @@ pub async fn start_admin_server(
             default_config_path,
             tasks,
             shutdown,
-        ),
+        )
+        .map(|bound| (bound, None)),
     }
 }
 
@@ -262,6 +312,9 @@ async fn run_tcp_admin_loop(
     ctx: Arc<AdminContext>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    if !ctx.controller.wait_policy_activation().await {
+        return;
+    }
     let mut conns = JoinSet::new();
     loop {
         tokio::select! {
@@ -310,6 +363,40 @@ fn log_admin_limit(ctx: &AdminContext, actor: AuditActor, reason: &'static str) 
 }
 
 #[cfg(unix)]
+pub(crate) struct UnixSocketPath {
+    pub(crate) path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(unix)]
+impl UnixSocketPath {
+    pub(crate) fn new(path: PathBuf) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = path.symlink_metadata()?;
+        Ok(Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixSocketPath {
+    fn drop(&mut self) {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+        if self.path.symlink_metadata().is_ok_and(|metadata| {
+            metadata.file_type().is_socket()
+                && metadata.dev() == self.device
+                && metadata.ino() == self.inode
+        }) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 fn start_unix_admin(
     path: &Path,
@@ -330,10 +417,6 @@ fn start_unix_admin(
                     path.display()
                 )));
             }
-            std::fs::remove_file(path).map_err(|source| Error::Io {
-                context: format!("removing stale admin Unix socket '{}'", path.display()),
-                source,
-            })?;
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(source) => {
@@ -368,13 +451,18 @@ fn start_unix_admin(
         })?;
     let staged_socket = staging_dir.join("s");
 
-    let bind_res = (|| -> Result<tokio::net::UnixListener, Error> {
+    let bind_res = (|| -> Result<_, Error> {
         let listener =
             tokio::net::UnixListener::bind(&staged_socket).map_err(|source| Error::Io {
                 context: format!(
                     "binding staged admin Unix socket '{}'",
                     staged_socket.display()
                 ),
+                source,
+            })?;
+        let mut cleanup =
+            UnixSocketPath::new(staged_socket.clone()).map_err(|source| Error::Io {
+                context: "reading bound admin Unix socket metadata".into(),
                 source,
             })?;
         std::fs::set_permissions(&staged_socket, std::fs::Permissions::from_mode(0o600)).map_err(
@@ -390,10 +478,11 @@ fn start_unix_admin(
             ),
             source,
         })?;
-        Ok(listener)
+        path.clone_into(&mut cleanup.path);
+        Ok((listener, cleanup))
     })();
     let _ = std::fs::remove_dir(&staging_dir);
-    let listener = bind_res?;
+    let (listener, cleanup) = bind_res?;
 
     let ctx = Arc::new(AdminContext {
         controller,
@@ -403,8 +492,11 @@ fn start_unix_admin(
         permits: Arc::new(Semaphore::new(ADMIN_MAX_CONCURRENT_CONNS)),
         mutations: Arc::new(Semaphore::new(usize::from(ADMIN_MAX_MUTATIONS))),
     });
-    let cleanup_path = path.to_path_buf();
     tasks.spawn(async move {
+        let _cleanup = cleanup;
+        if !ctx.controller.wait_policy_activation().await {
+            return;
+        }
         let mut conns = JoinSet::new();
         loop {
             tokio::select! {
@@ -436,9 +528,6 @@ fn start_unix_admin(
         }
         while conns.join_next().await.is_some() {}
         wait_for_admin_mutations(&ctx).await;
-        if std::fs::symlink_metadata(&cleanup_path).is_ok_and(|m| m.file_type().is_socket()) {
-            let _ = std::fs::remove_file(cleanup_path);
-        }
     });
 
     Ok(BoundAdmin {
@@ -598,6 +687,9 @@ async fn serve_admin_io<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    if !ctx.controller.wait_policy_activation().await {
+        return;
+    }
     let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
         let ctx = Arc::clone(&ctx);
         async move { Ok::<_, core::convert::Infallible>(handle_admin_request(ctx, actor, req).await) }
@@ -741,6 +833,8 @@ async fn dispatch_and_audit(
             let body = serde_json::to_string(&HealthzResponse {
                 status: "ok",
                 generation: event.generation,
+                verified_policy: ctx.controller.verified_policy(),
+                policy_instance: ctx.controller.policy_instance(),
             })
             .unwrap_or_else(|_| r#"{"status":"ok"}"#.to_string());
             admin_json_response(StatusCode::OK, body)
@@ -858,6 +952,9 @@ async fn handle_admin_reload(
     req: Request<hyper::body::Incoming>,
     event: &mut AuditEvent,
 ) -> Response<Full<Bytes>> {
+    if let Some(identity) = ctx.controller.verified_policy() {
+        event.target_id = Some(identity.audit_label());
+    }
     let query_force = req
         .uri()
         .query()
@@ -878,6 +975,7 @@ async fn handle_admin_reload(
             force_ticket_rotation: query_force,
             expected_generation: None,
             expected_config_sha256: None,
+            expected_policy: None,
         }
     } else {
         match serde_json::from_slice(&bytes) {
@@ -903,7 +1001,13 @@ async fn handle_admin_reload(
 
     drop(bytes);
     let force = parsed.force_ticket_rotation || query_force;
-    if parsed.expected_generation.is_some() != parsed.expected_config_sha256.is_some() {
+    if parsed.expected_generation.is_some() != parsed.expected_config_sha256.is_some()
+        || (parsed.expected_policy.is_some() && parsed.expected_generation.is_none())
+        || parsed
+            .expected_policy
+            .as_ref()
+            .is_some_and(|policy| !policy.is_valid())
+    {
         event.reason = "incomplete_reload_preconditions";
         return admin_json_response(
             StatusCode::BAD_REQUEST,
@@ -917,7 +1021,14 @@ async fn handle_admin_reload(
     let result = match (parsed.expected_generation, parsed.expected_config_sha256) {
         (Some(generation), Some(hash)) => {
             ctx.controller
-                .reload_if_current(cfg_path, generation, hash, force, event)
+                .reload_if_current(
+                    cfg_path,
+                    generation,
+                    hash,
+                    parsed.expected_policy,
+                    force,
+                    event,
+                )
                 .await
         }
         _ => {
@@ -926,6 +1037,14 @@ async fn handle_admin_reload(
                 .await
         }
     };
+    reload_response(ctx, event, result)
+}
+
+fn reload_response(
+    ctx: &AdminContext,
+    event: &mut AuditEvent,
+    result: Result<ReloadOutcome, ReloadFailure>,
+) -> Response<Full<Bytes>> {
     match result {
         Ok(outcome) => {
             event.generation = outcome.generation;
@@ -951,9 +1070,15 @@ async fn handle_admin_reload(
                 "active_generation": failure.active_generation,
                 "published": failure.published,
             });
-            if let Error::AegisPolicy(report) = &failure.error {
-                debug_assert!(ctx.controller.has_aegis_policy());
-                body["policy"] = serde_json::json!(report);
+            match &failure.error {
+                Error::AegisPolicy(report) => {
+                    debug_assert!(ctx.controller.has_aegis_policy());
+                    body["policy"] = serde_json::json!(report);
+                }
+                Error::PolicyIdentityChanged { .. } => {
+                    body["verified_policy"] = serde_json::json!(ctx.controller.verified_policy());
+                }
+                _ => {}
             }
             admin_json_response(StatusCode::UNPROCESSABLE_ENTITY, body.to_string())
         }
@@ -1110,116 +1235,94 @@ fn generate_bearer_token() -> Result<Zeroizing<String>, Error> {
     Ok(Zeroizing::new(hex))
 }
 
-fn write_owner_only_token(path: &Path, token: &str) -> Result<(), Error> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|source| Error::Io {
-            context: format!("creating admin token parent '{}'", parent.display()),
+pub(crate) struct PendingAdminToken {
+    destination: PathBuf,
+    temporary: PathBuf,
+}
+
+impl PendingAdminToken {
+    pub(crate) fn publish(mut self) -> Result<(), Error> {
+        std::fs::rename(&self.temporary, &self.destination).map_err(|source| Error::Io {
+            context: format!(
+                "publishing admin token file '{}'",
+                self.destination.display()
+            ),
             source,
         })?;
+        self.temporary.clear();
+        Ok(())
+    }
+}
+
+impl Drop for PendingAdminToken {
+    fn drop(&mut self) {
+        if !self.temporary.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.temporary);
+        }
+    }
+}
+
+fn prepare_owner_only_token(path: &Path, token: &str) -> Result<PendingAdminToken, Error> {
+    use std::io::Write as _;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|source| Error::Io {
+        context: format!("creating admin token parent '{}'", parent.display()),
+        source,
+    })?;
+    #[cfg(not(unix))]
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(Error::ConfigValidation(format!(
+            "admin token path '{}' must not be a symlink",
+            path.display()
+        )));
+    }
+    if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(Error::ConfigValidation(
+            "admin token path is a directory".into(),
+        ));
     }
 
+    let mut rnd = [0u8; 8];
+    fill_os_random(&mut rnd)?;
+    let suffix = u64::from_le_bytes(rnd);
+    let temporary = parent.join(format!(".gateaegis-token-{suffix:016x}.tmp"));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
-        use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        // Atomically create a fresh `0600` sibling file and rename over `path` so a pre-existing
-        // symlink or world-readable file at `path` can never leak the admin token (H-8).
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut rnd = [0u8; 8];
-        fill_os_random(&mut rnd)?;
-        let suffix = u64::from_le_bytes(rnd);
-        let tmp_path = parent.join(format!(".gateaegis-token-{suffix:016x}.tmp"));
-
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .map_err(|source| Error::Io {
-                context: format!("creating temp admin token file '{}'", tmp_path.display()),
-                source,
-            })?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|source| Error::Io {
-                context: format!(
-                    "setting 0600 permissions on temp admin token file '{}'",
-                    tmp_path.display()
-                ),
-                source,
-            })?;
-        if let Err(source) = f.write_all(token.as_bytes()).and_then(|()| f.sync_all()) {
-            drop(f);
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(Error::Io {
-                context: format!("writing admin token file '{}'", tmp_path.display()),
-                source,
-            });
-        }
-        drop(f);
-        if let Err(source) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(Error::Io {
-                context: format!("publishing admin token file '{}'", path.display()),
-                source,
-            });
-        }
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
     }
-
-    #[cfg(not(unix))]
-    {
-        use std::io::Write as _;
-
-        // Reject pre-existing symlinks and write via a randomly named temp file + atomic rename.
-        // Note: on Windows, file permissions inherit the parent directory's NTFS ACL; place
-        // `token_file` in an owner-only directory or prefer `AdminEndpoint::WindowsNamedPipe`.
-        if let Ok(meta) = std::fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
+    let mut file = options.open(&temporary).map_err(|source| Error::Io {
+        context: "creating temporary admin token file".into(),
+        source,
+    })?;
+    let pending = PendingAdminToken {
+        destination: path.to_owned(),
+        temporary,
+    };
+    let result = (|| {
+        #[cfg(unix)]
         {
-            return Err(Error::ConfigValidation(format!(
-                "admin token path '{}' must not be a symlink",
-                path.display()
-            )));
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut rnd = [0u8; 8];
-        fill_os_random(&mut rnd)?;
-        let suffix = u64::from_le_bytes(rnd);
-        let tmp_path = parent.join(format!(".gateaegis-token-{suffix:016x}.tmp"));
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|source| Error::Io {
-                context: format!("creating temp admin token file '{}'", tmp_path.display()),
-                source,
-            })?;
-        if let Err(source) = f.write_all(token.as_bytes()).and_then(|()| f.sync_all()) {
-            drop(f);
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(Error::Io {
-                context: format!("writing admin token file '{}'", tmp_path.display()),
-                source,
-            });
-        }
-        drop(f);
-        if let Err(source) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(Error::Io {
-                context: format!("publishing admin token file '{}'", path.display()),
-                source,
-            });
-        }
-    }
-    Ok(())
+        file.write_all(token.as_bytes())?;
+        file.sync_all()
+    })();
+    drop(file);
+    result.map_err(|source| Error::Io {
+        context: "writing temporary admin token file".into(),
+        source,
+    })?;
+    Ok(pending)
 }
 
 /// Constant-time byte-slice equality check preventing timing attacks on bearer token verification.
@@ -1304,7 +1407,7 @@ impl AdminClient {
 
     /// Triggers an atomic zero-downtime reload via `POST /reload`.
     pub async fn reload(&self, force_ticket_rotation: bool) -> Result<ReloadOutcome, Error> {
-        self.reload_with_preconditions(force_ticket_rotation, None, None)
+        self.reload_with_preconditions(force_ticket_rotation, None, None, None)
             .await
     }
 
@@ -1315,7 +1418,18 @@ impl AdminClient {
         generation: u64,
         digest: String,
     ) -> Result<ReloadOutcome, Error> {
-        self.reload_with_preconditions(false, Some(generation), Some(digest))
+        self.reload_with_preconditions(false, Some(generation), Some(digest), None)
+            .await
+    }
+
+    /// Also require that the server is running under the named verified policy.
+    pub async fn reload_if_current_with_policy(
+        &self,
+        generation: u64,
+        digest: String,
+        policy: crate::signed_policy::PolicyPrecondition,
+    ) -> Result<ReloadOutcome, Error> {
+        self.reload_with_preconditions(false, Some(generation), Some(digest), Some(policy))
             .await
     }
 
@@ -1324,11 +1438,13 @@ impl AdminClient {
         force_ticket_rotation: bool,
         expected_generation: Option<u64>,
         expected_config_sha256: Option<String>,
+        expected_policy: Option<crate::signed_policy::PolicyPrecondition>,
     ) -> Result<ReloadOutcome, Error> {
         let payload = serde_json::to_vec(&ReloadRequestBody {
             force_ticket_rotation,
             expected_generation,
             expected_config_sha256,
+            expected_policy,
         })
         .map_err(|err| Error::Admin(format!("serializing admin /reload request: {err}")))?;
         let (status, body) = self

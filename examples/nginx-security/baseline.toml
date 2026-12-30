@@ -1,0 +1,21 @@
+# Synthetic record of pre-migration protections for the comparison.
+[server.access_log]
+redact_path = true
+
+[[listeners]]
+id = "trusted-loopback"
+bind = "127.0.0.1:18080"
+protocol = "http"
+
+[[upstreams]]
+id = "fixture"
+endpoints = [{ addr = "127.0.0.1:18081" }]
+allowed_cidrs = ["127.0.0.1/32"]
+
+[[routes]]
+listener = "trusted-loopback"
+host = "api.example.test"
+path_exact = "/private"
+auth_basic = { realm = "Migration example", htpasswd_file = "fixture.htpasswd" }
+access_rules = [{ action = "allow", cidr = "127.0.0.1" }, { action = "deny", cidr = "all" }]
+action = { type = "proxy", upstream = "fixture" }

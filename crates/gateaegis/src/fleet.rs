@@ -2,7 +2,7 @@
 //! No network-facing management listener. Only the local agent can choose
 //! its configuration path or contact its preconfigured administrative IPC.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use clap::Subcommand;
 use gateaegis_core::admin::config_digest as digest;
+use gateaegis_core::signed_policy::{PolicyIdentity, PolicyPrecondition};
 use gateaegis_core::{admin::AdminClient, config::Config};
 use http::uri::Authority;
 use http_body_util::{BodyExt as _, Collected, Empty};
@@ -23,6 +24,11 @@ use tokio::time::{Instant, sleep, timeout};
 
 const TICK: Duration = Duration::from_millis(250);
 const PROBE_MAX_BYTES: u64 = 16 * 1024;
+const POLICY_PINNED_DIGEST: &str = "policy:";
+
+#[cfg(test)]
+#[path = "fleet_audit_tests.rs"]
+mod audit_tests;
 
 #[derive(Debug, Subcommand)]
 pub(super) enum Action {
@@ -86,6 +92,7 @@ struct Plan {
 struct Node {
     id: String,
     candidate: PathBuf,
+    expected_policy: Option<PolicyIdentity>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -95,6 +102,8 @@ struct Release {
     timeout_seconds: u32,
     phase: Phase,
     issued: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    expected_policies: BTreeMap<String, PolicyIdentity>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +120,43 @@ struct Target {
     revision: u64,
     rollback: bool,
     sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_policy: Option<PolicyIdentity>,
+}
+
+impl Target {
+    fn new(
+        revision: u64,
+        rollback: bool,
+        data: &[u8],
+        expected_policy: Option<PolicyIdentity>,
+    ) -> Self {
+        let sha256 = digest(data);
+        // Old watchers compare this field to the plain file digest. An explicit
+        // signed-policy target must fail that check on a watcher that ignores its pin.
+        let sha256 = if expected_policy.is_some() {
+            format!("{POLICY_PINNED_DIGEST}{sha256}")
+        } else {
+            sha256
+        };
+        Self {
+            revision,
+            rollback,
+            sha256,
+            expected_policy,
+        }
+    }
+
+    fn config_digest(&self) -> io::Result<&str> {
+        match (
+            &self.expected_policy,
+            self.sha256.strip_prefix(POLICY_PINNED_DIGEST),
+        ) {
+            (Some(policy), Some(digest)) if policy.is_valid() => Ok(digest),
+            (None, None) => Ok(&self.sha256),
+            _ => Err(invalid("invalid fleet policy precondition")),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -118,15 +164,25 @@ struct Receipt {
     target: Target,
     generation: Option<u64>,
     ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified_policy: Option<PolicyIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Journal {
     target: Target,
     previous_sha256: String,
     generation: u64,
     // Persisted before the file switch, then after verification or compensation.
     result: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy: Option<PolicyPrecondition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refusal: Option<Refusal>,
 }
 
 fn invalid(msg: &'static str) -> io::Error {
@@ -298,13 +354,17 @@ async fn rollback(store: &Path, release: &Release) -> io::Result<()> {
     for id in &release.nodes[..release.issued] {
         let path = desired(store, id);
         let result = (|| -> io::Result<Target> {
-            let t = Target {
-                revision: release.revision,
-                rollback: true,
-                sha256: digest(&read(&payload(store, release.revision, id))?),
-            };
+            let data = read(&payload(store, release.revision, id))?;
+            let t = Target::new(
+                release.revision,
+                true,
+                &data,
+                release.expected_policies.get(id).cloned(),
+            );
             if optional::<Target>(&path)?.is_some_and(|old| {
-                old.revision > t.revision || (old.revision == t.revision && old.sha256 != t.sha256)
+                old.revision > t.revision
+                    || (old.revision == t.revision
+                        && (old.sha256 != t.sha256 || old.expected_policy != t.expected_policy))
             }) {
                 return Err(invalid("conflicting rollback target"));
             }
@@ -342,10 +402,13 @@ fn read_plan(path: &Path) -> io::Result<Plan> {
         || plan.canaries > plan.nodes.len()
         || plan.nodes.len() > 4096
         || plan.timeout_seconds == 0
-        || plan
-            .nodes
-            .iter()
-            .any(|n| !valid_id(&n.id) || !ids.insert(&n.id))
+        || plan.nodes.iter().any(|n| {
+            !valid_id(&n.id)
+                || !ids.insert(&n.id)
+                || n.expected_policy
+                    .as_ref()
+                    .is_some_and(|policy| !policy.is_valid())
+        })
     {
         return Err(invalid(
             "invalid revision, wave sizes, timeout or duplicate/invalid node ID",
@@ -387,17 +450,13 @@ async fn deploy(store: &Path, path: &Path) -> io::Result<()> {
         if cfg.admin.is_none() {
             return Err(invalid("missing admin endpoint"));
         }
-        let t = Target {
-            revision: plan.revision,
-            rollback: false,
-            sha256: digest(&data),
-        };
+        let t = Target::new(plan.revision, false, &data, n.expected_policy.clone());
         targets.push((n.id.clone(), t));
     }
     fs::create_dir(store.join(format!("v{}", plan.revision)))?;
     for (n, (_, t)) in plan.nodes.iter().zip(&targets) {
         let data = read(&parent.join(&n.candidate))?;
-        if digest(&data) != t.sha256 {
+        if digest(&data) != t.config_digest()? {
             return Err(invalid("candidate changed during validation"));
         }
         atomic(&payload(store, plan.revision, &n.id), &data)?;
@@ -408,6 +467,15 @@ async fn deploy(store: &Path, path: &Path) -> io::Result<()> {
         timeout_seconds: plan.timeout_seconds,
         phase: Phase::Deploying,
         issued: 0,
+        expected_policies: targets
+            .iter()
+            .filter_map(|(id, target)| {
+                target
+                    .expected_policy
+                    .as_ref()
+                    .map(|policy| (id.clone(), policy.clone()))
+            })
+            .collect(),
     };
     save(&current(store), &release)?;
     let (canaries, rest) = targets.split_at(plan.canaries);
@@ -448,12 +516,43 @@ struct Agent {
 }
 
 enum InstallFailure {
-    Refused {
-        generation: u64,
-        reason: &'static str,
-    },
+    Refused { generation: u64, reason: Refusal },
     Other(io::Error),
 }
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Refusal {
+    Guard,
+    PolicyIdentity,
+    AuditUnavailable,
+}
+
+impl Refusal {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Guard => "aegis_policy_rejected",
+            Self::PolicyIdentity => "aegis_policy_identity_changed",
+            Self::AuditUnavailable => "audit_unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Guard => f.write_str("server rejected configuration under Aegis Guard"),
+            Self::PolicyIdentity => {
+                f.write_str("server refused the unexpected Aegis Guard policy identity")
+            }
+            Self::AuditUnavailable => {
+                f.write_str("server audit unavailable before configuration publication")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 impl From<io::Error> for InstallFailure {
     fn from(error: io::Error) -> Self {
@@ -464,13 +563,79 @@ impl From<io::Error> for InstallFailure {
 impl InstallFailure {
     fn into_io(self) -> io::Error {
         match self {
-            Self::Refused { reason, .. } => invalid(reason),
+            Self::Refused { reason, .. } => io::Error::other(reason),
             Self::Other(error) => error,
         }
     }
 }
 
-async fn live(client: &AdminClient) -> io::Result<u64> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Live {
+    generation: u64,
+    policy: Option<PolicyPrecondition>,
+}
+
+fn continues_policy_stream(journal: &Journal, observed: &Live) -> bool {
+    journal
+        .policy
+        .as_ref()
+        .zip(observed.policy.as_ref())
+        .is_some_and(|(previous, current)| {
+            previous.identity == current.identity
+                || (previous.identity.id == current.identity.id
+                    && current.identity.revision > previous.identity.revision)
+        })
+}
+
+fn is_same_policy_startup(journal: &Journal, observed: &Live) -> bool {
+    // Rebinding and rollback after a restart require a fresh instance at
+    // generation 1 with the exact same signed policy identity.
+    observed.generation == 1
+        && journal
+            .policy
+            .as_ref()
+            .zip(observed.policy.as_ref())
+            .is_some_and(|(previous, current)| {
+                previous.identity == current.identity
+                    && previous.instance.is_some()
+                    && current.instance.is_some()
+                    && previous.instance != current.instance
+            })
+}
+
+async fn confirm_policy_refusal(
+    client: &AdminClient,
+    observed: &Live,
+    expected: &PolicyIdentity,
+    digest: &str,
+) -> io::Error {
+    // Ask the same signed server to audit the mismatch without staging the candidate.
+    let Some(instance) = observed
+        .policy
+        .as_ref()
+        .and_then(|current| current.instance.clone())
+    else {
+        return io::Error::other(Refusal::PolicyIdentity);
+    };
+    let condition = PolicyPrecondition {
+        identity: expected.clone(),
+        instance: Some(instance),
+    };
+    match client
+        .reload_if_current_with_policy(observed.generation, digest.to_owned(), condition)
+        .await
+    {
+        Err(gateaegis_core::Error::PolicyIdentityChanged { .. }) => {
+            io::Error::other(Refusal::PolicyIdentity)
+        }
+        Err(gateaegis_core::Error::AegisAuditUnavailable { .. }) => {
+            io::Error::other(Refusal::AuditUnavailable)
+        }
+        _ => invalid("could not confirm the signed policy precondition"),
+    }
+}
+
+async fn active(client: &AdminClient) -> io::Result<Live> {
     let health = client
         .healthz()
         .await
@@ -478,7 +643,13 @@ async fn live(client: &AdminClient) -> io::Result<u64> {
     if health.status != "ok" {
         return Err(invalid("unhealthy server"));
     }
-    Ok(health.generation)
+    Ok(Live {
+        generation: health.generation,
+        policy: health.verified_policy.map(|identity| PolicyPrecondition {
+            identity,
+            instance: health.policy_instance,
+        }),
+    })
 }
 
 struct ReadinessProbe {
@@ -568,11 +739,13 @@ impl Agent {
         AdminClient::new(addr).map_err(|_| invalid("invalid admin endpoint"))
     }
 
-    async fn verify(&self, client: &AdminClient, generation: u64) -> io::Result<()> {
+    async fn verify(&self, client: &AdminClient, expected: &Live) -> io::Result<()> {
         let until = Instant::now() + Duration::from_secs(self.healthy_seconds.into());
         loop {
-            if live(client).await? != generation {
-                return Err(invalid("server generation changed during rollout"));
+            if active(client).await? != *expected {
+                return Err(invalid(
+                    "server generation or signed policy changed during rollout",
+                ));
             }
             if let Some(probe) = &self.probe {
                 probe.check().await?;
@@ -587,9 +760,10 @@ impl Agent {
     async fn install(
         &self,
         client: &AdminClient,
-        expected: u64,
+        expected: &Live,
         previous: &str,
         data: &[u8],
+        expected_policy: Option<&PolicyIdentity>,
     ) -> Result<u64, InstallFailure> {
         let candidate = parse(data)?;
         let existing = read(&self.cfg)?;
@@ -599,43 +773,83 @@ impl Agent {
         candidate
             .preflight_check()
             .map_err(|_| invalid("candidate preflight failed"))?;
-        if live(client).await? != expected {
-            return Err(invalid("expected generation no longer active").into());
+        if active(client).await? != *expected {
+            return Err(invalid("expected generation or signed policy no longer active").into());
         }
         atomic(&self.cfg, data)?;
-        let published = client
-            .reload_if_current(expected, digest(data))
-            .await
-            .map_err(|error| match error {
-                gateaegis_core::Error::AdminPolicyRejected { active_generation } => {
-                    InstallFailure::Refused {
-                        generation: active_generation,
-                        reason: "server rejected configuration under Aegis Guard",
-                    }
+        let precondition = expected_policy.map_or_else(
+            || expected.policy.clone(),
+            |identity| {
+                Some(PolicyPrecondition {
+                    identity: identity.clone(),
+                    instance: expected
+                        .policy
+                        .as_ref()
+                        .and_then(|policy| policy.instance.clone()),
+                })
+            },
+        );
+        let published = match precondition {
+            Some(policy) => {
+                client
+                    .reload_if_current_with_policy(expected.generation, digest(data), policy)
+                    .await
+            }
+            None => {
+                client
+                    .reload_if_current(expected.generation, digest(data))
+                    .await
+            }
+        }
+        .map_err(|error| match error {
+            gateaegis_core::Error::AdminPolicyRejected { active_generation } => {
+                InstallFailure::Refused {
+                    generation: active_generation,
+                    reason: Refusal::Guard,
                 }
-                gateaegis_core::Error::AegisAuditUnavailable {
-                    active_generation: Some(generation),
-                } => InstallFailure::Refused {
-                    generation,
-                    reason: "server audit unavailable before configuration publication",
-                },
-                _ => invalid("server rejected conditional reload").into(),
-            })?;
-        self.verify(client, published.generation).await?;
+            }
+            gateaegis_core::Error::PolicyIdentityChanged { active_generation } => {
+                InstallFailure::Refused {
+                    generation: active_generation,
+                    reason: Refusal::PolicyIdentity,
+                }
+            }
+            gateaegis_core::Error::AegisAuditUnavailable {
+                active_generation: Some(generation),
+            } => InstallFailure::Refused {
+                generation,
+                reason: Refusal::AuditUnavailable,
+            },
+            _ => invalid("server rejected conditional reload").into(),
+        })?;
+        let published_status = Live {
+            generation: published.generation,
+            policy: expected.policy.clone(),
+        };
+        self.verify(client, &published_status).await?;
         Ok(published.generation)
     }
 
-    async fn restore(&self, client: &AdminClient, j: &mut Journal) -> io::Result<u64> {
+    async fn restore(&self, client: &AdminClient, j: &Journal) -> io::Result<Live> {
         let bytes = read(&self.backup)?;
         if digest(&bytes) != j.previous_sha256 {
             return Err(invalid("backup digest mismatch"));
         }
-        let disk = digest(&read(&self.cfg)?);
-        if disk != j.target.sha256 && disk != j.previous_sha256 {
+        let current = read(&self.cfg)?;
+        let disk = digest(&current);
+        if disk != j.target.config_digest()? && disk != j.previous_sha256 {
             return Err(invalid("refusing to overwrite unmanaged edits"));
         }
-        let generation = live(client).await?;
-        if generation != j.generation
+        let observed = active(client).await?;
+        let generation = observed.generation;
+        let settled_restart = j.result.is_some() && is_same_policy_startup(j, &observed);
+        if !settled_restart && observed.policy != j.policy {
+            return Err(invalid(
+                "refusing to roll back under a different signed policy or instance",
+            ));
+        }
+        if !settled_restart
+            && generation != j.generation
             && (j.result.is_some() || generation != j.generation.saturating_add(1))
         {
             return Err(invalid("refusing to roll back an unexpected generation"));
@@ -644,97 +858,200 @@ impl Agent {
             if disk != j.previous_sha256 {
                 return Err(invalid("restored configuration drift"));
             }
-            self.verify(client, generation).await?;
-            return Ok(generation);
+            self.verify(client, &observed).await?;
+            return Ok(observed);
         }
-        if j.result == Some(true) && disk != j.target.sha256 {
+        if j.result == Some(true) && disk != j.target.config_digest()? {
             return Err(invalid("deployed configuration drift"));
         }
-        j.result = None;
-        j.generation = generation;
-        save(&self.journal, j)?;
+        let pending = Journal {
+            generation,
+            result: None,
+            policy: observed.policy.clone(),
+            ..j.clone()
+        };
+        save(&self.journal, &pending)?;
         // A rejected publication leaves the original generation live. A lost
         // response can also leave its successor live. Re-publish the backup
         // conditionally so the running and on-disk versions converge.
-        self.install(client, generation, &disk, &bytes)
-            .await
-            .map_err(InstallFailure::into_io)
+        match self.install(client, &observed, &disk, &bytes, None).await {
+            Ok(generation) => Ok(Live {
+                generation,
+                ..observed
+            }),
+            Err(error) => {
+                if let InstallFailure::Refused {
+                    generation: rejected,
+                    ..
+                } = &error
+                {
+                    self.restore_rejected_candidate(
+                        client,
+                        &observed,
+                        *rejected,
+                        &j.previous_sha256,
+                        &current,
+                    )
+                    .await?;
+                    save(&self.journal, j)?;
+                }
+                Err(error.into_io())
+            }
+        }
     }
 
     async fn restore_rejected_candidate(
         &self,
         client: &AdminClient,
-        j: &Journal,
+        expected: &Live,
         rejected_generation: u64,
+        staged_sha256: &str,
         previous_bytes: &[u8],
     ) -> io::Result<()> {
-        if rejected_generation != j.generation || live(client).await? != rejected_generation {
+        if rejected_generation != expected.generation || active(client).await? != *expected {
             return Err(invalid(
-                "active generation changed after publication was refused",
+                "active server changed after publication was refused",
             ));
         }
         // The authenticated rejection confirms no publication. Restore only the staged file.
         let disk = digest(&read(&self.cfg)?);
-        if disk == j.target.sha256 {
+        if disk != digest(previous_bytes) {
+            if disk != staged_sha256 {
+                return Err(invalid("refusing to overwrite unmanaged edits"));
+            }
             atomic(&self.cfg, previous_bytes)?;
-        } else if disk != j.previous_sha256 {
-            return Err(invalid("refusing to overwrite unmanaged edits"));
         }
-        if live(client).await? != rejected_generation {
+        if active(client).await? != *expected {
             return Err(invalid(
-                "active generation changed while restoring rejected file",
+                "active server changed while restoring rejected file",
             ));
         }
         Ok(())
     }
 
+    #[cfg(test)]
     async fn reconcile(&self, t: &Target) -> io::Result<u64> {
+        self.reconcile_observed(t, &mut None).await
+    }
+
+    async fn reconcile_observed(
+        &self,
+        t: &Target,
+        observation: &mut Option<Live>,
+    ) -> io::Result<u64> {
         let journal: Option<Journal> = optional(&self.journal)?;
         let existing = read(&self.cfg)?;
         let client = Self::client(&existing)?;
-        let generation = live(&client).await?;
-        if let Some(mut j) = journal {
-            if j.target.revision > t.revision
-                || (j.target.revision == t.revision
-                    && (j.target.sha256 != t.sha256 || (j.target.rollback && !t.rollback)))
-            {
-                return Err(invalid("stale or conflicting release"));
-            }
-            if j.target.revision == t.revision || j.result.is_none() {
-                if j.target == *t && j.result == Some(true) {
-                    let hash = if t.rollback {
-                        &j.previous_sha256
-                    } else {
-                        &t.sha256
-                    };
-                    if digest(&existing) != *hash {
-                        return Err(invalid("configuration drift"));
-                    }
-                    self.verify(&client, generation).await?;
-                    return Ok(generation);
+        let observed = active(&client).await?;
+        let result = self
+            .apply_target(&client, &observed, &existing, t, journal)
+            .await;
+        if observed.policy.is_some() || t.expected_policy.is_some() {
+            // Compensation can advance the generation even when deployment failed.
+            *observation = active(&client).await.ok();
+        }
+        result
+    }
+
+    async fn verify_settled_observation(
+        &self,
+        client: &AdminClient,
+        observed: &Live,
+        existing: &[u8],
+        journal: &Journal,
+    ) -> io::Result<()> {
+        let hash = if journal.target.rollback {
+            journal.previous_sha256.as_str()
+        } else {
+            journal.target.config_digest()?
+        };
+        if digest(existing) != hash {
+            return Err(invalid("configuration drift"));
+        }
+        if observed.policy != journal.policy && !continues_policy_stream(journal, observed) {
+            return Err(invalid(
+                "signed policy changed outside the acknowledged policy stream",
+            ));
+        }
+        // This checks the disk digest, policy continuity and live health. An
+        // out-of-band reload can leave a healthy generation with different live
+        // configuration bytes. Observation alone grants no rollback authority.
+        self.verify(client, observed).await
+    }
+
+    async fn recover_journal(
+        &self,
+        client: &AdminClient,
+        observed: &Live,
+        existing: &[u8],
+        t: &Target,
+        mut j: Journal,
+    ) -> io::Result<Option<u64>> {
+        if j.target.revision > t.revision
+            || (j.target.revision == t.revision
+                && (j.target.sha256 != t.sha256
+                    || j.target.expected_policy != t.expected_policy
+                    || (j.target.rollback && !t.rollback)))
+        {
+            return Err(invalid("stale or conflicting release"));
+        }
+        if j.target.revision == t.revision || j.result.is_none() {
+            if j.target == *t && j.result == Some(true) {
+                self.verify_settled_observation(client, observed, existing, &j)
+                    .await?;
+                if is_same_policy_startup(&j, observed) {
+                    j.generation = observed.generation;
+                    j.policy.clone_from(&observed.policy);
+                    save(&self.journal, &j)?;
                 }
-                if j.target == *t && j.result == Some(false) {
-                    return Err(invalid("node previously rejected release"));
-                }
-                // Recover an interrupted switch before doing anything else.
-                // If the controller has advanced, the next poll starts its revision.
-                j.generation = self.restore(&client, &mut j).await?;
-                j.target.rollback = true;
-                j.result = Some(true);
-                save(&self.journal, &j)?;
-                if j.target == *t {
-                    return Ok(j.generation);
-                }
-                return Err(invalid("interrupted deployment was rolled back"));
+                return Ok(Some(observed.generation));
             }
-            let expected = if j.target.rollback || j.result == Some(false) {
-                &j.previous_sha256
-            } else {
-                &j.target.sha256
-            };
-            if digest(&existing) != *expected {
-                return Err(invalid("unmanaged edits since the previous release"));
+            if j.target == *t && j.result == Some(false) {
+                return Err(j.refusal.map_or_else(
+                    || invalid("node previously rejected release"),
+                    io::Error::other,
+                ));
             }
+            // Recover an interrupted switch before doing anything else.
+            // If the controller has advanced, the next poll starts its revision.
+            let restored = self.restore(client, &j).await?;
+            j.generation = restored.generation;
+            j.policy = restored.policy;
+            j.target.rollback = true;
+            j.result = Some(true);
+            save(&self.journal, &j)?;
+            if j.target == *t {
+                return Ok(Some(j.generation));
+            }
+            return Err(invalid("interrupted deployment was rolled back"));
+        }
+        let expected = if j.target.rollback || j.result == Some(false) {
+            j.previous_sha256.as_str()
+        } else {
+            j.target.config_digest()?
+        };
+        if digest(existing) != expected {
+            return Err(invalid("unmanaged edits since the previous release"));
+        }
+        Ok(None)
+    }
+
+    async fn apply_target(
+        &self,
+        client: &AdminClient,
+        observed: &Live,
+        existing: &[u8],
+        t: &Target,
+        journal: Option<Journal>,
+    ) -> io::Result<u64> {
+        let generation = observed.generation;
+        let digest_expected = t.config_digest()?;
+        if let Some(journal) = journal
+            && let Some(recovered) = self
+                .recover_journal(client, observed, existing, t, journal)
+                .await?
+        {
+            return Ok(recovered);
         }
         if t.rollback {
             // This node missed the entire wave. Keep the original config and
@@ -743,27 +1060,45 @@ impl Agent {
                 &self.journal,
                 &Journal {
                     target: t.clone(),
-                    previous_sha256: digest(&existing),
+                    previous_sha256: digest(existing),
                     generation,
                     result: Some(true),
+                    policy: observed.policy.clone(),
+                    refusal: None,
                 },
             )?;
             return Ok(generation);
         }
+        if let Some(expected) = &t.expected_policy
+            && observed
+                .policy
+                .as_ref()
+                .is_none_or(|current| current.identity != *expected)
+        {
+            return Err(confirm_policy_refusal(client, observed, expected, digest_expected).await);
+        }
         let candidate = read(&payload(&self.store, t.revision, &self.node))?;
-        if digest(&candidate) != t.sha256 {
+        if digest(&candidate) != digest_expected {
             return Err(invalid("candidate digest mismatch"));
         }
         let mut j = Journal {
             target: t.clone(),
-            previous_sha256: digest(&existing),
+            previous_sha256: digest(existing),
             generation,
             result: None,
+            policy: observed.policy.clone(),
+            refusal: None,
         };
-        atomic(&self.backup, &existing)?;
+        atomic(&self.backup, existing)?;
         save(&self.journal, &j)?;
         match self
-            .install(&client, generation, &j.previous_sha256, &candidate)
+            .install(
+                client,
+                observed,
+                &j.previous_sha256,
+                &candidate,
+                t.expected_policy.as_ref(),
+            )
             .await
         {
             Ok(next) => {
@@ -773,11 +1108,20 @@ impl Agent {
                 Ok(next)
             }
             Err(e) => {
-                if let InstallFailure::Refused { generation, .. } = &e {
-                    self.restore_rejected_candidate(&client, &j, *generation, &existing)
-                        .await?;
+                if let InstallFailure::Refused { generation, reason } = &e {
+                    self.restore_rejected_candidate(
+                        client,
+                        observed,
+                        *generation,
+                        j.target.config_digest()?,
+                        existing,
+                    )
+                    .await?;
+                    j.refusal = Some(*reason);
                 } else {
-                    j.generation = self.restore(&client, &mut j).await?;
+                    let restored = self.restore(client, &j).await?;
+                    j.generation = restored.generation;
+                    j.policy = restored.policy;
                 }
                 j.result = Some(false);
                 save(&self.journal, &j)?;
@@ -794,13 +1138,45 @@ impl Agent {
             let pending = tokio::task::spawn_blocking(move || optional::<Target>(&mailbox)).await?;
             match pending {
                 Ok(Some(t)) if seen.as_ref() != Some(&t) => {
-                    let result = self.reconcile(&t).await;
+                    let mut observed = None;
+                    let result = self.reconcile_observed(&t, &mut observed).await;
+                    let report_policy = observed.is_some() || t.expected_policy.is_some();
                     let receipt = Receipt {
                         target: t.clone(),
                         generation: result.as_ref().ok().copied(),
                         ok: result.is_ok(),
+                        observed_generation: observed.as_ref().map(|status| status.generation),
+                        verified_policy: observed
+                            .and_then(|status| status.policy.map(|p| p.identity)),
+                        reason: result
+                            .as_ref()
+                            .err()
+                            .filter(|_| report_policy)
+                            .map(|error| {
+                                error
+                                    .get_ref()
+                                    .and_then(|cause| cause.downcast_ref::<Refusal>())
+                                    .map_or("fleet_reconciliation_failed", |refusal| refusal.code())
+                                    .to_owned()
+                            }),
                     };
-                    let write = save(&ack(&self.store, &self.node), &receipt);
+                    let ack_path = ack(&self.store, &self.node);
+                    let keep_ack = result.is_err()
+                        && optional::<Journal>(&self.journal)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|j| {
+                                j.target == t && j.result == Some(true) && j.policy.is_some()
+                            })
+                        && optional::<Receipt>(&ack_path)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|r| r.target == t && r.ok);
+                    let write = if keep_ack {
+                        Ok(())
+                    } else {
+                        save(&ack_path, &receipt)
+                    };
                     if once {
                         write?;
                         return result.map(|_| ());
@@ -809,7 +1185,11 @@ impl Agent {
                         (Ok(()), Ok(_)) => seen = Some(t),
                         (Err(e), _) | (_, Err(e)) => {
                             eprintln!("node {} failed revision {} ({e})", self.node, t.revision);
-                            sleep(Duration::from_secs(2)).await;
+                            if keep_ack {
+                                seen = Some(t);
+                            } else {
+                                sleep(Duration::from_secs(2)).await;
+                            }
                         }
                     }
                 }
@@ -928,12 +1308,20 @@ pub(super) async fn execute(action: Action) -> ExitCode {
 }
 
 #[cfg(test)]
+#[path = "fleet_signed_policy_tests.rs"]
+mod signed_policy_tests;
+
+#[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
     use gateaegis_core::server::{ServerBuilder, ServerHandle};
     use std::net::TcpListener;
     use std::sync::Arc;
+
+    async fn live(client: &AdminClient) -> io::Result<u64> {
+        Ok(active(client).await?.generation)
+    }
 
     struct Temp(PathBuf);
     impl Drop for Temp {
@@ -1132,21 +1520,28 @@ content_type="text/plain"
             revision: 1,
             sha256: digest(next.as_bytes()),
             rollback: false,
+            expected_policy: None,
         };
         let journal = Journal {
             target: target.clone(),
             previous_sha256: digest(original.as_bytes()),
             generation,
             result: None,
+            policy: None,
+            refusal: None,
         };
         atomic(&agent.backup, original.as_bytes())?;
         save(&agent.journal, &journal)?;
         agent
             .install(
                 &client,
-                generation,
+                &Live {
+                    generation,
+                    policy: None,
+                },
                 &journal.previous_sha256,
                 next.as_bytes(),
+                None,
             )
             .await
             .map_err(InstallFailure::into_io)?;
@@ -1194,6 +1589,7 @@ require_path_masking = true
             revision: 1,
             sha256: digest(next.as_bytes()),
             rollback: false,
+            expected_policy: None,
         };
         let file = payload(&agent.store, 1, &agent.node);
         fs::create_dir(file.parent().expect("payload directory"))?;
@@ -1214,6 +1610,7 @@ require_path_masking = true
             revision: 2,
             sha256: digest(next.as_bytes()),
             rollback: false,
+            expected_policy: None,
         };
         assert_eq!(agent.reconcile(&target).await?, generation + 1);
         server.shutdown_gracefully().await.expect("shutdown");

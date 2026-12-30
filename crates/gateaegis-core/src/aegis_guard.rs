@@ -9,6 +9,7 @@ use std::path::Path;
 use gateaegis_tls::MinTlsVersion;
 use serde::{Deserialize, Serialize};
 
+use crate::access_log::AccessLogConfig;
 use crate::acl::{CompiledAccessList, ErrorPageTarget, RewriteFlag};
 use crate::config::{
     Config, ListenerConfig, ListenerProtocol, RouteAction, RouteConfig, normalize_route_host,
@@ -16,8 +17,11 @@ use crate::config::{
 use crate::http_sec::{IpNet, validate_and_normalize_path};
 use crate::proxy::UpstreamScheme;
 use crate::router::{RouteTable, path_prefix_matches};
+use crate::signed_policy::PolicyIdentity;
 
-const MAX_POLICY_BYTES: usize = 64 * 1024;
+pub mod migration_diff;
+
+pub(crate) const MAX_POLICY_BYTES: usize = 64 * 1024;
 const MAX_SCOPES: usize = 64;
 const MAX_NETWORKS: usize = 128;
 const MAX_PROBES: usize = 4096;
@@ -77,7 +81,7 @@ struct Scope {
     trusted_proxy_cidrs: Vec<String>,
 }
 
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 enum Host {
     Any,
     Wildcard(String),
@@ -113,7 +117,11 @@ impl Host {
         }
     }
 
-    fn representatives(&self, routes: &[(usize, &RouteConfig, Host)]) -> BTreeSet<String> {
+    fn representatives(
+        &self,
+        routes: &[(usize, &RouteConfig, Host)],
+        mixed_host_matching: bool,
+    ) -> BTreeSet<String> {
         if let Self::Exact(host) = self {
             return BTreeSet::from([host.clone()]);
         }
@@ -136,7 +144,7 @@ impl Host {
             // A bare DNS label has no wildcard parent.
             parents.insert("");
         }
-        for parent in parents {
+        for &parent in &parents {
             let capacity = if parent.is_empty() {
                 63
             } else {
@@ -153,6 +161,20 @@ impl Host {
                 }
                 if exact.insert(host) {
                     break;
+                }
+            }
+            if mixed_host_matching && !parent.is_empty() {
+                // nginx wildcards also match multiple labels. Probe that part of the
+                // bucket independently of the native single-label wildcard.
+                for index in 0..=exact.len() + parents.len() {
+                    let label = dns_label(index);
+                    if label.len() + 2 > capacity {
+                        break;
+                    }
+                    let suffix = format!("{label}.{parent}");
+                    if !parents.contains(suffix.as_str()) && exact.insert(format!("a.{suffix}")) {
+                        break;
+                    }
                 }
             }
         }
@@ -184,6 +206,8 @@ struct ProtectedScope {
 
 /// Validated policy loaded from a trusted startup input separate from [`Config`].
 pub struct AegisPolicy {
+    protected_paths: Option<crate::signed_policy::paths::PolicyPaths>,
+    verified: Option<PolicyIdentity>,
     mode: PolicyMode,
     require_audit_log: bool,
     require_security_log: bool,
@@ -243,6 +267,9 @@ pub struct PolicyReport {
     pub allowed: bool,
     /// Stable findings in deterministic order.
     pub findings: BTreeSet<PolicyFinding>,
+    /// Signature-verified policy pinned to this evaluation, when enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<Box<PolicyIdentity>>,
 }
 
 impl PolicyReport {
@@ -258,6 +285,7 @@ impl PolicyReport {
 
     pub(crate) fn trace(&self, source: &'static str, generation: u64) {
         tracing::info!(source, generation, mode = ?self.mode, reason = self.decision_code(),
+            verified = ?self.verified,
             findings = self.findings.len(), "Aegis Guard evaluated configuration");
         for finding in &self.findings {
             tracing::warn!(source, generation, scope = ?finding.scope, listener = ?finding.listener,
@@ -290,7 +318,7 @@ impl PolicyReport {
                     endpoint: source,
                     operation: "aegis_policy_check",
                     target: "configuration",
-                    target_id: None,
+                    target_id: self.verified.as_deref().map(PolicyIdentity::audit_label),
                     result: action,
                     reason: self.decision_code(),
                     generation,
@@ -323,6 +351,31 @@ pub struct PolicyDiff {
 }
 
 impl AegisPolicy {
+    pub(crate) fn with_protected_paths(
+        mut self,
+        paths: crate::signed_policy::paths::PolicyPaths,
+    ) -> Self {
+        self.protected_paths = Some(paths);
+        self
+    }
+
+    /// Reject configuration destinations that overlap the file-backed policy or its stores.
+    pub fn validate_destinations(&self, config: &Config) -> Result<(), crate::Error> {
+        if let Some(paths) = &self.protected_paths {
+            paths.validate(config)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_verified_identity(mut self, identity: PolicyIdentity) -> Self {
+        self.verified = Some(identity);
+        self
+    }
+
+    pub(crate) fn verified_identity(&self) -> Option<&PolicyIdentity> {
+        self.verified.as_ref()
+    }
+
     /// Read one bounded TOML policy document. Includes are disallowed.
     pub fn load_file(path: &Path) -> Result<Self, PolicyInputError> {
         if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
@@ -340,7 +393,10 @@ impl AegisPolicy {
         }
         let text = std::str::from_utf8(&contents)
             .map_err(|_| input_error("policy_invalid_encoding", None))?;
-        Self::from_toml_str(text)
+        let policy = Self::from_toml_str(text)?;
+        let protected = crate::signed_policy::paths::PolicyPaths::new(&[path])
+            .map_err(|_| input_error("policy_protected_path_unavailable", None))?;
+        Ok(policy.with_protected_paths(protected))
     }
 
     /// Parse and statically validate a TOML policy without returning input snippets or paths.
@@ -366,6 +422,8 @@ impl AegisPolicy {
             .map(|(index, scope)| compile_scope(scope, index))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
+            protected_paths: None,
+            verified: None,
             mode: doc.mode,
             require_audit_log: doc.require_audit_log,
             require_security_log: doc.require_security_log,
@@ -397,14 +455,14 @@ impl AegisPolicy {
 
     /// Evaluate an already validated, declarative configuration without opening its resources.
     pub fn evaluate(&self, config: &Config) -> PolicyReport {
-        self.evaluate_server(config, false, |_| false, |_| None)
+        self.evaluate_server(config, false, |_| None, |_| None)
     }
 
     pub(crate) fn evaluate_server(
         &self,
         config: &Config,
         custom_handler: bool,
-        has_client_ca_override: impl Fn(&str) -> bool,
+        client_ca_override: impl Fn(&str) -> Option<bool>,
         upstream_roots_override: impl Fn(&str) -> Option<bool>,
     ) -> PolicyReport {
         let mut findings = BTreeSet::new();
@@ -439,7 +497,7 @@ impl AegisPolicy {
                 upstream_roots_override: &upstream_roots_override,
             };
             for (index, scope) in self.scopes.iter().enumerate() {
-                evaluation.scope(scope, index, &has_client_ca_override, &mut findings);
+                evaluation.scope(scope, index, &client_ca_override, &mut findings);
             }
         }
         let allowed = match self.mode {
@@ -450,6 +508,7 @@ impl AegisPolicy {
             PolicyMode::Strict => findings.is_empty(),
         };
         PolicyReport {
+            verified: self.verified.clone().map(Box::new),
             mode: self.mode,
             allowed,
             findings,
@@ -543,7 +602,7 @@ impl Evaluation<'_> {
         &self,
         scope: &ProtectedScope,
         index: usize,
-        has_client_ca_override: &impl Fn(&str) -> bool,
+        client_ca_override: &impl Fn(&str) -> Option<bool>,
         findings: &mut BTreeSet<PolicyFinding>,
     ) {
         let mut found_listener = false;
@@ -558,7 +617,7 @@ impl Evaluation<'_> {
             }
             found_listener = true;
             let mut reasons = BTreeSet::new();
-            self.listener_requirements(scope, listener, has_client_ca_override, &mut reasons);
+            self.listener_requirements(scope, listener, client_ca_override, &mut reasons);
             self.routes(scope, listener, &mut reasons);
             findings.extend(reasons.into_iter().map(|(kind, code)| PolicyFinding {
                 scope: Some(index),
@@ -581,7 +640,7 @@ impl Evaluation<'_> {
         &self,
         scope: &ProtectedScope,
         listener: &ListenerConfig,
-        has_client_ca_override: &impl Fn(&str) -> bool,
+        client_ca_override: &impl Fn(&str) -> Option<bool>,
         reasons: &mut BTreeSet<Reason>,
     ) {
         use FindingKind::{Unknown, Violation};
@@ -601,12 +660,17 @@ impl Evaluation<'_> {
                 reasons.insert((Unknown, "ingress_tls_profile_unknown"));
             }
         }
-        if requirements.require_mtls
-            && (listener.protocol != ListenerProtocol::Https
-                || (listener.client_auth_trust_bundle.is_none()
-                    && !has_client_ca_override(&listener.id)))
-        {
-            reasons.insert((Violation, "ingress_mtls_required"));
+        if requirements.require_mtls {
+            match (listener.protocol, client_ca_override(&listener.id)) {
+                (ListenerProtocol::Https, Some(true)) => {}
+                (ListenerProtocol::Https, Some(false)) => {
+                    reasons.insert((Unknown, "ingress_mtls_verification_undetermined"));
+                }
+                (ListenerProtocol::Https, None) if listener.client_auth_trust_bundle.is_some() => {}
+                _ => {
+                    reasons.insert((Violation, "ingress_mtls_required"));
+                }
+            }
         }
         if scope.allowed_clients.is_some() {
             let fits = self.trusted_proxies.as_ref().ok().and_then(|proxies| {
@@ -624,7 +688,9 @@ impl Evaluation<'_> {
                 }
             }
         }
-        if requirements.require_path_masking && unmasked(self.config.server.access_log.as_ref()) {
+        if requirements.require_path_masking
+            && unmasked(self.config.server.access_log.as_ref(), None)
+        {
             reasons.insert((Violation, "global_access_path_unmasked"));
         }
     }
@@ -650,39 +716,14 @@ impl Evaluation<'_> {
         }
         let mut checked = HashSet::new();
         let mut budget = MAX_MATCH_WORK;
-        let nginx = self.router.is_nginx_listener(&listener.id);
-        let mut hosts = scope.host.representatives(&routes);
-        if nginx && scope.host == Host::Any && routes.iter().any(|(_, _, host)| *host == Host::Any)
-        {
-            // An HTTP/1.0 request without a Host can select its own nginx server.
-            hosts.insert(String::new());
-        }
-        for host in hosts {
-            let applicable: Vec<_> = if nginx {
-                self.router
-                    .nginx_host_routes(&listener.id, &host)
-                    .into_iter()
-                    .flatten()
-                    .map(|compiled| RouteCandidate {
-                        index: compiled.config_index,
-                        config: &self.config.routes[compiled.config_index],
-                        host_rank: 0,
-                        slash_redirect: compiled.nginx_slash_redirect_path(),
-                    })
-                    .collect()
-            } else {
-                routes
-                    .iter()
-                    .filter_map(|(index, route, matcher)| {
-                        matcher.rank(&host).map(|host_rank| RouteCandidate {
-                            index: *index,
-                            config: route,
-                            host_rank,
-                            slash_redirect: None,
-                        })
-                    })
-                    .collect()
-            };
+        for host in route_hosts(
+            &scope.host,
+            &routes,
+            self.router.is_nginx_listener(&listener.id),
+            false,
+        ) {
+            let applicable =
+                route_candidates(self.config, &self.router, &listener.id, &host, &routes);
             let match_cost = applicable.len().max(1);
             let Ok(probes) = path_representatives(
                 &scope.scope,
@@ -744,15 +785,11 @@ impl Evaluation<'_> {
                 Some(true) => {}
             }
         }
-        let global_path_mask = self
-            .config
-            .server
-            .access_log
-            .as_ref()
-            .is_some_and(|log| log.redact_path);
         if requirements.require_path_masking
-            && !global_path_mask
-            && unmasked(route.access_log.as_ref())
+            && unmasked(
+                route.access_log.as_ref(),
+                self.config.server.access_log.as_ref(),
+            )
         {
             reasons.insert((Violation, "route_access_path_unmasked"));
         }
@@ -893,8 +930,10 @@ fn check_auth(route: &RouteConfig, auth: Authentication, reasons: &mut BTreeSet<
     }
 }
 
-fn unmasked(log: Option<&crate::access_log::AccessLogConfig>) -> bool {
+fn unmasked(log: Option<&AccessLogConfig>, global: Option<&AccessLogConfig>) -> bool {
+    // The runtime inherits global redaction even when the global sink is disabled.
     log.is_some_and(|log| log.enabled && !log.redact_path)
+        && !global.is_some_and(|log| log.redact_path)
 }
 
 /// Ordered ACLs and CIDR unions can only change at the start/end of a CIDR interval.
@@ -904,10 +943,17 @@ fn acl_within(
     ceiling: &[IpNet],
     allowed: impl Fn(IpAddr) -> bool,
 ) -> Option<bool> {
+    Some(
+        acl_points(networks.chain(ceiling.iter().copied()))?
+            .all(|ip| !allowed(ip) || ceiling.iter().any(|net| net.contains(ip))),
+    )
+}
+
+fn acl_points(networks: impl Iterator<Item = IpNet>) -> Option<impl Iterator<Item = IpAddr>> {
     let mut v4 = BTreeSet::from([0]);
     let mapped = u128::from(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped());
     let mut v6 = BTreeSet::from([0, mapped, mapped + (1 << 32)]);
-    for (index, net) in networks.chain(ceiling.iter().copied()).enumerate() {
+    for (index, net) in networks.enumerate() {
         if index == MAX_PROBES {
             return None;
         }
@@ -922,7 +968,6 @@ fn acl_within(
             } => bounds(&mut v6, u128::from(network), u128::BITS, prefix_len),
         }
     }
-    let fits = |ip| !allowed(ip) || ceiling.iter().any(|net| net.contains(ip));
     Some(
         v4.into_iter()
             .map(|ip| IpAddr::V4(Ipv4Addr::from(ip)))
@@ -930,8 +975,7 @@ fn acl_within(
                 v6.into_iter()
                     .map(|ip| IpAddr::V6(Ipv6Addr::from(ip)))
                     .filter(|ip| *ip == ip.to_canonical()),
-            )
-            .all(fits),
+            ),
     )
 }
 
@@ -961,6 +1005,53 @@ struct RouteCandidate<'a> {
     config: &'a RouteConfig,
     host_rank: u8,
     slash_redirect: Option<&'a str>,
+}
+
+fn route_hosts(
+    scope: &Host,
+    routes: &[(usize, &RouteConfig, Host)],
+    nginx: bool,
+    mixed_host_matching: bool,
+) -> BTreeSet<String> {
+    let mut hosts = scope.representatives(routes, mixed_host_matching);
+    if nginx && *scope == Host::Any && routes.iter().any(|(_, _, host)| *host == Host::Any) {
+        // An HTTP/1.0 request without a Host can select its own nginx server.
+        hosts.insert(String::new());
+    }
+    hosts
+}
+
+fn route_candidates<'a>(
+    config: &'a Config,
+    router: &'a RouteTable,
+    listener: &str,
+    host: &str,
+    listener_routes: &[(usize, &'a RouteConfig, Host)],
+) -> Vec<RouteCandidate<'a>> {
+    if router.is_nginx_listener(listener) {
+        return router
+            .nginx_host_routes(listener, host)
+            .into_iter()
+            .flatten()
+            .map(|compiled| RouteCandidate {
+                index: compiled.config_index,
+                config: &config.routes[compiled.config_index],
+                host_rank: 0,
+                slash_redirect: compiled.nginx_slash_redirect_path(),
+            })
+            .collect();
+    }
+    listener_routes
+        .iter()
+        .filter_map(|(index, route, matcher)| {
+            matcher.rank(host).map(|host_rank| RouteCandidate {
+                index: *index,
+                config: route,
+                host_rank,
+                slash_redirect: None,
+            })
+        })
+        .collect()
 }
 
 fn path_representatives(

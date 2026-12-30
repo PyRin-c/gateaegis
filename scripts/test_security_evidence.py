@@ -25,7 +25,54 @@ class EvidenceTests(unittest.TestCase):
         by_id = {r["id"]: r["result"] for r in result["requirements"]}
         self.assertEqual(by_id["SEC-007"], "requires-tag-verification")
         self.assertEqual(by_id["SEC-009"], "passed")
-        self.assertEqual(sum(s == "passed" for s in by_id.values()), 8)
+        self.assertEqual(by_id["SEC-010"], "passed")
+        self.assertEqual(by_id["SEC-011"], "passed")
+        self.assertEqual(by_id["SEC-012"], "passed")
+        self.assertEqual(by_id["SEC-013"], "passed")
+        self.assertEqual(sum(s == "passed" for s in by_id.values()), len(self.records) - 1)
+
+    def test_nginx_migration_requires_both_cli_and_runtime_evidence(self):
+        migration = next(item for item in self.records if item["id"] == "SEC-013")
+        for suite in ("nginx_security_cli.rs", "nginx_policy_migration.rs"):
+            with self.subTest(suite=suite):
+                reference = next(ref for ref in migration["tests"] if suite in ref)
+                name = reference.partition("::")[2]
+                log = self.log.replace(f"test {name} ... ok", f"test {name} ... FAILED")
+                result = assess(self.records, log + self.summary, 0, 0)
+                observed = next(item for item in result["requirements"] if item["id"] == "SEC-013")
+                self.assertEqual(observed["result"], "failed")
+                self.assertFalse(result["ci_checks_passed"])
+
+    def test_signed_policy_evidence_requires_the_fleet_refusal_case(self):
+        control = next(row for row in self.records if row["id"] == "SEC-010")
+        full_name = next(ref.partition("::")[2] for ref in control["tests"]
+                         if ref.endswith("signed_fleet_refusal_restores_disk_and_reports_active_policy"))
+        log = self.log.replace(f"test {full_name} ... ok", "")
+        result = assess(self.records, log + self.summary, 0, 0)
+        self.assertFalse(result["ci_checks_passed"])
+        verified = next(row for row in result["requirements"] if row["id"] == "SEC-010")
+        self.assertEqual(verified["result"], "failed")
+
+    def test_preset_requirement_needs_every_mapped_test(self):
+        preset = next(item for item in self.records if item["id"] == "SEC-011")
+        for ref in preset["tests"]:
+            with self.subTest(test=ref):
+                name = ref.partition("::")[2]
+                log = self.log.replace(f"test {name} ... ok", "") + self.summary
+                result = assess(self.records, log, 0, 0)
+                self.assertFalse(result["ci_checks_passed"])
+                self.assertEqual(next(r for r in result["requirements"] if r["id"] == "SEC-011")["result"], "failed")
+
+    def test_audit_lifecycle_requires_cli_and_storage_evidence(self):
+        audit = next(record for record in self.records if record["id"] == "SEC-012")
+        for reference in audit["tests"]:
+            name = reference.partition("::")[2]
+            with self.subTest(test=name):
+                log = self.log.replace(f"test {name} ... ok", "") + self.summary
+                result = assess(self.records, log, 0, 0)
+                self.assertFalse(result["ci_checks_passed"])
+                check = next(row for row in result["requirements"] if row["id"] == "SEC-012")
+                self.assertEqual(check["result"], "failed")
 
     def test_missing_duplicate_ignored_or_different_module_fails(self):
         name = self.names[0]
