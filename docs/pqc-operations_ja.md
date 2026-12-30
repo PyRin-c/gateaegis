@@ -30,3 +30,7 @@ inventory は移行前の記録として使えます。他の 3 コマンドは 
 `--live` は管理 API の集計値を参照します。リロード前の接続も含むため、
 計測期間の前後で差を取ってください。クライアントが提示した方式の計測には
 `enable_ja4` が必要です。未計測のゼロを非対応の根拠にしないでください。
+
+---
+
+[English](pqc-operations.md) | **日本語** · [ドキュメント一覧](README_ja.md) · [本番向けの設定例](../examples/gateaegis.production.toml)

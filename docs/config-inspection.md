@@ -313,3 +313,7 @@ prefix `^~ /` suppresses regex and suffix matching where it is the longest
 prefix. A longer ordinary prefix can still allow regex matching.
 
 Supply `--aegis-policy` to `check` or `config diff` to use the same policy gate as server publication. The JSON diff adds an `aegis_guard` section with both decisions and introduced or resolved findings. The candidate's policy rejection returns exit code 2. Replay expectations still use the ordinary request explanations. [Aegis Guard operations](aegis-guard.md)
+
+---
+
+**English** | [日本語](config-inspection_ja.md) · [Documentation](README.md) · [Compare live nginx responses](nginx-parity.md)

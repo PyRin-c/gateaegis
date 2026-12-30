@@ -158,10 +158,11 @@ jobs:
           set -euo pipefail
           PKG_NAME="gateaegis-${TAG}-${TARGET}"
           STAGE="dist/${PKG_NAME}"
-          mkdir -p "${STAGE}"/{examples,scripts,docs}
+          mkdir -p "${STAGE}"/{assets,examples,scripts,docs}
           cp "target/${TARGET}/release/gateaegis" "${STAGE}/gateaegis"
           chmod 0755 "${STAGE}/gateaegis"
           cp LICENSE crates/gateaegis/LICENSE-webpki-roots README.md README_ja.md "${STAGE}/"
+          cp assets/banner.svg "${STAGE}/assets/"
           cp examples/gateaegis.{quickstart,production,inference,inference-routing,inference-estimated}.toml "${STAGE}/examples/"
           cp examples/inference_kv_adapter.py "${STAGE}/examples/"
           cp scripts/inference_{bench,compare,mock_cluster,scheduling_mock,sse_probe,manifest}.py "${STAGE}/scripts/"
@@ -179,9 +180,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $pkgName = "gateaegis-$env:TAG-$env:TARGET"
           $stage = "dist\$pkgName"
-          New-Item -ItemType Directory -Force -Path "$stage\examples", "$stage\scripts", "$stage\docs" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage\assets", "$stage\examples", "$stage\scripts", "$stage\docs" | Out-Null
           Copy-Item "target\$env:TARGET\release\gateaegis.exe" "$stage\gateaegis.exe"
           Copy-Item LICENSE, crates\gateaegis\LICENSE-webpki-roots, README.md, README_ja.md "$stage\"
+          Copy-Item -LiteralPath assets\banner.svg -Destination "$stage\assets\"
           $examples = 'quickstart', 'production', 'inference', 'inference-routing', 'inference-estimated' |
             ForEach-Object { "examples\gateaegis.$_.toml" }
           Copy-Item -LiteralPath $examples -Destination "$stage\examples\"
@@ -399,7 +401,7 @@ jobs:
               | macOS (Intel) | `x86_64-apple-darwin` | `gateaegis-{tag}-x86_64-apple-darwin.tar.gz` |
               | Windows (`x86_64`, MSVC) | `x86_64-pc-windows-msvc` | `gateaegis-{tag}-x86_64-pc-windows-msvc.zip` |
 
-              Each archive includes `gateaegis` (`gateaegis.exe` on Windows), `LICENSE`, `LICENSE-webpki-roots`, `README.md`, `README_ja.md`, and `examples/gateaegis.{{quickstart,production}}.toml`.
+              Each archive includes `gateaegis` (`gateaegis.exe` on Windows), `LICENSE`, `LICENSE-webpki-roots`, `README.md`, `README_ja.md`, `assets/banner.svg`, and `examples/gateaegis.{{quickstart,production}}.toml`.
 
               Each archive has a matching `.cdx.json` Cargo dependency inventory. See the
               [verification guide](https://github.com/PyRin-c/gateaegis/blob/{tag}/docs/security/release-verification.md)

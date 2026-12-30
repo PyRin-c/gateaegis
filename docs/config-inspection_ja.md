@@ -246,3 +246,7 @@ timeout_ms = 5000
 `check` と `config diff` は重複する条件を検出します。また、優先 prefix の
 `^~ /` が最長一致のときには正規表現や suffix の判定が省略されることを警告します。
 より長い通常の prefix に一致すれば正規表現が評価される場合もあります。
+
+---
+
+[English](config-inspection.md) | **日本語** · [ドキュメント一覧](README_ja.md) · [実応答比較](nginx-parity_ja.md)

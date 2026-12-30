@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="960" height="280" viewBox="0 0 960 280" role="img" aria-labelledby="title description">
+  <title id="title">GateAegis</title>
+  <desc id="description">A shield enclosing three circuit paths. A pure Rust web server, reverse proxy and load balancer.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2="1">
+      <stop stop-color="#040c1b"/>
+      <stop offset=".52" stop-color="#091329"/>
+      <stop offset="1" stop-color="#100d24"/>
+    </linearGradient>
+    <linearGradient id="spectrum">
+      <stop stop-color="#04f1fa"/>
+      <stop offset=".32" stop-color="#28baff"/>
+      <stop offset=".62" stop-color="#7488ff"/>
+      <stop offset="1" stop-color="#d382ff"/>
+    </linearGradient>
+    <linearGradient id="circuit" gradientUnits="userSpaceOnUse" x1="200" y1="520" x2="1070" y2="675">
+      <stop stop-color="#00f6fa"/>
+      <stop offset=".28" stop-color="#00cbfc"/>
+      <stop offset=".53" stop-color="#2384fb"/>
+      <stop offset=".78" stop-color="#795ffa"/>
+      <stop offset="1" stop-color="#b567fd"/>
+    </linearGradient>
+    <radialGradient id="wash">
+      <stop stop-color="#375fce" stop-opacity=".21"/>
+      <stop offset="1" stop-color="#375fce" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1" fill="#759ce8" opacity=".16"/>
+    </pattern>
+    <pattern id="lines" width="1" height="4" patternUnits="userSpaceOnUse">
+      <path d="M0 .5H1" stroke="#03091d" opacity=".095"/>
+    </pattern>
+    <filter id="glow" x="-15%" y="-45%" width="130%" height="190%">
+      <feGaussianBlur stdDeviation="5"/>
+    </filter>
+
+    <!-- Shield and circuit in the coordinate system of gateaegis.png. -->
+    <g id="shield" fill="url(#circuit)">
+      <path fill-rule="evenodd" d="M627 71Q446 160 238 168L137 271C119 685 246 1009 627 1192C1008 1009 1135 685 1117 271L1016 168Q808 160 627 71Z
+        M627 150Q455 229 267 238L202 304C190 681 301 943 627 1113C953 943 1064 681 1052 304L987 238Q799 229 627 150Z"/>
+      <path d="M627 226L769 369L714 423L872 581V751H822V603L678 460L652 486V851H602V486L576 460L432 603V751H382V581L540 423L485 369Z"/>
+      <circle cx="406" cy="751" r="64"/>
+      <circle cx="627" cy="851" r="64"/>
+      <circle cx="848" cy="751" r="64"/>
+    </g>
+
+    <!-- Block lettering keeps the terminal wordmark independent of installed fonts. -->
+    <path id="G" d="M1 0H8V2H2V8H6V6H4V4H8V9H7V10H1V9H0V1H1Z"/>
+    <path id="A" d="M0 10V1H1V0H7V1H8V10H6V6H2V10ZM2 2V4H6V2Z"/>
+    <path id="T" d="M0 0H8V2H5V10H3V2H0Z"/>
+    <path id="E" d="M0 0H7V2H2V4H6V6H2V8H7V10H0Z"/>
+    <path id="I" d="M0 0H6V2H4V8H6V10H0V8H2V2H0Z"/>
+    <path id="S" d="M1 0H8V2H2V4H7V5H8V9H7V10H0V8H6V6H1V5H0V1H1Z"/>
+    <clipPath id="letters" transform="scale(8 8.4)">
+      <use xlink:href="#G"/>
+      <use xlink:href="#A" x="9.5"/>
+      <use xlink:href="#T" x="19"/>
+      <use xlink:href="#E" x="28.5"/>
+      <use xlink:href="#A" x="37"/>
+      <use xlink:href="#E" x="46.5"/>
+      <use xlink:href="#G" x="55"/>
+      <use xlink:href="#I" x="64.5"/>
+      <use xlink:href="#S" x="72"/>
+    </clipPath>
+    <rect id="word" width="640" height="84" fill="url(#spectrum)" clip-path="url(#letters)"/>
+    <g id="traces" fill="none" stroke-width="1.2">
+      <path d="M0 85H28L48 105H67M0 117H53M0 149H28L48 129H67" opacity=".48"/>
+      <circle cx="70" cy="105" r="3"/>
+      <circle cx="56" cy="117" r="3"/>
+      <circle cx="70" cy="129" r="3"/>
+    </g>
+    <style>
+      text { font-family: "Cascadia Mono", Consolas, "Liberation Mono", monospace; text-anchor: middle }
+      .compact { display: none }
+      @media (max-width: 600px) {
+        .wide { display: none }
+        .compact { display: inline }
+        #hero { transform: translateY(15px) }
+      }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="958" height="278" rx="17" fill="url(#background)" stroke="url(#spectrum)" stroke-width="1.6"/>
+  <rect x="3" y="36" width="954" height="239" rx="14" fill="url(#grid)"/>
+  <ellipse cx="480" cy="124" rx="470" ry="123" fill="url(#wash)"/>
+  <path d="M2 36H958" stroke="#263154"/>
+  <circle cx="26" cy="19" r="5" fill="#ff605c"/>
+  <circle cx="46" cy="19" r="5" fill="#ffbf44"/>
+  <circle cx="66" cy="19" r="5" fill="#30cb65"/>
+  <text class="wide" x="480" y="23" font-size="12" fill="#a0adcc" letter-spacing=".5"><tspan fill="#22d3ee">$ </tspan>gateaegis run --config gateaegis.toml</text>
+
+  <g id="hero">
+    <use xlink:href="#traces" stroke="#1bd8ff" opacity=".54"/>
+    <use xlink:href="#traces" transform="translate(960 0) scale(-1 1)" stroke="#c785ff" opacity=".54"/>
+    <use xlink:href="#shield" transform="translate(76 43) scale(.116)"/>
+    <g transform="translate(232 71)">
+      <use xlink:href="#word" filter="url(#glow)" opacity=".54"/>
+      <use xlink:href="#word" x="4" y="5" opacity=".32"/>
+      <use xlink:href="#word" x="2" y="2.5" opacity=".52"/>
+      <use xlink:href="#word"/>
+      <rect width="640" height="84" clip-path="url(#letters)" fill="url(#lines)"/>
+    </g>
+  </g>
+
+  <g class="wide">
+    <rect x="92" y="191" width="776" height="1" fill="url(#spectrum)" opacity=".5"/>
+    <text x="480" y="217" font-size="18" font-weight="bold" letter-spacing="1.8" fill="#edf5ff">WEB SERVER <tspan fill="#46cfff">/</tspan> REVERSE PROXY <tspan fill="#a197ff">/</tspan> LOAD BALANCER</text>
+    <g font-weight="bold" font-size="13">
+      <g fill="#0b142a" stroke-opacity=".65">
+        <rect x="89" y="232" width="124" height="28" rx="14" stroke="#05cee7"/>
+        <rect x="227" y="232" width="161" height="28" rx="14" stroke="#38bdf8"/>
+        <rect x="402" y="232" width="161" height="28" rx="14" stroke="#818cf8"/>
+        <rect x="577" y="232" width="139" height="28" rx="14" stroke="#a084ff"/>
+        <rect x="730" y="232" width="141" height="28" rx="14" stroke="#cd83ff"/>
+      </g>
+      <text x="151" y="250.5" fill="#30eafa">Pure Rust</text>
+      <text x="307.5" y="250.5" fill="#61cdff">HTTP/3 + QUIC</text>
+      <text x="482.5" y="250.5" fill="#a1b8ff">TLS 1.3 + PQC</text>
+      <text x="646.5" y="250.5" fill="#bda6ff">HTTP Cache</text>
+      <text x="800.5" y="250.5" fill="#dd99ff">Apache-2.0</text>
+    </g>
+  </g>
+  <text class="compact" x="480" y="243" font-weight="bold" font-size="30" fill="#e0edff">Rust Web Server <tspan fill="#67bdff">/</tspan> Reverse Proxy</text>
+</svg>
