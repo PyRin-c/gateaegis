@@ -1,0 +1,47 @@
+[server]
+graceful_shutdown_timeout_ms = 250
+
+[[listeners]]
+id = "parity"
+bind = "127.0.0.1:@GATEAEGIS_PORT@"
+protocol = "http"
+
+[[upstreams]]
+id = "blue"
+http_version = "h1"
+allowed_cidrs = ["127.0.0.1/32"]
+endpoints = [{ addr = "127.0.0.1:@BLUE_PORT@" }]
+
+[[upstreams]]
+id = "green"
+http_version = "h1"
+allowed_cidrs = ["127.0.0.1/32"]
+endpoints = [{ addr = "127.0.0.1:@GREEN_PORT@" }]
+
+[[routes]]
+id = "blue"
+listener = "parity"
+host = "parity.test"
+path_prefix = "/blue"
+strip_prefix = "/blue"
+access_rules = [{ action = "allow", cidr = "127.0.0.1/32" }, { action = "deny", cidr = "all" }]
+action = { type = "proxy", upstream = "blue" }
+
+[[routes]]
+id = "green"
+listener = "parity"
+host = "parity.test"
+path_prefix = "/green"
+strip_prefix = "/green"
+action = { type = "proxy", upstream = "green" }
+[routes.auth_basic]
+realm = "Synthetic parity"
+users = { fixture = "plain:parity" }
+
+[[routes]]
+id = "acl-denied"
+listener = "parity"
+host = "parity.test"
+path_exact = "/denied"
+access_rules = [{ action = "deny", cidr = "all" }]
+action = { type = "proxy", upstream = "blue" }

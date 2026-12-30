@@ -396,3 +396,23 @@ tests = [
 evidence = "cargo test --workspace --all-targets --locked"
 scope = "Synthetic local configuration and authenticated loopback Admin. The comparison covers bytes of a single TOML file and excludes separately provisioned assets and live upstream mutations. Controller decisions depend on receipts visible in the operator-controlled store."
 verification = "cargo-tests"
+
+[[requirements]]
+id = "SEC-015"
+title = "Live nginx migration cutover evidence"
+status = "implemented"
+control = "Compare equivalent synthetic requests over distinct fixed loopback listeners with bounded deadlines and data. Independent access, response and upstream expectations and Policy B HTTPS verification block cutover on missing or divergent evidence. Reports expose only fixed diagnostics and case positions."
+implementation = [
+  "crates/gateaegis/src/migration_parity.rs",
+  "crates/gateaegis/src/migration_parity/cases.rs",
+  "crates/gateaegis/src/migration_parity/probe.rs",
+]
+tests = [
+  "crates/gateaegis/tests/nginx_parity_cli.rs::nginx_parity_live_proxy_acl_auth_and_candidate_handoff",
+  "crates/gateaegis/tests/nginx_parity_cli.rs::nginx_parity_reports_masked_body_header_and_upstream_differences",
+  "crates/gateaegis/tests/nginx_parity_cli.rs::nginx_parity_blocks_incomplete_observations_and_invalid_input",
+  "crates/gateaegis/tests/nginx_parity_cli.rs::nginx_parity_verifies_tls_trust_sni_and_negotiation",
+]
+evidence = "cargo test --workspace --all-targets --locked"
+scope = "Synthetic loopback HTTP/1.1 and Policy B server-authenticated HTTPS, including live GateAegis listeners and bounded fixtures. The version-specific nginx comparison is available through a separate local rehearsal."
+verification = "cargo-tests"

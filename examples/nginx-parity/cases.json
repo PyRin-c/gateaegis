@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "method": "POST",
+      "host": "parity.test",
+      "path": "/blue/item",
+      "query": "fixture=one&fixture=two",
+      "headers": [{"name": "x-parity-input", "values": ["blue"]}],
+      "body": "synthetic request",
+      "expect": {
+        "status": 200,
+        "access": "acl_allowed",
+        "upstream": {"mode": "echo", "backend": "blue", "uri": "/item?fixture=one&fixture=two"},
+        "body": "synthetic response",
+        "headers": [
+          {"name": "content-type", "values": ["text/plain"]},
+          {"name": "cache-control", "values": ["no-store"]},
+          {"name": "x-parity-output", "values": ["first", "second"]}
+        ]
+      },
+      "allowances": ["generated_date", "server_identification"]
+    },
+    {
+      "method": "GET",
+      "host": "parity.test",
+      "path": "/green/item",
+      "authorization": "Basic Zml4dHVyZTpwYXJpdHk=",
+      "expect": {
+        "status": 200,
+        "access": "authentication_allowed",
+        "upstream": {"mode": "echo", "backend": "green", "uri": "/item"},
+        "body": "synthetic response"
+      },
+      "allowances": ["generated_date", "server_identification"]
+    },
+    {
+      "method": "GET",
+      "host": "parity.test",
+      "path": "/green/item",
+      "expect": {
+        "status": 401,
+        "access": "authentication_required",
+        "upstream": {"mode": "none"},
+        "headers": [{"name": "www-authenticate", "values": ["Basic realm=\"Synthetic parity\", charset=\"UTF-8\""]}]
+      },
+      "allowances": ["generated_date", "server_identification"]
+    },
+    {
+      "method": "GET",
+      "host": "parity.test",
+      "path": "/denied",
+      "expect": {
+        "status": 403,
+        "access": "acl_denied",
+        "upstream": {"mode": "none"}
+      },
+      "allowances": ["generated_date", "server_identification"]
+    }
+  ]
+}
