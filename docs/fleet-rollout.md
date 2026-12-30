@@ -34,6 +34,18 @@ starting the next. The watcher checks local preflight, atomically replaces
 the file, asks the Admin API to verify the running instance, generation and
 configuration as well as the candidate bytes under its reload lock, and observes
 health for two seconds by default.
+
+Keep all watchers running and synchronize watcher and controller clocks. The
+controller checks completed waves while waiting, before issuing later targets
+and immediately before commit. A reported probe failure on a confirmed canary
+stops the rollout and requests rollback of issued nodes if integrity permits.
+An expired or missing confirmation suspends further rollout and automatic
+rollback. Restore observation, verify health and reissue `fleet rollback` for
+the unfinished revision. A new plan also requires fresh success for previously
+issued nodes retained from the last release. The controller can only react
+to observations delivered to the store or to their expiry. Already issued
+work may still be in flight. See [receipt freshness](fleet-integrity.md#observe-and-recover).
+
 The optional probe sends plaintext HTTP/1.1 `GET /healthz` to a loopback
 listener. `--probe-host` names the expected virtual host and defaults to
 `localhost`. Configure an explicit `/healthz` route for that host and return

@@ -385,6 +385,7 @@ implementation = [
 ]
 tests = [
   "crates/gateaegis/tests/fleet_integrity_cli.rs::cli_observes_applied_toml_and_refuses_stale_instance_without_public_fingerprint",
+  "crates/gateaegis/tests/fleet_integrity_cli.rs::fleet_status_expires_stopped_watchers_and_recovers_after_reobservation",
   "crates/gateaegis/tests/fleet_integrity_cli.rs::include_and_programmatic_generations_have_no_single_toml_identity",
   "crates/gateaegis/tests/fleet_integrity_cli/legacy.rs::legacy::mixed_fleet_cli_requires_legacy_opt_ins_and_keeps_unverified_status",
   "crates/gateaegis-core/src/audit_log.rs::audit_log::tests::local_reload_audit_distinguishes_rejection_from_failed_completion",
@@ -393,6 +394,9 @@ tests = [
   "crates/gateaegis-core/src/audit_log.rs::audit_log::tests::audited_memory_reload_cancelled_during_intent_does_not_publish",
   "crates/gateaegis/tests/audit_delivery_cli.rs::fleet_drift_is_held_and_its_sealed_audit_is_delivered",
   "crates/gateaegis/src/fleet.rs::fleet::tests::controller_halts_on_canary_drift_during_later_wave_and_before_next_revision",
+  "crates/gateaegis/src/fleet.rs::fleet::tests::late_canary_probe_failure_rolls_back_issued_nodes_before_next_wave",
+  "crates/gateaegis/src/fleet.rs::fleet::tests::expired_canary_holds_later_waves_and_requires_a_new_observation",
+  "crates/gateaegis/src/fleet.rs::fleet::tests::lost_observation_takes_priority_over_readiness_rollback",
   "crates/gateaegis/src/fleet.rs::fleet::tests::controller_distinguishes_legacy_receipts_from_verified_matches",
   "crates/gateaegis/src/fleet.rs::fleet::tests::interrupted_switch_keeps_staged_compensation_but_stops_on_disk_only_restore",
   "crates/gateaegis/src/fleet.rs::fleet::tests::interrupted_rollback_resumes_staging_and_lost_reply_but_refuses_disk_drift",
@@ -403,7 +407,7 @@ tests = [
   "crates/gateaegis/src/fleet_signed_policy_tests.rs::fleet::signed_policy_tests::signed_fleet_canary_rolls_back_after_later_node_refuses",
 ]
 evidence = "cargo test --workspace --all-targets --locked"
-scope = "Synthetic local configuration and authenticated loopback Admin. The comparison covers bytes of a single TOML file and excludes separately provisioned assets and live upstream mutations. Controller decisions depend on receipts visible in the operator-controlled store."
+scope = "Synthetic local configuration, authenticated loopback Admin and readiness probes. The comparison covers bytes of a single TOML file and excludes separately provisioned assets and live upstream mutations. Controller decisions depend on visible receipts and synchronized clocks. Tests cover late canary rejection, expired observations and renewal."
 verification = "cargo-tests"
 
 [[requirements]]

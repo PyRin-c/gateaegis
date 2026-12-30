@@ -171,6 +171,110 @@ async fn cli_observes_applied_toml_and_refuses_stale_instance_without_public_fin
 }
 
 #[tokio::test]
+async fn fleet_status_expires_stopped_watchers_and_recovers_after_reobservation() -> io::Result<()>
+{
+    use serde_json::Value;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let store = root.join("store");
+    fs::create_dir(&store)?;
+    let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let config = node_toml(root, "127.0.0.1:0".parse().expect("loopback"), address);
+    let path = root.join("edge.toml");
+    fs::write(&path, &config)?;
+    fs::write(
+        root.join("candidate.toml"),
+        config.replace("body='ready'", "body='next'"),
+    )?;
+    for revision in [1, 2] {
+        fs::write(
+            root.join(format!("{revision}.toml")),
+            format!(
+                "revision={revision}\ncanaries=1\nbatch=1\ntimeout_seconds=8\n\
+             [[nodes]]\nid='edge'\ncandidate='candidate.toml'\n"
+            ),
+        )?;
+    }
+    let mut gateway = Gateway::start(&path)?;
+    gateway.observe(&admin_client(&config)?).await?;
+    let fleet = |op: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gateaegis"));
+        cmd.current_dir(root)
+            .args(["fleet", op, "--store", "store"])
+            .stdin(Stdio::null());
+        cmd
+    };
+    let watch = || {
+        let mut cmd = fleet("watch");
+        cmd.args([
+            "--config",
+            "edge.toml",
+            "--node",
+            "edge",
+            "--healthy-seconds",
+            "0",
+        ]);
+        cmd
+    };
+    let status = || -> io::Result<Value> {
+        let result = fleet("status").output()?;
+        assert!(result.status.success());
+        Ok(serde_json::from_slice(&result.stdout)?)
+    };
+    let deploy = |plan: &str| -> io::Result<bool> {
+        Ok(fleet("deploy")
+            .args(["--plan", plan])
+            .output()?
+            .status
+            .success())
+    };
+    let watcher = Gateway(watch().stderr(Stdio::null()).spawn()?);
+    assert!(deploy("1.toml")?);
+    let first = status()?;
+    assert_eq!(first["freshness"], "fresh");
+    assert_eq!(first["accepted"], true);
+    let initial = first["receipt"]["observed_at_ms"]
+        .as_u64()
+        .expect("timestamp");
+    assert_eq!(first["expires_at_ms"], initial + 5_000);
+    let ack = store.join("ack-edge.json");
+    // The acknowledgement must advance even if the generation never changes.
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let receipt: Value = serde_json::from_slice(&fs::read(&ack)?)?;
+            if receipt["observed_at_ms"].as_u64() > Some(initial) {
+                assert_eq!(receipt["generation"], first["receipt"]["generation"]);
+                return Ok::<_, io::Error>(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    drop(watcher);
+    let mut receipt = first["receipt"].clone();
+    for (time, label) in [
+        (Some(1), "stale"),
+        (Some(u64::MAX), "clock_skew"),
+        (None, "unknown"),
+    ] {
+        receipt["observed_at_ms"] = Value::from(time);
+        fs::write(&ack, serde_json::to_vec(&receipt)?)?;
+        let row = status()?;
+        assert_eq!(row["freshness"], label);
+        assert_eq!(row["receipt"]["ok"], true);
+        assert_eq!(row["accepted"], false);
+        assert!(!deploy("2.toml")?);
+        assert!(!store.join("v2").exists());
+    }
+    fs::remove_file(&ack)?;
+    assert_eq!(status()?["freshness"], "missing");
+    assert!(!deploy("2.toml")?);
+    assert!(watch().arg("--once").output()?.status.success());
+    assert_eq!(status()?["accepted"], true);
+    Ok(())
+}
+
+#[tokio::test]
 async fn include_and_programmatic_generations_have_no_single_toml_identity() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let admin_listener = TcpListener::bind("127.0.0.1:0")?;

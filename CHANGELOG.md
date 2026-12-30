@@ -34,6 +34,7 @@ All notable changes to **GateAegis** are documented in this file.
   - Direct Rust struct literals must now supply the new fields (`CacheConfig` does not implement `Default` — add `read_while_writer: true` and `l2_write_policy: CacheL2WritePolicy::Always`; `UpstreamRuntimeSpec` added `http2: Http2TuningConfig::default()`; `HierarchicalCacheSpec`, `ListenerConfig`, and `UpstreamConfig` implement `Default` so `..HierarchicalCacheSpec::default()` / `..ListenerConfig::default()` / `..UpstreamConfig::default()` remain valid).
 
 ### Fixed
+- Fleet rechecks prior waves through commit and requests rollback on late readiness failures when integrity permits. Watchers renew timestamped receipts. Expired observations block progress and clear current acceptance. [Rollout and upgrade guidance](docs/fleet-integrity.md)
 - Preserve the outcome and generation of audited local reloads when a journal write fails. [Fleet integration guide](docs/fleet-integrity.md)
 - Compare complete nginx and GateAegis responses across transfer framing and use the same diagnostic codes in text and JSON. [nginx parity guide](docs/nginx-parity.md)
 - Retry live checkpoint contention, clear recovered spool pressure, refresh credentials between delivery polls, and finish active receipts on shutdown. [Audit delivery guide](docs/audit-delivery.md)

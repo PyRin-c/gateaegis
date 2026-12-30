@@ -19,7 +19,7 @@
 | SEC-011 | Aegis Guard deployment presets | Five generated pairs, SNI and tenant validation, redacted change counts, encrypted-key preflight, no-clobber output, loopback ACLs, and audit verification |
 | SEC-012 | Long-term audit integrity and recovery | Segment continuity, live checkpoint verification, independent checkpoints, verified retention and restore, key-history redaction, and Fleet recovery after a confirmed audit refusal. [Operations](../audit-lifecycle.md) |
 | SEC-013 | nginx migration security | Policy decisions on the serialized candidate, source and destination retention, effective protection diff, redacted output, and loopback publication and path-masking parity |
-| SEC-014 | Fleet running configuration integrity | Authenticated source and generation checks, signed policy binding, drift holds on rollout and rollback, and a live managed audit handoff. [Fleet integrity](../fleet-integrity.md) |
+| SEC-014 | Fleet running configuration integrity | Authenticated source and generation checks, signed policy binding, drift holds, late canary failure and rollback, heartbeat expiry and renewal, and a live managed audit handoff. [Fleet integrity](../fleet-integrity.md) |
 | SEC-015 | Live nginx migration cutover evidence | Bounded loopback HTTP/1.1 and Policy B HTTPS comparisons, independently declared expectations, and masked cutover findings. [Live comparison](../nginx-parity.md) |
 | SEC-016 | Independent managed audit delivery | Verified sealed history, durable retries and incident state, and delivery of Fleet reload and drift evidence to storage and a loopback HTTPS receiver. [External delivery](../audit-delivery.md) |
 

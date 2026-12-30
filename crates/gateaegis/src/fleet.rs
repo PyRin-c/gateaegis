@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Subcommand;
 use gateaegis_core::admin::{ActiveConfigPrecondition, config_digest as digest};
@@ -24,6 +24,10 @@ use tokio::time::{Instant, sleep, timeout};
 
 const TICK: Duration = Duration::from_millis(250);
 const REOBSERVE: Duration = Duration::from_secs(2);
+// Allow for a probe deadline and ordinary IPC/scheduling latency in addition
+// to the watcher's observation window. All hosts must have synchronized clocks.
+const OBSERVATION_GRACE: Duration = Duration::from_secs(3);
+const CLOCK_TOLERANCE_MS: u64 = 1_000;
 const PROBE_MAX_BYTES: u64 = 16 * 1024;
 const POLICY_PINNED_DIGEST: &str = "policy:";
 const INTEGRITY_PINNED_DIGEST: &str = "integrity:";
@@ -54,7 +58,7 @@ pub(super) enum Action {
         #[arg(long)]
         allow_legacy_receipts: bool,
     },
-    /// Show per-node desired and acknowledged versions.
+    /// Show per-node desired versions, receipt freshness and current acceptance.
     Status {
         #[arg(long)]
         store: PathBuf,
@@ -202,6 +206,28 @@ struct Receipt {
     integrity: Integrity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     observed_instance: Option<String>,
+    // Written atomically with the result, only after reconciliation finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_at_ms: Option<u64>,
+    #[serde(default)]
+    healthy_seconds: u32,
+}
+
+fn now_ms() -> io::Result<u64> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    u64::try_from(elapsed.as_millis()).map_err(io::Error::other)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Freshness {
+    Missing,
+    Unknown,
+    ClockSkew,
+    Stale,
+    Fresh,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -260,6 +286,36 @@ fn integrity_stop(error: &io::Error) -> Option<IntegrityStop> {
 }
 
 impl Receipt {
+    fn expires_at_ms(&self) -> Option<u64> {
+        let ttl = REOBSERVE + OBSERVATION_GRACE + Duration::from_secs(self.healthy_seconds.into());
+        self.observed_at_ms?.checked_add(ttl.as_secs() * 1_000)
+    }
+
+    fn freshness(&self, now: u64) -> Freshness {
+        match (self.observed_at_ms, self.expires_at_ms()) {
+            (None, _) => Freshness::Unknown,
+            (Some(at), _) if at > now.saturating_add(CLOCK_TOLERANCE_MS) => Freshness::ClockSkew,
+            (_, Some(expiry)) if now < expiry => Freshness::Fresh,
+            _ => Freshness::Stale,
+        }
+    }
+
+    fn require_observation(&self, id: &str, allow_legacy: bool) -> io::Result<()> {
+        if let Some(stop) = self.hold(allow_legacy) {
+            return Err(stop.into());
+        }
+        let freshness = self.freshness(now_ms()?);
+        let untimed_legacy = freshness == Freshness::Unknown
+            && allow_legacy
+            && !self.target.requires_integrity()
+            && self.integrity == Integrity::Unavailable;
+        if freshness != Freshness::Fresh && !untimed_legacy {
+            eprintln!("node {id} has no fresh observation ({freshness:?})");
+            return Err(IntegrityStop::Unavailable.into());
+        }
+        Ok(())
+    }
+
     fn hold(&self, allow_legacy: bool) -> Option<IntegrityStop> {
         match (self.integrity, self.reason.as_deref()) {
             (Integrity::Mismatch, _) => Some(IntegrityStop::Mismatch),
@@ -454,29 +510,17 @@ fn sidecar(cfg: &Path, suffix: &str) -> PathBuf {
 async fn wait_for_nodes(
     store: &Path,
     targets: &[(String, Target)],
+    confirmed: &[(String, Target)],
     seconds: u32,
     monitored: &[String],
     allow_legacy: bool,
 ) -> io::Result<()> {
     let until = Instant::now() + Duration::from_secs(seconds.into());
+    let mut acknowledged = HashSet::new();
     loop {
         check_integrity_holds(store, monitored, allow_legacy)?;
-        let mut pending = false;
-        for (id, target) in targets {
-            let receipt: Option<Receipt> = optional(&ack(store, id))?;
-            match receipt {
-                Some(r) if r.target == *target => {
-                    if let Some(stop) = r.hold(allow_legacy) {
-                        return Err(stop.into());
-                    }
-                    if !r.ok {
-                        return Err(invalid("node rejected deployment"));
-                    }
-                }
-                _ => pending = true,
-            }
-        }
-        if !pending {
+        check_receipts(store, confirmed, targets, &mut acknowledged, allow_legacy)?;
+        if acknowledged.len() == targets.len() {
             return Ok(());
         }
         if Instant::now() >= until {
@@ -484,6 +528,50 @@ async fn wait_for_nodes(
         }
         sleep(TICK).await;
     }
+}
+
+fn check_confirmed(
+    store: &Path,
+    confirmed: &[(String, Target)],
+    allow_legacy: bool,
+) -> io::Result<()> {
+    check_receipts(store, confirmed, &[], &mut HashSet::new(), allow_legacy)
+}
+
+// A readiness rejection requests rollback, but loss of confirmation must
+// suspend it. Inspect both earlier waves and this wave before deciding.
+fn check_receipts(
+    store: &Path,
+    confirmed: &[(String, Target)],
+    wave: &[(String, Target)],
+    acknowledged: &mut HashSet<usize>,
+    allow_legacy: bool,
+) -> io::Result<()> {
+    let mut rejection = None;
+    for (index, (id, target)) in confirmed.iter().chain(wave).enumerate() {
+        let in_wave = index >= confirmed.len();
+        let Some(receipt) = optional::<Receipt>(&ack(store, id))?.filter(|r| r.target == *target)
+        else {
+            // Only a newly issued target can still be awaiting its first reply.
+            if in_wave && !acknowledged.contains(&index) {
+                continue;
+            }
+            eprintln!("node {id} lost its matching receipt");
+            return Err(IntegrityStop::Unavailable.into());
+        };
+        receipt.require_observation(id, allow_legacy)?;
+        if !receipt.ok {
+            let reason = if receipt.reason.as_deref() == Some("readiness_failed") {
+                "failed readiness"
+            } else {
+                "rejected deployment"
+            };
+            rejection.get_or_insert_with(|| io::Error::other(format!("node {id} {reason}")));
+        } else if in_wave {
+            acknowledged.insert(index);
+        }
+    }
+    rejection.map_or(Ok(()), Err)
 }
 
 fn check_integrity_holds(store: &Path, nodes: &[String], allow_legacy: bool) -> io::Result<()> {
@@ -546,6 +634,7 @@ async fn rollback(
     wait_for_nodes(
         store,
         &targets,
+        &[],
         release.timeout_seconds,
         monitored,
         allow_legacy,
@@ -632,22 +721,43 @@ fn stage_release_inputs(
     Ok(targets)
 }
 
+fn previous_nodes(store: &Path, plan: &Plan, allow_legacy: bool) -> io::Result<Vec<String>> {
+    let Some(prev) = optional::<Release>(&current(store))? else {
+        return Ok(Vec::new());
+    };
+    check_integrity_holds(store, &prev.nodes, allow_legacy)?;
+    if plan.revision <= prev.revision {
+        return Err(invalid("revision must increase"));
+    }
+    if matches!(prev.phase, Phase::Deploying | Phase::Reverting) {
+        return Err(invalid(
+            "complete rollback of the unfinished revision first",
+        ));
+    }
+    // Do not start a new deployment on the strength of a dead watcher's
+    // last success. Retired nodes need not keep sending heartbeats.
+    let planned: HashSet<_> = plan.nodes.iter().map(|n| &n.id).collect();
+    let issued = prev
+        .nodes
+        .get(..prev.issued)
+        .ok_or_else(|| invalid("invalid release manifest"))?;
+    let mut previous = Vec::new();
+    for id in issued.iter().filter(|id| planned.contains(id)) {
+        let target = optional::<Target>(&desired(store, id))?
+            .filter(|t| {
+                t.revision == prev.revision && t.rollback == (prev.phase == Phase::Reverted)
+            })
+            .ok_or(IntegrityStop::Unavailable)?;
+        previous.push((id.clone(), target));
+    }
+    check_confirmed(store, &previous, allow_legacy)?;
+    Ok(prev.nodes)
+}
+
 async fn deploy(store: &Path, path: &Path, allow_legacy: bool) -> io::Result<()> {
     let _lock = lock(store.join("controller.lock"))?;
     let plan = read_plan(path)?;
-    let mut monitored = vec![];
-    if let Some(prev) = optional::<Release>(&current(store))? {
-        check_integrity_holds(store, &prev.nodes, allow_legacy)?;
-        if plan.revision <= prev.revision {
-            return Err(invalid("revision must increase"));
-        }
-        if matches!(prev.phase, Phase::Deploying | Phase::Reverting) {
-            return Err(invalid(
-                "complete rollback of the unfinished revision first",
-            ));
-        }
-        monitored = prev.nodes;
-    }
+    let mut monitored = previous_nodes(store, &plan, allow_legacy)?;
     monitored.extend(plan.nodes.iter().map(|node| node.id.clone()));
     monitored.sort_unstable();
     monitored.dedup();
@@ -673,15 +783,33 @@ async fn deploy(store: &Path, path: &Path, allow_legacy: bool) -> io::Result<()>
     save(&current(store), &release)?;
     let (canaries, rest) = targets.split_at(plan.canaries);
     for wave in std::iter::once(canaries).chain(rest.chunks(plan.batch)) {
+        let confirmed = &targets[..release.issued];
         let result = async {
             check_integrity_holds(store, &monitored, allow_legacy)?;
+            check_confirmed(store, confirmed, allow_legacy)?;
             release.issued += wave.len();
             save(&current(store), &release)?;
             for (id, t) in wave {
                 check_integrity_holds(store, &monitored, allow_legacy)?;
+                check_confirmed(store, confirmed, allow_legacy)?;
                 save(&desired(store, id), t)?;
             }
-            wait_for_nodes(store, wave, plan.timeout_seconds, &monitored, allow_legacy).await
+            wait_for_nodes(
+                store,
+                wave,
+                confirmed,
+                plan.timeout_seconds,
+                &monitored,
+                allow_legacy,
+            )
+            .await?;
+            // Include the last wave in the final check, and handle a late
+            // readiness failure through the same compensation path.
+            if release.issued == targets.len() {
+                check_integrity_holds(store, &monitored, allow_legacy)?;
+                check_confirmed(store, &targets, allow_legacy)?;
+            }
+            Ok::<_, io::Error>(())
         }
         .await;
         if let Err(e) = result {
@@ -693,15 +821,16 @@ async fn deploy(store: &Path, path: &Path, allow_legacy: bool) -> io::Result<()>
             rollback(store, &release, &monitored, allow_legacy).await?;
             return Err(e);
         }
+        if release.issued == targets.len() {
+            release.phase = Phase::Committed;
+            save(&current(store), &release)?;
+        }
         println!(
             "revision {} accepted by {} nodes",
             plan.revision,
             wave.len()
         );
     }
-    check_integrity_holds(store, &monitored, allow_legacy)?;
-    release.phase = Phase::Committed;
-    save(&current(store), &release)?;
     Ok(())
 }
 
@@ -942,6 +1071,17 @@ struct ReadinessProbe {
     expected_body: Option<String>,
 }
 
+#[derive(Debug)]
+struct ReadinessFailure(io::Error);
+
+impl std::fmt::Display for ReadinessFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for ReadinessFailure {}
+
 fn parse_probe_host(input: &str) -> Result<Authority, &'static str> {
     if input.contains('@') {
         return Err("probe Host must be an HTTP host with an optional port");
@@ -1072,7 +1212,10 @@ impl Agent {
         loop {
             self.expect_live(client, expected).await?;
             if let Some(probe) = &self.probe {
-                probe.check().await?;
+                probe
+                    .check()
+                    .await
+                    .map_err(|e| io::Error::other(ReadinessFailure(e)))?;
             }
             if Instant::now() >= until {
                 return Ok(());
@@ -1575,6 +1718,8 @@ impl Agent {
                     };
                     let receipt = Receipt {
                         target: t.clone(),
+                        observed_at_ms: Some(now_ms()?),
+                        healthy_seconds: self.healthy_seconds,
                         generation: result.as_ref().ok().copied(),
                         ok: result.is_ok(),
                         observed_generation: observed.live.as_ref().map(|status| status.generation),
@@ -1591,6 +1736,11 @@ impl Agent {
                             stop.map(IntegrityStop::reason)
                                 .or_else(|| {
                                     cause
+                                        .filter(|e| e.is::<ReadinessFailure>())
+                                        .map(|_| "readiness_failed")
+                                })
+                                .or_else(|| {
+                                    cause
                                         .and_then(|cause| cause.downcast_ref::<Refusal>())
                                         .map(|refusal| refusal.code())
                                 })
@@ -1598,14 +1748,8 @@ impl Agent {
                                 .to_owned()
                         }),
                     };
-                    let ack_path = ack(&self.store, &self.node);
-                    let write = if optional::<Receipt>(&ack_path)
-                        .is_ok_and(|r| r.as_ref() == Some(&receipt))
-                    {
-                        Ok(())
-                    } else {
-                        save(&ack_path, &receipt)
-                    };
+                    // Even an unchanged result renews this target's heartbeat.
+                    let write = save(&ack(&self.store, &self.node), &receipt);
                     if once {
                         write?;
                         return result.map(|_| ());
@@ -1659,16 +1803,25 @@ async fn run(action: Action) -> io::Result<()> {
                 }
                 let want: Option<Target> = optional(&desired(&store, &id))?;
                 let got: Option<Receipt> = optional(&ack(&store, &id))?;
+                let now = now_ms()?;
+                let freshness = got
+                    .as_ref()
+                    .map_or(Freshness::Missing, |r| r.freshness(now));
                 let accepted = got.as_ref().is_some_and(|r| {
-                    r.ok && r.integrity == Integrity::Match
+                    freshness == Freshness::Fresh
+                        && r.ok
+                        && r.integrity == Integrity::Match
                         && r.hold(false).is_none()
                         && Some(&r.target) == want.as_ref()
                         && r.target.revision == release.revision
+                        && r.target.rollback
+                            == matches!(release.phase, Phase::Reverting | Phase::Reverted)
                 });
                 println!(
                     "{}",
                     serde_json::json!({"node":id,"revision":release.revision,"phase":release.phase,
                         "issued":index < release.issued,"desired":want,"receipt":got,
+                        "freshness":freshness,"expires_at_ms":got.as_ref().and_then(Receipt::expires_at_ms),
                         "accepted":(index < release.issued).then_some(accepted)})
                 );
             }
@@ -2270,6 +2423,171 @@ content_type="text/plain"
         .await?
     }
 
+    async fn wait_for_target(store: &Path, id: &str, rollback: bool) -> io::Result<()> {
+        timeout(Duration::from_secs(6), async {
+            while optional::<Target>(&desired(store, id))?.is_none_or(|t| t.rollback != rollback) {
+                sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, io::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn late_canary_probe_failure_rolls_back_issued_nodes_before_next_wave() -> io::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = dir.path();
+        let (mut first, first_server, original) = node(store, "canary", None).await?;
+        let (second, second_server, second_config) = node(store, "second", None).await?;
+        let plan = write_plan(store, 1, &["canary", "second", "third"], &original)?;
+        fs::write(
+            store.join("second-candidate.toml"),
+            second_config.replace("current", "next"),
+        )?;
+        let first = Arc::get_mut(&mut first).expect("sole watcher");
+        let controller = async {
+            let error = deploy(store, &plan, false)
+                .await
+                .expect_err("late readiness loss");
+            assert!(error.to_string().contains("canary failed readiness"));
+            Ok::<_, io::Error>(())
+        };
+        let watchers = async {
+            wait_for_target(store, "canary", false).await?;
+            first.sync(true).await?;
+            wait_for_target(store, "second", false).await?;
+
+            // The running TOML still matches. Only the readiness response changes.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let probe = first.probe.as_mut().expect("local probe");
+            let healthy = std::mem::replace(&mut probe.addr, listener.local_addr()?);
+            let fail_probe = async {
+                use tokio::io::AsyncWriteExt;
+                let (mut stream, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await?);
+                }
+                stream
+                    .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
+                    .await
+            };
+            let (failure, sent) = timeout(Duration::from_secs(5), async {
+                tokio::join!(first.sync(true), fail_probe)
+            })
+            .await?;
+            sent?;
+            assert!(failure.is_err());
+            let receipt: Receipt = load(&ack(store, "canary"))?;
+            assert_eq!(receipt.integrity, Integrity::Match);
+            assert_eq!(receipt.reason.as_deref(), Some("readiness_failed"));
+            first.probe.as_mut().expect("local probe").addr = healthy;
+            wait_for_target(store, "second", true).await?;
+            first.sync(true).await?;
+            second.sync(true).await
+        };
+        tokio::try_join!(controller, watchers)?;
+        let release: Release = load(&current(store))?;
+        assert_eq!(release.phase, Phase::Reverted);
+        assert_eq!(release.issued, 2);
+        assert!(!desired(store, "third").exists());
+        assert_eq!(fs::read_to_string(&first.cfg)?, original);
+        assert_eq!(fs::read_to_string(&second.cfg)?, second_config);
+        first_server
+            .shutdown_gracefully()
+            .await
+            .map_err(io::Error::other)?;
+        second_server
+            .shutdown_gracefully()
+            .await
+            .map_err(io::Error::other)
+    }
+
+    #[tokio::test]
+    async fn lost_observation_takes_priority_over_readiness_rollback() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = dir.path();
+        let target = Target::new(1, false, b"fixture", None).with_integrity_required(true);
+        let nodes = [
+            ("a".to_owned(), target.clone()),
+            ("b".to_owned(), target.clone()),
+        ];
+        let mut good = serde_json::json!({
+            "target":target, "generation":2, "ok":true, "integrity":"match",
+            "observed_generation":2, "observed_instance":"fixture", "observed_at_ms":now_ms()?
+        });
+        let mut rejected = good.clone();
+        rejected["ok"] = false.into();
+        rejected["reason"] = "readiness_failed".into();
+        let mut stale = good.clone();
+        stale["observed_at_ms"] = 1.into();
+        for (first, second) in [(&rejected, &stale), (&stale, &rejected)] {
+            save(&ack(store, "a"), first)?;
+            save(&ack(store, "b"), second)?;
+            for split in 0..=nodes.len() {
+                let (prior, wave) = nodes.split_at(split);
+                let err = wait_for_nodes(store, wave, prior, 0, &[], false)
+                    .await
+                    .expect_err("staleness must preclude automatic rollback");
+                assert!(is_integrity_stop(&err));
+            }
+        }
+
+        // A node in the current batch can acknowledge while its peers are pending.
+        good["observed_at_ms"] = now_ms()?.into();
+        save(&ack(store, "a"), &good)?;
+        fs::remove_file(ack(store, "b"))?;
+        let mut seen = HashSet::new();
+        check_receipts(store, &[], &nodes, &mut seen, false)?;
+        fs::remove_file(ack(store, "a"))?;
+        save(&ack(store, "b"), &rejected)?;
+        let err = check_receipts(store, &[], &nodes, &mut seen, false)
+            .expect_err("a lost reply must not revert to pending");
+        assert!(is_integrity_stop(&err));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_canary_holds_later_waves_and_requires_a_new_observation() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = dir.path();
+        let (agent, server, original) = node(store, "canary", None).await?;
+        let plan = write_plan(store, 1, &["canary", "second", "third"], &original)?;
+        let receipt_path = ack(store, "canary");
+        let watcher = async {
+            wait_for_target(store, "canary", false).await?;
+            agent.sync(true).await?;
+            wait_for_target(store, "second", false).await?;
+            let mut receipt: Receipt = load(&receipt_path)?;
+            let expiry = receipt.expires_at_ms().expect("timestamped receipt");
+            assert_eq!(receipt.freshness(expiry - 1), Freshness::Fresh);
+            assert_eq!(receipt.freshness(expiry), Freshness::Stale);
+            receipt.observed_at_ms = Some(1);
+            save(&receipt_path, &receipt)
+        };
+        let controller = async {
+            let error = deploy(store, &plan, false)
+                .await
+                .expect_err("expired canary");
+            assert!(is_integrity_stop(&error));
+            Ok::<_, io::Error>(())
+        };
+        tokio::try_join!(controller, watcher)?;
+        let release: Release = load(&current(store))?;
+        assert_eq!(release.phase, Phase::Deploying);
+        assert_eq!(release.issued, 2);
+        assert!(!desired(store, "third").exists());
+        let target: Target = load(&desired(store, "canary"))?;
+        assert!(!target.rollback);
+        let confirmed = [(agent.node.clone(), target)];
+        assert!(check_confirmed(store, &confirmed, true).is_err());
+        agent.sync(true).await?;
+        check_confirmed(store, &confirmed, false)?;
+        assert_eq!(load::<Receipt>(&receipt_path)?.generation, Some(2));
+        server.shutdown_gracefully().await.map_err(io::Error::other)
+    }
+
     #[tokio::test]
     async fn controller_halts_on_canary_drift_during_later_wave_and_before_next_revision()
     -> io::Result<()> {
@@ -2294,12 +2612,7 @@ content_type="text/plain"
                 controller.await??;
                 None
             } else {
-                timeout(Duration::from_secs(8), async {
-                    while !desired(store, "second").exists() {
-                        sleep(Duration::from_millis(20)).await;
-                    }
-                })
-                .await?;
+                wait_for_target(store, "second", false).await?;
                 Some(controller)
             };
             let approved = read(&config)?;
@@ -2363,11 +2676,11 @@ content_type="text/plain"
         )?;
         let targets = [(node.clone(), target)];
         let monitored = [node];
-        let err = wait_for_nodes(dir.path(), &targets, 0, &monitored, false)
+        let err = wait_for_nodes(dir.path(), &targets, &[], 0, &monitored, false)
             .await
             .expect_err("old acknowledgement lacks integrity");
         assert!(is_integrity_stop(&err));
-        wait_for_nodes(dir.path(), &targets, 0, &monitored, true).await
+        wait_for_nodes(dir.path(), &targets, &[], 0, &monitored, true).await
     }
 
     #[tokio::test]
