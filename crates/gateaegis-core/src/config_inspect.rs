@@ -1485,7 +1485,7 @@ endpoints = [{ addr = "192.0.2.10:8080" }]
 
     #[test]
     fn explains_inference_ceilings_without_model_or_tenant_membership() {
-        let config = toml::from_str(include_str!("../../../examples/gateaegis.inference.toml"))
+        let config = toml::from_str(include_str!("../fixtures/gateaegis.inference.toml"))
             .expect("parse inference example");
         let explanation = explain_request(
             &config,

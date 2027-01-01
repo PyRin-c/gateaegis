@@ -6,7 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "no_std guest SDK for GateAegis sandboxed WASM plugins"
+description = "A no_std guest SDK for sandboxed GateAegis WebAssembly plugins."
+publish.workspace = true
+readme = "README.md"
+keywords = ["gateaegis", "wasm", "plugins", "no-std"]
+categories = ["wasm", "no-std"]
+include = ["src/**", "README.md", "LICENSE"]
 
 [lib]
 crate-type = ["rlib"]

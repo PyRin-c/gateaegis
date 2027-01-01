@@ -384,9 +384,9 @@ jobs:
           header = textwrap.dedent(f"""\
               # GateAegis `{tag}`
 
-              > **Public preview (Stage 2)** · Independent security and cryptographic audits are pending. Publication on crates.io remains deferred.
+              > **Public preview (Stage 2)** · Independent security and cryptographic audits are pending. Rust crates are released separately.
 
-              [Quickstart]({source}README.md#quickstart) · [Python installation]({source}python/README.md) · [日本語の変更履歴]({source}CHANGELOG_ja.md)
+              [Quickstart]({source}README.md#quickstart) · [Rust embedding]({source}crates/gateaegis-core/README.md) · [Python installation]({source}python/README.md) · [日本語の変更履歴]({source}CHANGELOG_ja.md)
 
               ## Highlights & Changes
           """)

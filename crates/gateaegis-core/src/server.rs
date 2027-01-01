@@ -12890,8 +12890,8 @@ mod inference_exposure_tests {
     #[test]
     fn handler_upstream_preserves_the_inference_boundary() -> Result<(), crate::Error> {
         for source in [
-            include_str!("../../../examples/gateaegis.inference.toml"),
-            include_str!("../../../examples/gateaegis.inference-routing.toml"),
+            include_str!("../fixtures/gateaegis.inference.toml"),
+            include_str!("../fixtures/gateaegis.inference-routing.toml"),
         ] {
             let server = ServerBuilder::new(Config::from_toml_str(source)?).build()?;
             let snapshot = server.snapshot.load();

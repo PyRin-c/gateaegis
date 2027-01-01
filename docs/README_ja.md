@@ -66,7 +66,7 @@ gateaegis migrate nginx --strict examples/operations/migrate-static.nginx.conf -
 
 | 用途 | ガイド・実装例 |
 | --- | --- |
-| Rust で要求や応答を変更する | [実行例](../crates/gateaegis-core/examples/programmable_proxy.rs) · [ProxyHandler](../crates/gateaegis-core/src/handler.rs) · [負荷分散器とキャッシュストアの差し替え](../crates/gateaegis-core/src/server.rs) |
+| Rust で要求や応答を変更する | [最小構成のサーバー](../crates/gateaegis-core/README.md) · [実行例](../crates/gateaegis-core/examples/programmable_proxy.rs) · [ProxyHandler](../crates/gateaegis-core/src/handler.rs) · [負荷分散器とキャッシュストアの差し替え](../crates/gateaegis-core/src/server.rs) |
 | Python からプロキシを起動する | [pip と Python API](../python/README_ja.md) · [アプリとプロキシを同一プロセスで起動する例](../examples/python_proxy.py) |
 | HTTP と TCP に WASM 処理を加える | [署名・導入・切戻し（英語）](wasm-plugins.md) · [Rust SDK](../crates/gateaegis-wasm-sdk/) · [実行時の制限](../crates/gateaegis-core/src/wasm_plugin.rs) |
 
@@ -82,6 +82,7 @@ Rust の例はリポジトリのルートで `cargo run --locked -p gateaegis-co
 | nginx 互換性 | [段階別の検証記録](nginx-compatibility/README_ja.md#検証記録の一覧) · [最終監査](nginx-compatibility/final-audit/README_ja.md) · [修正後の受入結果](nginx-compatibility/final-audit/acceptance_ja.md) |
 | 処理性能と接続数 | [ループバック測定](benchmarks/pure-rust-baseline_ja.md) · [測定コード](../benches/src/main.rs) · [接続容量（英語）](benchmarks/connection-capacity.md) · [他の OSS との比較](../benches/oss-comparison/README.md) |
 | 推論の性能と復旧 | [初期評価](inference-gateway-assessment_ja.md) · [負荷と更新](benchmarks/inference-p1_ja.md) · [経路選択](benchmarks/inference-routing_ja.md) · [推定時間と KV 再利用](benchmarks/inference-estimated_ja.md) |
-| 開発とテスト | [開発手順](../CONTRIBUTING_ja.md) · [依存関係のポリシー](../deny.toml) · [ファジング（英語）](../fuzz/README.md) · [h2spec](../scripts/h2spec_conformance.py) · [長時間試験](../scripts/soak_test.py) · [PyPI への公開](pypi_ja.md) |
+| 開発とテスト | [開発手順](../CONTRIBUTING_ja.md) · [依存関係のポリシー](../deny.toml) · [ファジング（英語）](../fuzz/README.md) · [h2spec](../scripts/h2spec_conformance.py) · [長時間試験](../scripts/soak_test.py) |
+| パッケージの公開 | [crates.io への公開](crates-io_ja.md) · [PyPI への公開](pypi_ja.md) |
 
 TLS と QUIC では [QuantAegis](https://github.com/PyRin-c/quantaegis) の暗号実装を [quantaegis-rustls](https://github.com/PyRin-c/quantaegis-rustls) の Policy B プロバイダー経由で利用します。

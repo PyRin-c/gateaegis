@@ -6,6 +6,11 @@ All notable changes to **GateAegis** are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.1] - 2027-01-02
+
+- Published the first Rust packages on crates.io. Use [`gateaegis-core`](https://crates.io/crates/gateaegis-core/0.1.1) for embedding, [`gateaegis`](https://crates.io/crates/gateaegis/0.1.1) for the CLI and [`gateaegis-wasm-sdk`](https://crates.io/crates/gateaegis-wasm-sdk/0.1.1) for guest plugins. The release also includes `gateaegis-tls` and `gateaegis-platform`. GateAegis remains a Stage 2 public preview.
+- Added tested README examples, archive checks and a [dedicated Rust release workflow](docs/crates-io.md).
+
 ## [0.1.0] - 2026-12-30
 
 GateAegis 0.1.0 brings fleet management, inference routing and streaming improvements to the standalone CLI. It remains a Stage 2 public preview pending independent security audits.

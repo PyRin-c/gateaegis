@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "gateaegis-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "brotli",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "gateaegis-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "socket2",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "gateaegis-python"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gateaegis-core",
  "http",
@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "gateaegis-tls"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "aes-gcm",

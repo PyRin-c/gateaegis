@@ -66,7 +66,7 @@ In `fleet status`, `freshness` tells you how recently the watcher reported and `
 
 | Goal | Guides and examples |
 | --- | --- |
-| Modify requests and responses in Rust | [Runnable example](../crates/gateaegis-core/examples/programmable_proxy.rs) · [ProxyHandler](../crates/gateaegis-core/src/handler.rs) · [Custom load balancer and cache storage](../crates/gateaegis-core/src/server.rs) |
+| Modify requests and responses in Rust | [Minimal server](../crates/gateaegis-core/README.md) · [Runnable example](../crates/gateaegis-core/examples/programmable_proxy.rs) · [ProxyHandler](../crates/gateaegis-core/src/handler.rs) · [Custom load balancer and cache storage](../crates/gateaegis-core/src/server.rs) |
 | Start the proxy from Python | [Installation and Python API](../python/README.md) · [Run the app and proxy in one process](../examples/python_proxy.py) |
 | Extend HTTP and TCP with WASM | [Sign, install and roll back plugins](wasm-plugins.md) · [Rust SDK](../crates/gateaegis-wasm-sdk/) · [Runtime limits](../crates/gateaegis-core/src/wasm_plugin.rs) |
 
@@ -82,6 +82,7 @@ Each report describes its own revision and test environment. Use the guides abov
 | Which nginx cases were tested? (Japanese) | [Test history](nginx-compatibility/README_ja.md#検証記録の一覧) · [Final audit](nginx-compatibility/final-audit/README_ja.md) · [Follow-up acceptance results](nginx-compatibility/final-audit/acceptance_ja.md) |
 | Where can I reproduce performance measurements? | [Loopback baseline](benchmarks/pure-rust-baseline.md) · [Benchmark code](../benches/src/main.rs) · [Connection capacity](benchmarks/connection-capacity.md) · [OSS comparisons (Japanese)](../benches/oss-comparison/README.md) |
 | How did inference routing behave under load? (Japanese) | [Initial assessment](inference-gateway-assessment_ja.md) · [Load and upgrades](benchmarks/inference-p1_ja.md) · [Routing](benchmarks/inference-routing_ja.md) · [Completion time and KV reuse](benchmarks/inference-estimated_ja.md) |
-| How do I contribute and test changes? | [Contributing](../CONTRIBUTING.md) · [Dependency policy](../deny.toml) · [Fuzzing](../fuzz/README.md) · [h2spec](../scripts/h2spec_conformance.py) · [Soak tests](../scripts/soak_test.py) · [PyPI publishing](pypi.md) |
+| How do I contribute and test changes? | [Contributing](../CONTRIBUTING.md) · [Dependency policy](../deny.toml) · [Fuzzing](../fuzz/README.md) · [h2spec](../scripts/h2spec_conformance.py) · [Soak tests](../scripts/soak_test.py) |
+| How do I publish packages? | [crates.io](crates-io.md) · [PyPI](pypi.md) |
 
 For TLS and QUIC, GateAegis uses the [QuantAegis](https://github.com/PyRin-c/quantaegis) cryptographic implementation through the [quantaegis-rustls](https://github.com/PyRin-c/quantaegis-rustls) Policy B provider.

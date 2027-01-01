@@ -6,7 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Pure-Rust PQC TLS policy, SNI certificate resolution, preflight diagnostics, and quantaegis-rustls integration for GateAegis."
+description = "TLS policy, SNI certificate resolution and QUIC integration for GateAegis using quantaegis-rustls."
+publish.workspace = true
+readme = "README.md"
+keywords = ["gateaegis", "tls", "quic", "rustls", "pqc"]
+categories = ["cryptography", "network-programming"]
+include = ["src/**", "README.md", "LICENSE"]
 
 [dependencies]
 aes.workspace = true

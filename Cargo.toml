@@ -10,7 +10,8 @@ members = [
 exclude = ["benches", "fuzz", "python"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
+publish = ["crates-io"]
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -64,9 +65,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 wasmi = { version = "2.0", default-features = false, features = ["std", "validate"] }
 zeroize = "1"
 
-gateaegis-tls = { version = "0.1.0", path = "crates/gateaegis-tls" }
-gateaegis-platform = { version = "0.1.0", path = "crates/gateaegis-platform" }
-gateaegis-core = { version = "0.1.0", path = "crates/gateaegis-core" }
+gateaegis-tls = { version = "0.1.1", path = "crates/gateaegis-tls" }
+gateaegis-platform = { version = "0.1.1", path = "crates/gateaegis-platform" }
+gateaegis-core = { version = "0.1.1", path = "crates/gateaegis-core" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

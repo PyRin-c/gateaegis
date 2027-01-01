@@ -1,9 +1,4 @@
-//! Library-first programmable Rust web server, reverse proxy, load balancer, and HTTP cache core
-//! for GateAegis.
-//!
-//! Never mutates process-global Tokio runtimes, `rustls` default crypto providers, loggers, or
-//! process exit state.
-
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
 pub mod access_log;

@@ -690,7 +690,7 @@ async fn pinned_unsigned_node_reports_the_observed_generation() -> io::Result<()
 
 #[test]
 fn bundled_signed_fleet_plan_references_a_valid_admin_candidate() -> io::Result<()> {
-    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
     let plan = read_plan(&examples.join("fleet-signed-policy.plan.toml"))?;
     for node in plan.nodes {
         assert!(node.expected_policy.is_some());

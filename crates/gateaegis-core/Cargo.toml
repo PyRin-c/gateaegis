@@ -6,7 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Library-first programmable Rust web server, reverse proxy, load balancer, and HTTP cache core for GateAegis."
+description = "Embed a programmable web server, reverse proxy, load balancer and HTTP cache in a Rust application."
+publish.workspace = true
+readme = "README.md"
+keywords = ["gateaegis", "reverse-proxy", "load-balancer", "http3", "tokio"]
+categories = ["web-programming::http-server", "network-programming", "caching"]
+include = ["src/**", "examples/programmable_proxy.rs", "fixtures/*.toml", "README.md", "LICENSE"]
 
 [features]
 idle-trim = []

@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2027-01-02
+
+- crates.io に 5 クレートを初公開しました。組み込み向けの [`gateaegis-core`](https://crates.io/crates/gateaegis-core/0.1.1)、CLI の [`gateaegis`](https://crates.io/crates/gateaegis/0.1.1)、ゲスト開発用の [`gateaegis-wasm-sdk`](https://crates.io/crates/gateaegis-wasm-sdk/0.1.1) と、内部依存の `gateaegis-tls`、`gateaegis-platform` を利用できます。引き続き Stage 2 の公開プレビューです。
+- README の実装例のテスト、配布内容の検査と[専用の公開ワークフロー](docs/crates-io_ja.md)を追加しました。
+
 ## [0.1.0] - 2026-12-30
 
 CLI から Fleet の構成管理、推論先の選択、動画配信の最適化を利用できるようになりました。今回も Stage 2 の公開プレビューで、独立した第三者による監査は完了していません。

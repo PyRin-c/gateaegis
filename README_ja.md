@@ -4,7 +4,7 @@
 
 **GateAegis** は Rust 製の Web サーバー兼リバースプロキシです。静的配信、HTTP/1.1〜3 と TCP・UDP の中継、負荷分散、HTTP キャッシュ、耐量子暗号を使った TLS に対応します。TOML で設定して単体で起動するほか、Rust や Python のアプリにも組み込めます。
 
-> **v0.1.0 · Early Public Preview（Stage 2）**　GateAegis と依存先の暗号ライブラリは、独立した第三者による監査を完了していません。[セキュリティ方針](SECURITY_ja.md)と[脅威モデル](docs/threat-model/threat_model_ja.md)をご確認ください。
+> **v0.1.x · Early Public Preview（Stage 2）**　GateAegis と依存先の暗号ライブラリは、独立した第三者による監査を完了していません。[セキュリティ方針](SECURITY_ja.md)と[脅威モデル](docs/threat-model/threat_model_ja.md)をご確認ください。
 
 ## クイックスタート
 
@@ -15,6 +15,14 @@
 ```sh
 ./gateaegis check --config examples/gateaegis.quickstart.toml
 ./gateaegis run --config examples/gateaegis.quickstart.toml
+```
+
+**[crates.io](https://crates.io/crates/gateaegis) から導入する場合**は、Rust 1.88 以降とリンカーを用意します。CLI をインストールし、設定例を置いたリポジトリのルートで起動します。
+
+```sh
+cargo install gateaegis --locked
+gateaegis check --config examples/gateaegis.quickstart.toml
+gateaegis run --config examples/gateaegis.quickstart.toml
 ```
 
 **ソースから試す場合**は、Rust 1.88 以降と Cargo を用意し、リポジトリのルートで次の2行を実行します。
@@ -31,6 +39,24 @@ curl -i http://127.0.0.1:8080/healthz
 ```
 
 `200 OK` と本文 `ok` が返れば成功です。[ブラウザーで開く](http://127.0.0.1:8080/healthz)こともできます。停止は起動した端末で `Ctrl+C` です。
+
+## Rust アプリに組み込む
+
+Tokio アプリに [`gateaegis-core`](https://crates.io/crates/gateaegis-core) を追加すると、リクエストごとの処理を Rust で書けます。
+
+```sh
+cargo add gateaegis-core
+```
+
+組み込みには[最小構成のサーバー](crates/gateaegis-core/README.md)と [API ドキュメント](https://docs.rs/gateaegis-core/)を参照してください。リポジトリのルートでは次の例を実行できます。
+
+```sh
+cargo run --locked -p gateaegis-core --example programmable_proxy
+```
+
+表示されたローカル URL を開きます。この[実装例](crates/gateaegis-core/examples/programmable_proxy.rs)では応答に独自のヘッダーを追加し、平文 HTTP で `/pq-only` を開くと `403` を返します。終了は Ctrl+C です。
+
+WASM プラグインの開発には [`cargo add gateaegis-wasm-sdk`](https://crates.io/crates/gateaegis-wasm-sdk) を使えます。
 
 ## 次に試すこと
 

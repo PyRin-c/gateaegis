@@ -105,9 +105,12 @@ jobs:
           "$PY" -m pip install --only-binary=:all: -r requirements.txt
           GATEAEGIS_BIN="$GITHUB_WORKSPACE/target/debug/gateaegis" "$PY" -B -m unittest discover -s tests -v
 
-      - name: Verify Standalone Workspace Packaging
+      - name: Verify packaged Rust crates and README examples
         if: matrix.os == 'ubuntu-latest'
-        run: cargo package --workspace --locked
+        run: |
+          cargo test --workspace --doc --locked
+          cargo package --workspace --locked
+          python scripts/crates_release.py --archives target/package
 
       - name: Verify Policy B on the native host
         run: python scripts/policy_b_check.py

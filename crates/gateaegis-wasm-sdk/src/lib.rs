@@ -1,4 +1,6 @@
-//! `no_std` guest-side SDK for GateAegis WASM plugins.
+#![doc = include_str!("../README.md")]
+//!
+//! ## Host interface
 //!
 //! The SDK keeps the guest API typed and bounded. A guest implements [`Host`] in its ABI glue,
 //! then uses [`RequestContext`] and [`ResponseContext`] in exported `on_request` and
