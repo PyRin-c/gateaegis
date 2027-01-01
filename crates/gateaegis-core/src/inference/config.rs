@@ -811,9 +811,8 @@ fn invalid(context: &str, detail: &str) -> Error {
 mod tests {
     use super::*;
 
-    const CONFIG: &str = include_str!("../../../../examples/gateaegis.inference.toml");
-    const ROUTING_CONFIG: &str =
-        include_str!("../../../../examples/gateaegis.inference-routing.toml");
+    const CONFIG: &str = include_str!("../../fixtures/gateaegis.inference.toml");
+    const ROUTING_CONFIG: &str = include_str!("../../fixtures/gateaegis.inference-routing.toml");
 
     #[test]
     fn inference_rejects_ignored_post_continuity_rules() -> Result<(), Box<dyn std::error::Error>> {

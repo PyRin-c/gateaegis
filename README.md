@@ -4,7 +4,7 @@
 
 **GateAegis** is a Rust web server and reverse proxy with load balancing, HTTP caching and post-quantum TLS support. It serves static files and proxies HTTP/1.1 through HTTP/3, TCP and UDP. Run it as a standalone CLI with a TOML file or embed it in a Rust or Python application.
 
-> **v0.1.0 · Early Public Preview (Stage 2)** · GateAegis and its cryptographic dependencies have yet to complete an independent security audit. Review the [security policy](SECURITY.md) and [threat model](docs/threat-model/threat_model.md).
+> **v0.1.x · Early Public Preview (Stage 2)** · GateAegis and its cryptographic dependencies have yet to complete an independent security audit. Review the [security policy](SECURITY.md) and [threat model](docs/threat-model/threat_model.md).
 
 ## Quickstart
 
@@ -31,6 +31,18 @@ curl -i http://127.0.0.1:8080/healthz
 ```
 
 Expect `200 OK` and the body `ok`. You can also [open the endpoint in a browser](http://127.0.0.1:8080/healthz). Press `Ctrl+C` in the server terminal to stop it.
+
+## Embed GateAegis in Rust
+
+Use [`gateaegis-core`](crates/gateaegis-core/README.md) for a Tokio server with custom request handlers. To try it before the first crates.io release, run this from the repository root.
+
+```sh
+cargo run --locked -p gateaegis-core --example programmable_proxy
+```
+
+Open the printed loopback URL. The [handler](crates/gateaegis-core/examples/programmable_proxy.rs) adds a response header and returns `403` for `/pq-only` over plain HTTP. Press Ctrl+C to stop.
+
+Once the [Rust packages](docs/crates-io.md) are published, use `cargo add gateaegis-core` for embedding, `cargo install gateaegis --locked` for the CLI, or `cargo add gateaegis-wasm-sdk` for guest plugins.
 
 ## What to try next
 

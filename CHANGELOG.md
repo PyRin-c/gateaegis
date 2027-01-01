@@ -6,6 +6,8 @@ All notable changes to **GateAegis** are documented in this file.
 
 ## [Unreleased]
 
+- Prepare five Rust packages for [crates.io](docs/crates-io.md) with crate-specific READMEs, tested Rust examples, archive checks and a dedicated release workflow. The Rust API remains in Stage 2 preview.
+
 ## [0.1.0] - 2026-12-30
 
 GateAegis 0.1.0 brings fleet management, inference routing and streaming improvements to the standalone CLI. It remains a Stage 2 public preview pending independent security audits.

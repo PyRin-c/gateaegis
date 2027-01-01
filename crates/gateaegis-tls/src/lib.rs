@@ -1,6 +1,4 @@
-//! Pure-Rust PQC TLS policy, dynamic SNI certificate resolution, preflight diagnostics,
-//! and `quantaegis-rustls` integration for GateAegis.
-
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
 pub mod ja4;

@@ -5,4 +5,6 @@ include python/README.md python/README_ja.md
 include examples/gateaegis.python.toml examples/python_proxy.py
 recursive-include python/src *.rs
 recursive-include python/tests *.py
-recursive-include crates Cargo.toml *.rs *.html *.css *.js
+recursive-include crates Cargo.toml README.md LICENSE *.rs *.html *.css *.js
+recursive-include crates/gateaegis/fixtures *.toml
+recursive-include crates/gateaegis-core/fixtures *.toml

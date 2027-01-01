@@ -6,7 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Cross-platform OS boundary abstractions (admin IPC, signals, future Linux FD passing isolation) for GateAegis."
+description = "Socket options, admin IPC, signal handling and systemd socket activation for GateAegis."
+publish.workspace = true
+readme = "README.md"
+keywords = ["gateaegis", "sockets", "ipc", "systemd", "signals"]
+categories = ["os", "network-programming"]
+include = ["src/**", "README.md", "LICENSE"]
 
 [features]
 idle-trim = ["dep:libc"]

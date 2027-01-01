@@ -1,4 +1,7 @@
-//! Cross-platform OS boundary abstractions for GateAegis:
+#![doc = include_str!("../README.md")]
+//!
+//! ## OS boundaries
+//!
 //! - Isolated Administrative IPC endpoints (`AdminEndpoint`)
 //! - Low-level TCP listener socket tuning (`SocketOptionsConfig`: `SO_REUSEPORT`, `backlog`,
 //!   `TCP_KEEPALIVE`, `IPV6_V6ONLY`, `TCP_NODELAY`, `TCP_FASTOPEN` advisory)

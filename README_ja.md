@@ -4,7 +4,7 @@
 
 **GateAegis** は Rust 製の Web サーバー兼リバースプロキシです。静的配信、HTTP/1.1〜3 と TCP・UDP の中継、負荷分散、HTTP キャッシュ、耐量子暗号を使った TLS に対応します。TOML で設定して単体で起動するほか、Rust や Python のアプリにも組み込めます。
 
-> **v0.1.0 · Early Public Preview（Stage 2）**　GateAegis と依存先の暗号ライブラリは、独立した第三者による監査を完了していません。[セキュリティ方針](SECURITY_ja.md)と[脅威モデル](docs/threat-model/threat_model_ja.md)をご確認ください。
+> **v0.1.x · Early Public Preview（Stage 2）**　GateAegis と依存先の暗号ライブラリは、独立した第三者による監査を完了していません。[セキュリティ方針](SECURITY_ja.md)と[脅威モデル](docs/threat-model/threat_model_ja.md)をご確認ください。
 
 ## クイックスタート
 
@@ -31,6 +31,18 @@ curl -i http://127.0.0.1:8080/healthz
 ```
 
 `200 OK` と本文 `ok` が返れば成功です。[ブラウザーで開く](http://127.0.0.1:8080/healthz)こともできます。停止は起動した端末で `Ctrl+C` です。
+
+## Rust アプリに組み込む
+
+[`gateaegis-core`](crates/gateaegis-core/README.md) を使うと、Tokio 上でサーバーを起動し、要求ごとの処理を Rust で書けます。crates.io への初回公開前でも、リポジトリのルートで次の例を実行できます。
+
+```sh
+cargo run --locked -p gateaegis-core --example programmable_proxy
+```
+
+表示されたローカル URL を開きます。この[実装例](crates/gateaegis-core/examples/programmable_proxy.rs)では応答に独自のヘッダーを追加し、平文 HTTP で `/pq-only` を開くと `403` を返します。終了は Ctrl+C です。
+
+[クレートの公開](docs/crates-io_ja.md)後は、組み込みには `cargo add gateaegis-core`、CLI の導入には `cargo install gateaegis --locked`、WASM プラグイン開発には `cargo add gateaegis-wasm-sdk` を使えます。
 
 ## 次に試すこと
 

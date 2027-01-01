@@ -1,0 +1,16 @@
+# Copy expected_policy from policy verify output for a locally approved release.
+# The fingerprints below are placeholders. Replace them before deployment.
+revision = 42
+canaries = 1
+batch = 1
+timeout_seconds = 60
+
+[[nodes]]
+id = "edge"
+candidate = "gateaegis.aegis-guard.toml"
+
+[nodes.expected_policy]
+id = "edge"
+revision = 7
+key_id = "0000000000000000000000000000000000000000000000000000000000000000"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"

@@ -6,7 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Standalone high-performance Pure-Rust PQC web server, reverse proxy, load balancer, and cache server."
+description = "Standalone Rust web server, reverse proxy and load balancer with HTTP caching and post-quantum TLS support."
+publish.workspace = true
+readme = "README.md"
+keywords = ["http", "reverse-proxy", "load-balancer", "http3", "pqc"]
+categories = ["command-line-utilities", "network-programming", "web-programming::http-server"]
+include = ["src/**", "fixtures/*.toml", "README.md", "LICENSE", "LICENSE-webpki-roots"]
 
 [features]
 # Linux/glibc only. Reclaim allocator pages after prolonged CLI inactivity.

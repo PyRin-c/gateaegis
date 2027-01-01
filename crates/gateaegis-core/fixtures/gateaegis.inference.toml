@@ -1,0 +1,85 @@
+# GateAegis inference gateway. Loopback only, requires two local services.
+# POST /v1/chat/completions goes to the model on 8000. The identity service
+# on 9001 must verify the caller and set X-Verified-Tenant on a 2xx response.
+# Use TLS and restrict network access before deploying outside this host.
+[limits]
+max_body_bytes = 1048576
+
+[server.inference]
+max_in_flight = 32
+max_pending = 16
+# Set an absolute path in a private directory for a durable same-host ledger.
+# ledger_path = "/var/lib/gateaegis/inference.json"
+# For multiple hosts use a dedicated atomic quota service instead of ledger_path.
+# quota_service = { upstream = "quota", path = "/transactions", timeout_ms = 1000 }
+
+[server.inference.routes.chat]
+api = "chat"
+tenant_header = "x-verified-tenant"
+max_body_bytes = 262144
+max_input_tokens = 8192
+max_output_tokens = 2048
+max_choices = 1
+queue_timeout_ms = 100
+first_output_timeout_ms = 15000
+progress_timeout_ms = 20000
+total_timeout_ms = 120000
+# Enable these only with compatible trusted services and configured upstreams.
+# tokenizer = { upstream = "control", path = "/count", timeout_ms = 1000 }
+# cancel = { upstream = "control", path = "/cancel", timeout_ms = 1000 }
+
+[server.inference.tenants.team_a]
+models = ["chat-small", "chat-large"]
+[server.inference.tenants.team_a.budget]
+requests_per_minute = 120
+tokens_per_minute = 120000
+max_concurrent = 12
+daily_cost_limit = 2000000
+input_cost_per_token = 1
+output_cost_per_token = 3
+
+[server.inference.tenants.team_b]
+models = ["chat-small"]
+[server.inference.tenants.team_b.budget]
+requests_per_minute = 30
+tokens_per_minute = 30000
+max_concurrent = 4
+daily_cost_limit = 500000
+input_cost_per_token = 1
+output_cost_per_token = 3
+
+[[listeners]]
+id = "local"
+bind = "127.0.0.1:8181"
+protocol = "http"
+
+[[upstreams]]
+id = "identity"
+allowed_cidrs = ["127.0.0.1/32"]
+endpoints = [{ addr = "127.0.0.1:9001" }]
+retry = { max_retries = 0, total_timeout_ms = 1000 }
+
+[[upstreams]]
+id = "engine"
+allowed_cidrs = ["127.0.0.1/32"]
+endpoints = [{ addr = "127.0.0.1:8000" }]
+lb_policy = "p2c_least_requests"
+response_header_timeout_ms = 15000
+stream_idle_timeout_ms = 30000
+retry = { max_retries = 0, total_timeout_ms = 15000 }
+
+[[routes]]
+id = "chat"
+listener = "local"
+host = "*"
+path_exact = "/v1/chat/completions"
+allowed_methods = ["POST"]
+auth_request = { upstream = "identity", uri = "/verify", copy_headers = ["x-verified-tenant"] }
+action = { type = "proxy", upstream = "engine" }
+
+[[routes]]
+id = "deny"
+listener = "local"
+host = "*"
+path_prefix = "/"
+action = { type = "fixed_response", status = 404, body = "" }
