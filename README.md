@@ -17,6 +17,14 @@ The [local example](examples/gateaegis.quickstart.toml) returns a fixed response
 ./gateaegis run --config examples/gateaegis.quickstart.toml
 ```
 
+**Install from [crates.io](https://crates.io/crates/gateaegis)** · With Rust 1.88 or later and a linker, install the CLI and run it from the directory containing the example configuration.
+
+```sh
+cargo install gateaegis --locked
+gateaegis check --config examples/gateaegis.quickstart.toml
+gateaegis run --config examples/gateaegis.quickstart.toml
+```
+
 **Source build** · With Rust 1.88 or later and Cargo installed, run these commands at the repository root.
 
 ```sh
@@ -34,7 +42,13 @@ Expect `200 OK` and the body `ok`. You can also [open the endpoint in a browser]
 
 ## Embed GateAegis in Rust
 
-Use [`gateaegis-core`](crates/gateaegis-core/README.md) for a Tokio server with custom request handlers. To try it before the first crates.io release, run this from the repository root.
+Add [`gateaegis-core`](https://crates.io/crates/gateaegis-core) to your Tokio application to serve requests with your own Rust handlers.
+
+```sh
+cargo add gateaegis-core
+```
+
+Start with the [minimal server](crates/gateaegis-core/README.md) and [API documentation](https://docs.rs/gateaegis-core/). To try a complete handler from the repository root, run the example below.
 
 ```sh
 cargo run --locked -p gateaegis-core --example programmable_proxy
@@ -42,7 +56,7 @@ cargo run --locked -p gateaegis-core --example programmable_proxy
 
 Open the printed loopback URL. The [handler](crates/gateaegis-core/examples/programmable_proxy.rs) adds a response header and returns `403` for `/pq-only` over plain HTTP. Press Ctrl+C to stop.
 
-Once the [Rust packages](docs/crates-io.md) are published, use `cargo add gateaegis-core` for embedding, `cargo install gateaegis --locked` for the CLI, or `cargo add gateaegis-wasm-sdk` for guest plugins.
+For WebAssembly guest plugins, use [`cargo add gateaegis-wasm-sdk`](https://crates.io/crates/gateaegis-wasm-sdk).
 
 ## What to try next
 

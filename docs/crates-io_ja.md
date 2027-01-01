@@ -2,7 +2,7 @@
 
 [English](crates-io.md) | **日本語**
 
-初回候補は `0.1.1` です。GitHub Releases と PyPI のタグは Rust クレートを公開しません。[Rust crates](../.github/workflows/crates.yml) の手動実行は検証専用です。
+5 クレートの初回公開版は `0.1.1` です。GitHub Releases と PyPI のタグは Rust クレートを公開しません。[Rust crates](../.github/workflows/crates.yml) の手動実行は検証専用です。
 
 | クレート | 公開後の用途 |
 | --- | --- |
@@ -36,7 +36,7 @@ cargo publish --workspace --locked --registry crates-io --dry-run
 
 `cargo package` で生成した各アーカイブの README、ライセンス、内部依存、実装例、テスト用設定を照合します。最後の予行演習で配布ソースをビルドします。`CARGO_TARGET_DIR` を指定している場合は検査先をその配下の `package` に変更します。GitHub では `gh workflow run crates.yml --ref main` で予行演習ができます。
 
-## 初回のみ手元から公開する
+## 初回のみ手元から公開する（0.1.1 で実施済み）
 
 [crates.io のアカウント](https://crates.io/settings/profile)でメールアドレスを確認し、5 件の名前と所有状況、公開する版、`main` 上のコミット、CI の成功を確認します。[初回公開](https://doc.rust-lang.org/cargo/reference/publishing.html)には新規クレートの作成権限を持つ短期トークンを使います。トークンは `cargo login` の入力欄にのみ入力します。
 
@@ -60,4 +60,4 @@ git tag "crates-v$VERSION" "$REVIEWED_SHA"
 git push origin "refs/tags/crates-v$VERSION"
 ```
 
-公開後は各 crates.io ページとライブラリの docs.rs を確認します。新規プロジェクトで [Rust の最小例](../crates/gateaegis-core/README.md) を実行し、`cargo install gateaegis --version "=$VERSION" --locked` で [CLI の起動例](../crates/gateaegis/README.md) を試します。初回公開後はルートの英語版と日本語版の README を公開済みの案内に更新します。
+公開後は各 crates.io ページとライブラリの docs.rs を確認します。新規プロジェクトで [Rust の最小例](../crates/gateaegis-core/README.md) を実行し、`cargo install gateaegis --version "=$VERSION" --locked` で [CLI の起動例](../crates/gateaegis/README.md) を試します。

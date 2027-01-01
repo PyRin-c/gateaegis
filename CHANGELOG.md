@@ -6,7 +6,10 @@ All notable changes to **GateAegis** are documented in this file.
 
 ## [Unreleased]
 
-- Prepare five Rust packages for [crates.io](docs/crates-io.md) with crate-specific READMEs, tested Rust examples, archive checks and a dedicated release workflow. The Rust API remains in Stage 2 preview.
+## [0.1.1] - 2027-01-02
+
+- Published the first Rust packages on crates.io. Use [`gateaegis-core`](https://crates.io/crates/gateaegis-core/0.1.1) for embedding, [`gateaegis`](https://crates.io/crates/gateaegis/0.1.1) for the CLI and [`gateaegis-wasm-sdk`](https://crates.io/crates/gateaegis-wasm-sdk/0.1.1) for guest plugins. The release also includes `gateaegis-tls` and `gateaegis-platform`. GateAegis remains a Stage 2 public preview.
+- Added tested README examples, archive checks and a [dedicated Rust release workflow](docs/crates-io.md).
 
 ## [0.1.0] - 2026-12-30
 

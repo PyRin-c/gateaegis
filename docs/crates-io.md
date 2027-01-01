@@ -2,7 +2,7 @@
 
 **English** | [日本語](crates-io_ja.md)
 
-The first release candidate is `0.1.1`. GitHub Release and PyPI tags have no effect on crates.io. Manual runs of [Rust crates](../.github/workflows/crates.yml) only rehearse the release.
+The five crates were first published at version `0.1.1`. GitHub Release and PyPI tags have no effect on crates.io. Manual runs of [Rust crates](../.github/workflows/crates.yml) only rehearse the release.
 
 | Crate | Use after publication |
 | --- | --- |
@@ -36,7 +36,7 @@ cargo publish --workspace --locked --registry crates-io --dry-run
 
 The archive check compares the packaged READMEs, licenses, internal dependencies, example and fixtures. The final dry run builds the packaged sources. If you set `CARGO_TARGET_DIR`, pass its `package` subdirectory to the archive check. On GitHub, run `gh workflow run crates.yml --ref main` for the publishing rehearsal.
 
-## First release from a maintainer checkout
+## First release from a maintainer checkout (completed for 0.1.1)
 
 Verify your [crates.io account email](https://crates.io/settings/profile), the five crate names and ownership, version, reviewed commit on `main` and passing CI. For the [first release](https://doc.rust-lang.org/cargo/reference/publishing.html), create a short-lived token with permission to publish new crates. Enter it at the `cargo login` prompt only.
 
@@ -60,4 +60,4 @@ git tag "crates-v$VERSION" "$REVIEWED_SHA"
 git push origin "refs/tags/crates-v$VERSION"
 ```
 
-After publication, check each crates.io page and the library docs on docs.rs. Run the [Rust quickstart](../crates/gateaegis-core/README.md) in a new project. Install the CLI with `cargo install gateaegis --version "=$VERSION" --locked` and run the [CLI quickstart](../crates/gateaegis/README.md). After the first release, update both root READMEs to mark the crates as available.
+After publication, check each crates.io page and the library docs on docs.rs. Run the [Rust quickstart](../crates/gateaegis-core/README.md) in a new project. Install the CLI with `cargo install gateaegis --version "=$VERSION" --locked` and run the [CLI quickstart](../crates/gateaegis/README.md).

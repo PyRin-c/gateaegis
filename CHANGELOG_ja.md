@@ -6,7 +6,10 @@
 
 ## [Unreleased]
 
-- Rust の 5 クレートについて、個別の README、実行例のテスト、配布内容の検査と専用のワークフローを整備し、[crates.io への公開](docs/crates-io_ja.md)を準備しました。Rust API は引き続き Stage 2 の公開プレビューです。
+## [0.1.1] - 2027-01-02
+
+- crates.io に 5 クレートを初公開しました。組み込み向けの [`gateaegis-core`](https://crates.io/crates/gateaegis-core/0.1.1)、CLI の [`gateaegis`](https://crates.io/crates/gateaegis/0.1.1)、ゲスト開発用の [`gateaegis-wasm-sdk`](https://crates.io/crates/gateaegis-wasm-sdk/0.1.1) と、内部依存の `gateaegis-tls`、`gateaegis-platform` を利用できます。引き続き Stage 2 の公開プレビューです。
+- README の実装例のテスト、配布内容の検査と[専用の公開ワークフロー](docs/crates-io_ja.md)を追加しました。
 
 ## [0.1.0] - 2026-12-30
 

@@ -17,6 +17,14 @@
 ./gateaegis run --config examples/gateaegis.quickstart.toml
 ```
 
+**[crates.io](https://crates.io/crates/gateaegis) から導入する場合**は、Rust 1.88 以降とリンカーを用意します。CLI をインストールし、設定例を置いたリポジトリのルートで起動します。
+
+```sh
+cargo install gateaegis --locked
+gateaegis check --config examples/gateaegis.quickstart.toml
+gateaegis run --config examples/gateaegis.quickstart.toml
+```
+
 **ソースから試す場合**は、Rust 1.88 以降と Cargo を用意し、リポジトリのルートで次の2行を実行します。
 
 ```sh
@@ -34,7 +42,13 @@ curl -i http://127.0.0.1:8080/healthz
 
 ## Rust アプリに組み込む
 
-[`gateaegis-core`](crates/gateaegis-core/README.md) を使うと、Tokio 上でサーバーを起動し、要求ごとの処理を Rust で書けます。crates.io への初回公開前でも、リポジトリのルートで次の例を実行できます。
+Tokio アプリに [`gateaegis-core`](https://crates.io/crates/gateaegis-core) を追加すると、リクエストごとの処理を Rust で書けます。
+
+```sh
+cargo add gateaegis-core
+```
+
+組み込みには[最小構成のサーバー](crates/gateaegis-core/README.md)と [API ドキュメント](https://docs.rs/gateaegis-core/)を参照してください。リポジトリのルートでは次の例を実行できます。
 
 ```sh
 cargo run --locked -p gateaegis-core --example programmable_proxy
@@ -42,7 +56,7 @@ cargo run --locked -p gateaegis-core --example programmable_proxy
 
 表示されたローカル URL を開きます。この[実装例](crates/gateaegis-core/examples/programmable_proxy.rs)では応答に独自のヘッダーを追加し、平文 HTTP で `/pq-only` を開くと `403` を返します。終了は Ctrl+C です。
 
-[クレートの公開](docs/crates-io_ja.md)後は、組み込みには `cargo add gateaegis-core`、CLI の導入には `cargo install gateaegis --locked`、WASM プラグイン開発には `cargo add gateaegis-wasm-sdk` を使えます。
+WASM プラグインの開発には [`cargo add gateaegis-wasm-sdk`](https://crates.io/crates/gateaegis-wasm-sdk) を使えます。
 
 ## 次に試すこと
 
